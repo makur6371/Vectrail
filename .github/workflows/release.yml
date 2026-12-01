@@ -29,25 +29,7 @@ jobs:
           ffmpeg-version: release
 
       - name: Download & verify bundled yt-dlp.exe
-        run: |
-          node -e "
-            const fs = require('node:fs');
-            const crypto = require('node:crypto');
-            (async () => {
-              fs.mkdirSync('resources/ffmpeg', { recursive: true });
-              const sums = await (await fetch('https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS')).text();
-              const match = sums.split(/\r?\n/).map(l => l.trim().split(/\s+/)).find(p => p.length >= 2 && p[1].replace(/^\*/, '') === 'yt-dlp.exe');
-              if (!match) throw new Error('yt-dlp.exe checksum missing from SHA2-256SUMS');
-              const expected = match[0].toLowerCase();
-              const binRes = await fetch('https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe');
-              if (!binRes.ok) throw new Error('HTTP ' + binRes.status);
-              const buf = Buffer.from(await binRes.arrayBuffer());
-              const actual = crypto.createHash('sha256').update(buf).digest('hex').toLowerCase();
-              if (actual !== expected) throw new Error('SHA-256 mismatch: ' + actual + ' != ' + expected);
-              fs.writeFileSync('resources/ffmpeg/yt-dlp.exe', buf);
-              console.log('Verified yt-dlp.exe SHA-256:', actual);
-            })().catch(e => { console.error(e); process.exit(1); });
-          "
+        run: node scripts/fetch-yt-dlp.mjs
 
       - name: Install dependencies
         run: npm ci
