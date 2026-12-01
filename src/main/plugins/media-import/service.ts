@@ -596,7 +596,20 @@ export class MediaImportService implements VectrailPlugin {
       let resumeFrom = 0;
       if (fs.existsSync(partPath)) resumeFrom = fs.statSync(partPath).size;
       if (resumeFrom > 0) headers.Range = `bytes=${resumeFrom}-`;
+      let activeResponse: http.IncomingMessage | null = null;
+      let activeOutput: fs.WriteStream | null = null;
+      const cleanupStreams = () => {
+        if (activeOutput) {
+          activeOutput.destroy();
+          activeOutput = null;
+        }
+        if (activeResponse) {
+          activeResponse.destroy();
+          activeResponse = null;
+        }
+      };
       const request = protocol.get(url, { headers }, (response) => {
+        activeResponse = response;
         const contentLength = Number(response.headers['content-length']) || null;
         if (response.statusCode && response.statusCode >= 300 && response.statusCode < 400) {
           const location = response.headers.location;
@@ -627,8 +640,10 @@ export class MediaImportService implements VectrailPlugin {
           return;
         }
         const output = fs.createWriteStream(partPath, { flags: resumeFrom > 0 ? 'a' : 'w' });
+        activeOutput = output;
         response.on('data', (chunk: Buffer) => {
           if (signal?.aborted || this.cancelledIds.has(taskId)) {
+            cleanupStreams();
             request.destroy(new Error('Cancelled'));
             return;
           }
@@ -643,6 +658,8 @@ export class MediaImportService implements VectrailPlugin {
         });
         response.pipe(output);
         output.on('finish', () => {
+          activeOutput = null;
+          activeResponse = null;
           if (fs.existsSync(destination)) fs.unlinkSync(destination);
           fs.renameSync(partPath, destination);
           onProgress(fs.statSync(destination).size, fs.statSync(destination).size, 0);
@@ -653,6 +670,7 @@ export class MediaImportService implements VectrailPlugin {
       });
       request.on('error', reject);
       const abortDownload = () => {
+        cleanupStreams();
         request.destroy(new Error('Cancelled'));
       };
       signal?.addEventListener('abort', abortDownload, { once: true });

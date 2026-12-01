@@ -46,13 +46,14 @@ async function makeSampleJpg(filePath: string): Promise<void> {
   });
 }
 
-afterEach(() => {
+afterEach(async () => {
   registerMediaImportServiceForMcp(null);
   if (prevCacheDir === undefined) delete process.env.VECTRAIL_CACHE_DIR;
   else process.env.VECTRAIL_CACHE_DIR = prevCacheDir;
+  await new Promise((r) => setTimeout(r, 150));
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -236,9 +237,16 @@ describe('Media Link Import plugin architecture & isolation', () => {
       expect(toolNames).toContain('list_media_import_tasks');
 
       // Inject pre-cached resolved media for MCP import_media_link deterministic offline test
-      await svc.importResolved(videoMedia, 'original');
-      await svc.importResolved(galleryMedia, 'gallery');
-      await new Promise((r) => setTimeout(r, 1500));
+      const [tVideo] = await svc.importResolved(videoMedia, 'original');
+      const [tGallery] = await svc.importResolved(galleryMedia, 'gallery');
+      const deadline = Date.now() + 10000;
+      while (Date.now() < deadline) {
+        const current = svc.listTasks();
+        const vDone = current.find((t) => t.id === tVideo.id)?.status === 'done';
+        const gDone = current.find((t) => t.id === tGallery.id)?.status === 'done';
+        if (vDone && gDone) break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
 
       const tasksRes = await callMCPTool('list_media_import_tasks', {}, store, 'TestAgent');
       const parsedTasks = JSON.parse(tasksRes[0].type === 'text' ? tasksRes[0].text : '[]') as Array<{ status: string; importedAssetIds: string[] }>;
@@ -260,6 +268,7 @@ describe('Media Link Import plugin architecture & isolation', () => {
       await new Promise((r) => setTimeout(r, 200));
       const afterCancel = svc.listTasks().find((t) => t.id === slowTask.id);
       expect(afterCancel?.status).toBe('cancelled');
+      await svc.dispose();
     } finally {
       clearInterval(slowStreamTimer);
       await new Promise<void>((resolve) => server.close(() => resolve()));
