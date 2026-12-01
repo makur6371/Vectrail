@@ -522,20 +522,32 @@ export async function ensurePlayableProxy(asset: MediaAsset): Promise<string | u
     return undefined;
   }
 
-  const proxyPath = path.join(getCacheDir('Playable'), `${fileHashKey(asset.path)}.mp4`);
+  const proxyPath = path.join(getCacheDir('Playable'), `${fileHashKey(asset.path)}-1080p.mp4`);
   if (fs.existsSync(proxyPath)) return proxyPath;
   const inFlight = pendingProxies.get(proxyPath);
   if (inFlight) return inFlight;
 
   const job = (async (): Promise<string | undefined> => {
     const tmpPath = `${proxyPath}.tmp.mp4`;
-    try {
-      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    const buildArgs = (videoEncoder: string): string[] => {
       const args: string[] = ['-hide_banner', '-v', 'error', '-y', '-i', asset.path];
       if (vCodec === 'h264') {
         args.push('-c:v', 'copy');
       } else {
-        args.push('-vf', "scale=-2:'min(720,ih)'", '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '22', '-pix_fmt', 'yuv420p');
+        // Preserve up to 1920px on the long edge (even dimensions) so vertical 1080x1920 stays crisp.
+        args.push(
+          '-vf',
+          "scale='trunc(iw*min(1\\,1920/max(iw\\,ih))/2)*2':'trunc(ih*min(1\\,1920/max(iw\\,ih))/2)*2'",
+          '-c:v',
+          videoEncoder
+        );
+        if (videoEncoder === 'h264_nvenc') {
+          args.push('-preset', 'p4', '-cq', '19', '-g', '30', '-pix_fmt', 'yuv420p');
+        } else if (videoEncoder === 'h264_qsv' || videoEncoder === 'h264_amf') {
+          args.push('-global_quality', '20', '-g', '30', '-pix_fmt', 'yuv420p');
+        } else {
+          args.push('-preset', 'veryfast', '-crf', '18', '-g', '30', '-pix_fmt', 'yuv420p');
+        }
       }
       if (aCodec) {
         if (aCodec === 'aac' && vCodec === 'h264') {
@@ -547,7 +559,18 @@ export async function ensurePlayableProxy(asset: MediaAsset): Promise<string | u
         args.push('-an');
       }
       args.push('-movflags', '+faststart', tmpPath);
-      await execFileAsync(FFMPEG_BIN, args, { windowsHide: true, timeout: 120000 });
+      return args;
+    };
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      const { h264 } = vCodec === 'h264' ? { h264: 'copy' } : await checkHardwareEncoders();
+      try {
+        await execFileAsync(FFMPEG_BIN, buildArgs(h264), { windowsHide: true, timeout: 120000 });
+      } catch {
+        if (h264 === 'libx264' || h264 === 'copy') throw new Error('proxy transcode failed');
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+        await execFileAsync(FFMPEG_BIN, buildArgs('libx264'), { windowsHide: true, timeout: 120000 });
+      }
       fs.renameSync(tmpPath, proxyPath);
       return proxyPath;
     } catch {

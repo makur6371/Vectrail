@@ -209,6 +209,10 @@ export const App: React.FC = () => {
   if (!mixerRef.current) mixerRef.current = new AudioMixer();
   const snapRef = useRef<EditorSnapshot | null>(null);
   snapRef.current = snap;
+  const livePlayheadRef = useRef<number>(0);
+  if (!snap?.playing) {
+    livePlayheadRef.current = snap?.playhead ?? 0;
+  }
   const toastTimerRef = useRef<number | null>(null);
   const showToast = (text: string, kind: 'info' | 'error' = 'info') => {
     setToast({ text, kind });
@@ -378,7 +382,9 @@ export const App: React.FC = () => {
       return;
     }
     let last = performance.now();
+    let lastUiSync = 0;
     let curTime = snapRef.current?.playhead ?? 0;
+    livePlayheadRef.current = curTime;
     let raf = 0;
 
     const tick = (now: number) => {
@@ -390,6 +396,7 @@ export const App: React.FC = () => {
       curTime += dt * shuttleRate;
       if (curTime <= 0 && shuttleRate < 0) {
         curTime = 0;
+        livePlayheadRef.current = 0;
         void window.vectrail.setPlaying(false);
         void window.vectrail.setPlayhead(0);
         return;
@@ -398,18 +405,23 @@ export const App: React.FC = () => {
         if (loop) {
           curTime = latestSnap.project.playRange?.in ?? 0;
         } else {
+          livePlayheadRef.current = dur;
           void window.vectrail.setPlaying(false);
           void window.vectrail.setPlayhead(dur);
           return;
         }
       }
+      livePlayheadRef.current = curTime;
       const m =
         mixerRef.current?.sync(latestSnap.project, curTime, true, latestSnap.waveforms) ?? {
           left: 0,
           right: 0,
         };
-      setMeter(m);
-      setSnap((prev) => (prev ? { ...prev, playhead: curTime } : prev));
+      if (now - lastUiSync >= 50) {
+        lastUiSync = now;
+        setMeter(m);
+        setSnap((prev) => (prev ? { ...prev, playhead: curTime } : prev));
+      }
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
@@ -1188,6 +1200,7 @@ export const App: React.FC = () => {
         <ViewerScreen
           project={displayProject}
           playhead={snap.playhead}
+          livePlayheadRef={livePlayheadRef}
           playing={snap.playing}
           loop={loop}
           meter={meter}

@@ -28,6 +28,7 @@ export interface PinnedSourceState {
 interface ViewerScreenProps {
   project: Project;
   playhead: number;
+  livePlayheadRef?: React.MutableRefObject<number>;
   playing: boolean;
   loop: boolean;
   meter: { left: number; right: number };
@@ -52,6 +53,7 @@ interface ViewerScreenProps {
 export const ViewerScreen: React.FC<ViewerScreenProps> = ({
   project,
   playhead,
+  livePlayheadRef,
   playing,
   loop,
   meter,
@@ -93,6 +95,10 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
   }, [scrubStrips]);
 
   useEffect(() => {
+    return () => compositorRef.current?.dispose();
+  }, []);
+
+  useEffect(() => {
     let raf = 0;
     let readyRaf = 0;
     compositorRef.current?.setOnReady(() => {
@@ -104,28 +110,52 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
         if (latest.activeSource) {
           compositorRef.current.renderSourcePreview(canvas, latest.activeSource.asset, latest.activeSource.time);
         } else {
-          compositorRef.current.renderFrame(canvas, latest.project, latest.playhead, latest.transcripts);
+          const t = playing && livePlayheadRef ? livePlayheadRef.current : latest.playhead;
+          compositorRef.current.renderFrame(canvas, latest.project, t, latest.transcripts, playing);
         }
       });
     });
-    const draw = () => {
-      const canvas = canvasRef.current;
-      if (canvas && compositorRef.current) {
-        if (activeSource) {
-          compositorRef.current.renderSourcePreview(canvas, activeSource.asset, activeSource.time);
-        } else {
-          compositorRef.current.syncMediaElements(project, viewTime, playing);
-          compositorRef.current.renderFrame(canvas, project, viewTime, transcripts);
-        }
-      }
-      if (playing && !activeSource) raf = requestAnimationFrame(draw);
-    };
-    draw();
     return () => {
       cancelAnimationFrame(raf);
       cancelAnimationFrame(readyRaf);
     };
+  }, [playing, livePlayheadRef]);
+
+  // Uninterrupted 60fps render loop during active playback (does not tear down on playhead state updates).
+  useEffect(() => {
+    if (!playing || activeSource) return;
+    let raf = 0;
+    const loopFrame = () => {
+      const canvas = canvasRef.current;
+      const latest = latestRef.current;
+      if (canvas && compositorRef.current) {
+        const t = livePlayheadRef ? livePlayheadRef.current : latest.playhead;
+        compositorRef.current.syncMediaElements(latest.project, t, true);
+        compositorRef.current.renderFrame(canvas, latest.project, t, latest.transcripts, true);
+      }
+      raf = requestAnimationFrame(loopFrame);
+    };
+    raf = requestAnimationFrame(loopFrame);
+    return () => cancelAnimationFrame(raf);
+  }, [playing, activeSource, livePlayheadRef]);
+
+  // Immediate single-frame draw when paused, skimming, previewing source clips, or mutating the timeline.
+  useEffect(() => {
+    if (playing && !activeSource) return;
+    const canvas = canvasRef.current;
+    if (!canvas || !compositorRef.current) return;
+    if (activeSource) {
+      compositorRef.current.renderSourcePreview(canvas, activeSource.asset, activeSource.time);
+    } else {
+      compositorRef.current.syncMediaElements(project, viewTime, false);
+      compositorRef.current.renderFrame(canvas, project, viewTime, transcripts, false);
+    }
   }, [project, viewTime, playing, transcripts, activeSource]);
+
+  const maxPreviewLongSide = 1920;
+  const previewScale = Math.min(1, maxPreviewLongSide / Math.max(1, project.width, project.height));
+  const canvasW = Math.max(2, Math.round(project.width * previewScale));
+  const canvasH = Math.max(2, Math.round(project.height * previewScale));
 
   const dur = Math.max(0.01, projectDuration(project));
   const hasClips = project.clips.length > 0;
@@ -283,11 +313,8 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
             >
               <canvas
                 ref={canvasRef}
-                width={Math.min(1280, project.width)}
-                height={Math.max(
-                  2,
-                  Math.round((Math.min(1280, project.width) * project.height) / Math.max(1, project.width))
-                )}
+                width={canvasW}
+                height={canvasH}
                 className="w-full h-full block rounded shadow-2xl"
                 style={{ background: '#000', border: '1px solid var(--stroke)' }}
               />

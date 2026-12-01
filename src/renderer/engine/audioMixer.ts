@@ -124,8 +124,16 @@ export class AudioMixer {
           )
         );
         if (playing && !clip.reversed) {
-          el.playbackRate = Math.min(4, Math.max(0.25, clip.speed ?? 1));
-          if (Math.abs(el.currentTime - targetSrc) > 0.25) el.currentTime = targetSrc;
+          const baseSpeed = Math.min(4, Math.max(0.25, clip.speed ?? 1));
+          const drift = targetSrc - el.currentTime;
+          if (Math.abs(drift) > 0.5 && !el.seeking) {
+            el.currentTime = targetSrc;
+            el.playbackRate = baseSpeed;
+          } else if (!el.paused && Math.abs(drift) > 0.08) {
+            el.playbackRate = Math.min(4, Math.max(0.25, baseSpeed * (1 + Math.max(-0.06, Math.min(0.06, drift * 0.2)))));
+          } else {
+            el.playbackRate = baseSpeed;
+          }
           if (el.paused && el.readyState >= 2) void el.play().catch(() => {});
         } else {
           if (!el.paused) el.pause();
