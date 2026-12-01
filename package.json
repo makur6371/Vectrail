@@ -2,7 +2,7 @@
   "name": "vectrail",
   "productName": "Vectrail",
   "version": "1.3.0",
-  "description": "Fast, open-source AI-native video editor for Windows with real-time WebGL2 playback, FFmpeg export, Cloud AI & 45-tool MCP server. Built by Makur, inspired by Editroom.",
+  "description": "Fast, open-source AI-native video editor for Windows with real-time WebGL2 playback, FFmpeg export, Cloud AI & 48-tool MCP server. Built by Makur, inspired by Editroom.",
   "main": "dist-electron/main/index.js",
   "license": "MIT",
   "author": "Makur",

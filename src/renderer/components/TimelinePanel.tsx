@@ -158,8 +158,11 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
 }) => {
   const { L } = useI18n();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const staticCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const imgCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
+  const [thumbLoadTick, setThumbLoadTick] = useState(0);
+  const [staticVersion, setStaticVersion] = useState(0);
   const [snapGuide, setSnapGuide] = useState<number | null>(null);
   const [viewportW, setViewportW] = useState<number>(1100);
   const [hoverCursor, setHoverCursor] = useState<string>('default');
@@ -247,21 +250,26 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     let img = imgCacheRef.current.get(src);
     if (!img) {
       img = new Image();
+      img.addEventListener('load', () => setThumbLoadTick((n) => n + 1));
       img.src = src;
       imgCacheRef.current.set(src, img);
     }
     return img.complete && img.naturalWidth > 0 ? img : undefined;
   };
 
+  // Layer 1: Heavy static timeline layer (ruler, lanes, clips, thumbnails, waveforms, markers).
+  // Only redrawn when project/zoom/selection/thumbs change — zero cost per frame during playback.
   useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
+    if (!staticCanvasRef.current) staticCanvasRef.current = document.createElement('canvas');
+    const canvas = staticCanvasRef.current;
     const dpr = window.devicePixelRatio || 1;
-    canvas.width = totalW * dpr;
-    canvas.height = totalH * dpr;
+    const targetW = Math.round(totalW * dpr);
+    const targetH = Math.round(totalH * dpr);
+    if (canvas.width !== targetW) canvas.width = targetW;
+    if (canvas.height !== targetH) canvas.height = targetH;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
-    ctx.scale(dpr, dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     const pal = THEMES[theme] ?? THEMES.dark;
     const colBg = pal.bg;
@@ -276,7 +284,6 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     const isLight = pal.isLight;
     const colRulerLine = isLight ? 'rgba(0,0,0,0.10)' : 'rgba(255,255,255,0.08)';
     const colRulerTick = isLight ? 'rgba(0,0,0,0.18)' : 'rgba(255,255,255,0.12)';
-    const colGuide = isLight ? colAccent : '#FFFFFF';
     const colClipLabel = '#F2F2F0';
     ctx.lineWidth = 1;
 
@@ -477,6 +484,28 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       ctx.arc(mx, RULER_H - 6, 3.5, 0, Math.PI * 2);
       ctx.fill();
     }
+    setStaticVersion((v) => v + 1);
+  }, [project, selectedIds, theme, zoomPx, showStrip, thumbs, waveforms, agentCursor, totalW, totalH, thumbLoadTick]);
+
+  // Layer 2: Lightweight overlay pass (blits cached static timeline + draws playhead/guides/marquee).
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const staticCanvas = staticCanvasRef.current;
+    if (!canvas || !staticCanvas) return;
+    const dpr = window.devicePixelRatio || 1;
+    const targetW = Math.round(totalW * dpr);
+    const targetH = Math.round(totalH * dpr);
+    if (canvas.width !== targetW) canvas.width = targetW;
+    if (canvas.height !== targetH) canvas.height = targetH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.drawImage(staticCanvas, 0, 0, totalW, totalH);
+
+    const pal = THEMES[theme] ?? THEMES.dark;
+    const colAccent = pal.accent;
+    const isLight = pal.isLight;
+    const colGuide = isLight ? colAccent : '#FFFFFF';
 
     if (snapGuide !== null) {
       const sx = Math.round(snapGuide * zoomPx) + 0.5;
@@ -543,7 +572,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       ctx.stroke();
       ctx.setLineDash([]);
     }
-  }, [project, playhead, selectedIds, theme, zoomPx, showStrip, skim, skimX, thumbs, waveforms, snapGuide, agentCursor, marquee, totalW, totalH]);
+  }, [playhead, project.fps, theme, zoomPx, skim, skimX, snapGuide, marquee, totalW, totalH, staticVersion]);
 
   const hitTestClip = (
     x: number,

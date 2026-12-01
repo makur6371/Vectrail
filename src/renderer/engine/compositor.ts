@@ -186,6 +186,7 @@ class WebGLSceneRenderer {
   private uSolidColorLoc: WebGLUniformLocation | null;
   private uAlphaLoc: WebGLUniformLocation | null;
   private lastLutRef: Uint8Array | null = null;
+  private lastDynamicTexKey: string | null = null;
   private textCache = new Map<string, { canvas: HTMLCanvasElement; tex: WebGLTexture }>();
   private captionCache: { key: string; canvas: HTMLCanvasElement; tex: WebGLTexture } | null = null;
 
@@ -309,15 +310,20 @@ class WebGLSceneRenderer {
     lut: Uint8Array | null,
     alpha: number,
     rotation = 0,
-    flip = false
+    flip = false,
+    texCacheKey?: string
   ): void {
     const gl = this.gl;
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.dynamicTex);
-    try {
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
-    } catch {
-      return;
+    if (!texCacheKey || this.lastDynamicTexKey !== texCacheKey) {
+      try {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+        this.lastDynamicTexKey = texCacheKey ?? null;
+      } catch {
+        this.lastDynamicTexKey = null;
+        return;
+      }
     }
     this.bindLutAndDraw(0, x, y, w, h, lut, alpha, rotation, flip);
   }
@@ -396,6 +402,7 @@ class WebGLSceneRenderer {
       gl.bindTexture(gl.TEXTURE_2D, cached.tex);
     }
     this.bindLutAndDraw(0, 0, 0, W, H, null, alpha);
+    this.lastDynamicTexKey = null;
   }
 
   drawCachedCaption(
@@ -431,6 +438,7 @@ class WebGLSceneRenderer {
       gl.bindTexture(gl.TEXTURE_2D, this.captionCache.tex);
     }
     this.bindLutAndDraw(0, 0, 0, W, H, null, 1);
+    this.lastDynamicTexKey = null;
   }
 }
 
@@ -1028,14 +1036,14 @@ export class PreviewCompositor {
     clip: Project['clips'][number],
     playhead: number,
     playing: boolean
-  ): { drawable: TexImageSource; mw: number; mh: number; rotation: number; flip: boolean } | null {
+  ): { drawable: TexImageSource; mw: number; mh: number; rotation: number; flip: boolean; texKey?: string } | null {
     if (!clip.assetID) return null;
     const asset = project.assets.find((a) => a.id === clip.assetID);
     if (!asset) return null;
     if (asset.kind === 'image') {
       const img = this.getImage(asset);
       if (img.complete && img.naturalWidth > 0) {
-        return { drawable: img, mw: img.naturalWidth, mh: img.naturalHeight, rotation: 0, flip: false };
+        return { drawable: img, mw: img.naturalWidth, mh: img.naturalHeight, rotation: 0, flip: false, texKey: `img:${asset.path}` };
       }
       return null;
     }
@@ -1052,6 +1060,7 @@ export class PreviewCompositor {
         mh: wc.displayHeight,
         rotation: wc.rotation,
         flip: wc.flip,
+        texKey: `wc:${asset.id}:${wc.timestamp}`,
       };
     }
     const vid = this.getVideo(asset);
@@ -1061,17 +1070,17 @@ export class PreviewCompositor {
       !vid.seeking &&
       Math.abs(vid.currentTime - targetSrc) <= 0.12;
     if (playing && vid.readyState >= 2 && vid.videoWidth > 0) {
-      return { drawable: vid, mw: vid.videoWidth || asset.width, mh: vid.videoHeight || asset.height, rotation: 0, flip: false };
+      return { drawable: vid, mw: vid.videoWidth || asset.width, mh: vid.videoHeight || asset.height, rotation: 0, flip: false, texKey: `vid:${asset.id}:${vid.currentTime}` };
     }
     if (videoSettled) {
-      return { drawable: vid, mw: vid.videoWidth || asset.width, mh: vid.videoHeight || asset.height, rotation: 0, flip: false };
+      return { drawable: vid, mw: vid.videoWidth || asset.width, mh: vid.videoHeight || asset.height, rotation: 0, flip: false, texKey: `vid:${asset.id}:${vid.currentTime}` };
     }
     const scrubImg = this.getScrubFrame(asset.id, targetSrc);
     if (scrubImg) {
-      return { drawable: scrubImg, mw: scrubImg.naturalWidth || asset.width, mh: scrubImg.naturalHeight || asset.height, rotation: 0, flip: false };
+      return { drawable: scrubImg, mw: scrubImg.naturalWidth || asset.width, mh: scrubImg.naturalHeight || asset.height, rotation: 0, flip: false, texKey: `scrub:${scrubImg.src}` };
     }
     if (vid.readyState >= 2 && vid.videoWidth > 0) {
-      return { drawable: vid, mw: vid.videoWidth || asset.width, mh: vid.videoHeight || asset.height, rotation: 0, flip: false };
+      return { drawable: vid, mw: vid.videoWidth || asset.width, mh: vid.videoHeight || asset.height, rotation: 0, flip: false, texKey: `vid:${asset.id}:${vid.currentTime}` };
     }
     return null;
   }
@@ -1124,7 +1133,7 @@ export class PreviewCompositor {
         } else {
           const resolved = this.resolveVisualDrawable(project, clip, playhead, playing);
           if (resolved) {
-            const { drawable, mw, mh, rotation, flip } = resolved;
+            const { drawable, mw, mh, rotation, flip, texKey } = resolved;
             const tr = transformAt(clip.transform, playhead - clip.start);
             const fitScale = Math.min(W / Math.max(1, mw), H / Math.max(1, mh));
             const dw = mw * fitScale * tr.scale;
@@ -1132,7 +1141,7 @@ export class PreviewCompositor {
             const dx = (W - dw) / 2 + tr.x * W;
             const dy = (H - dh) / 2 + tr.y * H;
             const lut = this.luts.getPackedLut(clip.grade);
-            glRenderer.drawSource(drawable, dx, dy, dw, dh, lut, alpha, rotation, flip);
+            glRenderer.drawSource(drawable, dx, dy, dw, dh, lut, alpha, rotation, flip, texKey);
           }
         }
       }

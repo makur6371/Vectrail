@@ -35,7 +35,7 @@ Vectrail is a desktop editing studio built around speed and control. It keeps he
 | **Color & Preview** | Real-time WebGL2 compositing, 11 built-in looks, `.cube` LUT import/bake, color wheels, direct canvas transform handles, and frame-accurate scrubbing. |
 | **Media** | Hover-scrub thumbnails, source `I/O` ranges, proxy/remux support for difficult formats, Whisper transcription, and automatic scene tags. |
 | **Export** | Hardware H.264/HEVC with software fallback, Lanczos + CAS upscaling, loudness normalization, caption burn-in, and social aspect presets. |
-| **AI & Automation** | Magic AI bar, OpenAI-compatible Cloud AI, Codex/Claude connectors, and a local 45-tool MCP server. |
+| **AI & Automation** | Magic AI bar, OpenAI-compatible Cloud AI, Codex/Claude connectors, and a local 48-tool MCP server (including `resolve_media_link`, `import_media_link`, `list_media_import_tasks`). |
 | **Camera Import** | DJI wireless discovery, live diagnostics, resumable original-file transfer, USB mass-storage ingest, checksum verification, and auto project import. |
 
 ## Features

@@ -1,5 +1,24 @@
 # Vectrail 待办任务清单
 
+## [Done] 预览清晰度与性能重构（WebGL2 直出 + `Mediabunny` WebCodecs 解码 + 时间线双缓冲）
+
+- **状态**：已完成核心代码改造、单元测试与 Windows 客户端打包验证
+- **登记日期**：2026-12-02
+- **核心改造**：
+  - 取消播放期误切 540p/960px JPEG 拖拽缓存的退化逻辑，并解除预览画布 1280 像素宽度限制（升级为 1920 长边全清渲染）。
+  - 将预览画布改为直接 WebGL2 GPU 合成（纹理上传去重 + 3D LUT + `gl.scissor` 擦除转场 + 缓存字幕/贴片纹理），消除 `WebGL -> Canvas2D` 拷图开销。
+  - 引入 `Mediabunny` + WebCodecs `VideoDecoder` 前瞻环形解码队列与单飞去抖寻址（保留 `<video>` 自动回退与 GPU 旋转对齐）。
+  - 优化 HEVC/非原生代理转码保留最高 1920 长边与硬件编码支持（NVENC/QSV/AMF），优化 `vectrail-media://` 1MB 分块流与时间线静态/动态双缓冲画布。
+
+## [Done] 插件开发任务：万能视频链接解析导入（`media-link-import`）
+
+- **状态**：已完成多引擎适配器架构、UI 设置与诊断日志、MCP 工具接入及实测验证（见 [MEDIA_LINK_IMPORT_REPORT.md](MEDIA_LINK_IMPORT_REPORT.md)）
+- **登记日期**：2026-12-02
+- **插件标识**：`media-link-import`
+- **核心能力**：
+  - 统一 `MediaResolverAdapter` 契约，组合 `dtk-native`（Apache-2.0）、`yt-dlp`（Unlicense）与 `BugPk`（可选公共兜底）支持抖音、TikTok、快手、B 站、小红书、YouTube 等平台链接与短链展开。
+  - 暴露 `resolve_media_link` / `import_media_link` / `list_media_import_tasks` 至 MCP 与内置 AI 助手，支持批量导入、取消重试、HTTP Range 断点续传、图集导入、本地 `cookies.txt`、`SHA2-256` 在线更新与插件启停故障隔离。
+
 ## [Done] 插件开发任务：DJI 无线素材导入（`dji-wireless-import`）
 
 - **状态**：已完成核心开发、UI 打磨与模拟全链路自动化回归（真实 DJI 相机实机连通性需由持机用户在现场验证）

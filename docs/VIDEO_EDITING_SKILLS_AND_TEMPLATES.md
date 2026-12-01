@@ -5,7 +5,7 @@
 基于对 `src/shared/localMagic.ts`、`src/shared/autoPlanner.ts`、`src/main/mcp/tools.ts`、`src/main/engine/analyzer.ts` 与 `src/main/engine/exporter.ts` 的直接代码审查：
 
 - **已经具备的强项底座**：
-  - **实时合成与导出管线**：WebGL2 实时预览 + FFmpeg 无损/重编码导出 + 45 个 MCP 时间轴工具（片段放置/裁剪/分割/字幕/调色/音画分离/缩放动效/抽帧查看 `get_frame`）。
+  - **实时合成与导出管线**：WebGL2 实时预览 + FFmpeg 无损/重编码导出 + 48 个 MCP 时间轴与媒体导入工具（片段放置/裁剪/分割/字幕/调色/音画分离/缩放动效/抽帧查看 `get_frame`/视频链接解析导入）。
   - **基础规则自动剪辑**：`autoPlanner.ts` 已能基于清晰度、曝光、色彩、人脸、运动惩罚与音乐 BPM 节拍对齐自动拼接蒙太奇。
 - **目前无法稳定「剪辑好」的 4 个关键缺口**：
   1. **缺少结构化叙事模板**：此前仅有 `Modals.tsx` 中的 9 条单句提示词（`IDEAS_*`），没有「钩子开场 → 铺垫 → B-Roll 覆盖 → 高潮 → 收尾」的节奏骨架。
