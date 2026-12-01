@@ -3,13 +3,24 @@ import {
   AlertCircle,
   CheckCircle2,
   Download,
+  FolderOpen,
   Globe,
   Loader2,
+  RefreshCw,
   RotateCcw,
+  ScrollText,
+  Settings2,
   Square,
   X,
 } from 'lucide-react';
-import type { VideoImportEngineStatus, VideoImportMedia, VideoImportTask } from '../../shared/mediaImportTypes';
+import type {
+  MediaImportEngineId,
+  MediaImportHealthReport,
+  MediaImportLogEntry,
+  MediaImportPluginSettings,
+  VideoImportMedia,
+  VideoImportTask,
+} from '../../shared/mediaImportTypes';
 import { useI18n } from '../i18n';
 
 function formatBytes(bytes: number): string {
@@ -30,6 +41,11 @@ function formatEta(seconds: number | null): string {
   return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
 }
 
+function countExtractedUrls(text: string): number {
+  const matches = text.match(/https?:\/\/[^\s"'<>）】\]]+/gi) ?? [];
+  return new Set(matches.map((u) => u.replace(/[),.]+$/, ''))).size;
+}
+
 interface Props {
   onClose: () => void;
 }
@@ -37,18 +53,37 @@ interface Props {
 export const MediaLinkImportModal: React.FC<Props> = ({ onClose }) => {
   const { L } = useI18n();
   const [input, setInput] = useState('');
-  const [health, setHealth] = useState<VideoImportEngineStatus | null>(null);
+  const [health, setHealth] = useState<MediaImportHealthReport | null>(null);
+  const [settings, setSettings] = useState<MediaImportPluginSettings | null>(null);
+  const [logs, setLogs] = useState<MediaImportLogEntry[]>([]);
+  const [view, setView] = useState<'main' | 'settings' | 'logs'>('main');
   const [preview, setPreview] = useState<VideoImportMedia | null>(null);
   const [selectedFormat, setSelectedFormat] = useState<string>('');
   const [tasks, setTasks] = useState<VideoImportTask[]>([]);
   const [busy, setBusy] = useState(false);
+  const [engineAction, setEngineAction] = useState<'dtk' | 'ytdlp' | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    void window.vectrail.mediaImportHealth().then(setHealth).catch((err) => setError(String(err)));
+    void window.vectrail
+      .mediaImportHealth()
+      .then((report) => {
+        setHealth(report);
+        if (report.settings) setSettings(report.settings);
+      })
+      .catch((err) => setError(String(err)));
+    void window.vectrail.getMediaImportSettings().then(setSettings).catch(() => undefined);
     void window.vectrail.getMediaImportTasks().then(setTasks);
-    return window.vectrail.onMediaImportTasks(setTasks);
+    void window.vectrail.getMediaImportLogs().then(setLogs).catch(() => undefined);
+    const unsubTasks = window.vectrail.onMediaImportTasks(setTasks);
+    const unsubLogs = window.vectrail.onMediaImportLogs(setLogs);
+    return () => {
+      unsubTasks();
+      unsubLogs();
+    };
   }, []);
+
+  const detectedUrlCount = useMemo(() => countExtractedUrls(input), [input]);
 
   const activeTasks = useMemo(
     () => tasks.filter((task) => ['resolving', 'downloading', 'merging'].includes(task.status)),
@@ -89,10 +124,38 @@ export const MediaLinkImportModal: React.FC<Props> = ({ onClose }) => {
     }
   };
 
+  const updateSettings = async (patch: Partial<MediaImportPluginSettings>) => {
+    setError(null);
+    try {
+      const saved = await window.vectrail.saveMediaImportSettings(patch);
+      setSettings(saved);
+      const report = await window.vectrail.mediaImportHealth();
+      setHealth(report);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const runEngineAction = async (kind: 'dtk' | 'ytdlp') => {
+    setEngineAction(kind);
+    setError(null);
+    try {
+      const report =
+        kind === 'dtk'
+          ? await window.vectrail.installMediaImportDtk()
+          : await window.vectrail.updateMediaImportYtDlp();
+      setHealth(report);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setEngineAction(null);
+    }
+  };
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px]">
       <div
-        className="w-[760px] max-w-[calc(100vw-32px)] h-[78vh] max-h-[700px] flex flex-col rounded-xl shadow-2xl overflow-hidden"
+        className="w-[790px] max-w-[calc(100vw-32px)] h-[80vh] max-h-[720px] flex flex-col rounded-xl shadow-2xl overflow-hidden"
         style={{ background: 'var(--sheet)', border: '1px solid var(--sheet-field-stroke)' }}
       >
         <div className="flex items-center justify-between px-4 h-12 shrink-0" style={{ background: 'var(--panel)', borderBottom: '1px solid var(--stroke)' }}>
@@ -103,18 +166,251 @@ export const MediaLinkImportModal: React.FC<Props> = ({ onClose }) => {
               media-link-import
             </span>
           </div>
-          <button onClick={onClose} className="vt-hover p-1 rounded" style={{ color: 'var(--text-dim)' }}>
-            <X size={16} />
-          </button>
+          <div className="flex items-center gap-1.5">
+            <button
+              onClick={() => setView(view === 'logs' ? 'main' : 'logs')}
+              className="vt-hover inline-flex items-center gap-1 px-2 py-1 rounded text-[10.5px]"
+              style={{
+                background: view === 'logs' ? 'rgba(255,74,28,.14)' : 'var(--button)',
+                color: view === 'logs' ? 'var(--accent)' : 'var(--text-dim)',
+              }}
+            >
+              <ScrollText size={12} />
+              {L(`日志 (${logs.length})`, `Logs (${logs.length})`)}
+            </button>
+            <button
+              onClick={() => setView(view === 'settings' ? 'main' : 'settings')}
+              className="vt-hover inline-flex items-center gap-1 px-2 py-1 rounded text-[10.5px]"
+              style={{
+                background: view === 'settings' ? 'rgba(255,74,28,.14)' : 'var(--button)',
+                color: view === 'settings' ? 'var(--accent)' : 'var(--text-dim)',
+              }}
+            >
+              <Settings2 size={12} />
+              {L('设置与引擎', 'Settings')}
+            </button>
+            <button onClick={onClose} className="vt-hover p-1 rounded" style={{ color: 'var(--text-dim)' }}>
+              <X size={16} />
+            </button>
+          </div>
         </div>
 
         <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4">
+          {health?.routes && (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg" style={{ background: 'var(--panel)', border: '1px solid var(--stroke)' }}>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {health.routes.map((route) => (
+                  <span
+                    key={route.id}
+                    title={route.error || route.capabilities?.license || route.label}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] mono-num"
+                    style={{
+                      background: route.available ? 'rgba(48,209,88,.12)' : 'var(--well)',
+                      border: `1px solid ${route.available ? 'rgba(48,209,88,.3)' : 'var(--stroke)'}`,
+                      color: route.available ? '#30D158' : 'var(--text-faint)',
+                    }}
+                  >
+                    <span>{L(route.labelZh, route.label)}</span>
+                    <span>{route.available ? (route.version ? `· ${route.version}` : '· OK') : '· OFF'}</span>
+                  </span>
+                ))}
+              </div>
+              <button
+                onClick={() => void window.vectrail.mediaImportHealth().then(setHealth)}
+                className="vt-hover inline-flex items-center gap-1 text-[10px]"
+                style={{ color: 'var(--text-dim)' }}
+              >
+                <RefreshCw size={11} />
+                {L('刷新状态', 'Refresh')}
+              </button>
+            </div>
+          )}
+
+          {view === 'settings' && settings && (
+            <div className="p-3.5 rounded-lg space-y-3" style={{ background: 'var(--panel)', border: '1px solid var(--stroke)' }}>
+              <div className="text-[12px] font-semibold">{L('引擎与导入设置', 'Engines & Import Settings')}</div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-[11px]">
+                <div className="space-y-1">
+                  <div style={{ color: 'var(--text-dim)' }}>{L('下载保存目录', 'Download Folder')}</div>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      readOnly
+                      value={settings.downloadDir}
+                      className="flex-1 min-w-0 px-2 py-1 rounded text-[10.5px] mono-num"
+                      style={{ background: 'var(--field)', border: '1px solid var(--stroke)', color: 'var(--text)' }}
+                    />
+                    <button
+                      onClick={() => void window.vectrail.pickMediaImportDir().then(setSettings)}
+                      className="vt-hover inline-flex items-center gap-1 px-2 py-1 rounded text-[10.5px]"
+                      style={{ background: 'var(--button)' }}
+                    >
+                      <FolderOpen size={11} />
+                      {L('选择', 'Browse')}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <div style={{ color: 'var(--text-dim)' }}>
+                    {L('本地 cookies.txt（仅传给 yt-dlp，不上传任何网站）', 'Local cookies.txt (yt-dlp only, never uploaded)')}
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      readOnly
+                      value={settings.cookiesFilePath || L('未配置', 'Not configured')}
+                      className="flex-1 min-w-0 px-2 py-1 rounded text-[10.5px] mono-num"
+                      style={{ background: 'var(--field)', border: '1px solid var(--stroke)', color: 'var(--text)' }}
+                    />
+                    <button
+                      onClick={() => void window.vectrail.pickMediaImportCookies().then(setSettings)}
+                      className="vt-hover px-2 py-1 rounded text-[10.5px]"
+                      style={{ background: 'var(--button)' }}
+                    >
+                      {L('选择', 'Pick')}
+                    </button>
+                    {settings.cookiesFilePath && (
+                      <button
+                        onClick={() => void updateSettings({ cookiesFilePath: '' })}
+                        className="vt-hover px-2 py-1 rounded text-[10.5px]"
+                        style={{ background: 'var(--button)', color: '#FF6961' }}
+                      >
+                        {L('清除', 'Clear')}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <div style={{ color: 'var(--text-dim)' }}>{L('首选解析引擎', 'Preferred Engine')}</div>
+                  <select
+                    value={settings.preferredEngine}
+                    onChange={(e) => void updateSettings({ preferredEngine: e.target.value as 'auto' | MediaImportEngineId })}
+                    className="w-full px-2 py-1 rounded text-[11px]"
+                    style={{ background: 'var(--field)', border: '1px solid var(--stroke)', color: 'var(--text)' }}
+                  >
+                    <option value="auto">{L('自动智能路由（推荐）', 'Auto Platform Routing (Recommended)')}</option>
+                    <option value="dtk-native">{L('优先 DTK 本地签名（抖音/TikTok）', 'Prefer DTK Native (Douyin/TikTok)')}</option>
+                    <option value="yt-dlp">{L('优先 yt-dlp 本地引擎', 'Prefer yt-dlp Local')}</option>
+                    <option value="bugpk">{L('优先 BugPk 公共兜底', 'Prefer BugPk Fallback')}</option>
+                  </select>
+                </div>
+
+                <div className="space-y-1">
+                  <div style={{ color: 'var(--text-dim)' }}>{L('直接下载默认画质上限', 'Default Max Quality')}</div>
+                  <select
+                    value={settings.preferredMaxHeight}
+                    onChange={(e) => void updateSettings({ preferredMaxHeight: Number(e.target.value) })}
+                    className="w-full px-2 py-1 rounded text-[11px]"
+                    style={{ background: 'var(--field)', border: '1px solid var(--stroke)', color: 'var(--text)' }}
+                  >
+                    <option value={0}>{L('无上限（最高可用画质）', 'Unlimited (Best Available)')}</option>
+                    <option value={2160}>2160p (4K)</option>
+                    <option value={1080}>1080p (Full HD)</option>
+                    <option value={720}>720p (HD)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-4 pt-1 text-[11px]">
+                <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={settings.enablePublicFallback}
+                    onChange={(e) => void updateSettings({ enablePublicFallback: e.target.checked })}
+                  />
+                  <span>{L('允许 BugPk 公共兜底线路（快手免 Cookie 等）', 'Enable BugPk public fallback (Kuaishou/backup)')}</span>
+                </label>
+                <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={settings.autoImportToProject}
+                    onChange={(e) => void updateSettings({ autoImportToProject: e.target.checked })}
+                  />
+                  <span>{L('下载并校验后自动导入素材库', 'Auto-import verified media into project')}</span>
+                </label>
+                <label className="inline-flex items-center gap-1.5">
+                  <span>{L('并发数', 'Concurrency')}:</span>
+                  <select
+                    value={settings.concurrentDownloads}
+                    onChange={(e) => void updateSettings({ concurrentDownloads: Number(e.target.value) === 2 ? 2 : 1 })}
+                    className="px-1.5 py-0.5 rounded text-[11px]"
+                    style={{ background: 'var(--field)', border: '1px solid var(--stroke)', color: 'var(--text)' }}
+                  >
+                    <option value={1}>1</option>
+                    <option value={2}>2</option>
+                  </select>
+                </label>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 pt-2" style={{ borderTop: '1px solid var(--stroke)' }}>
+                <button
+                  onClick={() => void runEngineAction('dtk')}
+                  disabled={engineAction !== null}
+                  className="vt-hover inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] disabled:opacity-50"
+                  style={{ background: 'var(--button)' }}
+                >
+                  {engineAction === 'dtk' && <Loader2 size={11} className="animate-spin" />}
+                  {L('按需安装/修复 DTK Python 依赖', 'Install / Repair DTK Runtime')}
+                </button>
+                <button
+                  onClick={() => void runEngineAction('ytdlp')}
+                  disabled={engineAction !== null}
+                  className="vt-hover inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] disabled:opacity-50"
+                  style={{ background: 'var(--button)' }}
+                >
+                  {engineAction === 'ytdlp' && <Loader2 size={11} className="animate-spin" />}
+                  {L('在线更新 yt-dlp（SHA-256 校验）', 'Update yt-dlp (SHA-256 Verified)')}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {view === 'logs' && (
+            <div className="p-3 rounded-lg space-y-2" style={{ background: 'var(--panel)', border: '1px solid var(--stroke)' }}>
+              <div className="flex items-center justify-between">
+                <span className="text-[11.5px] font-semibold">{L('插件诊断日志', 'Diagnostics & Logs')}</span>
+                <button
+                  onClick={() => void window.vectrail.clearMediaImportLogs().then(setLogs)}
+                  className="vt-hover text-[10.5px]"
+                  style={{ color: 'var(--text-dim)' }}
+                >
+                  {L('清空日志', 'Clear logs')}
+                </button>
+              </div>
+              <div className="max-h-56 overflow-y-auto space-y-1 font-mono text-[10px]">
+                {logs.length === 0 ? (
+                  <div className="py-6 text-center" style={{ color: 'var(--text-faint)' }}>
+                    {L('暂无日志记录。', 'No logs yet.')}
+                  </div>
+                ) : (
+                  [...logs].reverse().map((entry) => (
+                    <div key={entry.id} className="flex gap-2 py-0.5" style={{ borderBottom: '1px solid var(--stroke)' }}>
+                      <span style={{ color: 'var(--text-faint)' }}>
+                        {new Date(entry.timestamp).toLocaleTimeString()}
+                      </span>
+                      <span
+                        style={{
+                          color: entry.level === 'error' ? '#FF453A' : entry.level === 'warn' ? '#FF9F0A' : '#30D158',
+                        }}
+                      >
+                        [{entry.source}]
+                      </span>
+                      <span className="break-all" style={{ color: 'var(--text)' }}>
+                        {entry.message}
+                      </span>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          )}
+
           <div className="space-y-2">
             <div className="flex items-center justify-between text-[10.5px]" style={{ color: 'var(--text-dim)' }}>
-              <span>{L('粘贴分享文本或视频链接，可批量换行输入。', 'Paste share text or video links; batch links supported.')}</span>
-              {health && (
-                <span style={{ color: health.available ? '#30D158' : '#FF453A' }}>
-                  yt-dlp {health.available ? `v${health.version}` : L('不可用', 'unavailable')}
+              <span>{L('粘贴分享文本或视频链接，支持多条换行批量解析下载。', 'Paste share text or video links; batch multi-line links supported.')}</span>
+              {detectedUrlCount > 0 && (
+                <span className="mono-num" style={{ color: 'var(--accent)' }}>
+                  {L(`已识别 ${detectedUrlCount} 条链接`, `${detectedUrlCount} link(s) detected`)}
                 </span>
               )}
             </div>
@@ -143,7 +439,9 @@ export const MediaLinkImportModal: React.FC<Props> = ({ onClose }) => {
                 style={{ background: 'var(--accent)', color: '#FFF' }}
               >
                 <Download size={13} />
-                {L('直接下载导入', 'Download & Import')}
+                {detectedUrlCount > 1 && !preview
+                  ? L(`批量下载导入 (${detectedUrlCount})`, `Batch Download (${detectedUrlCount})`)
+                  : L('直接下载导入', 'Download & Import')}
               </button>
             </div>
             {error && (
@@ -198,6 +496,24 @@ export const MediaLinkImportModal: React.FC<Props> = ({ onClose }) => {
                   </button>
                 ))}
               </div>
+              {preview.gallery.length > 0 && (
+                <div className="space-y-1.5 pt-1">
+                  <div className="text-[10.5px]" style={{ color: 'var(--text-dim)' }}>
+                    {L(`图集预览 (${preview.gallery.length} 张)`, `Gallery (${preview.gallery.length} images)`)}
+                  </div>
+                  <div className="flex gap-2 overflow-x-auto pb-1">
+                    {preview.gallery.slice(0, 12).map((imgUrl, idx) => (
+                      <img
+                        key={`${idx}-${imgUrl}`}
+                        src={imgUrl}
+                        alt=""
+                        className="w-16 h-16 shrink-0 rounded object-cover"
+                        style={{ background: 'var(--well)' }}
+                      />
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           )}
 

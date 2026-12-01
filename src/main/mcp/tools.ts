@@ -50,6 +50,7 @@ import { autoPlanEdit, AutoPlanRecipe, findBestMoments } from '../../shared/auto
 import { starterZoomMove } from '../../shared/zoomMove';
 import { ProjectStore } from '../state';
 import { buildContactSheet, collectMediaFiles, extractFrameJpeg } from '../engine/ffmpeg';
+import { MediaImportService } from '../plugins/media-import/service';
 import { renderTimelineFrameJpeg } from '../engine/exporter';
 import {
   analyzeMusicAsset,
@@ -61,7 +62,7 @@ import {
 } from '../engine/analyzer';
 
 export const MCP_INSTRUCTIONS =
-  'Vectrail is an AI-native Windows video editor. Times are in seconds. Video tracks are V1, V2, ... (V1 is the bottom; higher tracks cover lower ones) and audio tracks are A1, A2, .... A video with sound is placed as a linked pair: moving, trimming or deleting either moves both. Placing, moving or trimming a clip over another on the same track overwrites what is underneath. Start with get_project and list_media; analyze_media finds a clip\'s best moments or a song\'s beats; look_at_media shows you a clip or photo, and get_frame shows you the cut; search_media finds shots by what they show or what is said. After looking at a clip, save what you saw with note_media; list_media gives those notes back next time. Each edit is shown with your cursor and can be undone with history. auto_edit builds a whole cut on its own, and export delivers it to a file.';
+  'Vectrail is an AI-native Windows video editor. Times are in seconds. Video tracks are V1, V2, ... (V1 is the bottom; higher tracks cover lower ones) and audio tracks are A1, A2, .... A video with sound is placed as a linked pair: moving, trimming or deleting either moves both. Placing, moving or trimming a clip over another on the same track overwrites what is underneath. Start with get_project and list_media; when the user shares a video link or share text (Douyin, Xiaohongshu, Kuaishou, Bilibili, YouTube, TikTok, etc.), use resolve_media_link or import_media_link to parse, verify, and import it into the library; analyze_media finds a clip\'s best moments or a song\'s beats; look_at_media shows you a clip or photo, and get_frame shows you the cut; search_media finds shots by what they show or what is said. After looking at a clip, save what you saw with note_media; list_media gives those notes back next time. Each edit is shown with your cursor and can be undone with history. auto_edit builds a whole cut on its own, and export delivers it to a file.';
 
 export interface MCPToolDefinition {
   name: string;
@@ -144,7 +145,47 @@ export const MCP_TOOL_DEFINITIONS: MCPToolDefinition[] = [
   def('save_project', 'Save project', 'Saves the current project file.', { path: str('Optional .vectrail file path for first-time save.'), title: str('Optional project title.') }),
   def('export', 'Export', 'Exports the timeline to MP4 or WAV using FFmpeg.', { name: str('Output base name.'), format: { type: 'string', enum: ['video', 'audio'] }, shape: { type: 'string', enum: ['original', 'vertical', 'square', 'portrait'] }, height: { type: 'integer' }, codec: { type: 'string', enum: ['h264', 'hevc'] }, quality: { type: 'string', enum: ['high', 'web'] }, include_audio: bool('Include audio.'), loudness: num('Target LUFS (-40..-5).'), range_only: bool('In/out range only.'), reframe_x: num('0..1.'), reframe_y: num('0..1.'), wait: bool('Wait for export completion.') }),
   def('export_status', 'Export status', 'Lists active and finished export jobs.', {}, [], true),
+  def(
+    'resolve_media_link',
+    'Resolve media link',
+    'Resolves a video link or raw share text (Douyin, XHS, Kuaishou, Bilibili, YouTube, TikTok, etc.) into metadata, cover, and quality formats without downloading.',
+    { input: str('Video URL or raw share text.') },
+    ['input'],
+    true
+  ),
+  def(
+    'import_media_link',
+    'Import media link',
+    'Resolves, downloads, FFprobe-verifies, and imports video(s) or image albums from one or more links/share texts into the library.',
+    {
+      input: str('One or multiple video URLs or share texts.'),
+      format_id: str('Optional format id (defaults to auto preferred quality).'),
+      wait: bool('Wait for download and library import to finish (default true).'),
+    },
+    ['input']
+  ),
+  def(
+    'list_media_import_tasks',
+    'List media import tasks',
+    'Lists active, queued, completed, and failed video link import tasks.',
+    {},
+    [],
+    true
+  ),
 ];
+
+let registeredMediaImportService: MediaImportService | null = null;
+
+export function registerMediaImportServiceForMcp(service: MediaImportService | null): void {
+  registeredMediaImportService = service;
+}
+
+function resolveMediaImportService(store: ProjectStore): MediaImportService {
+  if (registeredMediaImportService) return registeredMediaImportService;
+  const fallback = new MediaImportService(store);
+  registeredMediaImportService = fallback;
+  return fallback;
+}
 
 const r3 = (n: number) => Math.round(n * 1000) / 1000;
 const asNum = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
@@ -1305,6 +1346,87 @@ export async function callMCPTool(
 
     case 'export_status':
       return jsonOut(store.exports.list());
+
+    case 'resolve_media_link': {
+      const input = String(args.input ?? '').trim();
+      if (!input) throw new Error('input is required.');
+      const svc = resolveMediaImportService(store);
+      const media = await svc.resolveLink(input);
+      return jsonOut({
+        engine: media.engine,
+        platform: media.platform,
+        id: media.id,
+        title: media.title,
+        author: media.author,
+        duration: media.duration,
+        sourceUrl: media.sourceUrl,
+        thumbnailUrl: media.thumbnailUrl,
+        galleryCount: media.gallery.length,
+        formats: media.formats.slice(0, 12).map((f) => ({
+          id: f.id,
+          label: f.label,
+          extension: f.extension,
+          height: f.height,
+          hasVideo: f.hasVideo,
+          hasAudio: f.hasAudio,
+          filesize: f.filesize ?? f.filesizeApprox,
+        })),
+      });
+    }
+
+    case 'import_media_link': {
+      const input = String(args.input ?? '').trim();
+      if (!input) throw new Error('input is required.');
+      const formatId = args.format_id ? String(args.format_id) : undefined;
+      const wait = args.wait !== false;
+      const svc = resolveMediaImportService(store);
+      const initialTasks = await svc.importLinks(input, formatId);
+      const targetIds = new Set(initialTasks.map((t) => t.id));
+      if (!wait) {
+        return jsonOut({ tasks: initialTasks });
+      }
+      const finalTasks = await new Promise<typeof initialTasks>((resolve) => {
+        const isDone = (list: typeof initialTasks) =>
+          list.filter((t) => targetIds.has(t.id)).every((t) => t.status === 'done' || t.status === 'failed' || t.status === 'cancelled');
+        const current = svc.listTasks();
+        if (isDone(current)) {
+          resolve(current.filter((t) => targetIds.has(t.id)));
+          return;
+        }
+        let unsub: () => void = () => undefined;
+        const timer = setTimeout(() => {
+          unsub();
+          resolve(svc.listTasks().filter((t) => targetIds.has(t.id)));
+        }, 120000);
+        unsub = svc.onTasks((tasks) => {
+          if (isDone(tasks)) {
+            clearTimeout(timer);
+            unsub();
+            resolve(tasks.filter((t) => targetIds.has(t.id)));
+          }
+        });
+      });
+      const destPaths = finalTasks
+        .map((t) => t.destinationPath)
+        .filter((filePath): filePath is string => Boolean(filePath && fs.existsSync(filePath)));
+      const missingInTarget = destPaths.filter((filePath) => !store.project.assets.some((a) => a.path === filePath));
+      if (missingInTarget.length > 0) {
+        await store.importFiles(missingInTarget);
+      }
+      const importedAssetIds = finalTasks.flatMap((t) => t.importedAssetIds);
+      return jsonOut({
+        importedAssetIds,
+        assets: store.project.assets
+          .filter((a) => importedAssetIds.includes(a.id))
+          .map((a) => assetToJson(a)),
+        tasks: finalTasks,
+      });
+    }
+
+    case 'list_media_import_tasks': {
+      const svc = resolveMediaImportService(store);
+      return jsonOut(svc.listTasks());
+    }
 
     default:
       throw new Error(`Unknown tool: ${name}`);

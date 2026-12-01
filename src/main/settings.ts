@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { AppUpdateInfo, CloudAiConfig } from '../shared/types';
 import type { DjiPluginSettings } from '../shared/djiTypes';
+import type { MediaImportPluginSettings } from '../shared/mediaImportTypes';
 import { getCacheDir } from './engine/ffmpeg';
 
 interface PersistedSettings {
@@ -13,6 +14,7 @@ interface PersistedSettings {
   recentProjects?: string[];
   pluginsEnabled?: Record<string, boolean>;
   djiImport?: Partial<DjiPluginSettings>;
+  mediaImport?: Partial<MediaImportPluginSettings>;
 }
 
 const DEFAULT_CLOUD_AI: CloudAiConfig = {
@@ -123,6 +125,51 @@ export function saveDjiPluginSettings(patch: Partial<DjiPluginSettings>): DjiPlu
     rememberedCameras: Array.isArray(merged.rememberedCameras) ? merged.rememberedCameras.slice(0, 8) : [],
   };
   writeSettingsFile({ ...current, djiImport: next });
+  return next;
+}
+
+export function defaultMediaImportDir(): string {
+  return path.join(os.homedir(), 'Videos', 'Vectrail', 'WebImport');
+}
+
+export function getMediaImportSettings(): MediaImportPluginSettings {
+  const saved = readSettingsFile().mediaImport;
+  const preferred = saved?.preferredEngine;
+  const validPreferred =
+    preferred === 'dtk-native' || preferred === 'yt-dlp' || preferred === 'bugpk' ? preferred : 'auto';
+  const maxH = typeof saved?.preferredMaxHeight === 'number' && saved.preferredMaxHeight >= 0 ? saved.preferredMaxHeight : 1080;
+  return {
+    downloadDir: (saved?.downloadDir ?? '').trim() || defaultMediaImportDir(),
+    cookiesFilePath: (saved?.cookiesFilePath ?? '').trim(),
+    enablePublicFallback: saved?.enablePublicFallback ?? true,
+    preferredEngine: validPreferred,
+    preferredMaxHeight: maxH,
+    autoImportToProject: saved?.autoImportToProject ?? true,
+    concurrentDownloads: saved?.concurrentDownloads === 2 ? 2 : 1,
+  };
+}
+
+export function saveMediaImportSettings(patch: Partial<MediaImportPluginSettings>): MediaImportPluginSettings {
+  const current = readSettingsFile();
+  const merged = {
+    ...getMediaImportSettings(),
+    ...patch,
+  };
+  const preferred = merged.preferredEngine;
+  const next: MediaImportPluginSettings = {
+    downloadDir: (merged.downloadDir ?? '').trim() || defaultMediaImportDir(),
+    cookiesFilePath: (merged.cookiesFilePath ?? '').trim(),
+    enablePublicFallback: Boolean(merged.enablePublicFallback),
+    preferredEngine:
+      preferred === 'dtk-native' || preferred === 'yt-dlp' || preferred === 'bugpk' ? preferred : 'auto',
+    preferredMaxHeight:
+      typeof merged.preferredMaxHeight === 'number' && merged.preferredMaxHeight >= 0
+        ? merged.preferredMaxHeight
+        : 1080,
+    autoImportToProject: Boolean(merged.autoImportToProject),
+    concurrentDownloads: merged.concurrentDownloads === 2 ? 2 : 1,
+  };
+  writeSettingsFile({ ...current, mediaImport: next });
   return next;
 }
 

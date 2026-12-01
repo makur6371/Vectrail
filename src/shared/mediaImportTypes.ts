@@ -13,6 +13,8 @@ export type VideoImportPlatform =
   | 'vimeo'
   | 'generic';
 
+export type MediaImportEngineId = 'dtk-native' | 'yt-dlp' | 'bugpk';
+
 export type VideoImportTaskStatus =
   | 'resolving'
   | 'downloading'
@@ -77,10 +79,51 @@ export interface VideoImportEngineStatus {
 }
 
 export interface VideoImportLinkRoute {
-  id: 'yt-dlp' | 'dtk-native' | 'bugpk';
+  id: MediaImportEngineId;
   label: string;
   labelZh: string;
   available: boolean;
   version?: string;
   error?: string;
+  capabilities?: MediaImportCapabilities;
+}
+
+export interface MediaImportCapabilities {
+  id: MediaImportEngineId;
+  label: string;
+  labelZh: string;
+  license: string;
+  platforms: VideoImportPlatform[];
+  supportsBatch: boolean;
+  supportsCookies: boolean;
+  supportsQualitySelection: boolean;
+  supportsGallery: boolean;
+  supportsProgress: boolean;
+  supportsCancel: boolean;
+  isPublicFallback?: boolean;
+}
+
+export interface MediaImportPluginSettings {
+  downloadDir: string;
+  cookiesFilePath: string;
+  enablePublicFallback: boolean;
+  preferredEngine: 'auto' | MediaImportEngineId;
+  preferredMaxHeight: number;
+  autoImportToProject: boolean;
+  concurrentDownloads: 1 | 2;
+}
+
+export interface MediaImportLogEntry {
+  id: string;
+  timestamp: number;
+  level: 'info' | 'warn' | 'error';
+  source: string;
+  message: string;
+}
+
+export interface MediaImportHealthReport extends VideoImportEngineStatus {
+  enabled: boolean;
+  binary: string;
+  routes: VideoImportLinkRoute[];
+  settings: MediaImportPluginSettings;
 }

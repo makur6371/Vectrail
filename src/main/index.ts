@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { CloudAiConfig, ExportSettings, Project } from '../shared/types';
 import type { DjiPluginSettings } from '../shared/djiTypes';
-import type { VideoImportMedia } from '../shared/mediaImportTypes';
+import type { MediaImportPluginSettings, VideoImportMedia } from '../shared/mediaImportTypes';
 import { computeExportRenderSize } from '../shared/project';
 import { loadSavedShortcuts, ProjectStore, saveShortcutsConfig } from './state';
 import {
@@ -22,7 +22,7 @@ import { downloadWhisperModel, getWhisperStatus, WhisperStatus } from './engine/
 import { FfmpegStatus, getFfmpegStatus, installFfmpegWithWinget } from './engine/ffmpeg';
 import { MCP_DEFAULT_PORT, MCPServer } from './mcp/server';
 import { runStdioMcpBridge } from './mcp/bridge';
-import { callMCPTool } from './mcp/tools';
+import { callMCPTool, registerMediaImportServiceForMcp } from './mcp/tools';
 import {
   cancelMagicRun,
   connectAgent,
@@ -68,6 +68,7 @@ if (process.argv.includes('--mcp')) {
   pluginManager.register(djiPlugin);
   const mediaImportPlugin = new MediaImportService(store);
   pluginManager.register(mediaImportPlugin);
+  registerMediaImportServiceForMcp(mediaImportPlugin);
   let mainWindow: BrowserWindow | null = null;
 
   const gotSingleInstanceLock = app.requestSingleInstanceLock();
@@ -107,6 +108,11 @@ if (process.argv.includes('--mcp')) {
   mediaImportPlugin.onTasks((tasks) => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('vectrail:media-import-tasks', tasks);
+    }
+  });
+  mediaImportPlugin.onLogs((logs) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('vectrail:media-import-logs', logs);
     }
   });
   mcpServer.setExternalToolListener((ev) => {
@@ -195,7 +201,7 @@ const MEDIA_MIME_TYPES: Record<string, string> = {
 function openMediaRangeStream(filePath: string, start: number, end: number): ReadableStream<Uint8Array> {
   let handle: fs.promises.FileHandle | null = null;
   let offset = start;
-  const chunkSize = 256 * 1024;
+  const chunkSize = 1024 * 1024;
   const closeHandle = async () => {
     const current = handle;
     handle = null;
@@ -635,6 +641,36 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   ipcMain.handle('vectrail:media-import-clear', () => {
     mediaImportPlugin.clearFinishedTasks();
     return mediaImportPlugin.listTasks();
+  });
+  ipcMain.handle('vectrail:media-import-settings-get', () => mediaImportPlugin.getSettings());
+  ipcMain.handle('vectrail:media-import-settings-save', (_e, patch: Partial<MediaImportPluginSettings>) =>
+    mediaImportPlugin.saveSettings(patch)
+  );
+  ipcMain.handle('vectrail:media-import-logs', () => mediaImportPlugin.getLogs());
+  ipcMain.handle('vectrail:media-import-logs-clear', () => mediaImportPlugin.clearLogs());
+  ipcMain.handle('vectrail:media-import-install-dtk', () => mediaImportPlugin.installDtkDependencies());
+  ipcMain.handle('vectrail:media-import-update-ytdlp', () => mediaImportPlugin.updateYtDlp());
+  ipcMain.handle('vectrail:media-import-pick-cookies', async () => {
+    if (!mainWindow) return mediaImportPlugin.getSettings();
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: 'Select cookies.txt (Netscape format)',
+      properties: ['openFile'],
+      filters: [
+        { name: 'Cookies Text', extensions: ['txt'] },
+        { name: 'All Files', extensions: ['*'] },
+      ],
+    });
+    if (res.canceled || !res.filePaths[0]) return mediaImportPlugin.getSettings();
+    return mediaImportPlugin.saveSettings({ cookiesFilePath: res.filePaths[0] });
+  });
+  ipcMain.handle('vectrail:media-import-pick-dir', async () => {
+    if (!mainWindow) return mediaImportPlugin.getSettings();
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: 'Select Media Import Download Folder',
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (res.canceled || !res.filePaths[0]) return mediaImportPlugin.getSettings();
+    return mediaImportPlugin.saveSettings({ downloadDir: res.filePaths[0] });
   });
   ipcMain.on('vectrail:win-minimize', () => mainWindow?.minimize());
   ipcMain.on('vectrail:win-maximize', () => {

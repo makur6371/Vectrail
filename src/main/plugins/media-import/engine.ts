@@ -1,9 +1,12 @@
 import { execFile, spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type {
+  MediaImportCapabilities,
+  MediaImportEngineId,
   VideoImportLinkRoute,
   VideoImportMedia,
   VideoImportEngineStatus,
@@ -16,18 +19,21 @@ import { detectPythonAndBleak } from '../dji-wireless-import/wifiManager';
 const execFileAsync = promisify(execFile);
 
 const PLATFORM_HOSTS: Array<[VideoImportPlatform, RegExp]> = [
-  ['douyin', /(?:^|\.)douyin\.com$/i],
-  ['xiaohongshu', /(?:^|\.)xiaohongshu\.com$/i],
-  ['kuaishou', /(?:^|\.)kuaishou\.com$/i],
-  ['bilibili', /(?:^|\.)bilibili\.com$/i],
+  ['douyin', /(?:^|\.)douyin\.com$|(?:^|\.)iesdouyin\.com$/i],
+  ['xiaohongshu', /(?:^|\.)xiaohongshu\.com$|(?:^|\.)xhslink\.com$/i],
+  ['kuaishou', /(?:^|\.)kuaishou\.com$|(?:^|\.)chenzhongtech\.com$|(?:^|\.)kwai\.com$/i],
+  ['bilibili', /(?:^|\.)bilibili\.com$|(?:^|\.)b23\.tv$|(?:^|\.)bili2233\.cn$/i],
   ['youtube', /(?:^|\.)youtube\.com$|(?:^|\.)youtu\.be$/i],
   ['tiktok', /(?:^|\.)tiktok\.com$/i],
   ['instagram', /(?:^|\.)instagram\.com$/i],
-  ['twitter', /(?:^|\.)twitter\.com$|(?:^|\.)x\.com$/i],
+  ['twitter', /(?:^|\.)twitter\.com$|(?:^|\.)x\.com$|(?:^|\.)t\.co$/i],
   ['weibo', /(?:^|\.)weibo\.com$|(?:^|\.)weibo\.cn$/i],
-  ['facebook', /(?:^|\.)facebook\.com$/i],
+  ['wechat_channels', /(?:^|\.)weixin\.qq\.com$/i],
+  ['facebook', /(?:^|\.)facebook\.com$|(?:^|\.)fb\.watch$/i],
   ['vimeo', /(?:^|\.)vimeo\.com$/i],
 ];
+
+const SHORT_LINK_HOSTS = /(?:^|\.)(b23\.tv|bili2233\.cn|xhslink\.com|v\.kuaishou\.com|chenzhongtech\.com|t\.co|fb\.watch)$/i;
 
 export function extractUrls(input: string): string[] {
   const matches = input.match(/https?:\/\/[^\s"'<>）】\]]+/gi) ?? [];
@@ -46,12 +52,41 @@ export function detectPlatform(url: string): VideoImportPlatform {
   return 'generic';
 }
 
+export async function expandShortUrl(url: string): Promise<string> {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    if (!SHORT_LINK_HOSTS.test(host)) return url;
+    const response = await fetch(url, {
+      method: 'GET',
+      redirect: 'follow',
+      signal: AbortSignal.timeout(12000),
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      },
+    });
+    await response.body?.cancel().catch(() => undefined);
+    return response.url || url;
+  } catch {
+    return url;
+  }
+}
+
+export function writableYtDlpBinaryPath(): string {
+  const dir = getCacheDir('Plugins/media-import/bin');
+  return path.join(dir, process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp');
+}
+
 export async function getEngineStatus(binary?: string): Promise<VideoImportEngineStatus & { binary: string }> {
   const resolved = binary ?? 'yt-dlp';
   const candidates: string[] = [];
+  if (!binary) {
+    const userUpdated = writableYtDlpBinaryPath();
+    if (fs.existsSync(userUpdated)) candidates.push(userUpdated);
+  }
   if (process.resourcesPath) candidates.push(path.join(process.resourcesPath, 'yt-dlp.exe'));
   candidates.push(path.resolve(process.cwd(), 'resources', 'ffmpeg', 'yt-dlp.exe'));
-  if (process.platform !== 'win32') candidates.push(resolved);
+  if (binary || process.platform !== 'win32') candidates.push(resolved);
   for (const candidate of candidates) {
     try {
       const { stdout } = await execFileAsync(candidate, ['--version'], {
@@ -72,6 +107,40 @@ export async function getEngineStatus(binary?: string): Promise<VideoImportEngin
   };
 }
 
+export async function updateYtDlpBinary(): Promise<VideoImportEngineStatus & { binary: string }> {
+  const assetName = process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp';
+  const sumsRes = await fetch('https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS', {
+    signal: AbortSignal.timeout(30000),
+    headers: { 'User-Agent': 'Vectrail/1.3.0' },
+  });
+  if (!sumsRes.ok) throw new Error(`Failed to fetch yt-dlp SHA2-256SUMS: HTTP ${sumsRes.status}`);
+  const sumsText = await sumsRes.text();
+  const expectedHash = sumsText
+    .split(/\r?\n/)
+    .map((line) => line.trim().split(/\s+/))
+    .find((parts) => parts.length >= 2 && parts[1].replace(/^\*/, '') === assetName)?.[0]
+    ?.toLowerCase();
+  if (!expectedHash) throw new Error(`Checksum for ${assetName} was not found in SHA2-256SUMS.`);
+
+  const binRes = await fetch(`https://github.com/yt-dlp/yt-dlp/releases/latest/download/${assetName}`, {
+    signal: AbortSignal.timeout(120000),
+    headers: { 'User-Agent': 'Vectrail/1.3.0' },
+  });
+  if (!binRes.ok) throw new Error(`Failed to download ${assetName}: HTTP ${binRes.status}`);
+  const bytes = Buffer.from(await binRes.arrayBuffer());
+  const actualHash = crypto.createHash('sha256').update(bytes).digest('hex').toLowerCase();
+  if (actualHash !== expectedHash) {
+    throw new Error(`SHA-256 mismatch for ${assetName}: expected ${expectedHash}, got ${actualHash}`);
+  }
+
+  const target = writableYtDlpBinaryPath();
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  const temp = `${target}.tmp`;
+  fs.writeFileSync(temp, bytes, { mode: 0o755 });
+  fs.renameSync(temp, target);
+  return getEngineStatus(target);
+}
+
 function resolveDtkScript(): string | null {
   const candidates = [
     path.resolve(process.cwd(), 'plugins', 'media-import', 'dtk_resolve.py'),
@@ -88,18 +157,37 @@ function resolveDtkRoot(): string | null {
 
 const DTK_PYTHON_DEPS = ['httpx', 'pydantic', 'pydantic-settings', 'structlog'];
 
-async function ensureDtkDependencies(pythonPath: string): Promise<string> {
+function dtkVenvPythonPath(): string {
+  const target = path.join(getCacheDir('Plugins/media-import'), 'dtk-venv');
+  return process.platform === 'win32'
+    ? path.join(target, 'Scripts', 'python.exe')
+    : path.join(target, 'bin', 'python');
+}
+
+async function hasDtkPythonModules(pythonExec: string): Promise<boolean> {
   const probe = await execFileAsync(
-    pythonPath,
+    pythonExec,
     ['-c', 'import httpx, pydantic, pydantic_settings, structlog'],
     { windowsHide: true, timeout: 20000 }
   ).catch(() => null);
-  if (probe) return pythonPath;
+  return Boolean(probe);
+}
+
+async function ensureDtkDependencies(pythonPath: string, installIfMissing = true): Promise<string> {
+  const venvPython = dtkVenvPythonPath();
+  if (fs.existsSync(venvPython) && (await hasDtkPythonModules(venvPython))) {
+    return venvPython;
+  }
+  if (await hasDtkPythonModules(pythonPath)) {
+    return pythonPath;
+  }
+  if (!installIfMissing) {
+    throw new Error('DTK Python runtime dependencies (httpx, pydantic, pydantic-settings, structlog) are missing.');
+  }
   const target = path.join(getCacheDir('Plugins/media-import'), 'dtk-venv');
-  if (!fs.existsSync(path.join(target, 'Scripts', 'python.exe'))) {
+  if (!fs.existsSync(venvPython)) {
     await execFileAsync(pythonPath, ['-m', 'venv', target], { windowsHide: true, timeout: 120000 });
   }
-  const venvPython = path.join(target, 'Scripts', 'python.exe');
   await execFileAsync(venvPython, ['-m', 'pip', 'install', '--quiet', '--upgrade', 'pip'], {
     windowsHide: true,
     timeout: 180000,
@@ -111,17 +199,41 @@ async function ensureDtkDependencies(pythonPath: string): Promise<string> {
   return venvPython;
 }
 
-export async function getDtkRouteStatus(): Promise<VideoImportLinkRoute> {
+export async function installDtkRuntime(): Promise<VideoImportLinkRoute> {
+  const python = await detectPythonAndBleak();
+  const pythonPath = python.pythonPath ?? resolvePython();
+  if (!pythonPath) {
+    throw new Error('Python 3.12+ is required before installing DTK dependencies.');
+  }
+  await ensureDtkDependencies(pythonPath, true);
+  return getDtkRouteStatus();
+}
+
+export async function getDtkRouteStatus(installIfMissing = false): Promise<VideoImportLinkRoute> {
   const script = resolveDtkScript();
   const python = await detectPythonAndBleak();
   if (!script) {
-    return { id: 'dtk-native', label: 'DTK native', labelZh: 'DTK 本地线路', available: false, error: 'dtk_resolve.py not found' };
+    return {
+      id: 'dtk-native',
+      label: 'DTK native',
+      labelZh: 'DTK 本地线路',
+      available: false,
+      error: 'dtk_resolve.py not found',
+      capabilities: ENGINE_CAPABILITIES['dtk-native'],
+    };
   }
   if (!python.pythonPath || !python.pythonAvailable) {
-    return { id: 'dtk-native', label: 'DTK native', labelZh: 'DTK 本地线路', available: false, error: 'Python 3.12+ not found' };
+    return {
+      id: 'dtk-native',
+      label: 'DTK native',
+      labelZh: 'DTK 本地线路',
+      available: false,
+      error: 'Python 3.12+ not found',
+      capabilities: ENGINE_CAPABILITIES['dtk-native'],
+    };
   }
   try {
-    const runtime = await ensureDtkDependencies(python.pythonPath);
+    const runtime = await ensureDtkDependencies(python.pythonPath, installIfMissing);
     const { stdout } = await execFileAsync(runtime, [script, '--check'], {
       windowsHide: true,
       timeout: 10000,
@@ -134,7 +246,14 @@ export async function getDtkRouteStatus(): Promise<VideoImportLinkRoute> {
     });
     const status = JSON.parse(stdout.trim().split(/\r?\n/).at(-1) ?? '{}') as { ok?: boolean; version?: string; error?: string };
     if (!status.ok) throw new Error(status.error ?? 'DTK route unavailable');
-    return { id: 'dtk-native', label: 'DTK native', labelZh: 'DTK 本地线路', available: true, version: status.version };
+    return {
+      id: 'dtk-native',
+      label: 'DTK native',
+      labelZh: 'DTK 本地线路',
+      available: true,
+      version: status.version,
+      capabilities: ENGINE_CAPABILITIES['dtk-native'],
+    };
   } catch (err) {
     return {
       id: 'dtk-native',
@@ -142,6 +261,7 @@ export async function getDtkRouteStatus(): Promise<VideoImportLinkRoute> {
       labelZh: 'DTK 本地线路',
       available: false,
       error: err instanceof Error ? err.message : String(err),
+      capabilities: ENGINE_CAPABILITIES['dtk-native'],
     };
   }
 }
@@ -233,14 +353,67 @@ const BUGPK_ENDPOINTS: Array<[VideoImportPlatform, string]> = [
   ['generic', 'short_videos'],
 ];
 
-export type MediaImportEngineId = 'dtk-native' | 'bugpk' | 'yt-dlp';
+export const ENGINE_CAPABILITIES: Record<MediaImportEngineId, MediaImportCapabilities> = {
+  'dtk-native': {
+    id: 'dtk-native',
+    label: 'DTK native',
+    labelZh: 'DTK 本地签名线路',
+    license: 'Apache-2.0 (vendored subset)',
+    platforms: ['douyin', 'tiktok'],
+    supportsBatch: true,
+    supportsCookies: false,
+    supportsQualitySelection: true,
+    supportsGallery: false,
+    supportsProgress: true,
+    supportsCancel: true,
+  },
+  'yt-dlp': {
+    id: 'yt-dlp',
+    label: 'yt-dlp',
+    labelZh: 'yt-dlp 本地引擎',
+    license: 'Unlicense',
+    platforms: [
+      'youtube',
+      'bilibili',
+      'xiaohongshu',
+      'douyin',
+      'tiktok',
+      'instagram',
+      'twitter',
+      'weibo',
+      'facebook',
+      'vimeo',
+      'generic',
+    ],
+    supportsBatch: true,
+    supportsCookies: true,
+    supportsQualitySelection: true,
+    supportsGallery: true,
+    supportsProgress: true,
+    supportsCancel: true,
+  },
+  bugpk: {
+    id: 'bugpk',
+    label: 'BugPk public fallback',
+    labelZh: 'BugPk 公共兜底线路',
+    license: 'Public Web API (Opt-in)',
+    platforms: ['kuaishou', 'douyin', 'xiaohongshu', 'bilibili', 'tiktok', 'weibo', 'generic'],
+    supportsBatch: true,
+    supportsCookies: false,
+    supportsQualitySelection: true,
+    supportsGallery: true,
+    supportsProgress: true,
+    supportsCancel: true,
+    isPublicFallback: true,
+  },
+};
 
 // Ordered engine preference per platform. The first engine that resolves wins.
 // Only engines proven on real links for that platform are listed first; the
 // rest stay as fallbacks so a platform outage degrades instead of breaking.
 export const PLATFORM_ROUTES: Record<VideoImportPlatform, MediaImportEngineId[]> = {
   douyin: ['dtk-native', 'bugpk', 'yt-dlp'],
-  tiktok: ['dtk-native', 'bugpk', 'yt-dlp'],
+  tiktok: ['yt-dlp', 'dtk-native', 'bugpk'],
   xiaohongshu: ['yt-dlp', 'bugpk'],
   bilibili: ['yt-dlp', 'bugpk'],
   kuaishou: ['bugpk', 'yt-dlp'],
@@ -287,7 +460,7 @@ export async function resolveBugPkMedia(url: string): Promise<VideoImportMedia> 
       title?: string;
       desc?: string;
       cover?: string;
-      author?: { name?: string };
+      author?: string | { name?: string };
       user?: { name?: string };
       url?: string;
       duration?: number;
@@ -351,25 +524,52 @@ export async function resolveBugPkMedia(url: string): Promise<VideoImportMedia> 
       hasAudio: true,
     });
   }
+  const gallery = (data.images ?? []).filter((item): item is string => typeof item === 'string' && item.startsWith('http'));
+  if (formats.length === 0 && gallery.length > 0) {
+    formats.push({
+      id: 'gallery',
+      url: gallery[0],
+      label: `图文相册 (${gallery.length} 张)`,
+      extension: 'jpg',
+      height: 0,
+      fps: 0,
+      filesize: null,
+      filesizeApprox: null,
+      hasVideo: false,
+      hasAudio: false,
+    });
+  }
   if (formats.length === 0) throw new Error('BugPk response contained no downloadable media.');
+  const authorName =
+    typeof data.author === 'string'
+      ? data.author
+      : data.author?.name ?? data.user?.name ?? '';
+  const pathId = (() => {
+    try {
+      const seg = new URL(url).pathname.split('/').filter(Boolean).at(-1);
+      return seg || Date.now().toString();
+    } catch {
+      return Date.now().toString();
+    }
+  })();
   return {
     engine: 'bugpk',
     platform,
     sourceUrl: url,
-    id: data.extra?.aweme_id ?? Date.now().toString(),
+    id: data.extra?.aweme_id ?? pathId,
     title: data.title ?? 'Untitled media',
     description: data.desc ?? '',
-    author: data.author?.name ?? data.user?.name ?? '',
+    author: authorName,
     authorId: '',
     duration: Math.round(data.duration ?? (data as { videos?: Array<{ duration?: number }> }).videos?.at(0)?.duration ?? 0),
     thumbnailUrl: data.cover,
     formats,
     subtitles: [],
-    gallery: data.images ?? [],
+    gallery,
   };
 }
 
-export function ytDlpArguments(url: string): string[] {
+export function ytDlpArguments(url: string, cookiesFilePath?: string): string[] {
   return [
     '--dump-single-json',
     '--no-warnings',
@@ -379,12 +579,13 @@ export function ytDlpArguments(url: string): string[] {
     '20',
     '--retries',
     '3',
+    ...(cookiesFilePath && fs.existsSync(cookiesFilePath) ? ['--cookies', cookiesFilePath] : []),
     url,
   ];
 }
 
-export async function resolveMedia(binary: string, url: string): Promise<VideoImportMedia> {
-  const { stdout } = await execFileAsync(binary, ytDlpArguments(url), {
+export async function resolveMedia(binary: string, url: string, cookiesFilePath?: string): Promise<VideoImportMedia> {
+  const { stdout } = await execFileAsync(binary, ytDlpArguments(url, cookiesFilePath), {
     windowsHide: true,
     timeout: 45000,
     maxBuffer: 32 * 1024 * 1024,
@@ -472,8 +673,11 @@ export function createDownload(
   formatId: string,
   outputTemplate: string,
   onProgress: (downloaded: number, total: number | null, speed: number) => void,
-  onLog: (line: string) => void
+  onLog: (line: string) => void,
+  cookiesFilePath?: string
 ): DownloadHandle {
+  const formatSelector =
+    formatId.includes('+') || formatId.includes('/') ? formatId : `${formatId}+bestaudio/${formatId}/best`;
   const args = [
     '--newline',
     '--no-warnings',
@@ -483,8 +687,9 @@ export function createDownload(
     '4',
     '--retries',
     '5',
+    ...(cookiesFilePath && fs.existsSync(cookiesFilePath) ? ['--cookies', cookiesFilePath] : []),
     '--format',
-    `${formatId}+bestaudio/best`,
+    formatSelector,
     '--merge-output-format',
     'mp4',
     '--ffmpeg-location',

@@ -11,7 +11,9 @@ import type {
 } from '../shared/types';
 import type { DjiPluginSettings, DjiPluginStateSnapshot, DjiUsbImportTask, DjiUsbVolume, PluginSummary } from '../shared/djiTypes';
 import type {
-  VideoImportEngineStatus,
+  MediaImportHealthReport,
+  MediaImportLogEntry,
+  MediaImportPluginSettings,
   VideoImportMedia,
   VideoImportTask,
 } from '../shared/mediaImportTypes';
@@ -106,7 +108,7 @@ export interface VectrailBridgeAPI {
   importDjiUsbFiles: (fileIds: string[]) => Promise<DjiUsbImportTask[]>;
   cancelDjiUsbImport: (taskId: string) => Promise<void>;
   clearDjiUsbImports: () => Promise<void>;
-  mediaImportHealth: () => Promise<VideoImportEngineStatus>;
+  mediaImportHealth: () => Promise<MediaImportHealthReport>;
   mediaImportResolve: (input: string) => Promise<VideoImportMedia>;
   mediaImportResolved: (media: VideoImportMedia, formatId: string) => Promise<VideoImportTask[]>;
   mediaImportLinks: (input: string, formatId?: string) => Promise<VideoImportTask[]>;
@@ -115,6 +117,15 @@ export interface VectrailBridgeAPI {
   cancelMediaImportTask: (taskId: string) => Promise<VideoImportTask[]>;
   retryMediaImportTask: (taskId: string) => Promise<VideoImportTask[]>;
   clearMediaImportTasks: () => Promise<VideoImportTask[]>;
+  getMediaImportSettings: () => Promise<MediaImportPluginSettings>;
+  saveMediaImportSettings: (patch: Partial<MediaImportPluginSettings>) => Promise<MediaImportPluginSettings>;
+  pickMediaImportCookies: () => Promise<MediaImportPluginSettings>;
+  pickMediaImportDir: () => Promise<MediaImportPluginSettings>;
+  getMediaImportLogs: () => Promise<MediaImportLogEntry[]>;
+  clearMediaImportLogs: () => Promise<MediaImportLogEntry[]>;
+  onMediaImportLogs: (cb: (logs: MediaImportLogEntry[]) => void) => () => void;
+  installMediaImportDtk: () => Promise<MediaImportHealthReport>;
+  updateMediaImportYtDlp: () => Promise<MediaImportHealthReport>;
   minimizeWindow: () => void;
   maximizeWindow: () => void;
   closeWindow: () => void;
@@ -224,6 +235,19 @@ const api: VectrailBridgeAPI = {
   cancelMediaImportTask: (taskId) => ipcRenderer.invoke('vectrail:media-import-cancel', taskId),
   retryMediaImportTask: (taskId) => ipcRenderer.invoke('vectrail:media-import-retry', taskId),
   clearMediaImportTasks: () => ipcRenderer.invoke('vectrail:media-import-clear'),
+  getMediaImportSettings: () => ipcRenderer.invoke('vectrail:media-import-settings-get'),
+  saveMediaImportSettings: (patch) => ipcRenderer.invoke('vectrail:media-import-settings-save', patch),
+  pickMediaImportCookies: () => ipcRenderer.invoke('vectrail:media-import-pick-cookies'),
+  pickMediaImportDir: () => ipcRenderer.invoke('vectrail:media-import-pick-dir'),
+  getMediaImportLogs: () => ipcRenderer.invoke('vectrail:media-import-logs'),
+  clearMediaImportLogs: () => ipcRenderer.invoke('vectrail:media-import-logs-clear'),
+  onMediaImportLogs: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, logs: MediaImportLogEntry[]) => cb(logs);
+    ipcRenderer.on('vectrail:media-import-logs', listener);
+    return () => ipcRenderer.removeListener('vectrail:media-import-logs', listener);
+  },
+  installMediaImportDtk: () => ipcRenderer.invoke('vectrail:media-import-install-dtk'),
+  updateMediaImportYtDlp: () => ipcRenderer.invoke('vectrail:media-import-update-ytdlp'),
   minimizeWindow: () => ipcRenderer.send('vectrail:win-minimize'),
   maximizeWindow: () => ipcRenderer.send('vectrail:win-maximize'),
   closeWindow: () => ipcRenderer.send('vectrail:win-close'),
