@@ -29,6 +29,8 @@ jobs:
           ffmpeg-version: release
 
       - name: Download & verify bundled yt-dlp.exe
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node scripts/fetch-yt-dlp.mjs
 
       - name: Install dependencies
