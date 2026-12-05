@@ -202,11 +202,13 @@ export function autoPlanEdit(
       return s.picked.length === 0 ? { start: 0, score: s.scores[0] ?? 0 } : undefined;
     }
     const limit = Math.min(a.duration, s.asset.duration);
-    if (limit < len + 0.1) return undefined;
+    if (limit < len + 0.04) return undefined;
     let best: { start: number; score: number } | undefined;
     let bestWanted: { start: number; score: number } | undefined;
     const wantedTimes = recipe.moments?.[s.asset.id] ?? [];
-    for (let start = 0.05; start + len <= limit - 0.05 + 1e-6; start += 0.25) {
+    const step = limit < 4.5 ? 0.12 : 0.25;
+    const pad = limit < 4.5 ? 0.01 : 0.05;
+    for (let start = pad; start + len <= limit - pad + 1e-6; start += step) {
       const end = start + len;
       const clear = s.picked.every(([p0, p1]) => end + apart <= p0 || start >= p1 + apart);
       if (!clear) continue;
@@ -215,6 +217,19 @@ export function autoPlanEdit(
         if (a.samples[idx].time >= start && a.samples[idx].time <= end) {
           vals.push(s.scores[idx]);
         }
+      }
+      if (!vals.length && a.samples.length > 0) {
+        let nearest = 0;
+        let bestD = Infinity;
+        const mid = (start + end) / 2;
+        for (let idx = 0; idx < a.samples.length; idx++) {
+          const d = Math.abs(a.samples[idx].time - mid);
+          if (d < bestD) {
+            bestD = d;
+            nearest = idx;
+          }
+        }
+        vals.push(s.scores[nearest]);
       }
       if (!vals.length) continue;
       const v = (vals.reduce((acc, x) => acc + x, 0) / vals.length) * 0.75 + Math.min(...vals) * 0.25;
@@ -241,15 +256,21 @@ export function autoPlanEdit(
     for (let i = 0; i < sources.length; i++) {
       if (!(total < target || (recipe.every && round === 0))) break;
       const s = sources[i];
-      if (round > 0 && Math.min(s.analysis.duration, s.asset.duration) < 12) continue;
-      const apart = round > 0 ? 4.0 : 0.3;
+      const srcDur = Math.min(s.analysis.duration, s.asset.duration);
+      if (round > 0 && s.asset.kind === 'video' && srcDur < 4.5) continue;
+      const apart = round > 0 ? Math.min(3.0, srcDur * 0.25) : 0.25;
       let len = lengthFor(shots.length);
       let beats = beatsFor(shots.length);
-      let found = bestWindow(s, len + 0.08, apart);
+      let found = bestWindow(s, len + 0.04, apart);
       if (!found && (beats !== shortBeats || !period)) {
         beats = shortBeats;
         len = period ? shortBeats * period : Math.min(1.6, perShot ?? 1.6);
-        found = bestWindow(s, len + 0.08, apart);
+        found = bestWindow(s, len + 0.04, apart);
+      }
+      if (!found && s.asset.kind === 'video' && srcDur >= 0.6) {
+        const clampedLen = Math.max(0.5, Math.min(len, srcDur - 0.08));
+        found = bestWindow(s, clampedLen, apart);
+        if (found) len = clampedLen;
       }
       if (!found) continue;
       const minScore = round === 0 || total < 18 ? p12 : floor;

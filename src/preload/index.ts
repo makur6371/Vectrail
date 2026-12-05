@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type {
+  ActionHistoryEntry,
   AppUpdateInfo,
   CloudAiConfig,
   ExportSettings,
@@ -7,6 +8,7 @@ import type {
   MagicProgressEvent,
   MagicRunResult,
   Project,
+  ReplayRequest,
   Transcript,
 } from '../shared/types';
 import type { DjiPluginSettings, DjiPluginStateSnapshot, DjiUsbImportTask, DjiUsbVolume, PluginSummary } from '../shared/djiTypes';
@@ -19,13 +21,27 @@ import type {
 } from '../shared/mediaImportTypes';
 import type { EditorSnapshot } from '../main/state';
 import type { WhisperStatus } from '../main/engine/analyzer';
+import type { ReplayCaptureResult } from '../main/engine/replayRecorder';
 import type { FfmpegStatus } from '../main/engine/ffmpeg';
-import type { AgentTarget, AgentTargetStatus, MagicBackend } from '../main/magic/agentConnect';
+import type { MagicBackend } from '../main/magic/agentConnect';
+import type { HighlightClipSuggestion } from '../main/plugins/highlight-clipper/service';
+import type {
+  CaptionTranslationRequest,
+  CaptionTranslationResult,
+  VoiceoverRequest,
+  VoiceoverResult,
+} from '../main/plugins/voice-dubbing/service';
+import type { SpeechCleanupDetectionResult } from '../main/engine/cloudSpeech';
 
 export interface MCPStatusInfo {
   running: boolean;
   enabled: boolean;
   endpoint: string;
+  bridgePath?: string;
+  portFile?: string;
+  stdioCommand?: string;
+  stdioArgs?: string[];
+  stdioEnv?: Record<string, string>;
   problem?: string;
   clients: Array<{ id: string; name: string; lastSeen: number }>;
 }
@@ -36,6 +52,15 @@ export interface VectrailBridgeAPI {
   mutateProject: (nextProject: Project, recordHistory?: boolean) => Promise<EditorSnapshot>;
   undo: () => Promise<EditorSnapshot>;
   redo: () => Promise<EditorSnapshot>;
+  undoTo: (targetIndex: number) => Promise<EditorSnapshot>;
+  getReplayPair: (
+    fromIndex?: number,
+    toIndex?: number
+  ) => Promise<{ before: Project; after: Project; entries: ActionHistoryEntry[] } | null>;
+  startReplayCapture: (fps?: number) => Promise<{ ok: boolean; outputPath: string }>;
+  stopReplayCapture: (importResult?: boolean) => Promise<ReplayCaptureResult>;
+  notifyReplayFinished: (payload: { ok: boolean; error?: string; capture?: ReplayCaptureResult }) => Promise<void>;
+  onReplayRequest: (cb: (req: ReplayRequest) => void) => () => void;
   setPlayhead: (t: number) => Promise<void>;
   setPlaying: (playing: boolean) => Promise<void>;
   importFilesDialog: () => Promise<EditorSnapshot>;
@@ -54,11 +79,27 @@ export interface VectrailBridgeAPI {
   readTextFile: (filePath: string) => Promise<string | undefined>;
   startExport: (settings: ExportSettings) => Promise<void>;
   cancelExport: (id: string) => Promise<void>;
+  exportNleProject: (format: 'fcpxml' | 'jianying', name?: string) => Promise<{ canceled: boolean; path?: string }>;
+  exportCaptions: (format: 'srt' | 'ass', name?: string) => Promise<{ canceled: boolean; path?: string }>;
+  findHighlights: (
+    assetID: string,
+    options?: { minDuration?: number; maxDuration?: number; maxClips?: number }
+  ) => Promise<HighlightClipSuggestion[]>;
+  insertHighlights: (
+    assetID: string,
+    segments: Array<{ start: number; end: number; title?: string }>,
+    options?: { fadeSec?: number; appendToEnd?: boolean; gapSec?: number }
+  ) => Promise<{ insertedClips: number; timelineStart: number; timelineEnd: number }>;
+  detectSpeechCuts: (options?: {
+    removeSilence?: boolean;
+    removeFillers?: boolean;
+    removeRetakes?: boolean;
+    minGapSec?: number;
+  }) => Promise<SpeechCleanupDetectionResult>;
+  generateVoiceover: (req: VoiceoverRequest) => Promise<VoiceoverResult>;
+  translateCaptions: (req: CaptionTranslationRequest) => Promise<CaptionTranslationResult>;
   getMcpStatus: () => Promise<MCPStatusInfo>;
   setMcpEnabled: (enabled: boolean) => Promise<MCPStatusInfo>;
-  getAgentStatuses: () => Promise<AgentTargetStatus[]>;
-  connectAgent: (target: AgentTarget) => Promise<AgentTargetStatus[]>;
-  disconnectAgent: (target: AgentTarget) => Promise<AgentTargetStatus[]>;
   runMagic: (
     prompt: string,
     backend: MagicBackend,
@@ -142,6 +183,16 @@ const api: VectrailBridgeAPI = {
     ipcRenderer.invoke('vectrail:mutate-project', nextProject, recordHistory),
   undo: () => ipcRenderer.invoke('vectrail:undo'),
   redo: () => ipcRenderer.invoke('vectrail:redo'),
+  undoTo: (targetIndex) => ipcRenderer.invoke('vectrail:undo-to', targetIndex),
+  getReplayPair: (fromIndex = 0, toIndex) => ipcRenderer.invoke('vectrail:get-replay-pair', fromIndex, toIndex),
+  startReplayCapture: (fps = 30) => ipcRenderer.invoke('vectrail:start-replay-capture', fps),
+  stopReplayCapture: (importResult = false) => ipcRenderer.invoke('vectrail:stop-replay-capture', importResult),
+  notifyReplayFinished: (payload) => ipcRenderer.invoke('vectrail:replay-finished', payload),
+  onReplayRequest: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, req: ReplayRequest) => cb(req);
+    ipcRenderer.on('vectrail:replay-request', listener);
+    return () => ipcRenderer.removeListener('vectrail:replay-request', listener);
+  },
   setPlayhead: (t) => ipcRenderer.invoke('vectrail:set-playhead', t),
   setPlaying: (playing) => ipcRenderer.invoke('vectrail:set-playing', playing),
   importFilesDialog: () => ipcRenderer.invoke('vectrail:import-dialog'),
@@ -160,11 +211,16 @@ const api: VectrailBridgeAPI = {
   readTextFile: (filePath) => ipcRenderer.invoke('vectrail:read-text', filePath),
   startExport: (settings) => ipcRenderer.invoke('vectrail:start-export', settings),
   cancelExport: (id) => ipcRenderer.invoke('vectrail:cancel-export', id),
+  exportNleProject: (format, name) => ipcRenderer.invoke('vectrail:export-nle', format, name),
+  exportCaptions: (format, name) => ipcRenderer.invoke('vectrail:export-captions', format, name),
+  findHighlights: (assetID, options) => ipcRenderer.invoke('vectrail:find-highlights', assetID, options),
+  insertHighlights: (assetID, segments, options) =>
+    ipcRenderer.invoke('vectrail:insert-highlights', assetID, segments, options),
+  detectSpeechCuts: (options) => ipcRenderer.invoke('vectrail:detect-speech-cuts', options),
+  generateVoiceover: (req) => ipcRenderer.invoke('vectrail:generate-voiceover', req),
+  translateCaptions: (req) => ipcRenderer.invoke('vectrail:translate-captions', req),
   getMcpStatus: () => ipcRenderer.invoke('vectrail:mcp-status'),
   setMcpEnabled: (enabled) => ipcRenderer.invoke('vectrail:mcp-enabled', enabled),
-  getAgentStatuses: () => ipcRenderer.invoke('vectrail:agent-statuses'),
-  connectAgent: (target) => ipcRenderer.invoke('vectrail:connect-agent', target),
-  disconnectAgent: (target) => ipcRenderer.invoke('vectrail:disconnect-agent', target),
   runMagic: (prompt, backend, selectedClipIds, runId, options) =>
     ipcRenderer.invoke('vectrail:run-magic', prompt, backend, selectedClipIds, runId, options),
   cancelMagic: (runId) => ipcRenderer.invoke('vectrail:cancel-magic', runId),

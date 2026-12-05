@@ -59,6 +59,8 @@ interface PluginMarketplaceModalProps {
   onTogglePlugin: (pluginId: string, enabled: boolean) => Promise<void>;
   onOpenDjiImport: () => void;
   onOpenMediaImport: () => void;
+  onOpenHighlights: () => void;
+  onOpenDubbing: () => void;
   onOpenTemplates: () => void;
   onClose: () => void;
 }
@@ -68,6 +70,8 @@ export const PluginMarketplaceModal: React.FC<PluginMarketplaceModalProps> = ({
   onTogglePlugin,
   onOpenDjiImport,
   onOpenMediaImport,
+  onOpenHighlights,
+  onOpenDubbing,
   onOpenTemplates,
   onClose,
 }) => {
@@ -350,6 +354,34 @@ export const PluginMarketplaceModal: React.FC<PluginMarketplaceModalProps> = ({
                           style={{ background: 'var(--accent)', color: '#FFF' }}
                         >
                           <span>{L('打开解析器', 'Open Importer')}</span>
+                          <ArrowUpRight size={11} />
+                        </button>
+                      )}
+                      {item.actionType === 'open_highlights' && (
+                        <button
+                          disabled={!isEnabled}
+                          onClick={() => {
+                            onClose();
+                            onOpenHighlights();
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-[10.5px] font-semibold shrink-0 disabled:opacity-40"
+                          style={{ background: 'var(--accent)', color: '#FFF' }}
+                        >
+                          <span>{L('打开拆条工具', 'Open Clipper')}</span>
+                          <ArrowUpRight size={11} />
+                        </button>
+                      )}
+                      {item.actionType === 'open_dubbing' && (
+                        <button
+                          disabled={!isEnabled}
+                          onClick={() => {
+                            onClose();
+                            onOpenDubbing();
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-[10.5px] font-semibold shrink-0 disabled:opacity-40"
+                          style={{ background: 'var(--accent)', color: '#FFF' }}
+                        >
+                          <span>{L('打开配音工坊', 'Open Voice Studio')}</span>
                           <ArrowUpRight size={11} />
                         </button>
                       )}

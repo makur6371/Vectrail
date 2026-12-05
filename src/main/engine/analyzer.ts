@@ -6,6 +6,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { ClipAnalysis, ClipSample, MediaAsset, MusicAnalysis, Transcript, TranscriptWord } from '../../shared/types';
 import { FFMPEG_BIN, fileHashKey, getCacheDir, runFfmpegBuffer } from './ffmpeg';
+import { getCloudAiConfig, resolveCloudAsrConfig } from '../settings';
 
 const execFileAsync = promisify(execFile);
 
@@ -334,6 +335,9 @@ export interface WhisperStatus {
   modelPath?: string;
   modelName?: string;
   modelsDir: string;
+  cloudReady?: boolean;
+  cloudProvider?: 'openai' | 'elevenlabs';
+  cloudModel?: string;
 }
 
 export function findWhisperModel(): string | undefined {
@@ -373,11 +377,15 @@ export async function getWhisperStatus(): Promise<WhisperStatus> {
     }
   }
   const modelPath = findWhisperModel();
+  const asr = resolveCloudAsrConfig(getCloudAiConfig());
   return {
     supported: whisperFilterSupported,
     modelPath,
     modelName: modelPath ? path.basename(modelPath) : undefined,
     modelsDir: getCacheDir('Models'),
+    cloudReady: Boolean(asr.apiKey),
+    cloudProvider: asr.provider,
+    cloudModel: asr.model,
   };
 }
 
@@ -455,13 +463,161 @@ export async function downloadWhisperModel(size: 'tiny' | 'base' = 'tiny'): Prom
   throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
 }
 
-export async function transcribeMediaAsset(asset: MediaAsset, language = 'auto'): Promise<Transcript> {
-  const cached = getCachedTranscript(asset.path);
-  if (cached && cached.words.length > 0) return cached;
+function wordsFromSegmentsOrText(
+  duration: number,
+  segments: Array<{ start?: number; end?: number; text?: string; words?: Array<{ start?: number; end?: number; word?: string; text?: string }> }>,
+  fallbackText?: string
+): TranscriptWord[] {
+  const words: TranscriptWord[] = [];
+  for (const seg of segments) {
+    if (Array.isArray(seg.words) && seg.words.length > 0) {
+      for (const w of seg.words) {
+        const t = String(w.word ?? w.text ?? '').trim();
+        if (!t) continue;
+        words.push({ start: Number(w.start ?? 0), end: Number(w.end ?? 0), text: t });
+      }
+    } else if (seg.text) {
+      const parts = seg.text.trim().split(/\s+/).filter(Boolean);
+      const s0 = Number(seg.start ?? 0);
+      const s1 = Math.max(s0 + 0.1, Number(seg.end ?? s0 + 0.5));
+      const step = (s1 - s0) / Math.max(1, parts.length);
+      parts.forEach((p, idx) => {
+        words.push({
+          start: Math.round((s0 + idx * step) * 1000) / 1000,
+          end: Math.round((s0 + (idx + 1) * step) * 1000) / 1000,
+          text: p,
+        });
+      });
+    }
+  }
+  if (!words.length && fallbackText?.trim()) {
+    const parts = fallbackText.trim().split(/\s+/).filter(Boolean);
+    const dur = Math.max(0.5, duration);
+    const step = dur / Math.max(1, parts.length);
+    parts.forEach((p, idx) => {
+      words.push({
+        start: Math.round(idx * step * 1000) / 1000,
+        end: Math.round((idx + 1) * step * 1000) / 1000,
+        text: p,
+      });
+    });
+  }
+  return words;
+}
 
+async function extractLightweightMp3(filePath: string): Promise<Buffer> {
+  return runFfmpegBuffer([
+    '-hide_banner',
+    '-v',
+    'error',
+    '-i',
+    filePath,
+    '-vn',
+    '-ac',
+    '1',
+    '-ar',
+    '16000',
+    '-b:a',
+    '48k',
+    '-f',
+    'mp3',
+    'pipe:1',
+  ]);
+}
+
+export async function transcribeWithCloudApi(
+  asset: MediaAsset,
+  language = 'auto',
+  asrOverride?: ReturnType<typeof resolveCloudAsrConfig>
+): Promise<Transcript> {
+  const asr = asrOverride ?? resolveCloudAsrConfig(getCloudAiConfig());
+  if (!asr.apiKey) {
+    throw new Error('Cloud AI / ASR API Key is not configured.');
+  }
+  const audioBuf = await extractLightweightMp3(asset.path);
+  const blob = new Blob([new Uint8Array(audioBuf)], { type: 'audio/mpeg' });
+
+  if (asr.provider === 'elevenlabs') {
+    const form = new FormData();
+    form.append('file', blob, 'audio.mp3');
+    form.append('model_id', asr.model || 'scribe_v1');
+    if (language && language !== 'auto') form.append('language_code', language);
+    const res = await fetch(`${asr.baseUrl}/v1/speech-to-text`, {
+      method: 'POST',
+      headers: { 'xi-api-key': asr.apiKey },
+      body: form,
+      signal: AbortSignal.timeout(180000),
+    });
+    if (!res.ok) {
+      throw new Error(`ElevenLabs ASR HTTP ${res.status}: ${await res.text()}`);
+    }
+    const data = (await res.json()) as {
+      text?: string;
+      words?: Array<{ text?: string; start?: number; end?: number; type?: string }>;
+    };
+    const words: TranscriptWord[] = (data.words ?? [])
+      .filter((w) => w.type !== 'spacing' && Boolean(w.text?.trim()))
+      .map((w) => ({
+        start: Number(w.start ?? 0),
+        end: Math.max(Number(w.start ?? 0) + 0.02, Number(w.end ?? 0)),
+        text: String(w.text ?? '').trim(),
+      }));
+    const resolvedWords = words.length ? words : wordsFromSegmentsOrText(asset.duration, [], data.text);
+    return { duration: asset.duration, words: resolvedWords };
+  }
+
+  const postOpenAiAsr = async (verbose: boolean) => {
+    const form = new FormData();
+    form.append('file', blob, 'audio.mp3');
+    form.append('model', asr.model || 'whisper-1');
+    if (language && language !== 'auto') form.append('language', language);
+    if (verbose) {
+      form.append('response_format', 'verbose_json');
+      form.append('timestamp_granularities[]', 'word');
+      form.append('timestamp_granularities[]', 'segment');
+    } else {
+      form.append('response_format', 'json');
+    }
+    return fetch(`${asr.baseUrl}/audio/transcriptions`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${asr.apiKey}` },
+      body: form,
+      signal: AbortSignal.timeout(180000),
+    });
+  };
+
+  let res = await postOpenAiAsr(true);
+  if (!res.ok && res.status === 400) {
+    res = await postOpenAiAsr(false);
+  }
+  if (!res.ok) {
+    throw new Error(`Cloud ASR HTTP ${res.status}: ${await res.text()}`);
+  }
+  const data = (await res.json()) as {
+    text?: string;
+    words?: Array<{ word?: string; text?: string; start?: number; end?: number }>;
+    segments?: Array<{ start?: number; end?: number; text?: string; words?: Array<{ start?: number; end?: number; word?: string; text?: string }> }>;
+  };
+
+  let words: TranscriptWord[] = [];
+  if (Array.isArray(data.words) && data.words.length > 0) {
+    words = data.words
+      .map((w) => ({
+        start: Number(w.start ?? 0),
+        end: Math.max(Number(w.start ?? 0) + 0.02, Number(w.end ?? 0)),
+        text: String(w.word ?? w.text ?? '').trim(),
+      }))
+      .filter((w) => Boolean(w.text));
+  } else {
+    words = wordsFromSegmentsOrText(asset.duration, data.segments ?? [], data.text);
+  }
+  return { duration: asset.duration, words };
+}
+
+async function transcribeWithLocalWhisper(asset: MediaAsset, language = 'auto'): Promise<Transcript> {
   const status = await getWhisperStatus();
   if (!status.supported) {
-    throw new Error('FFmpeg in this environment does not include the whisper filter.');
+    throw new Error('No Cloud ASR key configured and local FFmpeg lacks the whisper filter.');
   }
   const modelPath = status.modelPath ?? (await downloadWhisperModel('tiny'));
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vectrail-whisper-'));
@@ -506,27 +662,7 @@ export async function transcribeMediaAsset(asset: MediaAsset, language = 'auto')
           }
         }
       }
-      for (const seg of segments) {
-        if (Array.isArray(seg.words) && seg.words.length > 0) {
-          for (const w of seg.words) {
-            const t = String(w.word ?? w.text ?? '').trim();
-            if (!t) continue;
-            words.push({ start: Number(w.start ?? 0), end: Number(w.end ?? 0), text: t });
-          }
-        } else if (seg.text) {
-          const parts = seg.text.trim().split(/\s+/).filter(Boolean);
-          const s0 = Number(seg.start ?? 0);
-          const s1 = Math.max(s0 + 0.1, Number(seg.end ?? s0 + 0.5));
-          const step = (s1 - s0) / Math.max(1, parts.length);
-          parts.forEach((p, idx) => {
-            words.push({
-              start: Math.round((s0 + idx * step) * 1000) / 1000,
-              end: Math.round((s0 + (idx + 1) * step) * 1000) / 1000,
-              text: p,
-            });
-          });
-        }
-      }
+      words.push(...wordsFromSegmentsOrText(asset.duration, segments));
     }
     const maxEnd = words.reduce((mx, w) => Math.max(mx, w.end), 0);
     if (maxEnd > Math.max(asset.duration * 1.5, 5)) {
@@ -536,9 +672,37 @@ export async function transcribeMediaAsset(asset: MediaAsset, language = 'auto')
       }
     }
     const transcript: Transcript = { duration: asset.duration, words };
-    saveCachedTranscript(asset.path, transcript);
     return transcript;
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+}
+
+export async function transcribeMediaAsset(asset: MediaAsset, language = 'auto'): Promise<Transcript> {
+  const cached = getCachedTranscript(asset.path);
+  if (cached && cached.words.length > 0) return cached;
+
+  const asr = resolveCloudAsrConfig(getCloudAiConfig());
+  let cloudErr: unknown;
+  if (asr.apiKey) {
+    try {
+      const transcript = await transcribeWithCloudApi(asset, language, asr);
+      saveCachedTranscript(asset.path, transcript);
+      return transcript;
+    } catch (err) {
+      cloudErr = err;
+    }
+  }
+
+  const status = await getWhisperStatus();
+  if (status.supported) {
+    const transcript = await transcribeWithLocalWhisper(asset, language);
+    saveCachedTranscript(asset.path, transcript);
+    return transcript;
+  }
+
+  if (cloudErr) {
+    throw cloudErr instanceof Error ? cloudErr : new Error(String(cloudErr));
+  }
+  throw new Error('Configure a Cloud AI / ASR API Key in Settings (preferred) or install FFmpeg with whisper filter.');
 }

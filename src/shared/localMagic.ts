@@ -63,7 +63,7 @@ export interface LocalRecipe {
   title?: string;
   titleAtEnd: boolean;
   zoom?: 'in' | 'out' | 'inOut' | 'none';
-  transition?: 'dissolve' | 'wipe' | 'dipToBlack' | 'none';
+  transition?: 'dissolve' | 'wipe' | 'dipToBlack' | 'slideLeft' | 'slideUp' | 'zoomIn' | 'none';
   levelAudio: boolean;
   levelGains: Map<string, number>;
   levelSilentNames: string[];
@@ -117,6 +117,8 @@ function parseLookFromRequest(lower: string): string | undefined {
   if (saysAny(lower, ['cool night', 'night', 'moody', 'cool tone', '冷夜', '冷色调', '冷调'])) return 'Cool night';
   if (saysAny(lower, ['film print', 'filmic', 'print', 'documentary', '胶片打印', '质感', '高级感'])) return 'Film print';
   if (saysAny(lower, ['pastel', '柔和', '粉彩'])) return 'Pastel';
+  if (saysAny(lower, ['d-log', 'dlog', 'log', '灰片', '大疆还原'])) return 'DJI D-Log M';
+  if (saysAny(lower, ['hlg', 'hdr', 'rec.709', 'rec709'])) return 'HLG to Rec.709';
   if (saysAny(lower, ['warm film', 'warm', 'vintage', 'retro', 'nostalgic', '胶片', '暖色', '暖调', '复古'])) return 'Warm film';
   if (saysAny(lower, ['faded', '褪色'])) return 'Faded';
   return undefined;
@@ -278,10 +280,14 @@ export function parseLocalRecipe(request: string, ctx: LocalMagicContext): Local
       'new edit',
       'new video',
       'montage',
+      'beat-synced',
+      'highlight cut',
       'whole library',
       'all my media',
       '重新剪',
       '混剪',
+      '踩点',
+      '高光剪辑',
       '重剪',
     ]);
 
@@ -303,8 +309,27 @@ export function parseLocalRecipe(request: string, ctx: LocalMagicContext): Local
 
   const transition: LocalRecipe['transition'] = saysAny(lower, ['no transition', 'remove transition', '去掉转场'])
     ? 'none'
-    : saysAny(lower, ['dissolve', 'wipe', 'dip to black', 'diptoblack', 'transition', 'transitions', '转场', '叠化', '擦除'])
-    ? (lower.includes('wipe') || lower.includes('擦除')
+    : saysAny(lower, [
+        'dissolve',
+        'wipe',
+        'dip to black',
+        'diptoblack',
+        'slide',
+        'zoom transition',
+        'transition',
+        'transitions',
+        '转场',
+        '叠化',
+        '擦除',
+        '推入',
+      ])
+    ? (lower.includes('slide up') || lower.includes('上推')
+        ? 'slideUp'
+        : lower.includes('slide') || lower.includes('左推') || lower.includes('推入')
+        ? 'slideLeft'
+        : lower.includes('zoom') || lower.includes('缩放转场')
+        ? 'zoomIn'
+        : lower.includes('wipe') || lower.includes('擦除')
         ? 'wipe'
         : lower.includes('dip')
         ? 'dipToBlack'

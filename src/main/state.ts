@@ -1,12 +1,16 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  ActionHistoryEntry,
+  ActionRole,
   AgentCursorState,
   ClipAnalysis,
   ExportJobInfo,
   MediaAsset,
   MusicAnalysis,
   Project,
+  ReplayCaptureStatus,
   ScrubStripInfo,
   Transcript,
 } from '../shared/types';
@@ -41,12 +45,87 @@ export interface EditorSnapshot {
   canUndo: boolean;
   canRedo: boolean;
   agentCursor?: AgentCursorState;
+  actionHistory: ActionHistoryEntry[];
+  replayCapture: ReplayCaptureStatus;
   waveforms: Record<string, WaveformData>;
   thumbs: Record<string, string[]>;
   scrubStrips: Record<string, ScrubStripInfo>;
   transcripts: Record<string, Transcript>;
   sceneTags: Record<string, string[]>;
   exports: ExportJobInfo[];
+}
+
+const actionMetaStorage = new AsyncLocalStorage<Partial<ActionHistoryEntry>>();
+
+export function runWithActionMeta<T>(meta: Partial<ActionHistoryEntry>, fn: () => T): T {
+  return actionMetaStorage.run(meta, fn);
+}
+
+function inferActionMeta(
+  before: Project,
+  after: Project,
+  explicit?: Partial<ActionHistoryEntry>
+): { actor: string; role: ActionRole; label: string; detail?: string } {
+  if (explicit?.label) {
+    return {
+      actor: explicit.actor || 'User',
+      role: explicit.role || 'User',
+      label: explicit.label,
+      detail: explicit.detail,
+    };
+  }
+  const actor = explicit?.actor || 'User';
+  let role: ActionRole = explicit?.role || 'User';
+  let label = 'Timeline edit';
+  const detail: string | undefined = explicit?.detail;
+
+  if (after.clips.length > before.clips.length) {
+    const added = after.clips.find((c) => !before.clips.some((b) => b.id === c.id));
+    if (added?.kind === 'text') {
+      role = explicit?.role ?? 'Titles';
+      label = added.text?.string ? `Title "${added.text.string.slice(0, 14)}"` : 'Added title';
+    } else if (added?.kind === 'audio') {
+      role = explicit?.role ?? 'Sound';
+      label = 'Placed audio clip';
+    } else {
+      role = explicit?.role ?? 'Cutter';
+      label = `Placed ${after.clips.length - before.clips.length} clip(s)`;
+    }
+  } else if (after.clips.length < before.clips.length) {
+    role = explicit?.role ?? 'Cutter';
+    label = `Removed ${before.clips.length - after.clips.length} clip(s)`;
+  } else {
+    for (const c of after.clips) {
+      const prev = before.clips.find((b) => b.id === c.id);
+      if (!prev) continue;
+      if (JSON.stringify(prev.grade ?? null) !== JSON.stringify(c.grade ?? null)) {
+        role = explicit?.role ?? 'Color';
+        label = c.grade?.look ? `Look: ${c.grade.look}` : 'Color grade';
+        break;
+      }
+      if (JSON.stringify(prev.transform ?? null) !== JSON.stringify(c.transform ?? null)) {
+        role = explicit?.role ?? 'Motion';
+        const sc = c.transform?.scale ?? 1;
+        label = Math.abs(sc - 1) > 0.01 ? `Scale ${sc.toFixed(2)}x` : 'Transform / Pan';
+        break;
+      }
+      if (JSON.stringify(prev.transitionIn ?? null) !== JSON.stringify(c.transitionIn ?? null)) {
+        role = explicit?.role ?? 'Cutter';
+        label = c.transitionIn ? `Transition ${c.transitionIn.kind}` : 'Removed transition';
+        break;
+      }
+      if (Math.abs(prev.start - c.start) > 1e-3 || Math.abs(prev.duration - c.duration) > 1e-3) {
+        role = explicit?.role ?? 'Cutter';
+        label = 'Trim / Move clip';
+        break;
+      }
+    }
+    if (JSON.stringify(before.captions ?? null) !== JSON.stringify(after.captions ?? null)) {
+      role = explicit?.role ?? 'Titles';
+      label = 'Updated captions';
+    }
+  }
+  return { actor, role, label, detail };
 }
 
 export class ProjectStore {
@@ -65,6 +144,10 @@ export class ProjectStore {
   sceneTags: Record<string, string[]> = {};
   undoStack: Project[] = [];
   redoStack: Project[] = [];
+  undoEntries: ActionHistoryEntry[] = [];
+  redoEntries: ActionHistoryEntry[] = [];
+  replayCapture: ReplayCaptureStatus = { active: false, frames: 0 };
+  private actionSeq = 0;
   readonly exports: ExportManager;
   readonly scrubCache: ScrubCacheManager;
   private listeners = new Set<(snap: EditorSnapshot) => void>();
@@ -102,6 +185,8 @@ export class ProjectStore {
       canUndo: this.undoStack.length > 0,
       canRedo: this.redoStack.length > 0,
       agentCursor: this.agentCursor,
+      actionHistory: this.undoEntries.map((e, i) => ({ ...e, index: i })),
+      replayCapture: { ...this.replayCapture },
       waveforms: this.waveforms,
       thumbs: this.thumbs,
       scrubStrips: this.scrubStrips,
@@ -116,27 +201,54 @@ export class ProjectStore {
     for (const fn of this.listeners) fn(snap);
   }
 
-  mutate(mutator: (draft: Project) => void, recordHistory = true): void {
-    if (recordHistory) {
-      this.undoStack.push(cloneProject(this.project));
-      if (this.undoStack.length > 100) this.undoStack.shift();
-      this.redoStack = [];
+  setReplayCapture(next: ReplayCaptureStatus): void {
+    this.replayCapture = { ...next };
+    this.emit();
+  }
+
+  private pushHistoryStep(before: Project, explicitMeta?: Partial<ActionHistoryEntry>): void {
+    const ambient = actionMetaStorage.getStore();
+    const merged: Partial<ActionHistoryEntry> = { ...ambient, ...explicitMeta };
+    const inferred = inferActionMeta(before, this.project, merged);
+    const entry: ActionHistoryEntry = {
+      id: `act-${++this.actionSeq}-${Date.now()}`,
+      index: this.undoEntries.length,
+      timestamp: Date.now(),
+      actor: inferred.actor,
+      role: inferred.role,
+      label: inferred.label,
+      detail: inferred.detail,
+      toolName: merged.toolName,
+      time: merged.time,
+      trackID: merged.trackID,
+      clipID: merged.clipID,
+      assetID: merged.assetID,
+    };
+    this.undoStack.push(before);
+    this.undoEntries.push(entry);
+    if (this.undoStack.length > 100) {
+      this.undoStack.shift();
+      this.undoEntries.shift();
     }
+    this.redoStack = [];
+    this.redoEntries = [];
+  }
+
+  mutate(mutator: (draft: Project) => void, recordHistory = true, meta?: Partial<ActionHistoryEntry>): void {
+    const before = recordHistory ? cloneProject(this.project) : undefined;
     mutator(this.project);
     sanitizeProject(this.project);
+    if (before) this.pushHistoryStep(before, meta);
     this.isDirty = true;
     this.scheduleAutoSave();
     this.emit();
   }
 
-  replaceProject(nextProject: Project, recordHistory = true): void {
-    if (recordHistory) {
-      this.undoStack.push(cloneProject(this.project));
-      if (this.undoStack.length > 100) this.undoStack.shift();
-      this.redoStack = [];
-    }
+  replaceProject(nextProject: Project, recordHistory = true, meta?: Partial<ActionHistoryEntry>): void {
+    const before = recordHistory ? cloneProject(this.project) : undefined;
     this.project = cloneProject(nextProject);
     sanitizeProject(this.project);
+    if (before) this.pushHistoryStep(before, meta);
     this.isDirty = true;
     this.scheduleAutoSave();
     this.emit();
@@ -160,7 +272,9 @@ export class ProjectStore {
   undo(): boolean {
     const prev = this.undoStack.pop();
     if (!prev) return false;
+    const entry = this.undoEntries.pop();
     this.redoStack.push(cloneProject(this.project));
+    if (entry) this.redoEntries.push(entry);
     this.project = prev;
     this.isDirty = true;
     this.emit();
@@ -170,11 +284,50 @@ export class ProjectStore {
   redo(): boolean {
     const next = this.redoStack.pop();
     if (!next) return false;
+    const entry = this.redoEntries.pop();
     this.undoStack.push(cloneProject(this.project));
+    if (entry) this.undoEntries.push(entry);
     this.project = next;
     this.isDirty = true;
     this.emit();
     return true;
+  }
+
+  /**
+   * Batch undo: restores project cleanly to just before step `targetIndex`
+   * while pushing all rolled-back snapshots onto the redo stack.
+   */
+  undoTo(targetIndex: number): boolean {
+    if (targetIndex < 0 || targetIndex >= this.undoStack.length) return false;
+    while (this.undoStack.length > targetIndex) {
+      const prev = this.undoStack.pop();
+      const entry = this.undoEntries.pop();
+      if (!prev) break;
+      this.redoStack.push(cloneProject(this.project));
+      if (entry) this.redoEntries.push(entry);
+      this.project = prev;
+    }
+    this.isDirty = true;
+    this.scheduleAutoSave();
+    this.emit();
+    return true;
+  }
+
+  getReplayPair(fromIndex = 0, toIndex?: number): {
+    before: Project;
+    after: Project;
+    entries: ActionHistoryEntry[];
+  } | null {
+    if (!this.undoStack.length) return null;
+    const start = Math.max(0, Math.min(this.undoStack.length - 1, Math.floor(fromIndex)));
+    const end =
+      toIndex === undefined
+        ? this.undoStack.length
+        : Math.max(start + 1, Math.min(this.undoStack.length, Math.floor(toIndex)));
+    const before = cloneProject(this.undoStack[start]);
+    const after = end >= this.undoStack.length ? cloneProject(this.project) : cloneProject(this.undoStack[end]);
+    const entries = this.undoEntries.slice(start, end).map((e, i) => ({ ...e, index: start + i }));
+    return { before, after, entries };
   }
 
   setPlayhead(t: number): void {
@@ -228,9 +381,7 @@ export class ProjectStore {
   }
 
   commitMagicProject(nextProject: Project, prompt?: string, tab?: string): void {
-    this.undoStack.push(cloneProject(this.project));
-    if (this.undoStack.length > 100) this.undoStack.shift();
-    this.redoStack = [];
+    const before = cloneProject(this.project);
     this.project = cloneProject(nextProject);
     if (prompt && prompt.trim()) {
       const trimmed = prompt.trim();
@@ -238,6 +389,11 @@ export class ProjectStore {
       this.project.magicHistory = [{ text: trimmed, tab: tab ?? 'local', timestamp: Date.now() }, ...prev].slice(0, 24);
     }
     sanitizeProject(this.project);
+    this.pushHistoryStep(before, {
+      actor: tab ? `Magic (${tab})` : 'Vectrail AI',
+      role: 'Vectrail AI',
+      label: prompt?.trim() ? prompt.trim().slice(0, 28) : 'Magic AI edit',
+    });
     this.isDirty = true;
     this.scheduleAutoSave();
     this.emit();
@@ -251,6 +407,8 @@ export class ProjectStore {
     this.playing = false;
     this.undoStack = [];
     this.redoStack = [];
+    this.undoEntries = [];
+    this.redoEntries = [];
     this.waveforms = {};
     this.thumbs = {};
     this.scrubStrips = {};
@@ -294,6 +452,8 @@ export class ProjectStore {
     this.playing = false;
     this.undoStack = [];
     this.redoStack = [];
+    this.undoEntries = [];
+    this.redoEntries = [];
     this.scrubStrips = {};
     this.emit();
     for (const a of raw.assets) {

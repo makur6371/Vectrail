@@ -8,7 +8,6 @@ import {
   History,
   Lightbulb,
   Loader2,
-  Plug,
   RefreshCw,
   RotateCcw,
   Sparkles,
@@ -29,8 +28,9 @@ import {
   Transcript,
 } from '../../shared/types';
 import { AppThemeName, THEMES } from '../../shared/themes';
-import { AgentTarget, AgentTargetStatus, MagicBackend } from '../../main/magic/agentConnect';
+import type { MagicBackend } from '../../main/magic/agentConnect';
 import { MCPStatusInfo } from '../../preload';
+import { buildMcpSetupPrompt } from '../../shared/mcpPrompt';
 import { computeExportRenderSize, formatTimecode, projectDuration } from '../../shared/project';
 import { buildClipLabels, buildMarkerLabels, formatClock } from '../../shared/magicMentions';
 import { DEFAULT_SHORTCUTS, formatEventCombo, mergeShortcutBindings, ShortcutActionId } from '../../shared/shortcuts';
@@ -363,29 +363,53 @@ export const ExportModal: React.FC<{
           <span className="mono-num text-[11px]" style={{ color: 'var(--text-dim)' }}>
             {format === 'audio' ? '48 kHz WAV' : `${size.width}x${size.height} · ${project.fps} fps`}
           </span>
-          <button
-            onClick={() => {
-              onStart({
-                format,
-                shape,
-                height,
-                codec,
-                quality,
-                includeAudio,
-                loudness: loudness ? Number(loudness) : undefined,
-                rangeOnly,
-                enhanceDetail: enhanceDetail || isUpscaling,
-                reframeX: Number(reframeX.toFixed(3)),
-                reframeY: Number(reframeY.toFixed(3)),
-                name: fileName.trim() || title || 'Vectrail-Export',
-              });
-              onClose();
-            }}
-            className="px-4 py-1.5 rounded-full text-[11px] font-semibold"
-            style={{ background: 'var(--text)', color: 'var(--on-text)' }}
-          >
-            {L('开始导出...', 'Export...')}
-          </button>
+          <div className="flex items-center gap-1.5">
+            <button
+              onClick={() => {
+                void window.vectrail.exportNleProject('fcpxml', fileName.trim() || title || 'Vectrail-Export');
+                onClose();
+              }}
+              className="px-2.5 py-1.5 rounded-full text-[10.5px] font-medium"
+              style={{ background: 'var(--button)', color: 'var(--text)' }}
+              title={L('导出 Final Cut Pro / 达芬奇 / Premiere 通用 XML 工程', 'Export .fcpxml for Resolve / Final Cut / Premiere')}
+            >
+              FCPXML
+            </button>
+            <button
+              onClick={() => {
+                void window.vectrail.exportNleProject('jianying', fileName.trim() || title || 'Vectrail-Export');
+                onClose();
+              }}
+              className="px-2.5 py-1.5 rounded-full text-[10.5px] font-medium"
+              style={{ background: 'var(--button)', color: 'var(--text)' }}
+              title={L('导出剪映 / CapCut 草稿文件夹', 'Export Jianying / CapCut Draft Folder')}
+            >
+              {L('剪映草稿', 'CapCut Draft')}
+            </button>
+            <button
+              onClick={() => {
+                onStart({
+                  format,
+                  shape,
+                  height,
+                  codec,
+                  quality,
+                  includeAudio,
+                  loudness: loudness ? Number(loudness) : undefined,
+                  rangeOnly,
+                  enhanceDetail: enhanceDetail || isUpscaling,
+                  reframeX: Number(reframeX.toFixed(3)),
+                  reframeY: Number(reframeY.toFixed(3)),
+                  name: fileName.trim() || title || 'Vectrail-Export',
+                });
+                onClose();
+              }}
+              className="px-4 py-1.5 rounded-full text-[11px] font-semibold"
+              style={{ background: 'var(--text)', color: 'var(--on-text)' }}
+            >
+              {L('开始导出...', 'Export...')}
+            </button>
+          </div>
         </div>
       </div>
     </div>
@@ -471,7 +495,7 @@ export function loadSavedMagicTab(): MagicBackend {
   } catch {
     // ignore storage errors
   }
-  return 'local';
+  return 'cloud';
 }
 
 export function saveMagicTab(next: MagicBackend): void {
@@ -581,8 +605,6 @@ export const MagicPopover: React.FC<{
       return '';
     }
   });
-  const [agents, setAgents] = useState<AgentTargetStatus[]>([]);
-  const [connecting, setConnecting] = useState(false);
   const [ideasOpen, setIdeasOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [mentionIndex, setMentionIndex] = useState(0);
@@ -597,7 +619,6 @@ export const MagicPopover: React.FC<{
       setCloudReady(ready);
       setCloudModel(cfg.model || 'gpt-4o-mini');
     });
-    void window.vectrail.getAgentStatuses().then(setAgents);
   }, []);
 
   useEffect(() => {
@@ -645,25 +666,6 @@ export const MagicPopover: React.FC<{
 
   const insertMention = (label: string) => {
     onChangePrompt(prompt.replace(/@([^\s]*)$/, `@${label} `));
-  };
-
-  const claudeStatus = agents.find((a) => a.id === 'claudeCode');
-  const codexStatus = agents.find((a) => a.id === 'codex');
-  const activeExternalStatus = backend === 'claude' ? claudeStatus : backend === 'codex' ? codexStatus : undefined;
-  const needsExternalConnect =
-    (backend === 'claude' || backend === 'codex') && activeExternalStatus && !activeExternalStatus.connected;
-  const missingExternalCli =
-    (backend === 'claude' || backend === 'codex') && activeExternalStatus && !activeExternalStatus.installed;
-
-  const handleConnectExternal = async () => {
-    if (!activeExternalStatus || connecting) return;
-    setConnecting(true);
-    try {
-      const next = await window.vectrail.connectAgent(activeExternalStatus.id);
-      setAgents(next);
-    } finally {
-      setConnecting(false);
-    }
   };
 
   const backends: Array<{ id: MagicBackend; label: string; dot: string }> = [
@@ -873,57 +875,6 @@ export const MagicPopover: React.FC<{
         </div>
             </div>
 
-        {missingExternalCli ? (
-          <div className="py-4 px-3 text-center space-y-2.5">
-            <div className="text-[13px] font-semibold">
-              {backend === 'claude' ? L('安装 Claude Code', 'Install Claude Code') : L('安装 Codex CLI', 'Install Codex CLI')}
-            </div>
-            <div className="text-[11px] leading-relaxed" style={{ color: 'var(--text-dim)' }}>
-              {backend === 'claude'
-                ? L('未在 PATH 中检测到 Claude Code CLI。安装后即可一键连接 Vectrail。', 'Claude Code CLI was not detected on PATH. Install it, then connect Vectrail in one click.')
-                : L('未在 PATH 中检测到 Codex CLI。安装后即可一键连接 Vectrail。', 'Codex CLI was not detected on PATH. Install it, then connect Vectrail in one click.')}
-            </div>
-            <div className="flex justify-center gap-2 pt-1">
-              <button
-                onClick={onOpenSettings}
-                className="px-3.5 py-1.5 rounded-full text-[11px] font-semibold"
-                style={{ background: 'var(--text)', color: 'var(--on-text)' }}
-              >
-                {L('打开 AI 智能体设置', 'Open AI Agents')}
-              </button>
-            </div>
-          </div>
-        ) : needsExternalConnect ? (
-          <div className="py-4 px-3 text-center space-y-2.5">
-            <div className="text-[13px] font-semibold">
-              {backend === 'claude' ? L('连接 Claude', 'Connect Claude') : L('连接 Codex', 'Connect Codex')}
-            </div>
-            <div className="text-[11px] leading-relaxed" style={{ color: 'var(--text-dim)' }}>
-              {L(
-                `让 ${backend === 'claude' ? 'Claude' : 'Codex'} 使用你自己的订阅通过 Vectrail MCP 服务直接剪辑时间轴。`,
-                `Let ${backend === 'claude' ? 'Claude' : 'Codex'} edit directly through Vectrail's MCP server using your own plan.`
-              )}
-            </div>
-            <div className="flex flex-col items-center gap-1.5 pt-1">
-              <button
-                disabled={connecting}
-                onClick={() => void handleConnectExternal()}
-                className="px-4 py-1.5 rounded-full text-[11px] font-semibold"
-                style={{ background: 'var(--text)', color: 'var(--on-text)' }}
-              >
-                {connecting
-                  ? L('正在连接...', 'Connecting...')
-                  : backend === 'claude'
-                  ? L('连接 Claude', 'Connect Claude')
-                  : L('连接 Codex', 'Connect Codex')}
-              </button>
-              <span className="text-[10px]" style={{ color: 'var(--text-faint)' }}>
-                {L('无需额外 API Key', 'No extra API key needed')}
-              </span>
-            </div>
-          </div>
-        ) : (
-          <>
             <div className="flex items-center justify-between pt-0.5">
               <span className="text-[12.5px] font-semibold">
                 {hasEdit ? L('你想如何修改？', 'What should change?') : L('你想生成什么视频？', 'What should it make?')}
@@ -1217,8 +1168,6 @@ export const MagicPopover: React.FC<{
                 </span>
               </button>
             )}
-          </>
-        )}
           </div>
         ) : panelTab === 'templates' ? (
           <div className="flex flex-col min-h-0 flex-1 space-y-2">
@@ -1673,7 +1622,6 @@ export const SettingsModal: React.FC<{
   const { locale, setLocale, L } = useI18n();
   const [tab, setTab] = useState<'general' | 'shortcuts'>('general');
   const [mcp, setMcp] = useState<MCPStatusInfo | null>(null);
-  const [agents, setAgents] = useState<AgentTargetStatus[]>([]);
   const [plugins, setPlugins] = useState<PluginSummary[]>([]);
   const [whisper, setWhisper] = useState<WhisperStatus | null>(null);
   const [ffmpeg, setFfmpeg] = useState<FfmpegStatus | null>(null);
@@ -1692,7 +1640,6 @@ export const SettingsModal: React.FC<{
 
   useEffect(() => {
     void window.vectrail.getMcpStatus().then(setMcp);
-    void window.vectrail.getAgentStatuses().then(setAgents);
     void window.vectrail.listPlugins().then(setPlugins);
     void window.vectrail.getWhisperStatus().then(setWhisper);
     void window.vectrail.getFfmpegStatus().then(setFfmpeg);
@@ -1718,13 +1665,6 @@ export const SettingsModal: React.FC<{
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
   }, [recordingId, shortcutMap, onUpdateShortcuts]);
-
-  const toggleAgent = async (item: AgentTargetStatus) => {
-    const next = item.connected
-      ? await window.vectrail.disconnectAgent(item.id as AgentTarget)
-      : await window.vectrail.connectAgent(item.id as AgentTarget);
-    setAgents(next);
-  };
 
   const bindings = mergeShortcutBindings(shortcutMap);
 
@@ -1848,9 +1788,60 @@ export const SettingsModal: React.FC<{
                 style={{ background: 'var(--field)', border: '1px solid var(--stroke)', color: 'var(--text)' }}
               />
             </label>
+            <div className="grid grid-cols-2 gap-2 text-[11px] pt-1">
+              <label>
+                {L('云端语音转录 (ASR Provider)', 'Cloud ASR Provider')}
+                <select
+                  value={cloudAi.asrProvider ?? 'openai'}
+                  onChange={(e) =>
+                    setCloudAi({
+                      ...cloudAi,
+                      asrProvider: e.target.value === 'elevenlabs' ? 'elevenlabs' : 'openai',
+                    })
+                  }
+                  className="mt-1 w-full px-2 py-1 rounded outline-none"
+                  style={{ background: 'var(--field)', border: '1px solid var(--stroke)', color: 'var(--text)' }}
+                >
+                  <option value="openai">{L('OpenAI 兼容 (Whisper / Groq / 硅基)', 'OpenAI-Compatible (Whisper / Groq)')}</option>
+                  <option value="elevenlabs">ElevenLabs Scribe</option>
+                </select>
+              </label>
+              <label>
+                {L('ASR 模型 (选填)', 'ASR Model (Optional)')}
+                <input
+                  value={cloudAi.asrModel ?? ''}
+                  onChange={(e) => setCloudAi({ ...cloudAi, asrModel: e.target.value })}
+                  placeholder={(cloudAi.asrProvider ?? 'openai') === 'elevenlabs' ? 'scribe_v1' : 'whisper-1'}
+                  className="mono-num mt-1 w-full px-2 py-1 rounded outline-none"
+                  style={{ background: 'var(--field)', border: '1px solid var(--stroke)', color: 'var(--text)' }}
+                />
+              </label>
+            </div>
+            <div className="grid grid-cols-2 gap-2 text-[11px]">
+              <label>
+                {L('独立 ASR 接口 (留空复用上方 URL)', 'ASR Base URL (Optional)')}
+                <input
+                  value={cloudAi.asrBaseUrl ?? ''}
+                  onChange={(e) => setCloudAi({ ...cloudAi, asrBaseUrl: e.target.value })}
+                  placeholder={(cloudAi.asrProvider ?? 'openai') === 'elevenlabs' ? 'https://api.elevenlabs.io' : L('留空复用 Base URL', 'Reuse Base URL')}
+                  className="mono-num mt-1 w-full px-2 py-1 rounded outline-none"
+                  style={{ background: 'var(--field)', border: '1px solid var(--stroke)', color: 'var(--text)' }}
+                />
+              </label>
+              <label>
+                {L('独立 ASR Key (留空复用上方 Key)', 'ASR API Key (Optional)')}
+                <input
+                  value={cloudAi.asrApiKey ?? ''}
+                  onChange={(e) => setCloudAi({ ...cloudAi, asrApiKey: e.target.value })}
+                  placeholder={L('留空复用 API Key', 'Reuse API Key')}
+                  className="mono-num mt-1 w-full px-2 py-1 rounded outline-none"
+                  style={{ background: 'var(--field)', border: '1px solid var(--stroke)', color: 'var(--text)' }}
+                />
+              </label>
+            </div>
             <div className="flex items-center justify-between pt-0.5">
               <span className="text-[10px]" style={{ color: 'var(--text-dim)' }}>
-                {cloudStatus || L('用于「魔法 -> 云端 AI」', 'Used by Magic -> Cloud AI')}
+                {cloudStatus || L('优先用于云端转录、智能去废话、高光拆条与魔法剪辑', 'Used for Cloud ASR, Smart Cut, Highlights & Magic')}
               </span>
               <div className="flex gap-1.5">
                 <button
@@ -1862,6 +1853,7 @@ export const SettingsModal: React.FC<{
                     setCloudAi(saved);
                     const res = await window.vectrail.testCloudAiConnection(saved);
                     setCloudStatus(res.message);
+                    void window.vectrail.getWhisperStatus().then(setWhisper);
                     setCloudBusy(false);
                   }}
                   className="vt-btn px-2.5 py-1 rounded text-[11px]"
@@ -1873,6 +1865,7 @@ export const SettingsModal: React.FC<{
                   onClick={async () => {
                     const saved = await window.vectrail.saveCloudAiConfig(cloudAi);
                     setCloudAi(saved);
+                    void window.vectrail.getWhisperStatus().then(setWhisper);
                     setCloudStatus(L('已保存', 'Saved'));
                   }}
                   className="px-2.5 py-1 rounded text-[11px] font-medium"
@@ -1888,7 +1881,7 @@ export const SettingsModal: React.FC<{
         <div>
           <div className="flex items-center justify-between mb-2">
             <span className="text-[10px] font-semibold tracking-[0.08em]" style={{ color: 'var(--text-dim)' }}>
-              {L('AI 智能体与 MCP 服务', 'AI AGENTS & MCP SERVER')}
+              {L('MCP 服务与 AI 智能体接入', 'MCP SERVER & AI AGENTS')}
             </span>
             {mcp && (
               <label className="flex items-center gap-1.5 text-[11px]">
@@ -1903,72 +1896,62 @@ export const SettingsModal: React.FC<{
           </div>
           {mcp && (
             <div
-              className="mono-num px-2.5 py-1.5 rounded text-[11px] mb-2.5 flex items-center justify-between"
+              className="px-2.5 py-2 rounded mb-2 space-y-1"
               style={{ background: 'var(--sheet-field)', color: 'var(--text-dim)', border: '1px solid var(--sheet-field-stroke)' }}
             >
-              <span>{mcp.endpoint}</span>
-              <span style={{ color: mcp.running ? '#30D158' : 'var(--text-faint)' }}>
-                {mcp.running ? L('监听中', 'LISTENING') : L('已关闭', 'OFF')}
-              </span>
+              <div className="mono-num text-[11px] flex items-center justify-between gap-2">
+                <span className="truncate">{mcp.endpoint}</span>
+                <span className="shrink-0 font-semibold" style={{ color: mcp.running ? '#30D158' : 'var(--text-faint)' }}>
+                  {mcp.running ? L('监听中', 'LISTENING') : L('已关闭', 'OFF')}
+                </span>
+              </div>
+              {mcp.bridgePath && (
+                <div className="mono-num text-[10px] truncate" style={{ color: 'var(--text-faint)' }} title={mcp.bridgePath}>
+                  stdio: {mcp.bridgePath}
+                </div>
+              )}
+              {mcp.clients.length > 0 && (
+                <div className="text-[10px]" style={{ color: '#30D158' }}>
+                  {L('已连接客户端：', 'Active clients: ')}
+                  {mcp.clients.map((c) => c.name).join(' · ')}
+                </div>
+              )}
             </div>
           )}
-          <div className="space-y-1.5">
-            {agents.map((a) => (
-              <div
-                key={a.id}
-                className="flex items-center justify-between px-2.5 py-2 rounded"
-                style={{ background: 'var(--sheet-field)', border: '1px solid var(--sheet-field-stroke)' }}
-              >
-                <div>
-                  <div className="text-[12px] font-medium">{a.title}</div>
-                  <div className="mono-num text-[10px]" style={{ color: 'var(--text-faint)' }}>
-                    {a.detail}
-                  </div>
-                </div>
-                <button
-                  onClick={() => void toggleAgent(a)}
-                  className="vt-btn inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px]"
-                  style={{
-                    background: a.connected ? 'rgba(48, 209, 88, 0.16)' : 'var(--button)',
-                    color: a.connected ? '#30D158' : 'var(--text)',
-                  }}
-                >
-                  {a.connected ? <Check size={12} /> : <Plug size={12} />}
-                  {a.connected ? L('已连接', 'Connected') : L('连接', 'Connect')}
-                </button>
-              </div>
-            ))}
-          </div>
           <div
-            className="flex items-center justify-between px-2.5 py-2 rounded mt-2"
+            className="flex items-center justify-between gap-3 px-2.5 py-2.5 rounded"
             style={{ background: 'var(--sheet-field)', border: '1px solid var(--sheet-field-stroke)' }}
           >
-            <div>
-              <div className="text-[11px] font-medium">{L('连接其他 AI 客户端', 'Connect another AI app')}</div>
-              <div className="text-[10px]" style={{ color: 'var(--text-faint)' }}>
-                {L('复制适用于 Cursor、Windsurf 或自定义客户端的 MCP 配置说明', 'Copy MCP setup prompt for Cursor, Windsurf, or custom clients')}
+            <div className="min-w-0">
+              <div className="text-[11.5px] font-medium">
+                {L('一键复制 MCP 配置指令', 'Copy MCP Setup Prompt')}
+              </div>
+              <div className="text-[10px] leading-relaxed" style={{ color: 'var(--text-faint)' }}>
+                {L(
+                  '适用于 Claude Code、Codex、WorkBuddy、Cursor、Windsurf、Cherry Studio 等任意 Agent。复制后发送给目标 Agent，由它按自身格式自动完成配置，想配给谁就配给谁。',
+                  'Works with Claude Code, Codex, WorkBuddy, Cursor, Windsurf, Cherry Studio, or any custom Agent. Paste it to your Agent so it configures Vectrail MCP itself.'
+                )}
               </div>
             </div>
             <button
               onClick={() => {
-                const endpoint = mcp?.endpoint ?? 'http://127.0.0.1:47920/mcp';
-                const text = [
-                  'Connect to the running Vectrail Windows video editor via MCP:',
-                  `- Streamable/HTTP JSON-RPC 2.0 POST: ${endpoint} (active port is written to %APPDATA%\\Vectrail\\Runtime\\mcp-port.json)`,
-                  '- Or stdio MCP config (for Cursor / Windsurf / Claude / Codex):',
-                  '  command: "node"',
-                  '  args: ["%APPDATA%\\\\Vectrail\\\\Runtime\\\\vectrail-mcp-bridge.js"]',
-                  'Once connected, call get_project and list_media first, then edit the timeline and verify with get_frame.',
-                ].join('\n');
+                const text = buildMcpSetupPrompt({
+                  endpoint: mcp?.endpoint,
+                  bridgePath: mcp?.bridgePath,
+                  portFile: mcp?.portFile,
+                  stdioCommand: mcp?.stdioCommand,
+                  stdioArgs: mcp?.stdioArgs,
+                  stdioEnv: mcp?.stdioEnv,
+                });
                 void navigator.clipboard.writeText(text);
                 setCopiedPrompt(true);
                 setTimeout(() => setCopiedPrompt(false), 1600);
               }}
-              className="vt-btn inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px]"
+              className="vt-btn shrink-0 inline-flex items-center gap-1 px-3 py-1.5 rounded text-[11px] font-medium"
               style={{ background: 'var(--button)', color: 'var(--text)' }}
             >
               {copiedPrompt ? <Check size={11} /> : <Copy size={11} />}
-              {copiedPrompt ? L('已复制', 'Copied') : L('复制配置', 'Copy Prompt')}
+              {copiedPrompt ? L('已复制指令', 'Copied') : L('复制配置指令', 'Copy Prompt')}
             </button>
           </div>
         </div>
@@ -2059,10 +2042,18 @@ export const SettingsModal: React.FC<{
               >
                 <div>
                   <div className="text-[11px] font-medium">
-                    {whisper?.modelName ? L(`模型已就绪: ${whisper.modelName}`, `Model ready: ${whisper.modelName}`) : L('尚未下载 Whisper GGML 模型', 'No Whisper GGML model downloaded')}
+                    {whisper?.cloudReady
+                      ? L(`云端 ASR 已就绪 (${whisper.cloudProvider === 'elevenlabs' ? 'ElevenLabs' : 'OpenAI 兼容'} · ${whisper.cloudModel || 'whisper-1'})`, `Cloud ASR Ready (${whisper.cloudModel || 'whisper-1'})`)
+                      : whisper?.modelName
+                      ? L(`本地兜底模型已就绪: ${whisper.modelName}`, `Local fallback ready: ${whisper.modelName}`)
+                      : L('未配置云端 ASR Key（也不必下本地模型，填好上方云端 Key 即可）', 'Configure Cloud AI / ASR Key above (or download local fallback)')}
                   </div>
                   <div className="mono-num text-[10px]" style={{ color: 'var(--text-faint)' }}>
-                    {whisper?.supported ? L('FFmpeg whisper.cpp 滤镜可用', 'FFmpeg whisper.cpp filter available') : L('Whisper 滤镜不可用', 'Whisper filter unavailable')}
+                    {whisper?.cloudReady
+                      ? L('转写优先走云端 API，不占本机算力', 'Transcriptions run via Cloud API first')
+                      : whisper?.supported
+                      ? L('本地 FFmpeg whisper.cpp 兜底可用', 'Local FFmpeg whisper.cpp fallback available')
+                      : L('建议优先在上方配置云端 ASR Key', 'Recommend configuring Cloud ASR Key above')}
                   </div>
                   {dlErr && <div className="text-[10px] text-red-400 mt-0.5">{dlErr}</div>}
                 </div>

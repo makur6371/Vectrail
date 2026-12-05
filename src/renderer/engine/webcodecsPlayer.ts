@@ -33,7 +33,7 @@ interface VideoAssetDecoderState {
 }
 
 const MAX_DECODER_CACHE = 6;
-const LOOKAHEAD_FRAMES = 6;
+const LOOKAHEAD_FRAMES = 12;
 const STALE_SEEK_GAP_S = 0.6;
 
 export function isWebCodecsAvailable(): boolean {
@@ -145,6 +145,8 @@ export class WebCodecsVideoProvider {
   private getOrInitState(asset: MediaAsset): VideoAssetDecoderState | null {
     if (!isWebCodecsAvailable() || asset.kind !== 'video') return null;
     const srcPath = asset.playablePath ?? asset.path;
+    // WebM VP9 alpha transparency requires HTMLVideoElement fallback; WebCodecs strips alpha side-data.
+    if (srcPath.toLowerCase().endsWith('.webm')) return null;
     const existing = this.states.get(srcPath);
     if (existing) {
       existing.lastUsedMs = performance.now();
@@ -302,6 +304,27 @@ export class WebCodecsVideoProvider {
     }
   }
 
+  /**
+   * Warms a decoder for an upcoming clip without disturbing an active playback stream.
+   * Crucially, it never stops a running iterator: on fragmented timelines the same asset is
+   * often both the clip on screen and the next clip 1.5s ahead, and tearing the stream down
+   * there drains the lookahead queue on every frame (visible as playback stutter).
+   */
+  prefetchClip(asset: MediaAsset, targetTime: number, reversed: boolean): void {
+    const state = this.getOrInitState(asset);
+    if (!state || state.status !== 'ready') return;
+    if (state.streamIterator) return;
+    if (reversed) return;
+    const cur = state.current;
+    const covered =
+      (cur && targetTime >= cur.timestamp - 0.25 && targetTime <= cur.endTimestamp + 0.25) ||
+      (state.queue.length > 0 &&
+        targetTime >= state.queue[0].timestamp - 0.25 &&
+        targetTime <= (state.queue.at(-1)?.endTimestamp ?? 0) + 0.25);
+    if (covered) return;
+    if (!state.scrubInFlight) void this.pumpScrub(state, targetTime);
+  }
+
   pauseAll(): void {
     for (const state of this.states.values()) {
       if (state.streamIterator) this.stopStream(state);
@@ -334,6 +357,9 @@ export class WebCodecsVideoProvider {
       ) {
         return state.current;
       }
+      // Hold the last decoded frame instead of returning null mid-playback: falling back to a
+      // paused HTMLVideoElement (or a scrub thumbnail) there reads as a hard stutter at cuts.
+      if (playing) return state.current;
     }
     return null;
   }

@@ -8,8 +8,9 @@ import {
   MagicRunRecord,
   MediaAsset,
   Project,
+  ReplayRequest,
 } from '../shared/types';
-import { buildMagicPlan } from '../shared/magicPlan';
+import { buildMagicPlan, buildReplayPlan } from '../shared/magicPlan';
 import { MagicBackend } from '../main/magic/agentConnect';
 import { AppThemeName, THEMES } from '../shared/themes';
 import {
@@ -37,6 +38,7 @@ import {
 } from '../shared/project';
 import { EditorSnapshot } from '../main/state';
 import type { FfmpegStatus } from '../main/engine/ffmpeg';
+import type { ReplayCaptureResult } from '../main/engine/replayRecorder';
 import type { DjiPluginStateSnapshot, PluginSummary } from '../shared/djiTypes';
 import { formatEventCombo, mergeShortcutBindings, ShortcutActionId } from '../shared/shortcuts';
 import { AudioMixer } from './engine/audioMixer';
@@ -57,6 +59,8 @@ import {
 import { DjiImportModal } from './components/DjiImportModal';
 import { MediaLinkImportModal } from './components/MediaLinkImportModal';
 import { PluginMarketplaceModal } from './components/PluginMarketplaceModal';
+import { HighlightClipperModal } from './components/HighlightClipperModal';
+import { VoiceDubbingModal } from './components/VoiceDubbingModal';
 import { MagicOverlay, MagicShowSession } from './components/MagicOverlay';
 
 const MAGIC_RECORDS_KEY = 'vectrail.magicRecords.v1';
@@ -171,7 +175,7 @@ export const App: React.FC = () => {
   const [lastDarkTheme, setLastDarkTheme] = useState<AppThemeName>(loadLastDarkTheme);
   const [copiedGrade, setCopiedGrade] = useState<ColorGrade | undefined>();
   const [clipClipboard, setClipClipboard] = useState<Clip[]>([]);
-  const [modal, setModal] = useState<'export' | 'settings' | 'dji' | 'media' | 'marketplace' | null>(null);
+  const [modal, setModal] = useState<'export' | 'settings' | 'dji' | 'media' | 'marketplace' | 'highlights' | 'dubbing' | null>(null);
   const [magicOpen, setMagicOpen] = useState(false);
   const [mcpRunning, setMcpRunning] = useState(false);
   const [meter, setMeter] = useState({ left: 0, right: 0 });
@@ -204,6 +208,9 @@ export const App: React.FC = () => {
   const [plugins, setPlugins] = useState<PluginSummary[]>([]);
   const activeMagicRunIdRef = useRef<string | null>(null);
   const magicPhaseRef = useRef<'idle' | 'thinking' | 'showing'>('idle');
+  const replayRecordRef = useRef<{ importResult: boolean } | null>(null);
+  const magicAnimatedRef = useRef(magicAnimated);
+  magicAnimatedRef.current = magicAnimated;
 
   const mixerRef = useRef<AudioMixer | null>(null);
   if (!mixerRef.current) mixerRef.current = new AudioMixer();
@@ -231,6 +238,9 @@ export const App: React.FC = () => {
     void window.vectrail.listPlugins().then(setPlugins);
     const unsub = window.vectrail.onSnapshot(setSnap);
     const unsubDji = window.vectrail.onDjiState(setDjiState);
+    const unsubReplay = window.vectrail.onReplayRequest((req) => {
+      void startReplay(req, false);
+    });
     const unsubMagic = window.vectrail.onMagicProgress((ev) => {
       if (ev.runId === activeMagicRunIdRef.current && magicPhaseRef.current === 'thinking') {
         setMagicThinking(ev);
@@ -290,6 +300,7 @@ export const App: React.FC = () => {
     return () => {
       unsub();
       unsubDji();
+      unsubReplay();
       unsubMagic();
       unsubMcpActivity();
     };
@@ -767,6 +778,14 @@ export const App: React.FC = () => {
     b === 'claude' ? 'Claude' : b === 'codex' ? 'Codex' : b === 'cloud' ? 'Cloud AI' : 'Local';
 
   const handleStopMagic = () => {
+    if (magicShow?.kind === 'replay') {
+      magicPhaseRef.current = 'idle';
+      setMagicThinking(null);
+      setMagicShow(null);
+      setMagicPreviewProj(null);
+      void finishReplayShow(false, 'Replay cancelled.');
+      return;
+    }
     const rid = activeMagicRunIdRef.current;
     activeMagicRunIdRef.current = null;
     magicPhaseRef.current = 'idle';
@@ -935,7 +954,101 @@ export const App: React.FC = () => {
     }
   };
 
+  const finishReplayShow = async (ok: boolean, error?: string) => {
+    const meta = replayRecordRef.current;
+    replayRecordRef.current = null;
+    if (!meta) {
+      await window.vectrail.notifyReplayFinished({ ok, error });
+      return;
+    }
+    const capture = await window.vectrail.stopReplayCapture(meta.importResult).catch(
+      (err: unknown): ReplayCaptureResult => ({
+        ok: false,
+        frames: 0,
+        durationSec: 0,
+        error: err instanceof Error ? err.message : String(err),
+      })
+    );
+    if (capture.ok && capture.filePath) {
+      showToast(
+        meta.importResult
+          ? `回放已录制并导入：${capture.filePath}`
+          : `回放已录制：${capture.filePath}`,
+        'info'
+      );
+    } else if (ok) {
+      showToast(`录制失败：${capture.error || '未知错误'}`, 'error');
+    }
+    await window.vectrail.notifyReplayFinished({
+      ok: ok && capture.ok,
+      error: error ?? capture.error,
+      capture,
+    });
+  };
+
+  const startReplay = async (req: ReplayRequest, importResult = false) => {
+    if (magicPhaseRef.current !== 'idle') {
+      await window.vectrail.notifyReplayFinished({
+        ok: false,
+        error: 'Another Magic run or replay is already active.',
+      });
+      showToast(L('已有剪辑或回放正在进行', 'A Magic run or replay is already active'), 'error');
+      return;
+    }
+    const pair = await window.vectrail.getReplayPair(req.fromIndex, req.toIndex);
+    if (!pair || !pair.entries.length) {
+      await window.vectrail.notifyReplayFinished({ ok: false, error: 'No action history to replay.' });
+      showToast(L('没有可回放的操作记录', 'No action history to replay'), 'error');
+      return;
+    }
+    const choreography = buildReplayPlan(pair.before, pair.after, pair.entries, req.speed || 1.5);
+    if (!choreography.steps.length) {
+      await window.vectrail.notifyReplayFinished({
+        ok: false,
+        error: 'Selected actions produced no visible diff.',
+      });
+      showToast(L('所选操作没有可见的改动', 'Selected actions produced no visible diff'), 'error');
+      return;
+    }
+    const record = req.record && magicAnimatedRef.current;
+    if (req.record && !record) {
+      showToast(L('动画已关闭，本次仅回放不录制', 'Animations are off; replaying without recording'), 'error');
+    }
+    if (record) {
+      try {
+        await window.vectrail.startReplayCapture(30);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        await window.vectrail.notifyReplayFinished({ ok: false, error: message });
+        showToast(L('启动录制失败：', 'Failed to start capture: ') + message, 'error');
+        return;
+      }
+    }
+    replayRecordRef.current = record ? { importResult } : null;
+    magicPhaseRef.current = 'showing';
+    setMagicPanelTab('activity');
+    setMagicShow({
+      kind: 'replay',
+      choreography,
+      summary: `Action Replay · ${pair.entries.length} ${L('步', 'steps')}`,
+      detail: `${Math.round(choreography.totalDurationMs)} ms`,
+      worker: 'Action Replay',
+      prompt: '',
+      tab: 'activity',
+      changed: false,
+    });
+  };
+
   const handleMagicShowComplete = (session: MagicShowSession) => {
+    if (session.kind === 'replay') {
+      activeMagicRunIdRef.current = null;
+      magicPhaseRef.current = 'idle';
+      setMagicThinking(null);
+      setMagicShow(null);
+      setMagicPreviewProj(null);
+      void finishReplayShow(true);
+      return;
+    }
     activeMagicRunIdRef.current = null;
     magicPhaseRef.current = 'idle';
     setMagicThinking(null);
@@ -1044,6 +1157,9 @@ export const App: React.FC = () => {
         magicOpen={magicOpen}
         magicBackend={magicBackend}
         magicStatus={activeMagicStatus}
+        actionHistory={snap.actionHistory}
+        replayCapture={snap.replayCapture}
+        replayBusy={magicShow?.kind === 'replay'}
         recentProjects={recentProjects}
         onNew={() => void window.vectrail.newProject()}
         onOpen={() =>
@@ -1065,6 +1181,18 @@ export const App: React.FC = () => {
         onImport={() => void window.vectrail.importFilesDialog()}
         onUndo={() => void window.vectrail.undo()}
         onRedo={() => void window.vectrail.redo()}
+        onUndoTo={(index) => {
+          void window.vectrail.undoTo(index).then((next) => {
+            setSnap(next);
+            showToast(L(`已撤回至第 ${index + 1} 步之前`, `Undone back to before step ${index + 1}`));
+          });
+        }}
+        onReplayActions={(from, to, opts) => {
+          void startReplay(
+            { fromIndex: from, toIndex: to, speed: 1.5, record: opts.record },
+            opts.importResult
+          );
+        }}
         onOpenMagic={() => {
           setMagicNote(null);
           if (activeMagicStatus && !magicOpen) {
@@ -1236,6 +1364,8 @@ export const App: React.FC = () => {
         <InspectorView
           project={displayProject}
           selectedClip={selectedClip}
+          transcripts={snap.transcripts}
+          playhead={snap.playhead}
           copiedGrade={copiedGrade}
           width={layout.inspectorW}
           onUpdateClip={(id, fn) =>
@@ -1245,6 +1375,7 @@ export const App: React.FC = () => {
             })
           }
           onUpdateSequence={(fn) => mutate(fn)}
+          onSeek={(t) => void window.vectrail.setPlayhead(t)}
           onCopyGrade={(grade) => {
             setCopiedGrade(grade);
             showToast(L('已复制调色参数', 'Color grade copied'));
@@ -1442,6 +1573,22 @@ export const App: React.FC = () => {
         <DjiImportModal state={djiState} onClose={() => setModal(null)} />
       )}
       {modal === 'media' && <MediaLinkImportModal onClose={() => setModal(null)} />}
+      {modal === 'highlights' && (
+        <HighlightClipperModal
+          assets={snap.project.assets}
+          transcripts={snap.transcripts}
+          onSuccessToast={(msg) => showToast(msg)}
+          onClose={() => setModal(null)}
+        />
+      )}
+      {modal === 'dubbing' && (
+        <VoiceDubbingModal
+          project={snap.project}
+          transcripts={snap.transcripts}
+          onSuccessToast={(msg) => showToast(msg)}
+          onClose={() => setModal(null)}
+        />
+      )}
       {modal === 'marketplace' && (
         <PluginMarketplaceModal
           plugins={plugins}
@@ -1452,6 +1599,8 @@ export const App: React.FC = () => {
           }}
           onOpenDjiImport={() => setModal('dji')}
           onOpenMediaImport={() => setModal('media')}
+          onOpenHighlights={() => setModal('highlights')}
+          onOpenDubbing={() => setModal('dubbing')}
           onOpenTemplates={() => {
             setMagicPanelTab('templates');
             setMagicOpen(true);

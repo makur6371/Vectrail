@@ -2,7 +2,7 @@ import { app, BrowserWindow, dialog, ipcMain, protocol, shell } from 'electron';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { CloudAiConfig, ExportSettings, Project } from '../shared/types';
+import { CloudAiConfig, ExportSettings, Project, ReplayRequest } from '../shared/types';
 import type { DjiPluginSettings } from '../shared/djiTypes';
 import type { MediaImportPluginSettings, VideoImportMedia } from '../shared/mediaImportTypes';
 import { computeExportRenderSize } from '../shared/project';
@@ -19,16 +19,23 @@ import {
   setMagicAnimated,
 } from './settings';
 import { downloadWhisperModel, getWhisperStatus, WhisperStatus } from './engine/analyzer';
+import { detectSpeechCutsCloudFirst } from './engine/cloudSpeech';
 import { FfmpegStatus, getFfmpegStatus, installFfmpegWithWinget } from './engine/ffmpeg';
+import { buildFcpxml, exportJianyingDraft } from './engine/nleExport';
+import { buildAssCaptionsDocument, buildCaptionBlocks, buildSrtCaptionsDocument } from '../shared/captions';
 import { MCP_DEFAULT_PORT, MCPServer } from './mcp/server';
 import { runStdioMcpBridge } from './mcp/bridge';
-import { callMCPTool, registerMediaImportServiceForMcp } from './mcp/tools';
+import {
+  callMCPTool,
+  registerHighlightClipperForMcp,
+  registerMediaImportServiceForMcp,
+  registerReplayDispatcherForMcp,
+  registerVoiceDubbingForMcp,
+} from './mcp/tools';
+import { ReplayCaptureController, ReplayCaptureResult } from './engine/replayRecorder';
 import {
   cancelMagicRun,
-  connectAgent,
-  disconnectAgent,
-  ensureStableBridgeCopy,
-  getAgentStatuses,
+  getMcpStdioTarget,
   MagicBackend,
   runMagicPrompt,
   testCloudAiConnection,
@@ -36,6 +43,8 @@ import {
 import { PluginManager } from './plugins/manager';
 import { DjiWirelessImportService } from './plugins/dji-wireless-import/service';
 import { MediaImportService } from './plugins/media-import/service';
+import { HighlightClipperService } from './plugins/highlight-clipper/service';
+import { VoiceDubbingService } from './plugins/voice-dubbing/service';
 
 if (process.argv.includes('--mcp')) {
   const port = Number.parseInt(process.env.VECTRAIL_MCP_PORT || process.env.EDITROOM_MCP_PORT || '', 10) || MCP_DEFAULT_PORT;
@@ -69,6 +78,12 @@ if (process.argv.includes('--mcp')) {
   const mediaImportPlugin = new MediaImportService(store);
   pluginManager.register(mediaImportPlugin);
   registerMediaImportServiceForMcp(mediaImportPlugin);
+  const highlightClipperPlugin = new HighlightClipperService(store);
+  pluginManager.register(highlightClipperPlugin);
+  registerHighlightClipperForMcp(highlightClipperPlugin);
+  const voiceDubbingPlugin = new VoiceDubbingService(store);
+  pluginManager.register(voiceDubbingPlugin);
+  registerVoiceDubbingForMcp(voiceDubbingPlugin);
   let mainWindow: BrowserWindow | null = null;
 
   const gotSingleInstanceLock = app.requestSingleInstanceLock();
@@ -121,10 +136,40 @@ if (process.argv.includes('--mcp')) {
     }
   });
 
+  const replayRecorder = new ReplayCaptureController(store);
+  let pendingReplayWaiter: ((res: { ok: boolean; error?: string; capture?: ReplayCaptureResult }) => void) | null = null;
+
+  registerReplayDispatcherForMcp(async (req: ReplayRequest) => {
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      return { ok: false, error: 'Vectrail main window is not available.' };
+    }
+    const pair = store.getReplayPair(req.fromIndex, req.toIndex);
+    if (!pair) return { ok: false, error: 'No action history available to replay.' };
+    const donePromise = new Promise<{ ok: boolean; error?: string; capture?: ReplayCaptureResult }>((resolve) => {
+      const timer = setTimeout(() => {
+        pendingReplayWaiter = null;
+        resolve({ ok: false, error: 'Replay timed out.' });
+      }, 120000);
+      pendingReplayWaiter = (payload) => {
+        clearTimeout(timer);
+        pendingReplayWaiter = null;
+        resolve(payload);
+      };
+    });
+    mainWindow.webContents.send('vectrail:replay-request', req);
+    const res = await donePromise;
+    return {
+      ok: res.ok,
+      error: res.error,
+      ...(res.capture?.filePath ? { outputPath: res.capture.filePath } : {}),
+    };
+  });
+
   const getMcpStatus = () => ({
     running: mcpServer.running,
     enabled: mcpServer.enabled,
     endpoint: mcpServer.endpoint,
+    ...getMcpStdioTarget(),
     problem: mcpServer.problem,
     clients: [...mcpServer.clients.values()],
   });
@@ -357,7 +402,6 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     });
 
     mcpServer.start(MCP_DEFAULT_PORT);
-    ensureStableBridgeCopy();
     void pluginManager.initAll();
     createWindow();
 
@@ -396,6 +440,31 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     store.redo();
     return store.snapshot();
   });
+  ipcMain.handle('vectrail:undo-to', (_e, targetIndex: number) => {
+    store.undoTo(targetIndex);
+    return store.snapshot();
+  });
+  ipcMain.handle('vectrail:get-replay-pair', (_e, fromIndex = 0, toIndex?: number) => {
+    return store.getReplayPair(fromIndex, toIndex);
+  });
+  ipcMain.handle('vectrail:start-replay-capture', async (_e, fps = 30) => {
+    if (!mainWindow || mainWindow.isDestroyed()) throw new Error('Main window unavailable.');
+    const outputPath = await replayRecorder.start(mainWindow, fps);
+    return { ok: true, outputPath };
+  });
+  ipcMain.handle('vectrail:stop-replay-capture', async (_e, importResult = false) => {
+    const res = await replayRecorder.stop();
+    if (res.ok && res.filePath && importResult) {
+      await store.importFiles([res.filePath]).catch(() => undefined);
+    }
+    return res;
+  });
+  ipcMain.handle(
+    'vectrail:replay-finished',
+    (_e, payload: { ok: boolean; error?: string; capture?: ReplayCaptureResult }) => {
+      if (pendingReplayWaiter) pendingReplayWaiter(payload);
+    }
+  );
   ipcMain.handle('vectrail:set-playhead', (_e, t: number) => {
     store.setPlayhead(t);
   });
@@ -518,14 +587,120 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   ipcMain.handle('vectrail:cancel-export', (_e, id: string) => {
     store.exports.cancel(id);
   });
+  ipcMain.handle('vectrail:export-nle', async (_e, format: 'fcpxml' | 'jianying', name?: string) => {
+    if (!mainWindow) return { canceled: true };
+    const title = (name || store.title || 'Vectrail-Project').replace(/[\\/:*?"<>|]/g, '-').trim() || 'Vectrail-Project';
+    const defaultDir = store.filePath ? path.dirname(store.filePath) : path.join(os.homedir(), 'Videos');
+    if (format === 'fcpxml') {
+      const res = await dialog.showSaveDialog(mainWindow, {
+        title: 'Export FCPXML (DaVinci Resolve / Final Cut Pro / Premiere)',
+        defaultPath: path.join(defaultDir, `${title}.fcpxml`),
+        filters: [{ name: 'Final Cut Pro XML', extensions: ['fcpxml'] }],
+      });
+      if (res.canceled || !res.filePath) return { canceled: true };
+      fs.writeFileSync(res.filePath, buildFcpxml(store.project, title), 'utf8');
+      return { canceled: false, path: res.filePath };
+    }
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: 'Select Folder for Jianying / CapCut Draft',
+      defaultPath: defaultDir,
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (res.canceled || !res.filePaths[0]) return { canceled: true };
+    const out = exportJianyingDraft(store.project, title, path.join(res.filePaths[0], `${title}-draft`), store.transcripts);
+    return { canceled: false, path: out.dir };
+  });
+  ipcMain.handle('vectrail:export-captions', async (_e, format: 'srt' | 'ass', name?: string) => {
+    if (!mainWindow) return { canceled: true };
+    const blocks = buildCaptionBlocks(store.project, store.transcripts);
+    if (!blocks.length) throw new Error('No caption blocks found. Transcribe and enable captions first.');
+    const title = (name || store.title || 'Vectrail-Captions').replace(/[\\/:*?"<>|]/g, '-').trim() || 'Vectrail-Captions';
+    const defaultDir = store.filePath ? path.dirname(store.filePath) : path.join(os.homedir(), 'Videos');
+    const ext = format === 'ass' ? 'ass' : 'srt';
+    const res = await dialog.showSaveDialog(mainWindow, {
+      title: `Export Captions (.${ext.toUpperCase()})`,
+      defaultPath: path.join(defaultDir, `${title}.${ext}`),
+      filters: [{ name: `${ext.toUpperCase()} Subtitles`, extensions: [ext] }],
+    });
+    if (res.canceled || !res.filePath) return { canceled: true };
+    const content =
+      ext === 'ass'
+        ? buildAssCaptionsDocument(store.project, store.transcripts, {
+            width: store.project.width,
+            height: store.project.height,
+          })
+        : buildSrtCaptionsDocument(store.project, store.transcripts);
+    fs.writeFileSync(res.filePath, content, 'utf8');
+    return { canceled: false, path: res.filePath };
+  });
+  ipcMain.handle(
+    'vectrail:find-highlights',
+    async (_e, assetID: string, options?: { minDuration?: number; maxDuration?: number; maxClips?: number }) => {
+      if (!pluginManager.isEnabled(highlightClipperPlugin.id)) {
+        throw new Error('Highlight Clipper plugin is disabled.');
+      }
+      return highlightClipperPlugin.extractHighlightsCloudFirst(assetID, options);
+    }
+  );
+  ipcMain.handle(
+    'vectrail:detect-speech-cuts',
+    async (
+      _e,
+      options?: { removeSilence?: boolean; removeFillers?: boolean; removeRetakes?: boolean; minGapSec?: number }
+    ) => detectSpeechCutsCloudFirst(store.project, store.transcripts, { ...options, preferCloud: true })
+  );
+  ipcMain.handle(
+    'vectrail:generate-voiceover',
+    async (
+      _e,
+      req: {
+        text: string;
+        provider?: 'openai' | 'elevenlabs';
+        voice?: string;
+        model?: string;
+        speed?: number;
+        start?: number;
+        trackName?: string;
+        duckMusic?: boolean;
+      }
+    ) => {
+      if (!pluginManager.isEnabled(voiceDubbingPlugin.id)) {
+        throw new Error('Voice Dubbing plugin is disabled.');
+      }
+      return voiceDubbingPlugin.generateVoiceover(req);
+    }
+  );
+  ipcMain.handle(
+    'vectrail:translate-captions',
+    async (
+      _e,
+      req: { targetLanguage: string; bilingual?: boolean; alsoGenerateDubbing?: boolean; voice?: string }
+    ) => {
+      if (!pluginManager.isEnabled(voiceDubbingPlugin.id)) {
+        throw new Error('Voice Dubbing plugin is disabled.');
+      }
+      return voiceDubbingPlugin.translateProjectCaptions(req);
+    }
+  );
+  ipcMain.handle(
+    'vectrail:insert-highlights',
+    (
+      _e,
+      assetID: string,
+      segments: Array<{ start: number; end: number; title?: string }>,
+      options?: { fadeSec?: number; appendToEnd?: boolean; gapSec?: number }
+    ) => {
+      if (!pluginManager.isEnabled(highlightClipperPlugin.id)) {
+        throw new Error('Highlight Clipper plugin is disabled.');
+      }
+      return highlightClipperPlugin.insertHighlightsToTimeline(assetID, segments, options);
+    }
+  );
   ipcMain.handle('vectrail:mcp-status', () => getMcpStatus());
   ipcMain.handle('vectrail:mcp-enabled', (_e, enabled: boolean) => {
     mcpServer.setEnabled(enabled);
     return getMcpStatus();
   });
-  ipcMain.handle('vectrail:agent-statuses', () => getAgentStatuses());
-  ipcMain.handle('vectrail:connect-agent', (_e, target) => connectAgent(target));
-  ipcMain.handle('vectrail:disconnect-agent', (_e, target) => disconnectAgent(target));
   ipcMain.handle(
     'vectrail:run-magic',
     (

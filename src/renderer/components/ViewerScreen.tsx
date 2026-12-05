@@ -321,13 +321,13 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
 
               {activeSource && (
                 <div
-                  className="absolute top-2.5 left-2.5 flex items-center gap-2 px-2.5 py-1 rounded-full text-[10px] font-semibold pointer-events-none"
+                  className="absolute top-2.5 left-2.5 right-2.5 max-w-fit flex items-center gap-2 px-2.5 py-1 rounded-full text-[10px] font-semibold pointer-events-none"
                   style={{ background: 'rgba(16,17,20,0.86)', border: '1px solid var(--accent)', color: '#F2F2F0' }}
                 >
-                  <span className="inline-block w-1.5 h-1.5 rounded-full" style={{ background: 'var(--accent)' }} />
-                  <span>{L('素材预览', 'SOURCE')}</span>
-                  <span style={{ color: '#A8A8A4' }}>{activeSource.asset.name}</span>
-                  <span className="mono-num">{formatTimecode(activeSource.time, project.fps, true)}</span>
+                  <span className="inline-block w-1.5 h-1.5 rounded-full shrink-0" style={{ background: 'var(--accent)' }} />
+                  <span className="whitespace-nowrap shrink-0">{L('素材预览', 'SOURCE')}</span>
+                  <span className="truncate min-w-0" style={{ color: '#A8A8A4' }}>{activeSource.asset.name}</span>
+                  <span className="mono-num whitespace-nowrap shrink-0">{formatTimecode(activeSource.time, project.fps, true)}</span>
                 </div>
               )}
 
@@ -405,7 +405,7 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
 
               {!sourcePreview && pinnedSource && onChangePinnedSource && (
                 <div
-                  className="absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-2 px-3 py-1.5 rounded-full text-[11px] shadow-xl"
+                  className="absolute bottom-3 left-1/2 -translate-x-1/2 max-w-[95%] flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-[11px] shadow-xl"
                   style={{ background: 'rgba(16,17,20,0.92)', border: '1px solid rgba(255,255,255,0.14)' }}
                 >
                   <input
@@ -415,12 +415,12 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
                     step={0.02}
                     value={pinnedSource.time}
                     onChange={(e) => onChangePinnedSource({ ...pinnedSource, time: Number(e.target.value) })}
-                    className="w-28"
+                    className="w-20 min-w-[60px]"
                     title={L('拖动预览素材时间', 'Scrub source')}
                   />
                   <button
                     onClick={() => onChangePinnedSource({ ...pinnedSource, inTime: pinnedSource.time })}
-                    className="px-1.5 py-0.5 rounded text-[10px] font-medium"
+                    className="px-1.5 py-0.5 rounded text-[10px] font-medium whitespace-nowrap shrink-0"
                     style={{ background: '#242424', color: pinnedSource.inTime !== undefined ? 'var(--accent)' : '#F2F2F0' }}
                     title={L('设置入点', 'Set Source In')}
                   >
@@ -428,7 +428,7 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
                   </button>
                   <button
                     onClick={() => onChangePinnedSource({ ...pinnedSource, outTime: pinnedSource.time })}
-                    className="px-1.5 py-0.5 rounded text-[10px] font-medium"
+                    className="px-1.5 py-0.5 rounded text-[10px] font-medium whitespace-nowrap shrink-0"
                     style={{ background: '#242424', color: pinnedSource.outTime !== undefined ? 'var(--accent)' : '#F2F2F0' }}
                     title={L('设置出点', 'Set Source Out')}
                   >
@@ -439,7 +439,7 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
                       onInsertSourceRange?.(pinnedSource.asset, pinnedSource.inTime, pinnedSource.outTime);
                       onChangePinnedSource(null);
                     }}
-                    className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-semibold"
+                    className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-semibold whitespace-nowrap shrink-0"
                     style={{ background: 'var(--accent)', color: '#FFFFFF' }}
                   >
                     <Plus size={11} /> {L('插入', 'Insert')}

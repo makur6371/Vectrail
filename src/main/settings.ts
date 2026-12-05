@@ -49,6 +49,10 @@ export function getCloudAiConfig(): CloudAiConfig {
     baseUrl: (saved?.baseUrl ?? DEFAULT_CLOUD_AI.baseUrl).trim() || DEFAULT_CLOUD_AI.baseUrl,
     apiKey: saved?.apiKey ?? '',
     model: (saved?.model ?? DEFAULT_CLOUD_AI.model).trim() || DEFAULT_CLOUD_AI.model,
+    asrProvider: saved?.asrProvider === 'elevenlabs' ? 'elevenlabs' : 'openai',
+    asrBaseUrl: (saved?.asrBaseUrl ?? '').trim(),
+    asrApiKey: (saved?.asrApiKey ?? '').trim(),
+    asrModel: (saved?.asrModel ?? '').trim(),
   };
 }
 
@@ -58,9 +62,31 @@ export function saveCloudAiConfig(config: Partial<CloudAiConfig>): CloudAiConfig
     baseUrl: (config.baseUrl ?? current.cloudAi?.baseUrl ?? DEFAULT_CLOUD_AI.baseUrl).trim() || DEFAULT_CLOUD_AI.baseUrl,
     apiKey: (config.apiKey ?? current.cloudAi?.apiKey ?? '').trim(),
     model: (config.model ?? current.cloudAi?.model ?? DEFAULT_CLOUD_AI.model).trim() || DEFAULT_CLOUD_AI.model,
+    asrProvider: (config.asrProvider ?? current.cloudAi?.asrProvider) === 'elevenlabs' ? 'elevenlabs' : 'openai',
+    asrBaseUrl: (config.asrBaseUrl ?? current.cloudAi?.asrBaseUrl ?? '').trim(),
+    asrApiKey: (config.asrApiKey ?? current.cloudAi?.asrApiKey ?? '').trim(),
+    asrModel: (config.asrModel ?? current.cloudAi?.asrModel ?? '').trim(),
   };
   writeSettingsFile({ ...current, cloudAi: next });
   return next;
+}
+
+export function resolveCloudAsrConfig(cfg = getCloudAiConfig()): {
+  provider: 'openai' | 'elevenlabs';
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+} {
+  const provider = cfg.asrProvider === 'elevenlabs' ? 'elevenlabs' : 'openai';
+  const apiKey = (cfg.asrApiKey || cfg.apiKey || '').trim();
+  const baseUrl = (
+    cfg.asrBaseUrl ||
+    (provider === 'elevenlabs' ? 'https://api.elevenlabs.io' : cfg.baseUrl)
+  )
+    .trim()
+    .replace(/\/+$/, '');
+  const model = (cfg.asrModel || (provider === 'elevenlabs' ? 'scribe_v1' : 'whisper-1')).trim();
+  return { provider, baseUrl, apiKey, model };
 }
 
 export function getAutoSaveEnabled(): boolean {

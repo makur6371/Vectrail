@@ -10,7 +10,7 @@ import {
   TransitionKind,
 } from './types';
 import { clipPlaysSource, clipSourceLength, clipSourceTimeAt, clipTimelineSpan, mirrorRamp } from './speedRamp';
-import { fitZoomMove, shiftZoomMove } from './zoomMove';
+import { fitTransformKeyframes, fitZoomMove, shiftTransformKeyframes, shiftZoomMove } from './zoomMove';
 
 export const MIN_CLIP_SECONDS = 0.05;
 export const STANDARD_FPS = [23.976, 24, 25, 29.97, 30, 50, 59.94, 60, 100, 119.88, 120];
@@ -122,6 +122,9 @@ export function trimClipHead(c: Clip, t: number): void {
   if (c.transform?.zoom) {
     c.transform.zoom = shiftZoomMove(c.transform.zoom, d, c.duration);
   }
+  if (c.transform?.keyframes) {
+    c.transform.keyframes = shiftTransformKeyframes(c.transform.keyframes, d, c.duration);
+  }
 }
 
 export function trimClipTail(c: Clip, t: number): void {
@@ -129,6 +132,9 @@ export function trimClipTail(c: Clip, t: number): void {
   clampClipFades(c);
   if (c.transform?.zoom) {
     c.transform.zoom = fitZoomMove(c.transform.zoom, c.duration);
+  }
+  if (c.transform?.keyframes) {
+    c.transform.keyframes = fitTransformKeyframes(c.transform.keyframes, c.duration);
   }
 }
 

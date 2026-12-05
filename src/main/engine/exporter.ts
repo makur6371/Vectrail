@@ -7,6 +7,7 @@ import {
   clipEnd,
   computeExportRenderSize,
   dbToLinear,
+  hexToRgba,
   newId,
   projectCroppedToRange,
   projectDuration,
@@ -15,10 +16,78 @@ import {
 } from '../../shared/project';
 import { clipPlaysSource, clipSourceLength, clipSourceTimeAt, clipTimelineSpan } from '../../shared/speedRamp';
 import { parseCubeText, serializeGradeAsCubeText } from '../../shared/colorGrade';
-import { buildCaptionBlocks } from '../../shared/captions';
-import { transformAt, zoomedOffset } from '../../shared/zoomMove';
+import { buildAssCaptionsDocument, buildCaptionBlocks } from '../../shared/captions';
+import { normalizeCrop, sortedKeyframes, transformAt, zoomedOffset } from '../../shared/zoomMove';
 import { trackAudioActivity, WaveformEnvelopeInput } from '../../shared/audioLevels';
+import { detectSilenceCandidates, mapTranscriptToTimeline } from '../../shared/transcriptEdit';
 import { checkHardwareEncoders, FFMPEG_BIN, runFfmpegBuffer } from './ffmpeg';
+
+function buildNormalizedCropFilter(transform?: Clip['transform']): string | undefined {
+  const crop = normalizeCrop(transform);
+  if (crop.left <= 0.001 && crop.right <= 0.001 && crop.top <= 0.001 && crop.bottom <= 0.001) {
+    return undefined;
+  }
+  const keepW = Math.max(0.1, 1 - crop.left - crop.right).toFixed(4);
+  const keepH = Math.max(0.1, 1 - crop.top - crop.bottom).toFixed(4);
+  return `crop=w='max(2,trunc(iw*${keepW}/2)*2)':h='max(2,trunc(ih*${keepH}/2)*2)':x='trunc(iw*${crop.left.toFixed(4)})':y='trunc(ih*${crop.top.toFixed(4)})'`;
+}
+
+function buildChromaKeyFilter(chromaKey?: Clip['chromaKey']): string | undefined {
+  if (!chromaKey) return undefined;
+  const parsed = hexToRgba(chromaKey.color) ?? { r: 0, g: 1, b: 0, a: 1 };
+  const hex = rgbaToHex(parsed).replace('#', '0x');
+  const sim = Math.min(0.6, Math.max(0.02, chromaKey.similarity)).toFixed(3);
+  const blend = Math.min(0.3, Math.max(0, chromaKey.blend ?? 0.08)).toFixed(3);
+  return `chromakey=color=${hex}:similarity=${sim}:blend=${blend}`;
+}
+
+function buildStabilizeFilter(stabilize?: Clip['stabilize']): string | undefined {
+  if (!stabilize || stabilize === 'off') return undefined;
+  const range = stabilize === 'light' ? 16 : stabilize === 'strong' ? 48 : 32;
+  return `deshake=x=-1:y=-1:w=-1:h=-1:rx=${range}:ry=${range}`;
+}
+
+function computeFittedDimensions(
+  sourceW: number,
+  sourceH: number,
+  boxW: number,
+  boxH: number,
+  transform?: Clip['transform']
+): { w: number; h: number } {
+  const crop = normalizeCrop(transform);
+  const effW = Math.max(2, (sourceW || boxW) * Math.max(0.1, 1 - crop.left - crop.right));
+  const effH = Math.max(2, (sourceH || boxH) * Math.max(0.1, 1 - crop.top - crop.bottom));
+  const s = Math.min(boxW / effW, boxH / effH);
+  return {
+    w: Math.max(2, Math.round((effW * s) / 2) * 2),
+    h: Math.max(2, Math.round((effH * s) / 2) * 2),
+  };
+}
+
+function writeRoundedMaskPgm(dir: string, seed: number, w: number, h: number, cornerRadius: number): string {
+  const maskPath = path.join(dir, `mask-${seed}.pgm`);
+  const header = Buffer.from(`P5\n${w} ${h}\n255\n`, 'ascii');
+  const pixels = Buffer.allocUnsafe(w * h);
+  const halfW = w * 0.5;
+  const halfH = h * 0.5;
+  const rad = Math.min(0.5, Math.max(0, cornerRadius)) * Math.min(w, h);
+  const innerW = halfW - rad;
+  const innerH = halfH - rad;
+  for (let y = 0; y < h; y++) {
+    const py = Math.abs(y + 0.5 - halfH) - innerH;
+    const qy = py > 0 ? py : 0;
+    const rowOff = y * w;
+    for (let x = 0; x < w; x++) {
+      const px = Math.abs(x + 0.5 - halfW) - innerW;
+      const qx = px > 0 ? px : 0;
+      const sdf = Math.hypot(qx, qy) + Math.min(Math.max(px, py), 0) - rad;
+      const cov = sdf <= -0.75 ? 1 : sdf >= 0.75 ? 0 : (0.75 - sdf) / 1.5;
+      pixels[rowOff + x] = Math.max(0, Math.min(255, Math.round(cov * 255)));
+    }
+  }
+  fs.writeFileSync(maskPath, Buffer.concat([header, pixels]));
+  return maskPath;
+}
 
 function buildGradeLutFilter(clip: Clip, tmpDir: string, idxSeed: number): string | undefined {
   if (!clip.grade) return undefined;
@@ -50,6 +119,33 @@ function buildScaledOffset(clip: Clip, size: { width: number; height: number }, 
     xExpr: `(W-w)/2+(${dx})`,
     yExpr: `(H-h)/2+(${dy})`,
   };
+}
+
+function buildKeyframeTimeExpr(
+  keyframes: NonNullable<Clip['transform']>['keyframes'],
+  pick: (k: NonNullable<Clip['transform']>['keyframes'] extends Array<infer T> | undefined ? T : never) => number | undefined,
+  fallback: number,
+  tExpr: string
+): { animated: boolean; expr: string } {
+  const sorted = sortedKeyframes(keyframes)
+    .map((k) => ({ time: k.time, val: pick(k), easing: k.easing ?? 'smooth' }))
+    .filter((entry): entry is { time: number; val: number; easing: 'linear' | 'smooth' } => entry.val !== undefined);
+  if (!sorted.length) return { animated: false, expr: fallback.toFixed(5) };
+  if (sorted.length === 1) return { animated: false, expr: sorted[0].val.toFixed(5) };
+  const first = sorted[0];
+  const last = sorted[sorted.length - 1];
+  let inner = last.val.toFixed(5);
+  for (let i = sorted.length - 2; i >= 0; i--) {
+    const a = sorted[i];
+    const b = sorted[i + 1];
+    const span = Math.max(1e-5, b.time - a.time);
+    const raw = `min(1,max(0,(${tExpr}-${a.time.toFixed(4)})/${span.toFixed(4)}))`;
+    const p = a.easing === 'linear' ? raw : `(${raw}*${raw}*(3-2*${raw}))`;
+    const seg = `(${a.val.toFixed(5)}+(${(b.val - a.val).toFixed(5)})*${p})`;
+    inner = `if(lt(${tExpr},${b.time.toFixed(4)}),${seg},${inner})`;
+  }
+  const full = `if(lte(${tExpr},${first.time.toFixed(4)}),${first.val.toFixed(5)},${inner})`;
+  return { animated: true, expr: full };
 }
 
 function computeReframeLayout(
@@ -142,19 +238,16 @@ function chainAtempo(spd: number): string[] {
   return out;
 }
 
-function buildCaptionDrawtext(text: string, size: { width: number; height: number }, capSize: number, capPos: number): string {
-  const fontSize = Math.round((capSize / 1080) * size.height);
-  const yPos = Math.round(capPos * size.height);
-  const fontOpt = resolveDrawtextFontOption(text);
-  return `drawtext=text='${escapeDrawtext(text)}'${fontOpt}:fontsize=${fontSize}:fontcolor=white:borderw=3:bordercolor=black@0.75:x=(w-text_w)/2:y=${yPos}-text_h/2`;
-}
-
-function buildTextDrawtextFilter(tStyle: TextStyle | undefined, size: { width: number; height: number }): string {
+function buildTextDrawtextFilter(
+  tStyle: TextStyle | undefined,
+  size: { width: number; height: number },
+  centerCanvas = false
+): string {
   const txt = tStyle?.string ?? 'Text';
   const hex = rgbaToHex(tStyle?.color).replace('#', '0x');
   const fontSize = Math.round(((tStyle?.size ?? 110) / 1080) * size.height);
-  const tx = Math.round((tStyle?.x ?? 0.5) * size.width);
-  const ty = Math.round((tStyle?.y ?? 0.5) * size.height);
+  const tx = centerCanvas ? Math.round(size.width * 0.5) : Math.round((tStyle?.x ?? 0.5) * size.width);
+  const ty = centerCanvas ? Math.round(size.height * 0.5) : Math.round((tStyle?.y ?? 0.5) * size.height);
   const fontOpt = resolveDrawtextFontOption(txt, tStyle?.fontName, tStyle?.bold);
   const parts = [
     `drawtext=text='${escapeDrawtext(txt)}'${fontOpt}`,
@@ -175,6 +268,26 @@ function buildTextDrawtextFilter(tStyle: TextStyle | undefined, size: { width: n
     parts.push('box=1', `boxcolor=${bgHex}@${bgAlpha}`, `boxborderw=${padPx}`);
   }
   return parts.join(':');
+}
+
+function buildTextClipFilterParts(
+  tStyle: TextStyle | undefined,
+  size: { width: number; height: number }
+): { ops: string[]; xExpr: string; yExpr: string } {
+  const rotDeg = tStyle?.rotation ?? 0;
+  const hasRot = Math.abs(rotDeg) > 0.05;
+  const ops = [buildTextDrawtextFilter(tStyle, size, hasRot)];
+  if (hasRot) {
+    const rad = ((rotDeg * Math.PI) / 180).toFixed(6);
+    ops.push(`rotate=${rad}:ow=iw:oh=ih:c=black@0`);
+  }
+  if (tStyle?.opacity !== undefined && tStyle.opacity < 0.999) {
+    ops.push(`colorchannelmixer=aa=${Math.max(0, tStyle.opacity).toFixed(4)}`);
+  }
+  if (!hasRot) return { ops, xExpr: '0', yExpr: '0' };
+  const dx = Math.round(((tStyle?.x ?? 0.5) - 0.5) * size.width);
+  const dy = Math.round(((tStyle?.y ?? 0.5) - 0.5) * size.height);
+  return { ops, xExpr: String(dx), yExpr: String(dy) };
 }
 
 /** Renders a single composited JPEG frame of all active video tracks, titles, grades, transforms, and captions at `time`. */
@@ -216,19 +329,22 @@ export async function renderTimelineFrameJpeg(
         filterSteps.push(`${currentV}${tag}overlay=0:0:eof_action=repeat${nextTag}`);
         currentV = nextTag;
       } else if (clip.kind === 'text') {
+        const tp = buildTextClipFilterParts(clip.text, size);
         filterSteps.push(
-          `color=c=black@0.0:s=${w}x${h}:r=${fps}:d=0.2,setpts=PTS-STARTPTS,format=rgba,${buildTextDrawtextFilter(clip.text, size)}${tag}`
+          `color=c=black@0.0:s=${w}x${h}:r=${fps}:d=0.2,setpts=PTS-STARTPTS,format=rgba,${tp.ops.join(',')}${tag}`
         );
-        filterSteps.push(`${currentV}${tag}overlay=0:0:eof_action=repeat${nextTag}`);
+        filterSteps.push(`${currentV}${tag}overlay=x='${tp.xExpr}':y='${tp.yExpr}':eof_action=repeat${nextTag}`);
         currentV = nextTag;
       } else if (clip.assetID) {
         const asset = project.assets.find((a) => a.id === clip.assetID);
         if (!asset || !fs.existsSync(asset.path)) continue;
         const inIdx = inputs.length;
         inputs.push(asset.path);
+        const isWebm = asset.path.toLowerCase().endsWith('.webm');
         if (clip.kind === 'video') {
           const rawSrc = clipSourceTimeAt(clip, time);
           const srcTime = Math.max(0, Math.min(asset.duration - 0.02, clip.reversed ? asset.duration - rawSrc : rawSrc));
+          if (isWebm) args.push('-c:v', 'libvpx-vp9');
           args.push('-ss', srcTime.toFixed(4), '-t', '0.1', '-i', asset.path);
         } else {
           args.push('-i', asset.path);
@@ -236,12 +352,53 @@ export async function renderTimelineFrameJpeg(
         const { scaledW, scaledH, xExpr, yExpr } = buildScaledOffset(clip, size, time - clip.start);
         const ops = [
           'setpts=PTS-STARTPTS',
-          `scale=${scaledW}:${scaledH}:force_original_aspect_ratio=decrease`,
         ];
+        const cropOp = buildNormalizedCropFilter(clip.transform);
+        if (cropOp) ops.push(cropOp);
+        const cornerRadius = clip.transform?.cornerRadius ?? 0;
+        const exactBox = cornerRadius > 0.001
+          ? computeFittedDimensions(asset.width, asset.height, scaledW, scaledH, clip.transform)
+          : undefined;
+        ops.push(
+          exactBox
+            ? `scale=${exactBox.w}:${exactBox.h}:flags=lanczos+accurate_rnd`
+            : `scale=${scaledW}:${scaledH}:force_original_aspect_ratio=decrease`
+        );
         const lut = buildGradeLutFilter(clip, tmpDir, layer);
         if (lut) ops.push(lut);
         ops.push('format=rgba');
-        filterSteps.push(`[${inIdx}:v]${ops.join(',')}${tag}`);
+        const keyOp = buildChromaKeyFilter(clip.chromaKey);
+        const trAtTime = transformAt(clip.transform, time - clip.start);
+        if (cornerRadius > 0.001 && exactBox) {
+          const maskPath = writeRoundedMaskPgm(tmpDir, layer, exactBox.w, exactBox.h, cornerRadius);
+          const maskIdx = inputs.length;
+          inputs.push(maskPath);
+          args.push('-i', maskPath);
+          const preTag = `[fpre${layer}]`;
+          filterSteps.push(`[${inIdx}:v]${ops.join(',')}${preTag}`);
+          const postMaskOps: string[] = [];
+          if (keyOp) postMaskOps.push(keyOp);
+          if (Math.abs(trAtTime.rotation) > 0.05) {
+            const rad = ((trAtTime.rotation * Math.PI) / 180).toFixed(6);
+            postMaskOps.push(`rotate=${rad}:ow='rotw(${rad})':oh='roth(${rad})':c=black@0`);
+          }
+          if (trAtTime.opacity < 0.999) {
+            postMaskOps.push(`colorchannelmixer=aa=${Math.max(0, trAtTime.opacity).toFixed(4)}`);
+          }
+          filterSteps.push(
+            `${preTag}[${maskIdx}:v]alphamerge=shortest=1${postMaskOps.length ? `,${postMaskOps.join(',')}` : ''}${tag}`
+          );
+        } else {
+          if (keyOp) ops.push(keyOp);
+          if (Math.abs(trAtTime.rotation) > 0.05) {
+            const rad = ((trAtTime.rotation * Math.PI) / 180).toFixed(6);
+            ops.push(`rotate=${rad}:ow='rotw(${rad})':oh='roth(${rad})':c=black@0`);
+          }
+          if (trAtTime.opacity < 0.999) {
+            ops.push(`colorchannelmixer=aa=${Math.max(0, trAtTime.opacity).toFixed(4)}`);
+          }
+          filterSteps.push(`[${inIdx}:v]${ops.join(',')}${tag}`);
+        }
         filterSteps.push(`${currentV}${tag}overlay=x='${xExpr}':y='${yExpr}':eof_action=repeat${nextTag}`);
         currentV = nextTag;
       }
@@ -249,17 +406,142 @@ export async function renderTimelineFrameJpeg(
 
     if (project.captions && !project.captions.hidden) {
       const blk = buildCaptionBlocks(project, transcripts).find((b) => time >= b.start && time <= b.end);
-      const txt = blk?.words.map((wd) => wd.text).join(' ').trim();
-      if (txt) {
-        filterSteps.push(
-          `${currentV}${buildCaptionDrawtext(txt, size, project.captions.size, project.captions.position)}[fcap]`
-        );
+      if (blk) {
+        const assFramePath = path.join(tmpDir, 'frame-captions.ass');
+        fs.writeFileSync(assFramePath, buildAssCaptionsDocument(project, transcripts, size, time), 'utf8');
+        const escapedAss = assFramePath.replace(/\\/g, '/').replace(':', '\\:');
+        filterSteps.push(`${currentV}ass=filename='${escapedAss}'[fcap]`);
         currentV = '[fcap]';
       }
     }
 
     args.push('-filter_complex', filterSteps.join(';'), '-map', currentV, '-frames:v', '1', '-f', 'image2', '-vcodec', 'mjpeg', 'pipe:1');
     return await runFfmpegBuffer(args);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+export interface TimelineStripCompositeResult {
+  base64: string;
+  times: number[];
+  cuts: number[];
+  words: Array<{ text: string; start: number; end: number }>;
+  gaps: Array<{ start: number; end: number; duration: number }>;
+}
+
+/**
+ * Renders a compact filmstrip + waveform + cut-boundary composite JPEG for an inspection window `[start, end]`,
+ * inspired by token-efficient timeline_view inspection.
+ */
+export async function renderTimelineStripComposite(
+  project: Project,
+  start: number,
+  end: number,
+  transcripts: Record<string, Transcript> = {},
+  waveforms: Record<string, { peaks: number[]; peaksPerSecond: number }> = {},
+  steps = 5
+): Promise<TimelineStripCompositeResult | undefined> {
+  const totalDur = Math.max(0.1, projectDuration(project));
+  const winStart = Math.max(0, Math.min(totalDur - 0.1, start));
+  const winEnd = Math.max(winStart + 0.1, Math.min(totalDur, end));
+  const count = Math.min(8, Math.max(2, Math.round(steps)));
+  const tileW = 240;
+  const tileH = Math.max(90, Math.round((tileW * project.height) / Math.max(1, project.width)) & ~1);
+  const stripW = tileW * count;
+  const waveH = 44;
+
+  const times = Array.from({ length: count }, (_, i) => {
+    const frac = (i + 0.5) / count;
+    return winStart + frac * (winEnd - winStart);
+  });
+
+  const cutSet = new Set<number>();
+  for (const c of project.clips) {
+    if (c.start >= winStart && c.start <= winEnd) cutSet.add(Number(c.start.toFixed(3)));
+    const cEnd = clipEnd(c);
+    if (cEnd >= winStart && cEnd <= winEnd) cutSet.add(Number(cEnd.toFixed(3)));
+  }
+  const cuts = [...cutSet].sort((a, b) => a - b);
+
+  const { tokens } = mapTranscriptToTimeline(project, transcripts);
+  const words = tokens
+    .filter((tok) => tok.end >= winStart && tok.start <= winEnd)
+    .map((tok) => ({
+      text: tok.text,
+      start: Math.round(tok.start * 1000) / 1000,
+      end: Math.round(tok.end * 1000) / 1000,
+    }));
+  const gaps = detectSilenceCandidates(project, transcripts, { minGapSec: 0.45, includeClipEdges: false })
+    .filter((g) => g.end >= winStart && g.start <= winEnd)
+    .map((g) => ({
+      start: Math.round(g.start * 1000) / 1000,
+      end: Math.round(g.end * 1000) / 1000,
+      duration: Math.round(g.duration * 1000) / 1000,
+    }));
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vectrail-tstrip-'));
+  try {
+    const tilePaths: string[] = [];
+    const args: string[] = ['-hide_banner', '-v', 'error'];
+    const filterSteps: string[] = [];
+
+    for (let i = 0; i < times.length; i++) {
+      const buf = await renderTimelineFrameJpeg(project, times[i], transcripts, tileW);
+      if (buf) {
+        const p = path.join(tmpDir, `tile-${i}.jpg`);
+        fs.writeFileSync(p, buf);
+        tilePaths.push(p);
+        args.push('-i', p);
+        filterSteps.push(`[${tilePaths.length - 1}:v]scale=${tileW}:${tileH}:force_original_aspect_ratio=decrease,pad=${tileW}:${tileH}:(ow-iw)/2:(oh-ih)/2:color=#111111[t${i}]`);
+      } else {
+        filterSteps.push(`color=c=#111111:s=${tileW}x${tileH}:d=0.1,frames=1[t${i}]`);
+      }
+    }
+
+    const rowTag = '[row]';
+    filterSteps.push(`${times.map((_, i) => `[t${i}]`).join('')}hstack=inputs=${times.length}${rowTag}`);
+
+    const barOps: string[] = [`color=c=#18181b:s=${stripW}x${waveH}:d=0.1`];
+    // Sample waveform envelope across 60 buckets in [winStart, winEnd]
+    const buckets = 60;
+    const bucketW = Math.max(2, Math.floor(stripW / buckets));
+    for (let b = 0; b < buckets; b++) {
+      const tMid = winStart + ((b + 0.5) / buckets) * (winEnd - winStart);
+      let amp = 0;
+      for (const c of project.clips) {
+        if ((c.kind !== 'audio' && c.kind !== 'video') || !c.assetID || tMid < c.start || tMid > clipEnd(c)) continue;
+        const wf = waveforms[c.assetID];
+        if (!wf?.peaks.length) {
+          amp = Math.max(amp, 0.28);
+          continue;
+        }
+        const srcT = clipSourceTimeAt(c, tMid);
+        const idx = Math.min(wf.peaks.length - 1, Math.max(0, Math.floor(srcT * wf.peaksPerSecond)));
+        amp = Math.max(amp, wf.peaks[idx] ?? 0);
+      }
+      const barH = Math.max(2, Math.round(Math.min(1, amp) * (waveH - 10)));
+      const x = Math.round((b / buckets) * stripW);
+      const y = Math.round((waveH - barH) / 2);
+      barOps.push(`drawbox=x=${x}:y=${y}:w=${Math.max(1, bucketW - 2)}:h=${barH}:color=#38bdf8@0.85:t=fill`);
+    }
+    // Overlay red vertical markers for cut edges inside [winStart, winEnd]
+    for (const cutT of cuts) {
+      const x = Math.min(stripW - 3, Math.max(0, Math.round(((cutT - winStart) / (winEnd - winStart)) * stripW)));
+      barOps.push(`drawbox=x=${x}:y=0:w=2:h=${waveH}:color=#ef4444@0.95:t=fill`);
+    }
+    filterSteps.push(`${barOps.join(',')}[wave]`);
+    filterSteps.push(`${rowTag}[wave]vstack=inputs=2[out]`);
+
+    args.push('-filter_complex', filterSteps.join(';'), '-map', '[out]', '-frames:v', '1', '-f', 'image2', '-vcodec', 'mjpeg', 'pipe:1');
+    const outBuf = await runFfmpegBuffer(args);
+    return {
+      base64: outBuf.toString('base64'),
+      times: times.map((t) => Math.round(t * 1000) / 1000),
+      cuts,
+      words,
+      gaps,
+    };
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -552,14 +834,12 @@ export class ExportManager {
       // Burn in captions if present and visible
       if (project.captions && !project.captions.hidden) {
         const blocks = buildCaptionBlocks(project, transcripts);
-        for (let bi = 0; bi < blocks.length; bi++) {
-          const blk = blocks[bi];
-          const txt = blk.words.map((w) => w.text).join(' ').trim();
-          if (!txt) continue;
-          const nextTag = `[vcap${bi}]`;
-          filterSteps.push(
-            `${currentV}${buildCaptionDrawtext(txt, size, project.captions.size, project.captions.position)}:enable='between(t,${blk.start.toFixed(4)},${blk.end.toFixed(4)})'${nextTag}`
-          );
+        if (blocks.length > 0) {
+          const assPath = path.join(tmpDir, 'captions.ass');
+          fs.writeFileSync(assPath, buildAssCaptionsDocument(project, transcripts, size), 'utf8');
+          const escapedAss = assPath.replace(/\\/g, '/').replace(':', '\\:');
+          const nextTag = '[vcap]';
+          filterSteps.push(`${currentV}ass=filename='${escapedAss}'${nextTag}`);
           currentV = nextTag;
         }
       }
@@ -625,6 +905,17 @@ export class ExportManager {
             if (tempoParts.length) audioHead += `,${tempoParts.join(',')}`;
           }
           const parts: string[] = [];
+          if (clip.audioEnhance === 'denoise') {
+            parts.push('highpass=f=75', 'afftdn=nf=-22');
+          } else if (clip.audioEnhance === 'studio') {
+            parts.push(
+              'highpass=f=85',
+              'afftdn=nf=-25',
+              'equalizer=f=220:t=q:w=1.1:g=-2',
+              'equalizer=f=3200:t=q:w=1.2:g=3',
+              'acompressor=threshold=-18dB:ratio=3:attack=5:release=80'
+            );
+          }
           if ((clip.fadeIn ?? 0) > 0) {
             parts.push(`afade=t=in:st=0:d=${(clip.fadeIn ?? 0).toFixed(4)}:curve=${ffmpegFadeCurve(clip.fadeInCurve)}`);
           }
@@ -710,7 +1001,9 @@ export class ExportManager {
         const st = Math.max(0, leadIn + clip.duration - (clip.fadeOut ?? 0));
         ops.push(`fade=t=out:st=${st.toFixed(4)}:d=${(clip.fadeOut ?? 0).toFixed(4)}:alpha=1`);
       }
-      if (plan.reveal && plan.reveal.kind !== 'wipe') {
+      const revealUsesFade =
+        plan.reveal && (plan.reveal.kind === 'dissolve' || plan.reveal.kind === 'dipToBlack' || plan.reveal.kind === 'zoomIn');
+      if (plan.reveal && revealUsesFade) {
         const st = Math.max(0, plan.reveal.start - layerStart);
         const d = Math.max(0.02, plan.reveal.end - plan.reveal.start);
         ops.push(`fade=t=in:st=${st.toFixed(4)}:d=${d.toFixed(4)}:alpha=1`);
@@ -723,7 +1016,50 @@ export class ExportManager {
     };
 
     const finalizeClipChain = (inputExpr: string, ops: string[], xExpr: string, yExpr: string) => {
-      appendFadesAndReveal(ops);
+      let currentInput = inputExpr;
+      let localOps = ops;
+      if (
+        clip.kind !== 'solid' &&
+        clip.kind !== 'text' &&
+        (clip.transform?.cornerRadius ?? 0) > 0.001 &&
+        !clip.transform?.keyframes?.length &&
+        plan.reveal?.kind !== 'zoomIn' &&
+        clip.assetID
+      ) {
+        const clipAsset = project.assets.find((a) => a.id === clip.assetID);
+        if (clipAsset) {
+          const baseScaled = buildScaledOffset(clip, size);
+          const exactBox = computeFittedDimensions(clipAsset.width, clipAsset.height, baseScaled.scaledW, baseScaled.scaledH, clip.transform);
+          const maskPath = writeRoundedMaskPgm(tmpDir, idxSeed, exactBox.w, exactBox.h, clip.transform!.cornerRadius!);
+          const maskIdx = addInput(maskPath, ['-loop', '1', '-framerate', String(Math.max(1, project.fps)), '-t', layerDur.toFixed(4)]);
+          const preMaskTag = `[vmpre${idxSeed}]`;
+          const maskedTag = `[vmmask${idxSeed}]`;
+          // Apply rounded alpha mask right after chroma/LUT RGBA conversion (before rotation/opacity/fades)
+          const rotIdx = localOps.findIndex(
+            (o) => o.startsWith('chromakey=') || o.startsWith('rotate=') || o.startsWith('colorchannelmixer=') || o.startsWith('geq=')
+          );
+          const headOps = rotIdx >= 0 ? localOps.slice(0, rotIdx) : localOps;
+          const tailOps = rotIdx >= 0 ? localOps.slice(rotIdx) : [];
+          filterSteps.push(`${currentInput}${headOps.join(',')}${preMaskTag}`);
+          filterSteps.push(`${preMaskTag}[${maskIdx}:v]alphamerge=shortest=1${maskedTag}`);
+          currentInput = maskedTag;
+          localOps = tailOps;
+        }
+      }
+      let finalXExpr = xExpr;
+      let finalYExpr = yExpr;
+      if (plan.reveal && (plan.reveal.kind === 'slideLeft' || plan.reveal.kind === 'slideUp')) {
+        const rStart = plan.reveal.start;
+        const rDur = Math.max(0.02, plan.reveal.end - plan.reveal.start);
+        const raw = `min(1,max(0,(t-${rStart.toFixed(4)})/${rDur.toFixed(4)}))`;
+        const smooth = `(${raw}*${raw}*(3-2*${raw}))`;
+        if (plan.reveal.kind === 'slideLeft') {
+          finalXExpr = `(${xExpr})+if(lt(t,${plan.reveal.end.toFixed(4)}),${size.width}*(1-${smooth}),0)`;
+        } else {
+          finalYExpr = `(${yExpr})+if(lt(t,${plan.reveal.end.toFixed(4)}),${size.height}*(1-${smooth}),0)`;
+        }
+      }
+      appendFadesAndReveal(localOps);
       if (plan.reveal && plan.reveal.kind === 'wipe') {
         const rStart = Math.max(0, plan.reveal.start - layerStart);
         const rEnd = Math.min(layerDur, Math.max(rStart + 0.02, plan.reveal.end - layerStart));
@@ -734,7 +1070,7 @@ export class ExportManager {
           const splitA = `[vwsa${idxSeed}]`;
           const splitB = `[vwsb${idxSeed}]`;
           const postTag = `[vwpost${idxSeed}]`;
-          filterSteps.push(`${inputExpr}${ops.join(',')},split=2${splitA}${splitB}`);
+          filterSteps.push(`${currentInput}${localOps.join(',')},split=2${splitA}${splitB}`);
           filterSteps.push(
             `${splitA}trim=start=0:end=${rEnd.toFixed(4)},setpts=PTS-STARTPTS,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='${wipeExpr}'${preTag}`
           );
@@ -742,14 +1078,14 @@ export class ExportManager {
           filterSteps.push(`${preTag}${postTag}concat=n=2:v=1:a=0,setpts=PTS+${layerStart.toFixed(4)}/TB${outTag}`);
         } else {
           filterSteps.push(
-            `${inputExpr}${ops.join(',')},geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='${wipeExpr}',setpts=PTS+${layerStart.toFixed(4)}/TB${outTag}`
+            `${currentInput}${localOps.join(',')},geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='${wipeExpr}',setpts=PTS+${layerStart.toFixed(4)}/TB${outTag}`
           );
         }
-        return { label: outTag, xExpr, yExpr };
+        return { label: outTag, xExpr: finalXExpr, yExpr: finalYExpr };
       }
-      ops.push(`setpts=PTS+${layerStart.toFixed(4)}/TB`);
-      filterSteps.push(`${inputExpr}${ops.join(',')}${outTag}`);
-      return { label: outTag, xExpr, yExpr };
+      localOps.push(`setpts=PTS+${layerStart.toFixed(4)}/TB`);
+      filterSteps.push(`${currentInput}${localOps.join(',')}${outTag}`);
+      return { label: outTag, xExpr: finalXExpr, yExpr: finalYExpr };
     };
 
     if (clip.kind === 'solid') {
@@ -762,18 +1098,28 @@ export class ExportManager {
     }
 
     if (clip.kind === 'text') {
+      const tp = buildTextClipFilterParts(clip.text, size);
       const ops = [
         `color=c=black@0.0:s=${size.width}x${size.height}:r=${project.fps}:d=${layerDur.toFixed(4)}`,
         'format=rgba',
-        buildTextDrawtextFilter(clip.text, size),
+        ...tp.ops,
       ];
-      return finalizeClipChain('', ops, '0', '0');
+      if (clip.text?.entrance && clip.text.entrance !== 'none' && (clip.fadeIn ?? 0) <= 0.01) {
+        ops.push(`fade=t=in:st=${leadIn.toFixed(4)}:d=0.24:alpha=1`);
+      }
+      return finalizeClipChain('', ops, tp.xExpr, tp.yExpr);
     }
 
     const asset = project.assets.find((a) => a.id === clip.assetID);
     if (!asset || !fs.existsSync(asset.path)) return undefined;
 
-    const extra = clip.kind === 'image' ? ['-loop', '1', '-t', layerDur.toFixed(4)] : [];
+    const isWebm = clip.kind === 'video' && asset.path.toLowerCase().endsWith('.webm');
+    const extra =
+      clip.kind === 'image'
+        ? ['-loop', '1', '-t', layerDur.toFixed(4)]
+        : isWebm
+        ? ['-c:v', 'libvpx-vp9']
+        : [];
     const inIdx = addInput(asset.path, extra);
     const s0 = clip.sourceStart ?? 0;
     const ops: string[] = [];
@@ -802,7 +1148,14 @@ export class ExportManager {
     }
 
     const lut = buildGradeLutFilter(clip, tmpDir, idxSeed);
-    if (clip.transform?.zoom && clip.transform.scale >= 1.0) {
+    const tf = clip.transform;
+    const hasKfs = Boolean(tf?.keyframes?.length);
+    const baseTr = transformAt(tf, 0);
+    const cropOp = buildNormalizedCropFilter(tf);
+    const stabOp = clip.kind === 'video' ? buildStabilizeFilter(clip.stabilize) : undefined;
+    const keyOp = buildChromaKeyFilter(clip.chromaKey);
+
+    if (!hasKfs && !cropOp && !keyOp && !stabOp && !(tf?.cornerRadius && tf.cornerRadius > 0.001) && tf?.zoom && tf.scale >= 1.0 && Math.abs(baseTr.rotation) < 0.05 && baseTr.opacity >= 0.999) {
       ops.push(
         'format=rgba',
         `scale=${size.width}:${size.height}:force_original_aspect_ratio=decrease:flags=lanczos+accurate_rnd`,
@@ -814,10 +1167,63 @@ export class ExportManager {
       return finalizeClipChain(`[${inIdx}:v]`, ops, '0', '0');
     }
 
+    const layerLocalT = `(t-${leadIn.toFixed(4)})`;
+    const layerLocalTGeQ = `(T-${leadIn.toFixed(4)})`;
+    const timelineClipLocalT = `(t-${clip.start.toFixed(4)})`;
+    const scaleKf = buildKeyframeTimeExpr(tf?.keyframes, (k) => k.scale, tf?.scale ?? 1, layerLocalT);
+    const xKf = buildKeyframeTimeExpr(tf?.keyframes, (k) => k.x, tf?.x ?? 0, timelineClipLocalT);
+    const yKf = buildKeyframeTimeExpr(tf?.keyframes, (k) => k.y, tf?.y ?? 0, timelineClipLocalT);
+    const rotKf = buildKeyframeTimeExpr(tf?.keyframes, (k) => k.rotation, tf?.rotation ?? 0, layerLocalT);
+    const opKf = buildKeyframeTimeExpr(tf?.keyframes, (k) => k.opacity, tf?.opacity ?? 1, layerLocalTGeQ);
+
     const { scaledW, scaledH, xExpr, yExpr } = buildScaledOffset(clip, size);
-    ops.push(`scale=${scaledW}:${scaledH}:force_original_aspect_ratio=decrease:flags=lanczos+accurate_rnd`);
+    if (stabOp) ops.push(stabOp);
+    if (cropOp) ops.push(cropOp);
+    if (scaleKf.animated) {
+      ops.push(
+        `scale=${size.width}:${size.height}:force_original_aspect_ratio=decrease:flags=lanczos+accurate_rnd`,
+        `scale=w='max(2,trunc(iw*(${scaleKf.expr})/2)*2)':h=-2:eval=frame:flags=lanczos`
+      );
+    } else if (plan.reveal?.kind === 'zoomIn') {
+      const rStart = Math.max(0, plan.reveal.start - layerStart);
+      const rDur = Math.max(0.02, plan.reveal.end - plan.reveal.start);
+      const raw = `min(1,max(0,(t-${rStart.toFixed(4)})/${rDur.toFixed(4)}))`;
+      const smooth = `(${raw}*${raw}*(3-2*${raw}))`;
+      ops.push(
+        `scale=${scaledW}:${scaledH}:force_original_aspect_ratio=decrease:flags=lanczos+accurate_rnd`,
+        `scale=w='max(2,trunc(iw*(0.78+0.22*${smooth})/2)*2)':h=-2:eval=frame:flags=lanczos`
+      );
+    } else if ((tf?.cornerRadius ?? 0) > 0.001 && !hasKfs) {
+      const exactBox = computeFittedDimensions(asset.width, asset.height, scaledW, scaledH, tf);
+      ops.push(`scale=${exactBox.w}:${exactBox.h}:flags=lanczos+accurate_rnd`);
+    } else {
+      ops.push(`scale=${scaledW}:${scaledH}:force_original_aspect_ratio=decrease:flags=lanczos+accurate_rnd`);
+    }
     if (lut) ops.push(lut);
     ops.push('format=rgba');
-    return finalizeClipChain(`[${inIdx}:v]`, ops, xExpr, yExpr);
+    if (keyOp) ops.push(keyOp);
+
+    if (rotKf.animated) {
+      const radExpr = `((${rotKf.expr})*PI/180)`;
+      ops.push(`rotate='${radExpr}':ow='hypot(iw,ih)':oh='hypot(iw,ih)':c=black@0`);
+    } else if (Math.abs(baseTr.rotation) > 0.05) {
+      const rad = ((baseTr.rotation * Math.PI) / 180).toFixed(6);
+      ops.push(`rotate=${rad}:ow='rotw(${rad})':oh='roth(${rad})':c=black@0`);
+    }
+
+    if (opKf.animated) {
+      const opExpr = `min(1,max(0,${opKf.expr}))`;
+      ops.push(`geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*(${opExpr})'`);
+    } else if (baseTr.opacity < 0.999) {
+      ops.push(`colorchannelmixer=aa=${Math.max(0, baseTr.opacity).toFixed(4)}`);
+    }
+
+    const overlayX = xKf.animated
+      ? `(W-w)/2+(${xKf.expr})*${size.width}`
+      : xExpr;
+    const overlayY = yKf.animated
+      ? `(H-h)/2+(${yKf.expr})*${size.height}`
+      : yExpr;
+    return finalizeClipChain(`[${inIdx}:v]`, ops, overlayX, overlayY);
   }
 }

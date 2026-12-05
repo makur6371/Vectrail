@@ -8,7 +8,13 @@ export type PluginMarketplaceCategory =
 
 export type PluginMarketplaceStatus = 'installed' | 'built_in' | 'coming_soon';
 
-export type MarketplaceActionType = 'open_dji' | 'open_media' | 'open_templates' | 'roadmap';
+export type MarketplaceActionType =
+  | 'open_dji'
+  | 'open_media'
+  | 'open_templates'
+  | 'open_highlights'
+  | 'open_dubbing'
+  | 'roadmap';
 
 export interface MarketplaceCategoryTab {
   id: PluginMarketplaceCategory;
@@ -102,6 +108,34 @@ export const PLUGIN_MARKETPLACE_CATALOG: MarketplacePluginEntry[] = [
     actionType: 'open_dji',
   },
   {
+    id: 'highlight-clipper',
+    runtimePluginId: 'highlight-clipper',
+    category: 'workflow',
+    status: 'installed',
+    version: '0.1.0',
+    author: 'Vectrail Official',
+    name: 'Long-Video Highlight Clipper',
+    nameZh: '长视频高光拆条',
+    tagline: 'Extract viral hooks, highlights & captions from podcasts or courses',
+    taglineZh: '自动提取播客/访谈/网课高光片段、Hook 评分与发布文案',
+    description:
+      'Analyzes transcribed long-form videos (local or imported via link), ranks high-retention hook segments, generates ready-to-post captions, and appends selected cuts to V1/A1.',
+    descriptionZh:
+      '针对本地或链接导入的长视频转录内容自动识别黄金前 3 秒 Hook 与高密度段落，生成发布文案并一键附带 30ms 淡入淡出插入时间线。',
+    capabilities: [
+      'Hook strength & speech-density segment scoring',
+      'Ready-to-copy social captions per highlight',
+      'One-click multi-segment timeline assembly',
+    ],
+    capabilitiesZh: [
+      '支持 Hook 强度与口播密度智能打分排序',
+      '为每条切片生成可直接复制的社媒发布文案',
+      '勾选高光片段一键写入 V1/A1 并支持导出剪映/FCPXML',
+    ],
+    tags: ['播客切片', '高光提取', 'Hook', 'MCP'],
+    actionType: 'open_highlights',
+  },
+  {
     id: 'editing-templates-engine',
     category: 'editing_templates',
     status: 'built_in',
@@ -184,30 +218,31 @@ export const PLUGIN_MARKETPLACE_CATALOG: MarketplacePluginEntry[] = [
   },
   {
     id: 'voice-clone-dubbing',
+    runtimePluginId: 'voice-clone-dubbing',
     category: 'audio_voice',
-    status: 'coming_soon',
-    version: 'Roadmap',
-    author: 'Vectrail Ecosystem',
+    status: 'installed',
+    version: '0.1.0',
+    author: 'Vectrail Official',
     name: 'AI Voiceover & Multi-Language Dubbing',
-    nameZh: 'AI 音色克隆与多语种配音',
+    nameZh: 'AI 云端配音与多语种译制',
     tagline: 'Clone narrator voice, translate scripts, and auto-duck BGM',
-    taglineZh: '声音复刻配音、多语种口播译制与 -14 LUFS 自动避让混音',
+    taglineZh: '全云端 TTS 旁白合成、双语字幕翻译与自动避让配音音轨',
     description:
-      'Create natural voiceovers from scripts or translate existing speech tracks while preserving speaker timbre and timeline pacing.',
+      'Cloud-first TTS voiceover synthesis (OpenAI / ElevenLabs), LLM multi-language bilingual caption translation, and auto-ducked dubbing tracks.',
     descriptionZh:
-      '根据脚本生成拟真旁白或将原片口播译制为多国语言，自动匹配原有时间轴节奏并联动音乐避让。',
+      '免下载本地大模型：调用云端 TTS 合成旁白配音、LLM 一键生成多语种双语字幕并自动为背景音乐设置闪避。',
     capabilities: [
-      'Short-sample voice cloning & emotion control',
-      'Multi-language dubbing synced to subtitle cues',
-      'Broadcast -14 LUFS loudness normalization',
+      'Cloud TTS narration (OpenAI / ElevenLabs) with auto caption words',
+      'Multi-language bilingual caption translation via Cloud LLM',
+      'Automatic BGM audio ducking under generated voiceovers',
     ],
     capabilitiesZh: [
-      '短样本音色克隆与语速情绪调节',
-      '按字幕时间轴精准对齐的多语种译制配音',
-      '自动完成人声压缩与背景音乐避让',
+      '云端 TTS 旁白生成并自动生成时间轴字幕词',
+      '基于云端大模型的双语对照字幕翻译与外语配音轨合成',
+      '入轨自动为已有背景音乐设置闪避避让 (Ducking)',
     ],
-    tags: ['TTS', '音色克隆', '多语种', 'LUFS'],
-    actionType: 'roadmap',
+    tags: ['TTS', '双语字幕', '多语种', 'Cloud'],
+    actionType: 'open_dubbing',
   },
   {
     id: 'podcast-batch-pipeline',

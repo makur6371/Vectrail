@@ -24,6 +24,7 @@ interface Point {
 
 export interface MagicShowSession {
   runId?: string;
+  kind?: 'magic' | 'replay';
   choreography: MagicChoreography;
   summary: string;
   detail: string;
@@ -301,6 +302,7 @@ function drawPointerCursor(
   color: string,
   name: string,
   activity?: string,
+  detail?: string,
   alpha = 1
 ): void {
   if (alpha <= 0.01) return;
@@ -331,10 +333,13 @@ function drawPointerCursor(
 
   // Pill badge
   const labelText = activity ? `${name} · ${activity}` : name;
+  const detailText = detail ? detail.slice(0, 42) : '';
   ctx.font = '600 10.5px Inter, system-ui, sans-serif';
   const metrics = ctx.measureText(labelText);
-  const pillW = Math.min(220, metrics.width + 14);
-  const pillH = 18;
+  ctx.font = '500 9px Inter, system-ui, sans-serif';
+  const detailMetrics = detailText ? ctx.measureText(detailText) : null;
+  const pillW = Math.min(250, Math.max(metrics.width, detailMetrics?.width ?? 0) + 14);
+  const pillH = detailText ? 30 : 18;
   const px = 11;
   const py = 17;
 
@@ -349,8 +354,93 @@ function drawPointerCursor(
   const isLight = color.toLowerCase() === '#eaecef' || color.toLowerCase() === '#f2f2f0';
   ctx.fillStyle = isLight ? '#111111' : '#FFFFFF';
   ctx.textBaseline = 'middle';
-  ctx.fillText(labelText, px + 7, py + pillH / 2 + 0.5, pillW - 14);
+  ctx.font = '600 10.5px Inter, system-ui, sans-serif';
+  ctx.fillText(labelText, px + 7, detailText ? py + 10 : py + pillH / 2 + 0.5, pillW - 14);
+  if (detailText) {
+    ctx.globalAlpha = alpha * 0.82;
+    ctx.font = '500 9px Inter, system-ui, sans-serif';
+    ctx.fillText(detailText, px + 7, py + 21.5, pillW - 14);
+    ctx.globalAlpha = alpha;
+  }
 
+  ctx.restore();
+}
+
+function drawReplayTicker(
+  ctx: CanvasRenderingContext2D,
+  area: Rect,
+  steps: MagicChoreoStep[],
+  elapsed: number,
+  total: number
+): void {
+  const fade = Math.min(1, Math.max(0, Math.min(elapsed / 240, (total - elapsed) / 320)));
+  if (fade <= 0.01) return;
+  const panelW = Math.min(304, Math.max(236, area.w * 0.34));
+  const x = area.x + area.w - panelW - 14;
+  const y = area.y + 14;
+  const visible = steps.filter((s) => s.startMs <= elapsed + 140).slice(-7);
+  const rowH = 24;
+  const panelH = 32 + Math.max(1, visible.length) * rowH + 10;
+
+  ctx.save();
+  ctx.globalAlpha = fade;
+  ctx.beginPath();
+  ctx.roundRect(x, y, panelW, panelH, 10);
+  ctx.fillStyle = 'rgba(10, 11, 14, 0.74)';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  const done = steps.filter((s) => s.endMs <= elapsed).length;
+  ctx.font = '600 8.5px Inter, system-ui, sans-serif';
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.62)';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('ACTION REPLAY', x + 10, y + 15);
+  ctx.font = '600 9.5px Inter, system-ui, sans-serif';
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
+  const counter = `${done}/${steps.length}`;
+  ctx.fillText(counter, x + panelW - 10 - ctx.measureText(counter).width, y + 15);
+
+  let rowY = y + 28;
+  for (const step of visible) {
+    const active = elapsed >= step.startMs && elapsed <= step.endMs;
+    const finished = step.endMs <= elapsed;
+    if (active) {
+      ctx.beginPath();
+      ctx.roundRect(x + 6, rowY, panelW - 12, rowH - 3, 5);
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.08)';
+      ctx.fill();
+    }
+    ctx.beginPath();
+    ctx.arc(x + 14, rowY + (rowH - 3) / 2, 2.6, 0, Math.PI * 2);
+    ctx.fillStyle = step.actor.color;
+    ctx.globalAlpha = fade * (finished ? 0.55 : 1);
+    ctx.fill();
+    ctx.globalAlpha = fade;
+
+    ctx.font = '500 9.5px Inter, system-ui, sans-serif';
+    ctx.fillStyle = finished ? 'rgba(255, 255, 255, 0.5)' : 'rgba(255, 255, 255, 0.94)';
+    const text = step.detail ? `${step.label} · ${step.detail}` : step.label;
+    ctx.fillText(text.slice(0, 38), x + 22, rowY + (rowH - 3) / 2 + 0.5, panelW - 32);
+    rowY += rowH;
+  }
+  if (!visible.length) {
+    ctx.font = '500 9.5px Inter, system-ui, sans-serif';
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.4)';
+    ctx.fillText('Waiting for first action…', x + 14, rowY + 8);
+  }
+
+  const barY = y + panelH - 6;
+  ctx.beginPath();
+  ctx.roundRect(x + 10, barY, panelW - 20, 2, 1);
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.16)';
+  ctx.fill();
+  const progress = Math.max(0, Math.min(1, elapsed / Math.max(1, total)));
+  ctx.beginPath();
+  ctx.roundRect(x + 10, barY, Math.max(2, (panelW - 20) * progress), 2, 1);
+  ctx.fillStyle = '#FF6B35';
+  ctx.fill();
   ctx.restore();
 }
 
@@ -930,8 +1020,13 @@ export const MagicOverlay: React.FC<MagicOverlayProps> = ({
             actor.color,
             actor.name,
             returningHome ? undefined : currentStep.label,
+            returningHome ? undefined : currentStep.detail,
             alpha
           );
+        }
+
+        if (sr.session.kind === 'replay' && viewerRect) {
+          drawReplayTicker(ctx, viewerRect, choreography.steps, elapsed, choreography.totalDurationMs);
         }
 
         if (elapsed >= choreography.totalDurationMs) {
@@ -1024,7 +1119,16 @@ export const MagicOverlay: React.FC<MagicOverlayProps> = ({
               drawClickRipple(ctx, pr.to.x, pr.to.y, color, age / 420);
             }
             const bob = moveT >= 1 ? Math.sin((now / 1000) * 2.2) * 2.2 : 0;
-            drawPointerCursor(ctx, pr.current.x, pr.current.y + bob, color, curAgent.name, curAgent.activity, fadeAlpha);
+            drawPointerCursor(
+              ctx,
+              pr.current.x,
+              pr.current.y + bob,
+              color,
+              curAgent.name,
+              curAgent.activity,
+              undefined,
+              fadeAlpha
+            );
           }
         }
       }

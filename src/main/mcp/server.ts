@@ -10,8 +10,32 @@ import { callMCPTool, MCP_INSTRUCTIONS, MCP_TOOL_DEFINITIONS } from './tools';
 
 export const MCP_DEFAULT_PORT = 47920;
 
-function runtimePortFile(): string {
+export function runtimePortFile(): string {
   return path.join(getCacheDir('Runtime'), 'mcp-port.json');
+}
+
+export function findBridgeScript(): string {
+  const candidates = [
+    path.resolve(__dirname, './bridge.js'),
+    path.resolve(__dirname, '../mcp/bridge.js'),
+    path.resolve(__dirname, '../../../dist-electron/main/mcp/bridge.js'),
+    path.resolve(process.cwd(), 'dist-electron/main/mcp/bridge.js'),
+  ];
+  return candidates.find((p) => fs.existsSync(p)) ?? candidates[0];
+}
+
+export function ensureRuntimeBridgeScript(): string {
+  const src = findBridgeScript();
+  const dest = path.join(getCacheDir('Runtime'), 'vectrail-mcp-bridge.js');
+  try {
+    if (fs.existsSync(src)) {
+      fs.copyFileSync(src, dest);
+      return dest;
+    }
+  } catch {
+    // fall back to source path if copy fails
+  }
+  return fs.existsSync(dest) ? dest : src;
 }
 
 interface JsonRpcRequest {
@@ -76,6 +100,7 @@ export class MCPServer {
 
   start(port = MCP_DEFAULT_PORT): void {
     if (this.server || !this.enabled) return;
+    ensureRuntimeBridgeScript();
     const srv = http.createServer((req, res) => {
       void this.handleHttp(req, res);
     });
@@ -95,6 +120,7 @@ export class MCPServer {
       this.listeningPort = addr?.port ?? port;
       this.running = true;
       if (port === MCP_DEFAULT_PORT) this.problem = undefined;
+      ensureRuntimeBridgeScript();
       try {
         fs.writeFileSync(
           runtimePortFile(),

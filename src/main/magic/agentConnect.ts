@@ -4,8 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { ProjectStore } from '../state';
 import { callMCPTool, MCP_TOOL_DEFINITIONS } from '../mcp/tools';
-import { MCP_DEFAULT_PORT, MCPServer } from '../mcp/server';
-import { getCacheDir } from '../engine/ffmpeg';
+import { ensureRuntimeBridgeScript, MCPServer, runtimePortFile } from '../mcp/server';
 import { getCloudAiConfig } from '../settings';
 import { analyzeMusicAsset, analyzeVisualAsset, computeClipSceneTags, getMediaNote } from '../engine/analyzer';
 import { BUILT_IN_LOOKS } from '../../shared/colorGrade';
@@ -21,42 +20,37 @@ import {
   MagicStage,
 } from '../../shared/types';
 
-export type AgentTarget = 'codex' | 'claudeCode' | 'claudeDesktop';
-
-export interface AgentTargetStatus {
-  id: AgentTarget;
-  title: string;
-  installed: boolean;
-  connected: boolean;
-  detail: string;
+export interface McpStdioTargetInfo {
+  bridgePath: string;
+  portFile: string;
+  stdioCommand: string;
+  stdioArgs: string[];
+  stdioEnv?: Record<string, string>;
 }
 
-function codexConfigPath(): string {
-  return path.join(os.homedir(), '.codex', 'config.toml');
-}
-
-function claudeCodeConfigPath(): string {
-  return path.join(os.homedir(), '.claude.json');
-}
-
-function claudeDesktopConfigPath(): string {
-  const appData = process.env.APPDATA ?? path.join(os.homedir(), 'AppData', 'Roaming');
-  return path.join(appData, 'Claude', 'claude_desktop_config.json');
-}
-
-function findBridgeScript(): string {
-  return path.resolve(__dirname, '../mcp/bridge.js');
-}
-
-export function ensureStableBridgeCopy(): string {
-  const src = findBridgeScript();
-  const dest = path.join(getCacheDir('Runtime'), 'vectrail-mcp-bridge.js');
+export function getMcpStdioTarget(): McpStdioTargetInfo {
+  const bridgePath = ensureRuntimeBridgeScript();
+  const portFile = runtimePortFile();
+  let isPackaged = false;
   try {
-    fs.copyFileSync(src, dest);
-    return dest;
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const electronMod = require('electron') as { app?: { isPackaged?: boolean } } | string;
+    if (typeof electronMod === 'object' && electronMod?.app?.isPackaged) {
+      isPackaged = true;
+    }
   } catch {
-    return src;
+    isPackaged = false;
   }
+  const nodeBin = findOnPath('node');
+  const useElectronAsNode = isPackaged && !nodeBin;
+  const stdioCommand = useElectronAsNode ? process.execPath : nodeBin ?? 'node';
+  return {
+    bridgePath,
+    portFile,
+    stdioCommand,
+    stdioArgs: [bridgePath],
+    ...(useElectronAsNode ? { stdioEnv: { ELECTRON_RUN_AS_NODE: '1' } } : {}),
+  };
 }
 
 function resolveWinCliCommand(
@@ -118,35 +112,6 @@ function extractCliError(stderr: string, stdout: string, worker: string, code: n
   return picked.length > 600 ? `${picked.slice(0, 597)}...` : picked;
 }
 
-function commandPathIsValid(cmd: string, firstArg?: string): boolean {
-  if (!cmd) return false;
-  const cmdOk = path.isAbsolute(cmd) ? fs.existsSync(cmd) : Boolean(findOnPath(cmd));
-  if (!cmdOk) return false;
-  if (firstArg && !fs.existsSync(firstArg)) return false;
-  return true;
-}
-
-function extractCodexSectionTargets(toml: string, sectionHeader = '[mcp_servers.vectrail]'): { command?: string; firstArg?: string } {
-  const lines = toml.split(/\r?\n/);
-  let inSection = false;
-  let command: string | undefined;
-  let firstArg: string | undefined;
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (trimmed === sectionHeader) {
-      inSection = true;
-      continue;
-    }
-    if (inSection && trimmed.startsWith('[')) break;
-    if (!inSection) continue;
-    const cmdMatch = trimmed.match(/^command\s*=\s*"([^"]+)"/);
-    if (cmdMatch) command = cmdMatch[1].replace(/\\\\/g, '\\');
-    const argsMatch = trimmed.match(/^args\s*=\s*\[\s*"([^"]+)"/);
-    if (argsMatch) firstArg = argsMatch[1].replace(/\\\\/g, '\\');
-  }
-  return { command, firstArg };
-}
-
 function findOnPath(cmd: string): string | undefined {
   const exts = process.platform === 'win32' ? ['.exe', '.cmd', '.bat', ''] : [''];
   const dirs = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean);
@@ -157,178 +122,6 @@ function findOnPath(cmd: string): string | undefined {
     }
   }
   return undefined;
-}
-
-function removeTomlMcpSections(text: string): string {
-  const lines = text.split(/\r?\n/);
-  const out: string[] = [];
-  let skipping = false;
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (trimmed === '[mcp_servers.vectrail]' || trimmed === '[mcp_servers.editroom]') {
-      skipping = true;
-      continue;
-    }
-    if (skipping && trimmed.startsWith('[')) {
-      skipping = false;
-    }
-    if (!skipping) out.push(line);
-  }
-  return out.join('\n').trimEnd();
-}
-
-export function getAgentStatuses(): AgentTargetStatus[] {
-  const codexExists = fs.existsSync(path.dirname(codexConfigPath())) || Boolean(findOnPath('codex'));
-  const codexContent = fs.existsSync(codexConfigPath()) ? fs.readFileSync(codexConfigPath(), 'utf8') : '';
-  const codexTargets = extractCodexSectionTargets(codexContent, '[mcp_servers.vectrail]');
-  const codexConnected =
-    codexContent.includes('[mcp_servers.vectrail]') &&
-    commandPathIsValid(codexTargets.command ?? '', codexTargets.firstArg);
-
-  const claudeCli = findOnPath('claude');
-  let claudeCodeConnected = false;
-  if (fs.existsSync(claudeCodeConfigPath())) {
-    try {
-      const json = JSON.parse(fs.readFileSync(claudeCodeConfigPath(), 'utf8')) as { mcpServers?: Record<string, unknown> };
-      const entry = json.mcpServers?.vectrail as { command?: string; args?: string[] } | undefined;
-      claudeCodeConnected = Boolean(entry && commandPathIsValid(entry.command ?? '', entry.args?.[0]));
-    } catch {
-      // ignore
-    }
-  }
-
-  const cdPath = claudeDesktopConfigPath();
-  const cdInstalled = fs.existsSync(path.dirname(cdPath));
-  let cdConnected = false;
-  if (fs.existsSync(cdPath)) {
-    try {
-      const json = JSON.parse(fs.readFileSync(cdPath, 'utf8')) as { mcpServers?: Record<string, unknown> };
-      const entry = json.mcpServers?.vectrail as { command?: string; args?: string[] } | undefined;
-      cdConnected = Boolean(entry && commandPathIsValid(entry.command ?? '', entry.args?.[0]));
-    } catch {
-      // ignore
-    }
-  }
-
-  return [
-    {
-      id: 'codex',
-      title: 'Codex / ChatGPT',
-      installed: codexExists,
-      connected: codexConnected,
-      detail: codexConfigPath(),
-    },
-    {
-      id: 'claudeCode',
-      title: 'Claude Code',
-      installed: Boolean(claudeCli) || fs.existsSync(claudeCodeConfigPath()),
-      connected: claudeCodeConnected,
-      detail: claudeCodeConfigPath(),
-    },
-    {
-      id: 'claudeDesktop',
-      title: 'Claude Desktop',
-      installed: cdInstalled,
-      connected: cdConnected,
-      detail: cdPath,
-    },
-  ];
-}
-
-export function connectAgent(target: AgentTarget): AgentTargetStatus[] {
-  let isPackaged = false;
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const electronMod = require('electron') as { app?: { isPackaged?: boolean } } | string;
-    if (typeof electronMod === 'object' && electronMod?.app?.isPackaged) {
-      isPackaged = true;
-    }
-  } catch {
-    isPackaged = false;
-  }
-  const nodeBin = findOnPath('node');
-  const useStableNodeBridge = isPackaged && Boolean(nodeBin);
-  const useElectronAsNode = isPackaged && !useStableNodeBridge;
-  const cmdBin = useStableNodeBridge
-    ? nodeBin!
-    : useElectronAsNode
-    ? process.execPath
-    : process.execPath.toLowerCase().endsWith('node.exe')
-    ? process.execPath
-    : nodeBin ?? 'node';
-  const bridgeArgs = [useStableNodeBridge ? ensureStableBridgeCopy() : findBridgeScript()];
-  const escapedCmd = cmdBin.replace(/\\/g, '\\\\');
-  const escapedArgs = bridgeArgs.map((a) => `"${a.replace(/\\/g, '\\\\')}"`).join(', ');
-
-  if (target === 'codex') {
-    const cfg = codexConfigPath();
-    fs.mkdirSync(path.dirname(cfg), { recursive: true });
-    const existing = fs.existsSync(cfg) ? fs.readFileSync(cfg, 'utf8') : '';
-    const backup = `${cfg}.before-vectrail`;
-    if (existing && !fs.existsSync(backup)) {
-      fs.writeFileSync(backup, existing, 'utf8');
-    }
-    const cleaned = removeTomlMcpSections(existing);
-    const block = [
-      '[mcp_servers.vectrail]',
-      `command = "${escapedCmd}"`,
-      `args = [${escapedArgs}]`,
-      ...(useElectronAsNode ? ['env = { ELECTRON_RUN_AS_NODE = "1" }'] : []),
-      'startup_timeout_sec = 30',
-      'tool_timeout_sec = 300',
-    ].join('\n');
-    fs.writeFileSync(cfg, cleaned ? `${cleaned}\n\n${block}\n` : `${block}\n`, 'utf8');
-  } else if (target === 'claudeCode' || target === 'claudeDesktop') {
-    const cfg = target === 'claudeCode' ? claudeCodeConfigPath() : claudeDesktopConfigPath();
-    fs.mkdirSync(path.dirname(cfg), { recursive: true });
-    let json: Record<string, unknown> = {};
-    if (fs.existsSync(cfg)) {
-      try {
-        json = JSON.parse(fs.readFileSync(cfg, 'utf8')) as Record<string, unknown>;
-      } catch {
-        json = {};
-      }
-    }
-    const servers = ((json.mcpServers as Record<string, unknown>) ?? {});
-    delete servers.editroom;
-    servers.vectrail = {
-      command: cmdBin,
-      args: bridgeArgs,
-      env: {
-        ...(useElectronAsNode ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
-        VECTRAIL_MCP_PORT: String(MCP_DEFAULT_PORT),
-        VECTRAIL_MCP_CLIENT: 'Claude',
-      },
-    };
-    json.mcpServers = servers;
-    fs.writeFileSync(cfg, JSON.stringify(json, null, 2), 'utf8');
-  }
-  return getAgentStatuses();
-}
-
-export function disconnectAgent(target: AgentTarget): AgentTargetStatus[] {
-  if (target === 'codex') {
-    const cfg = codexConfigPath();
-    if (fs.existsSync(cfg)) {
-      const cleaned = removeTomlMcpSections(fs.readFileSync(cfg, 'utf8'));
-      fs.writeFileSync(cfg, cleaned ? `${cleaned}\n` : '', 'utf8');
-    }
-  } else {
-    const cfg = target === 'claudeCode' ? claudeCodeConfigPath() : claudeDesktopConfigPath();
-    if (fs.existsSync(cfg)) {
-      try {
-        const json = JSON.parse(fs.readFileSync(cfg, 'utf8')) as { mcpServers?: Record<string, unknown> };
-        if (json.mcpServers) {
-          delete json.mcpServers.editroom;
-          delete json.mcpServers.vectrail;
-          fs.writeFileSync(cfg, JSON.stringify(json, null, 2), 'utf8');
-        }
-      } catch {
-        // ignore
-      }
-    }
-  }
-  return getAgentStatuses();
 }
 
 export type { MagicBackend };

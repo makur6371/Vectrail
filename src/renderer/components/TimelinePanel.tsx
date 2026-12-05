@@ -462,6 +462,11 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
         else if (clip.speed && Math.abs(clip.speed - 1) > 0.01) badges.push(`${clip.speed.toFixed(1)}x`);
         if (clip.reversed) badges.push('REV');
         if (clip.transitionIn) badges.push(clip.transitionIn.kind === 'dipToBlack' ? 'DIP' : clip.transitionIn.kind.toUpperCase());
+        if (clip.transform?.keyframes?.length) badges.push(`◆${clip.transform.keyframes.length}`);
+        if (clip.chromaKey) badges.push('KEY');
+        if (clip.stabilize && clip.stabilize !== 'off') badges.push('STAB');
+        if (clip.transform && (clip.transform.scale < 0.85 || (clip.transform.cornerRadius ?? 0) > 0.01)) badges.push('PIP');
+        if (clip.audioEnhance && clip.audioEnhance !== 'off') badges.push(clip.audioEnhance === 'studio' ? 'STUDIO' : 'DENOISE');
         if (badges.length > 0 && w > 54) {
           ctx.font = '600 9px "JetBrains Mono", Consolas, monospace';
           ctx.fillStyle = 'rgba(255, 74, 28, 0.9)';
@@ -1549,6 +1554,9 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                       { kind: 'dissolve', label: L('入场叠化 (0.5s)', 'Dissolve In (0.5s)') },
                       { kind: 'dipToBlack', label: L('黑场过渡 (0.5s)', 'Dip to Black (0.5s)') },
                       { kind: 'wipe', label: L('擦除转场 (0.5s)', 'Wipe In (0.5s)') },
+                      { kind: 'slideLeft', label: L('左推入转场 (0.5s)', 'Slide Left (0.5s)') },
+                      { kind: 'slideUp', label: L('上推入转场 (0.5s)', 'Slide Up (0.5s)') },
+                      { kind: 'zoomIn', label: L('缩放切入 (0.5s)', 'Zoom In (0.5s)') },
                     ] as Array<{ kind: TransitionKind; label: string }>
                   ).map((tr) => ({
                     label: tr.label,

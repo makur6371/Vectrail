@@ -3,14 +3,44 @@ import { bakeGradeLUT, GRADE_CUBE_DIM, isGradeNeutral, parseCubeText, ParsedCube
 import {
   clipEnd,
   clipFadeGainAt,
+  hexToRgba,
   rgbaToHex,
   transitionEdgeProgress,
   transitionPlanForClip,
 } from '../../shared/project';
 import { clipSourceTimeAt, clipSpeedAt } from '../../shared/speedRamp';
-import { transformAt } from '../../shared/zoomMove';
-import { buildCaptionBlocks } from '../../shared/captions';
-import { isWebCodecsAvailable, WebCodecsVideoProvider } from './webcodecsPlayer';
+import { normalizeCrop, transformAt } from '../../shared/zoomMove';
+import {
+  buildCaptionBlocks,
+  isCaptionWordEmphasized,
+  joinCaptionWords,
+  needsCaptionSpace,
+} from '../../shared/captions';
+import { WebCodecsVideoProvider } from './webcodecsPlayer';
+
+function textEntranceMotion(entrance: TextStyle['entrance'], localT: number): {
+  scale: number;
+  dyFrac: number;
+  alpha: number;
+} {
+  if (!entrance || entrance === 'none') return { scale: 1, dyFrac: 0, alpha: 1 };
+  const dur = 0.28;
+  const p = Math.min(1, Math.max(0, localT / dur));
+  const smooth = p * p * (3 - 2 * p);
+  if (entrance === 'fade') {
+    return { scale: 1, dyFrac: 0, alpha: smooth };
+  }
+  if (entrance === 'slideUp') {
+    return { scale: 1, dyFrac: 0.04 * (1 - smooth), alpha: smooth };
+  }
+  // Spring-like overshoot pop
+  const overshoot = p < 0.7 ? 0.72 + (1.08 - 0.72) * (p / 0.7) : 1.08 - 0.08 * ((p - 0.7) / 0.3);
+  return {
+    scale: Math.min(1.12, Math.max(0.7, overshoot)),
+    dyFrac: 0,
+    alpha: Math.min(1, p / 0.35),
+  };
+}
 
 function drawTextOverlay(ctx: CanvasRenderingContext2D, tStyle: TextStyle, W: number, H: number): void {
   const px = (tStyle.size / 1080) * H;
@@ -19,6 +49,14 @@ function drawTextOverlay(ctx: CanvasRenderingContext2D, tStyle: TextStyle, W: nu
   ctx.textBaseline = 'middle';
   const cx = tStyle.x * W;
   const cy = tStyle.y * H;
+  const rotRad = ((tStyle.rotation ?? 0) * Math.PI) / 180;
+  ctx.save();
+  if (Math.abs(rotRad) > 1e-4) {
+    ctx.translate(cx, cy);
+    ctx.rotate(rotRad);
+  }
+  const tx = Math.abs(rotRad) > 1e-4 ? 0 : cx;
+  const ty = Math.abs(rotRad) > 1e-4 ? 0 : cy;
 
   if (tStyle.bgColor && (tStyle.bgColor.a ?? 1) > 0) {
     const pad = ((tStyle.bgPadding ?? 16) / 1080) * H;
@@ -29,7 +67,7 @@ function drawTextOverlay(ctx: CanvasRenderingContext2D, tStyle: TextStyle, W: nu
     ctx.globalAlpha = prevAlpha * Math.min(1, Math.max(0, tStyle.bgColor.a ?? 0.75));
     ctx.fillStyle = rgbaToHex(tStyle.bgColor);
     ctx.beginPath();
-    ctx.roundRect(cx - boxW / 2, cy - boxH / 2, boxW, boxH, Math.min(boxH / 2, pad * 0.75 + 4));
+    ctx.roundRect(tx - boxW / 2, ty - boxH / 2, boxW, boxH, Math.min(boxH / 2, pad * 0.75 + 4));
     ctx.fill();
     ctx.globalAlpha = prevAlpha;
   }
@@ -40,11 +78,12 @@ function drawTextOverlay(ctx: CanvasRenderingContext2D, tStyle: TextStyle, W: nu
     ctx.miterLimit = 2;
     ctx.lineWidth = strokeW * 2;
     ctx.strokeStyle = rgbaToHex(tStyle.strokeColor ?? { r: 0, g: 0, b: 0, a: 1 });
-    ctx.strokeText(tStyle.string, cx, cy);
+    ctx.strokeText(tStyle.string, tx, ty);
   }
 
   ctx.fillStyle = rgbaToHex(tStyle.color);
-  ctx.fillText(tStyle.string, cx, cy);
+  ctx.fillText(tStyle.string, tx, ty);
+  ctx.restore();
 }
 
 function drawCaptionOverlay(
@@ -55,28 +94,137 @@ function drawCaptionOverlay(
   W: number,
   H: number
 ): void {
-  const fontPx = Math.round((captionStyle.size / 1080) * H);
+  const baseFontPx = Math.round((captionStyle.size / 1080) * H);
+  const preset = captionStyle.preset ?? 'classic';
   ctx.save();
-  ctx.font = `700 ${fontPx}px Inter, Segoe UI, sans-serif`;
   ctx.textBaseline = 'middle';
-  ctx.lineWidth = Math.max(2, fontPx * 0.12);
-  ctx.strokeStyle = 'rgba(0,0,0,0.85)';
+  ctx.lineJoin = 'round';
+  ctx.strokeStyle = preset === 'neonGlow' ? 'rgba(16,16,56,0.92)' : 'rgba(0,0,0,0.85)';
   const cy = captionStyle.position * H;
-  if (captionStyle.highlight && active.words.length > 0) {
-    const spaceW = ctx.measureText(' ').width;
+
+  const rawFull = joinCaptionWords(active.words);
+  const hasBilingualBreak = rawFull.includes('\n');
+
+  if (hasBilingualBreak) {
+    const lines = rawFull.split(/\r?\n/).filter((l) => l.trim().length > 0);
+    const primary = lines[0] ?? '';
+    const secondary = lines.slice(1).join(' ');
+    ctx.font = `700 ${baseFontPx}px Inter, "Microsoft YaHei", sans-serif`;
+    const pW = ctx.measureText(primary).width;
+    const secPx = Math.max(12, Math.round(baseFontPx * 0.72));
+    ctx.font = `600 ${secPx}px Inter, "Microsoft YaHei", sans-serif`;
+    const sW = secondary ? ctx.measureText(secondary).width : 0;
+    const maxW = Math.max(pW, sW);
+    const fit = Math.min(1, (W * 0.88) / Math.max(1, maxW));
+    const pPx = Math.round(baseFontPx * fit);
+    const sPx = Math.round(secPx * fit);
+    const gap = secondary ? pPx * 0.65 : 0;
+    if (preset === 'viralPill') {
+      const padX = pPx * 0.45;
+      const padY = pPx * 0.3;
+      const boxW = maxW * fit + padX * 2;
+      const boxH = pPx * 1.1 + (secondary ? sPx * 1.1 + pPx * 0.25 : 0) + padY * 2;
+      ctx.fillStyle = 'rgba(12, 12, 16, 0.76)';
+      ctx.beginPath();
+      ctx.roundRect(W / 2 - boxW / 2, cy - boxH / 2, boxW, boxH, pPx * 0.35);
+      ctx.fill();
+    }
+    ctx.textAlign = 'center';
+    ctx.font = `700 ${pPx}px Inter, "Microsoft YaHei", sans-serif`;
+    ctx.lineWidth = Math.max(2, pPx * 0.11);
+    ctx.fillStyle = '#FFFFFF';
+    const pY = secondary ? cy - gap * 0.55 : cy;
+    ctx.strokeText(primary, W / 2, pY);
+    ctx.fillText(primary, W / 2, pY);
+    if (secondary) {
+      ctx.font = `600 ${sPx}px Inter, "Microsoft YaHei", sans-serif`;
+      ctx.lineWidth = Math.max(1.5, sPx * 0.1);
+      ctx.fillStyle = '#E6E6EA';
+      const sY = cy + pPx * 0.62;
+      ctx.strokeText(secondary, W / 2, sY);
+      ctx.fillText(secondary, W / 2, sY);
+    }
+    ctx.restore();
+    return;
+  }
+
+  ctx.font = `700 ${baseFontPx}px Inter, "Microsoft YaHei", sans-serif`;
+  const spaceW = ctx.measureText(' ').width;
+  const rawWidths = active.words.map((w) => ctx.measureText(w.text).width);
+  let rawTotalW = 0;
+  for (let i = 0; i < active.words.length; i++) {
+    if (i > 0 && needsCaptionSpace(active.words[i - 1].text, active.words[i].text)) rawTotalW += spaceW;
+    rawTotalW += rawWidths[i];
+  }
+  const fitScale = Math.min(1, (W * 0.88) / Math.max(1, rawTotalW));
+  const fontPx = Math.max(12, Math.round(baseFontPx * fitScale));
+  ctx.font = `700 ${fontPx}px Inter, "Microsoft YaHei", sans-serif`;
+  ctx.lineWidth = Math.max(2, fontPx * (preset === 'viralPill' ? 0.1 : 0.12));
+
+  if ((captionStyle.highlight || captionStyle.emphasisWords?.length) && active.words.length > 0) {
+    const spW = ctx.measureText(' ').width;
     const widths = active.words.map((w) => ctx.measureText(w.text).width);
-    const totalW = widths.reduce((a, b) => a + b, 0) + spaceW * Math.max(0, active.words.length - 1);
+    let totalW = 0;
+    for (let i = 0; i < active.words.length; i++) {
+      if (i > 0 && needsCaptionSpace(active.words[i - 1].text, active.words[i].text)) totalW += spW;
+      totalW += widths[i];
+    }
+    if (preset === 'viralPill') {
+      const padX = fontPx * 0.45;
+      const padY = fontPx * 0.28;
+      ctx.fillStyle = 'rgba(12, 12, 16, 0.76)';
+      ctx.beginPath();
+      ctx.roundRect(W / 2 - totalW / 2 - padX, cy - fontPx * 0.55 - padY, totalW + padX * 2, fontPx * 1.1 + padY * 2, fontPx * 0.35);
+      ctx.fill();
+    }
     let curX = W / 2 - totalW / 2;
     ctx.textAlign = 'left';
     active.words.forEach((w, idx) => {
-      const isCurrent = playhead >= w.start && playhead <= w.end;
-      ctx.fillStyle = isCurrent ? '#FF4A1C' : '#FFFFFF';
-      ctx.strokeText(w.text, curX, cy);
-      ctx.fillText(w.text, curX, cy);
-      curX += widths[idx] + spaceW;
+      if (idx > 0 && needsCaptionSpace(active.words[idx - 1].text, w.text)) curX += spW;
+      const isCurrent = Boolean(captionStyle.highlight) && playhead >= w.start && playhead <= w.end;
+      const isEmph = isCaptionWordEmphasized(w.text, captionStyle.emphasisWords);
+      if (isCurrent && preset === 'viralPill') {
+        ctx.fillStyle = '#FFE82B';
+      } else if (isCurrent && preset === 'neonGlow') {
+        ctx.fillStyle = '#4FD5FF';
+        ctx.shadowColor = 'rgba(79, 213, 255, 0.85)';
+        ctx.shadowBlur = Math.max(6, fontPx * 0.28);
+      } else if (isCurrent) {
+        ctx.fillStyle = '#FF4A1C';
+        ctx.shadowBlur = 0;
+      } else if (isEmph) {
+        ctx.fillStyle = '#FFE82B';
+        ctx.shadowBlur = 0;
+      } else {
+        ctx.fillStyle = '#FFFFFF';
+        ctx.shadowBlur = 0;
+      }
+      if ((isCurrent || isEmph) && preset !== 'classic') {
+        ctx.save();
+        const wordCx = curX + widths[idx] / 2;
+        ctx.translate(wordCx, cy);
+        ctx.scale(1.08, 1.08);
+        ctx.strokeText(w.text, -widths[idx] / 2, 0);
+        ctx.fillText(w.text, -widths[idx] / 2, 0);
+        ctx.restore();
+      } else {
+        ctx.strokeText(w.text, curX, cy);
+        ctx.fillText(w.text, curX, cy);
+      }
+      ctx.shadowBlur = 0;
+      curX += widths[idx];
     });
   } else {
-    const text = active.words.map((w) => w.text).join(' ');
+    const text = rawFull;
+    if (preset === 'viralPill') {
+      const wTxt = ctx.measureText(text).width;
+      const padX = fontPx * 0.45;
+      const padY = fontPx * 0.28;
+      ctx.fillStyle = 'rgba(12, 12, 16, 0.76)';
+      ctx.beginPath();
+      ctx.roundRect(W / 2 - wTxt / 2 - padX, cy - fontPx * 0.55 - padY, wTxt + padX * 2, fontPx * 1.1 + padY * 2, fontPx * 0.35);
+      ctx.fill();
+    }
     ctx.textAlign = 'center';
     ctx.fillStyle = '#FFFFFF';
     ctx.strokeText(text, W / 2, cy);
@@ -124,14 +272,22 @@ uniform vec4 u_rect;
 uniform vec2 u_canvasSize;
 uniform int u_rotation;
 uniform int u_flip;
+uniform float u_angleRad;
+uniform vec4 u_crop;
 out vec2 v_uv;
+out vec2 v_localUv;
 void main() {
-  vec2 px = u_rect.xy + a_corner * u_rect.zw;
+  vec2 center = u_rect.xy + 0.5 * u_rect.zw;
+  vec2 local = (a_corner - 0.5) * u_rect.zw;
+  float c = cos(u_angleRad);
+  float s = sin(u_angleRad);
+  vec2 rotated = vec2(local.x * c - local.y * s, local.x * s + local.y * c);
+  vec2 px = center + rotated;
   vec2 ndc = vec2(
     (px.x / max(1.0, u_canvasSize.x)) * 2.0 - 1.0,
     1.0 - (px.y / max(1.0, u_canvasSize.y)) * 2.0
   );
-  vec2 uv = a_corner;
+  vec2 uv = mix(u_crop.xy, vec2(1.0) - u_crop.zw, a_corner);
   if (u_flip == 1) {
     uv.x = 1.0 - uv.x;
   }
@@ -143,6 +299,7 @@ void main() {
     uv = vec2(1.0 - uv.y, uv.x);
   }
   v_uv = uv;
+  v_localUv = a_corner;
   gl_Position = vec4(ndc, 0.0, 1.0);
 }`;
 
@@ -155,7 +312,14 @@ uniform int u_useLut;
 uniform int u_isSolid;
 uniform vec4 u_solidColor;
 uniform float u_alpha;
+uniform vec2 u_rectSize;
+uniform float u_cornerRadius;
+uniform int u_useChromaKey;
+uniform vec3 u_keyColor;
+uniform float u_keySim;
+uniform float u_keyBlend;
 in vec2 v_uv;
+in vec2 v_localUv;
 out vec4 outColor;
 void main() {
   if (u_isSolid == 1) {
@@ -163,11 +327,38 @@ void main() {
     return;
   }
   vec4 c = texture(u_tex, v_uv);
+  float outA = c.a * u_alpha;
+  if (u_useChromaKey == 1) {
+    float dist = distance(c.rgb, u_keyColor);
+    float keyMask = smoothstep(u_keySim, u_keySim + max(0.005, u_keyBlend), dist);
+    outA *= keyMask;
+    if (keyMask < 0.99) {
+      float luma = dot(c.rgb, vec3(0.299, 0.587, 0.114));
+      c.rgb = mix(vec3(luma), c.rgb, smoothstep(0.0, 0.85, keyMask));
+    }
+  }
   if (u_useLut == 1) {
     c.rgb = texture(u_lut, clamp(c.rgb, 0.0, 1.0)).rgb;
   }
-  outColor = vec4(c.rgb, c.a * u_alpha);
+  if (u_cornerRadius > 0.001) {
+    vec2 sz = max(vec2(2.0), u_rectSize);
+    vec2 halfSize = sz * 0.5;
+    float rad = clamp(u_cornerRadius, 0.0, 0.5) * min(sz.x, sz.y);
+    vec2 p = abs((v_localUv - 0.5) * sz) - (halfSize - vec2(rad));
+    float sdf = length(max(p, 0.0)) + min(max(p.x, p.y), 0.0) - rad;
+    outA *= 1.0 - smoothstep(-1.0, 0.75, sdf);
+  }
+  outColor = vec4(c.rgb, outA);
 }`;
+
+export interface DrawVisualExtras {
+  cropLeft?: number;
+  cropTop?: number;
+  cropRight?: number;
+  cropBottom?: number;
+  cornerRadius?: number;
+  chromaKey?: { r: number; g: number; b: number; similarity: number; blend: number };
+}
 
 /** Direct GPU WebGL2 compositor rendering video/images, 3D LUTs, transitions, and cached overlays cleanly without Canvas2D readback. */
 class WebGLSceneRenderer {
@@ -179,12 +370,20 @@ class WebGLSceneRenderer {
   private uCanvasSizeLoc: WebGLUniformLocation | null;
   private uRotationLoc: WebGLUniformLocation | null;
   private uFlipLoc: WebGLUniformLocation | null;
+  private uAngleRadLoc: WebGLUniformLocation | null;
   private uTexLoc: WebGLUniformLocation | null;
   private uLutLoc: WebGLUniformLocation | null;
   private uUseLutLoc: WebGLUniformLocation | null;
   private uIsSolidLoc: WebGLUniformLocation | null;
   private uSolidColorLoc: WebGLUniformLocation | null;
   private uAlphaLoc: WebGLUniformLocation | null;
+  private uCropLoc: WebGLUniformLocation | null;
+  private uRectSizeLoc: WebGLUniformLocation | null;
+  private uCornerRadiusLoc: WebGLUniformLocation | null;
+  private uUseChromaKeyLoc: WebGLUniformLocation | null;
+  private uKeyColorLoc: WebGLUniformLocation | null;
+  private uKeySimLoc: WebGLUniformLocation | null;
+  private uKeyBlendLoc: WebGLUniformLocation | null;
   private lastLutRef: Uint8Array | null = null;
   private lastDynamicTexKey: string | null = null;
   private textCache = new Map<string, { canvas: HTMLCanvasElement; tex: WebGLTexture }>();
@@ -197,12 +396,20 @@ class WebGLSceneRenderer {
     this.uCanvasSizeLoc = gl.getUniformLocation(program, 'u_canvasSize');
     this.uRotationLoc = gl.getUniformLocation(program, 'u_rotation');
     this.uFlipLoc = gl.getUniformLocation(program, 'u_flip');
+    this.uAngleRadLoc = gl.getUniformLocation(program, 'u_angleRad');
     this.uTexLoc = gl.getUniformLocation(program, 'u_tex');
     this.uLutLoc = gl.getUniformLocation(program, 'u_lut');
     this.uUseLutLoc = gl.getUniformLocation(program, 'u_useLut');
     this.uIsSolidLoc = gl.getUniformLocation(program, 'u_isSolid');
     this.uSolidColorLoc = gl.getUniformLocation(program, 'u_solidColor');
     this.uAlphaLoc = gl.getUniformLocation(program, 'u_alpha');
+    this.uCropLoc = gl.getUniformLocation(program, 'u_crop');
+    this.uRectSizeLoc = gl.getUniformLocation(program, 'u_rectSize');
+    this.uCornerRadiusLoc = gl.getUniformLocation(program, 'u_cornerRadius');
+    this.uUseChromaKeyLoc = gl.getUniformLocation(program, 'u_useChromaKey');
+    this.uKeyColorLoc = gl.getUniformLocation(program, 'u_keyColor');
+    this.uKeySimLoc = gl.getUniformLocation(program, 'u_keySim');
+    this.uKeyBlendLoc = gl.getUniformLocation(program, 'u_keyBlend');
 
     const buf = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, buf);
@@ -213,12 +420,18 @@ class WebGLSceneRenderer {
 
     this.dynamicTex = this.create2DTex(gl);
     this.lutTex = gl.createTexture()!;
+    gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_3D, this.lutTex);
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
+    gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA8, 1, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([128, 128, 128, 255]));
+    gl.activeTexture(gl.TEXTURE0);
+    gl.useProgram(program);
+    gl.uniform1i(this.uTexLoc, 0);
+    gl.uniform1i(this.uLutLoc, 1);
   }
 
   static tryCreate(canvas: HTMLCanvasElement): WebGLSceneRenderer | null {
@@ -292,8 +505,15 @@ class WebGLSceneRenderer {
   drawSolid(x: number, y: number, w: number, h: number, color: RGBA, alpha: number): void {
     const gl = this.gl;
     gl.uniform4f(this.uRectLoc, x, y, w, h);
+    gl.uniform2f(this.uRectSizeLoc, w, h);
+    gl.uniform4f(this.uCropLoc, 0, 0, 0, 0);
+    gl.uniform1f(this.uCornerRadiusLoc, 0);
+    gl.uniform1i(this.uUseChromaKeyLoc, 0);
     gl.uniform1i(this.uRotationLoc, 0);
     gl.uniform1i(this.uFlipLoc, 0);
+    gl.uniform1f(this.uAngleRadLoc, 0);
+    gl.uniform1i(this.uTexLoc, 0);
+    gl.uniform1i(this.uLutLoc, 1);
     gl.uniform1i(this.uIsSolidLoc, 1);
     gl.uniform1i(this.uUseLutLoc, 0);
     gl.uniform4f(this.uSolidColorLoc, color.r, color.g, color.b, color.a ?? 1);
@@ -311,7 +531,9 @@ class WebGLSceneRenderer {
     alpha: number,
     rotation = 0,
     flip = false,
-    texCacheKey?: string
+    texCacheKey?: string,
+    angleRad = 0,
+    extras?: DrawVisualExtras
   ): void {
     const gl = this.gl;
     gl.activeTexture(gl.TEXTURE0);
@@ -325,7 +547,7 @@ class WebGLSceneRenderer {
         return;
       }
     }
-    this.bindLutAndDraw(0, x, y, w, h, lut, alpha, rotation, flip);
+    this.bindLutAndDraw(0, x, y, w, h, lut, alpha, rotation, flip, angleRad, extras);
   }
 
   private bindLutAndDraw(
@@ -337,13 +559,34 @@ class WebGLSceneRenderer {
     lut: Uint8Array | null,
     alpha: number,
     rotation = 0,
-    flip = false
+    flip = false,
+    angleRad = 0,
+    extras?: DrawVisualExtras
   ): void {
     const gl = this.gl;
     gl.uniform4f(this.uRectLoc, x, y, w, h);
+    gl.uniform2f(this.uRectSizeLoc, w, h);
+    gl.uniform4f(
+      this.uCropLoc,
+      extras?.cropLeft ?? 0,
+      extras?.cropTop ?? 0,
+      extras?.cropRight ?? 0,
+      extras?.cropBottom ?? 0
+    );
+    gl.uniform1f(this.uCornerRadiusLoc, extras?.cornerRadius ?? 0);
+    if (extras?.chromaKey) {
+      gl.uniform1i(this.uUseChromaKeyLoc, 1);
+      gl.uniform3f(this.uKeyColorLoc, extras.chromaKey.r, extras.chromaKey.g, extras.chromaKey.b);
+      gl.uniform1f(this.uKeySimLoc, extras.chromaKey.similarity);
+      gl.uniform1f(this.uKeyBlendLoc, extras.chromaKey.blend);
+    } else {
+      gl.uniform1i(this.uUseChromaKeyLoc, 0);
+    }
     gl.uniform1i(this.uRotationLoc, rotation);
     gl.uniform1i(this.uFlipLoc, flip ? 1 : 0);
+    gl.uniform1f(this.uAngleRadLoc, angleRad);
     gl.uniform1i(this.uTexLoc, texUnit);
+    gl.uniform1i(this.uLutLoc, 1);
     gl.uniform1i(this.uIsSolidLoc, 0);
     if (lut) {
       gl.activeTexture(gl.TEXTURE1);
@@ -363,7 +606,6 @@ class WebGLSceneRenderer {
         );
         this.lastLutRef = lut;
       }
-      gl.uniform1i(this.uLutLoc, 1);
       gl.uniform1i(this.uUseLutLoc, 1);
     } else {
       gl.uniform1i(this.uUseLutLoc, 0);
@@ -372,7 +614,7 @@ class WebGLSceneRenderer {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
-  drawCachedText(tStyle: TextStyle, W: number, H: number, alpha: number): void {
+  drawCachedText(tStyle: TextStyle, W: number, H: number, alpha: number, localT = 1): void {
     const gl = this.gl;
     const key = `${W}x${H}:${JSON.stringify(tStyle)}`;
     let cached = this.textCache.get(key);
@@ -401,7 +643,14 @@ class WebGLSceneRenderer {
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, cached.tex);
     }
-    this.bindLutAndDraw(0, 0, 0, W, H, null, alpha);
+    const ent = textEntranceMotion(tStyle.entrance, localT);
+    const finalAlpha = Math.min(1, Math.max(0, alpha * (tStyle.opacity ?? 1) * ent.alpha));
+    const ox = tStyle.x * W;
+    const oy = tStyle.y * H;
+    const s = ent.scale;
+    const dx = ox * (1 - s);
+    const dy = oy * (1 - s) + ent.dyFrac * H;
+    this.bindLutAndDraw(0, dx, dy, W * s, H * s, null, finalAlpha);
     this.lastDynamicTexKey = null;
   }
 
@@ -417,7 +666,8 @@ class WebGLSceneRenderer {
       ? active.words.findIndex((w) => playhead >= w.start && playhead <= w.end)
       : -1;
     const textKey = active.words.map((w) => w.text).join(' ');
-    const key = `${W}x${H}:${captionStyle.size}:${captionStyle.position}:${Boolean(captionStyle.highlight)}:${activeWordIdx}:${textKey}`;
+    const emphKey = (captionStyle.emphasisWords ?? []).join(',');
+    const key = `${W}x${H}:${captionStyle.preset ?? 'classic'}:${captionStyle.size}:${captionStyle.position}:${Boolean(captionStyle.highlight)}:${emphKey}:${activeWordIdx}:${textKey}`;
     if (!this.captionCache || this.captionCache.key !== key) {
       const off = this.captionCache?.canvas ?? document.createElement('canvas');
       if (off.width !== W || off.height !== H) {
@@ -525,12 +775,15 @@ class WebGLGrader {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 
     this.lutTex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_3D, this.lutTex);
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
+    gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA8, 1, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([128, 128, 128, 255]));
+    gl.activeTexture(gl.TEXTURE0);
   }
 
   private compile(gl: WebGL2RenderingContext, type: number, src: string): WebGLShader | null {
@@ -567,6 +820,7 @@ class WebGLGrader {
       return null;
     }
     gl.uniform1i(this.uTexLoc, 0);
+    gl.uniform1i(this.uLutLoc, 1);
 
     const lut = this.luts.getPackedLut(grade);
     if (lut) {
@@ -584,7 +838,6 @@ class WebGLGrader {
           gl.UNSIGNED_BYTE,
           lut
         );
-        gl.uniform1i(this.uLutLoc, 1);
         gl.uniform1i(this.uUseLutLoc, 1);
     } else {
       gl.uniform1i(this.uUseLutLoc, 0);
@@ -684,7 +937,7 @@ export class PreviewCompositor {
       el.crossOrigin = 'anonymous';
       el.src = this.mediaUrl(srcPath);
       el.muted = true;
-      el.preload = isWebCodecsAvailable() ? 'metadata' : 'auto';
+      el.preload = 'auto';
       el.playsInline = true;
       el.addEventListener('loadedmetadata', () => {
         const pending = Number(el!.dataset.pendingSeek);
@@ -835,7 +1088,7 @@ export class PreviewCompositor {
         if (clip.grade?.look) void this.luts.ensureExternalCube(clip.grade.look);
         if (!inWindow && isUpcoming) {
           const preSrc = Math.max(0, Math.min(asset.duration - 0.02, clip.sourceStart ?? 0));
-          this.webcodecs.syncClip(asset, preSrc, false, Boolean(clip.reversed));
+          this.webcodecs.prefetchClip(asset, preSrc, Boolean(clip.reversed));
           if (!this.webcodecs.isAssetReady(asset)) {
             const el = this.getVideo(asset);
             if (!el.paused) el.pause();
@@ -926,12 +1179,28 @@ export class PreviewCompositor {
         const plan = transitionPlanForClip(project, clip);
         const fadeT = Math.min(Math.max(playhead, clip.start), clipEnd(clip));
         let alpha = clipFadeGainAt(clip, fadeT);
-        if (plan.reveal && plan.reveal.kind !== 'wipe') {
-          alpha *= transitionEdgeProgress(plan.reveal, playhead);
+        let transDx = 0;
+        let transDy = 0;
+        let transScale = 1;
+        if (plan.reveal) {
+          const p = transitionEdgeProgress(plan.reveal, playhead);
+          const smoothP = p * p * (3 - 2 * p);
+          if (plan.reveal.kind === 'slideLeft') {
+            transDx = (1 - smoothP) * W;
+          } else if (plan.reveal.kind === 'slideUp') {
+            transDy = (1 - smoothP) * H;
+          } else if (plan.reveal.kind === 'zoomIn') {
+            transScale = 0.78 + 0.22 * smoothP;
+            alpha *= smoothP;
+          } else if (plan.reveal.kind !== 'wipe') {
+            alpha *= p;
+          }
         }
         if (plan.conceal) {
           alpha *= 1 - transitionEdgeProgress(plan.conceal, playhead);
         }
+        const trClip = transformAt(clip.transform, playhead - clip.start);
+        alpha *= trClip.opacity;
         alpha = Math.min(1, Math.max(0, alpha));
         if (alpha <= 0.001) continue;
 
@@ -947,10 +1216,17 @@ export class PreviewCompositor {
 
         if (clip.kind === 'solid') {
           ctx.fillStyle = rgbaToHex(clip.color);
-          ctx.fillRect(0, 0, W, H);
+          ctx.fillRect(transDx, transDy, W, H);
         } else if (clip.kind === 'text') {
           const tStyle = clip.text;
           if (tStyle) {
+            const ent = textEntranceMotion(tStyle.entrance, playhead - clip.start);
+            ctx.globalAlpha = alpha * (tStyle.opacity ?? 1) * ent.alpha;
+            const ox = tStyle.x * W;
+            const oy = tStyle.y * H;
+            ctx.translate(transDx + ox, transDy + oy + ent.dyFrac * H);
+            ctx.scale(ent.scale, ent.scale);
+            ctx.translate(-ox, -oy);
             drawTextOverlay(ctx, tStyle, W, H);
           }
         } else if (clip.assetID) {
@@ -1001,20 +1277,47 @@ export class PreviewCompositor {
               }
             }
             if (drawable) {
-              const tr = transformAt(clip.transform, playhead - clip.start);
-              const fitScale = Math.min(W / Math.max(1, mw), H / Math.max(1, mh));
-              const dw = mw * fitScale * tr.scale;
-              const dh = mh * fitScale * tr.scale;
-              const dx = (W - dw) / 2 + tr.x * W;
-              const dy = (H - dh) / 2 + tr.y * H;
+              const tr = trClip;
+              const crop = normalizeCrop(clip.transform);
+              const effMw = mw * Math.max(0.1, 1 - crop.left - crop.right);
+              const effMh = mh * Math.max(0.1, 1 - crop.top - crop.bottom);
+              const fitScale = Math.min(W / Math.max(1, effMw), H / Math.max(1, effMh));
+              const dw = effMw * fitScale * tr.scale * transScale;
+              const dh = effMh * fitScale * tr.scale * transScale;
+              const dx = (W - dw) / 2 + tr.x * W + transDx;
+              const dy = (H - dh) / 2 + tr.y * H + transDy;
 
+              const sx = crop.left * mw;
+              const sy = crop.top * mh;
+              const sw = Math.max(1, effMw);
+              const sh = Math.max(1, effMh);
               const gradeW = Math.max(2, Math.min(Math.round(mw), Math.max(W, Math.round(dw))));
               const gradeH = Math.max(2, Math.min(Math.round(mh), Math.max(H, Math.round(dh))));
               const graded =
                 clip.grade && !isGradeNeutral(clip.grade)
                   ? this.grader.render(drawable, gradeW, gradeH, clip.grade, 1)
                   : null;
-              ctx.drawImage(graded ?? drawable, dx, dy, dw, dh);
+              const srcForDraw = graded ?? drawable;
+              const drawX0 = graded ? crop.left * gradeW : sx;
+              const drawY0 = graded ? crop.top * gradeH : sy;
+              const drawW0 = graded ? gradeW * Math.max(0.1, 1 - crop.left - crop.right) : sw;
+              const drawH0 = graded ? gradeH * Math.max(0.1, 1 - crop.top - crop.bottom) : sh;
+              const rad = (clip.transform?.cornerRadius ?? 0) * Math.min(dw, dh);
+              const clipRoundRect = (cx: number, cy: number) => {
+                if (rad <= 0.5) return;
+                ctx.beginPath();
+                ctx.roundRect(cx, cy, dw, dh, rad);
+                ctx.clip();
+              };
+              if (Math.abs(tr.rotation) > 0.05) {
+                ctx.translate(dx + dw / 2, dy + dh / 2);
+                ctx.rotate((tr.rotation * Math.PI) / 180);
+                clipRoundRect(-dw / 2, -dh / 2);
+                ctx.drawImage(srcForDraw, drawX0, drawY0, drawW0, drawH0, -dw / 2, -dh / 2, dw, dh);
+              } else {
+                clipRoundRect(dx, dy);
+                ctx.drawImage(srcForDraw, drawX0, drawY0, drawW0, drawH0, dx, dy, dw, dh);
+              }
             }
           }
         }
@@ -1109,12 +1412,28 @@ export class PreviewCompositor {
         const plan = transitionPlanForClip(project, clip);
         const fadeT = Math.min(Math.max(playhead, clip.start), clipEnd(clip));
         let alpha = clipFadeGainAt(clip, fadeT);
-        if (plan.reveal && plan.reveal.kind !== 'wipe') {
-          alpha *= transitionEdgeProgress(plan.reveal, playhead);
+        let transDx = 0;
+        let transDy = 0;
+        let transScale = 1;
+        if (plan.reveal) {
+          const p = transitionEdgeProgress(plan.reveal, playhead);
+          const smoothP = p * p * (3 - 2 * p);
+          if (plan.reveal.kind === 'slideLeft') {
+            transDx = (1 - smoothP) * W;
+          } else if (plan.reveal.kind === 'slideUp') {
+            transDy = (1 - smoothP) * H;
+          } else if (plan.reveal.kind === 'zoomIn') {
+            transScale = 0.78 + 0.22 * smoothP;
+            alpha *= smoothP;
+          } else if (plan.reveal.kind !== 'wipe') {
+            alpha *= p;
+          }
         }
         if (plan.conceal) {
           alpha *= 1 - transitionEdgeProgress(plan.conceal, playhead);
         }
+        const trClip = transformAt(clip.transform, playhead - clip.start);
+        alpha *= trClip.opacity;
         alpha = Math.min(1, Math.max(0, alpha));
         if (alpha <= 0.001) continue;
 
@@ -1127,21 +1446,50 @@ export class PreviewCompositor {
         }
 
         if (clip.kind === 'solid') {
-          glRenderer.drawSolid(0, 0, W, H, clip.color ?? { r: 0, g: 0, b: 0, a: 1 }, alpha);
+          glRenderer.drawSolid(transDx, transDy, W, H, clip.color ?? { r: 0, g: 0, b: 0, a: 1 }, alpha);
         } else if (clip.kind === 'text') {
-          if (clip.text) glRenderer.drawCachedText(clip.text, W, H, alpha);
+          if (clip.text) glRenderer.drawCachedText(clip.text, W, H, alpha, playhead - clip.start);
         } else {
           const resolved = this.resolveVisualDrawable(project, clip, playhead, playing);
           if (resolved) {
             const { drawable, mw, mh, rotation, flip, texKey } = resolved;
-            const tr = transformAt(clip.transform, playhead - clip.start);
-            const fitScale = Math.min(W / Math.max(1, mw), H / Math.max(1, mh));
-            const dw = mw * fitScale * tr.scale;
-            const dh = mh * fitScale * tr.scale;
-            const dx = (W - dw) / 2 + tr.x * W;
-            const dy = (H - dh) / 2 + tr.y * H;
+            const tr = trClip;
+            const crop = normalizeCrop(clip.transform);
+            const effMw = mw * Math.max(0.1, 1 - crop.left - crop.right);
+            const effMh = mh * Math.max(0.1, 1 - crop.top - crop.bottom);
+            const fitScale = Math.min(W / Math.max(1, effMw), H / Math.max(1, effMh));
+            const dw = effMw * fitScale * tr.scale * transScale;
+            const dh = effMh * fitScale * tr.scale * transScale;
+            const dx = (W - dw) / 2 + tr.x * W + transDx;
+            const dy = (H - dh) / 2 + tr.y * H + transDy;
             const lut = this.luts.getPackedLut(clip.grade);
-            glRenderer.drawSource(drawable, dx, dy, dw, dh, lut, alpha, rotation, flip, texKey);
+            const angleRad = (tr.rotation * Math.PI) / 180;
+            const parsedKey = clip.chromaKey ? hexToRgba(clip.chromaKey.color) : undefined;
+            const extras: DrawVisualExtras | undefined =
+              crop.left > 0 ||
+              crop.right > 0 ||
+              crop.top > 0 ||
+              crop.bottom > 0 ||
+              (clip.transform?.cornerRadius ?? 0) > 0 ||
+              parsedKey
+                ? {
+                    cropLeft: crop.left,
+                    cropRight: crop.right,
+                    cropTop: crop.top,
+                    cropBottom: crop.bottom,
+                    cornerRadius: clip.transform?.cornerRadius ?? 0,
+                    chromaKey: parsedKey
+                      ? {
+                          r: parsedKey.r,
+                          g: parsedKey.g,
+                          b: parsedKey.b,
+                          similarity: Math.min(0.6, Math.max(0.02, clip.chromaKey!.similarity)),
+                          blend: Math.min(0.3, Math.max(0, clip.chromaKey!.blend ?? 0.08)),
+                        }
+                      : undefined,
+                  }
+                : undefined;
+            glRenderer.drawSource(drawable, dx, dy, dw, dh, lut, alpha, rotation, flip, texKey, angleRad, extras);
           }
         }
       }

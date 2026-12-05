@@ -588,3 +588,119 @@ export async function ensurePlayableProxy(asset: MediaAsset): Promise<string | u
   pendingProxies.set(proxyPath, job);
   return job;
 }
+
+export interface AcousticSilenceInterval {
+  start: number;
+  end: number;
+  duration: number;
+}
+
+/**
+ * Uses FFmpeg `silencedetect` to find low-energy / silent audio spans directly from waveforms,
+ * enabling pause cleanup even when no speech transcript exists.
+ */
+export async function detectAcousticSilence(
+  filePath: string,
+  options: { noiseDb?: number; minDurationSec?: number; totalDuration?: number } = {}
+): Promise<AcousticSilenceInterval[]> {
+  if (!fs.existsSync(filePath)) return [];
+  const noiseDb = Math.min(-10, Math.max(-70, options.noiseDb ?? -34));
+  const minDur = Math.max(0.15, options.minDurationSec ?? 0.45);
+  const args = [
+    '-hide_banner',
+    '-v',
+    'info',
+    '-i',
+    filePath,
+    '-af',
+    `silencedetect=n=${noiseDb}dB:d=${minDur.toFixed(2)}`,
+    '-vn',
+    '-sn',
+    '-f',
+    'null',
+    '-',
+  ];
+  let stderr = '';
+  try {
+    const res = await execFileAsync(FFMPEG_BIN, args, { windowsHide: true, timeout: 60000, maxBuffer: 4 * 1024 * 1024 });
+    stderr = res.stderr ?? '';
+  } catch (err: unknown) {
+    const e = err as { stderr?: string };
+    stderr = e?.stderr ?? '';
+  }
+  const out: AcousticSilenceInterval[] = [];
+  let openStart: number | null = null;
+  for (const line of stderr.split(/\r?\n/)) {
+    const mStart = line.match(/silence_start:\s*([0-9.]+)/);
+    if (mStart) {
+      openStart = Number(mStart[1]);
+      continue;
+    }
+    const mEnd = line.match(/silence_end:\s*([0-9.]+)\s*\|\s*silence_duration:\s*([0-9.]+)/);
+    if (mEnd && openStart !== null) {
+      const end = Number(mEnd[1]);
+      const dur = Number(mEnd[2]);
+      if (Number.isFinite(openStart) && Number.isFinite(end) && end > openStart) {
+        out.push({ start: openStart, end, duration: dur });
+      }
+      openStart = null;
+    }
+  }
+  if (openStart !== null && options.totalDuration && options.totalDuration > openStart + minDur) {
+    out.push({
+      start: openStart,
+      end: options.totalDuration,
+      duration: options.totalDuration - openStart,
+    });
+  }
+  return out;
+}
+
+export interface AudioLoudnessStats {
+  integratedLufs?: number;
+  truePeakDb?: number;
+  loudnessRangeLu?: number;
+}
+
+/** Measures integrated LUFS and true peak of an audio/video file via FFmpeg `loudnorm`. */
+export async function measureAudioLoudness(filePath: string): Promise<AudioLoudnessStats> {
+  if (!fs.existsSync(filePath)) return {};
+  const args = [
+    '-hide_banner',
+    '-v',
+    'info',
+    '-i',
+    filePath,
+    '-af',
+    'loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json',
+    '-vn',
+    '-sn',
+    '-f',
+    'null',
+    '-',
+  ];
+  let stderr = '';
+  try {
+    const res = await execFileAsync(FFMPEG_BIN, args, { windowsHide: true, timeout: 60000, maxBuffer: 4 * 1024 * 1024 });
+    stderr = res.stderr ?? '';
+  } catch (err: unknown) {
+    const e = err as { stderr?: string };
+    stderr = e?.stderr ?? '';
+  }
+  const match = stderr.match(/\{\s*"input_i"\s*:[\s\S]*?\}/);
+  if (!match) return {};
+  try {
+    const j = JSON.parse(match[0]) as { input_i?: string; input_tp?: string; input_lra?: string };
+    const num = (v?: string) => {
+      const n = Number(v);
+      return Number.isFinite(n) ? n : undefined;
+    };
+    return {
+      integratedLufs: num(j.input_i),
+      truePeakDb: num(j.input_tp),
+      loudnessRangeLu: num(j.input_lra),
+    };
+  } catch {
+    return {};
+  }
+}

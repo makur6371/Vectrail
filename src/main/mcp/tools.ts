@@ -4,19 +4,26 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  ActionRole,
+  AudioEnhanceMode,
   CaptionFix,
+  CaptionPreset,
   Clip,
   ColorGrade,
   ExportSettings,
   MarkerTint,
   MediaAsset,
   Project,
+  ReplayRequest,
   SpeedRamp,
+  StabilizeMode,
   TrackKind,
+  TransformKeyframe,
   TransitionKind,
   WheelPoint,
   ZoomMode,
 } from '../../shared/types';
+import { findBuiltinSkill, listBuiltinSkills } from '../../shared/skillsRegistry';
 import { BUILT_IN_LOOKS, findBuiltInLook, isGradeNeutral, parseCubeText } from '../../shared/colorGrade';
 import {
   addTrack,
@@ -45,13 +52,48 @@ import {
   trimClipTail,
 } from '../../shared/project';
 import { clipSourceLength, clipSourceTimeAt, retimeClip } from '../../shared/speedRamp';
-import { buildCaptionBlocks, defaultCaptionStyle } from '../../shared/captions';
+import {
+  buildAssCaptionsDocument,
+  buildCaptionBlocks,
+  buildSrtCaptionsDocument,
+  defaultCaptionStyle,
+} from '../../shared/captions';
 import { autoPlanEdit, AutoPlanRecipe, findBestMoments } from '../../shared/autoPlanner';
-import { starterZoomMove } from '../../shared/zoomMove';
-import { ProjectStore } from '../state';
-import { buildContactSheet, collectMediaFiles, extractFrameJpeg } from '../engine/ffmpeg';
+import {
+  computePipLayoutTransform,
+  CroppedAspectPreset,
+  normalizeCrop,
+  PipLayoutPreset,
+  starterZoomMove,
+} from '../../shared/zoomMove';
+import {
+  applyAuditFixes,
+  applyTimelineCutRanges,
+  auditProjectCuts,
+  fixAllMissingAudioFades,
+} from '../../shared/transcriptEdit';
+import { detectSpeechCutsCloudFirst } from '../engine/cloudSpeech';
+import { ProjectStore, runWithActionMeta } from '../state';
+import {
+  buildContactSheet,
+  collectMediaFiles,
+  detectAcousticSilence,
+  extractFrameJpeg,
+  extractWaveform,
+  measureAudioLoudness,
+} from '../engine/ffmpeg';
 import { MediaImportService } from '../plugins/media-import/service';
-import { renderTimelineFrameJpeg } from '../engine/exporter';
+import { HighlightClipperService } from '../plugins/highlight-clipper/service';
+import { VoiceDubbingService } from '../plugins/voice-dubbing/service';
+import { renderTimelineFrameJpeg, renderTimelineStripComposite } from '../engine/exporter';
+import { previewCodeMotionFrames, renderCodeMotionVideo } from '../engine/codeMotion';
+import {
+  CodeMotionAudioContext,
+  CodeMotionLyricLine,
+  CodeMotionSpec,
+  CodeMotionTemplateId,
+} from '../../shared/codeMotionTemplates';
+import { buildFcpxml, exportJianyingDraft } from '../engine/nleExport';
 import {
   analyzeMusicAsset,
   analyzeVisualAsset,
@@ -62,7 +104,7 @@ import {
 } from '../engine/analyzer';
 
 export const MCP_INSTRUCTIONS =
-  'Vectrail is an AI-native Windows video editor. Times are in seconds. Video tracks are V1, V2, ... (V1 is the bottom; higher tracks cover lower ones) and audio tracks are A1, A2, .... A video with sound is placed as a linked pair: moving, trimming or deleting either moves both. Placing, moving or trimming a clip over another on the same track overwrites what is underneath. Start with get_project and list_media; when the user shares a video link or share text (Douyin, Xiaohongshu, Kuaishou, Bilibili, YouTube, TikTok, etc.), use resolve_media_link or import_media_link to parse, verify, and import it into the library; analyze_media finds a clip\'s best moments or a song\'s beats; look_at_media shows you a clip or photo, and get_frame shows you the cut; search_media finds shots by what they show or what is said. After looking at a clip, save what you saw with note_media; list_media gives those notes back next time. Each edit is shown with your cursor and can be undone with history. auto_edit builds a whole cut on its own, and export delivers it to a file.';
+  'Vectrail is an AI-native Windows video editor. Times are in seconds. Video tracks are V1, V2, ... (V1 is bottom; higher tracks overlay lower ones) and audio tracks are A1, A2, .... A video with sound is placed as a linked pair unless muted/detached. Start with get_project and list_media; analyze_media finds best moments or music beats; look_at_media shows contact sheets and get_frame / inspect_timeline_strip lets you inspect the actual composited cut; note_media persists shot notes. Use place_broll for V2 cutaways over dialogue without cutting A1 speech; place_pip for Picture-in-Picture corners or split-screen layouts; preview_code_motion to inspect a fast keyframe design sheet before full rendering; render_code_motion for AE/Remotion/Opus-style animated flowcharts, code walkthroughs, bento metrics, tilted pill walls, beat-synced lyric_mv, or multi-file custom HTML/CSS/SVG/Canvas/Three.js scenes (via html or html_path, up to 360s) with injected window.__vectrailMotion, window.__vectrailAudio (beatPulse/energyAt), and window.__vectrailLyrics; compose_tech_split for instant rounded speaker + animated right-side flowchart/code split layouts; j_cut for J-Cut/L-Cut audio transitions; set_chroma_key and set_stabilize for green-screen keying and shake cleanup; clean_speech_cuts / detect_silence for pause/filler removal; set_captions + export_captions for styled/bilingual subtitles; and audit_cuts + get_frame before export or export_nle_project.';
 
 export interface MCPToolDefinition {
   name: string;
@@ -112,7 +154,27 @@ export const MCP_TOOL_DEFINITIONS: MCPToolDefinition[] = [
   def('get_frame', 'Get frame', 'Captures a frame of the timeline cut at a given time (default playhead).', { time: num('Timeline seconds.') }, [], true),
   def('search_media', 'Search media', 'Finds library items by visual notes or spoken words.', { shows: str('Keywords in notes.'), said: str('Words in transcript.') }, [], true),
   def('add_clip', 'Add clip', 'Places a library item onto the timeline.', { asset_id: str('Library item id.'), start: num('Timeline start.'), track: str('V1, V2... or A1, A2...'), source_start: num('Source in-point.'), duration: num('Duration in seconds.') }, ['asset_id']),
-  def('add_title', 'Add title', 'Adds a text title clip.', { text: str('Title text.'), start: num('Default 0.'), duration: num('Default 3.'), track: str('Video track name.') }, ['text']),
+  def(
+    'add_title',
+    'Add title',
+    'Adds a styled or animated text title / pill badge clip.',
+    {
+      text: str('Title text.'),
+      start: num('Default 0.'),
+      duration: num('Default 3.'),
+      track: str('Video track name.'),
+      x: num('Normalized X (0..1, default 0.5).'),
+      y: num('Normalized Y (0..1, default 0.5).'),
+      size: num('Font size (default 110).'),
+      rotation: num('Tilt rotation in degrees (-180..180).'),
+      color: str('Hex text color (default #FFFFFF).'),
+      stroke_width: num('Outline stroke px (0..24).'),
+      stroke_color: str('Outline stroke hex.'),
+      bg_color: str('Optional pill background hex.'),
+      entrance: { type: 'string', enum: ['none', 'pop', 'slideUp', 'fade'], description: 'Entrance motion preset.' },
+    },
+    ['text']
+  ),
   def('add_solid', 'Add solid', 'Adds a solid colour clip.', { color: str('Hex color like #000000.'), start: num('Default 0.'), duration: num('Default 3.'), track: str('Video track name.') }),
   def('set_solid_color', 'Solid colour', 'Changes a solid clip colour.', { clip_id: str('Clip id.'), color: str('Hex color.') }, ['clip_id', 'color']),
   def('move_clip', 'Move clip', 'Moves a clip (and linked partner) in time or track.', { clip_id: str('Clip id.'), start: num('New start seconds.'), track: str('Optional target track.') }, ['clip_id', 'start']),
@@ -127,18 +189,270 @@ export const MCP_TOOL_DEFINITIONS: MCPToolDefinition[] = [
   def('detach_audio', 'Detach audio', 'Unlinks a video clip from its audio.', { clip_id: str('Clip id.') }, ['clip_id']),
   def('list_looks', 'List looks', 'Lists built-in color looks.', {}, [], true),
   def('set_grade', 'Set grade', 'Adjusts colour grading, 3-way wheels, and LUT look on clips.', { clip_id: str('Single clip id.'), clip_ids: { type: 'array', items: { type: 'string' } }, look: str('Look name, .cube path, or "none".'), look_intensity: num('0..1.'), exposure: num('-2..2.'), contrast: num('-50..50.'), saturation: num('-100..100.'), temperature: num('-50..50.'), tint: num('-50..50.'), shadows: { type: 'object', description: 'Shadows wheel {x, y} in -1..1.' }, midtones: { type: 'object', description: 'Midtones wheel {x, y} in -1..1.' }, highlights: { type: 'object', description: 'Highlights wheel {x, y} in -1..1.' } }),
-  def('set_audio', 'Set audio', 'Sets gain dB and fades.', { clip_id: str('Clip id.'), gain_db: num('-60..12.'), fade_in: num('Fade in seconds.'), fade_out: num('Fade out seconds.') }, ['clip_id']),
-  def('set_transition', 'Set transition', 'Sets incoming transition between touching clips.', { clip_id: str('Later clip id.'), kind: { type: 'string', enum: ['dissolve', 'dipToBlack', 'wipe', 'none'] }, duration: num('Seconds (default 0.5).') }, ['clip_id', 'kind']),
-  def('set_transform', 'Set transform', 'Moves and scales a visual clip.', { clip_id: str('Clip id.'), scale: num('0.05..10.'), x: num('Normalized X offset.'), y: num('Normalized Y offset.'), reset: bool('Reset transform.') }, ['clip_id']),
+  def('set_audio', 'Set audio', 'Sets gain dB, fades, and voice denoise/studio enhance.', { clip_id: str('Clip id.'), gain_db: num('-60..12.'), fade_in: num('Fade in seconds.'), fade_out: num('Fade out seconds.'), enhance: { type: 'string', enum: ['off', 'denoise', 'studio'], description: 'Voice cleanup / Studio Sound mode.' } }, ['clip_id']),
+  def('set_transition', 'Set transition', 'Sets incoming transition between touching clips.', { clip_id: str('Later clip id.'), kind: { type: 'string', enum: ['dissolve', 'dipToBlack', 'wipe', 'slideLeft', 'slideUp', 'zoomIn', 'none'] }, duration: num('Seconds (default 0.5).') }, ['clip_id', 'kind']),
+  def(
+    'set_transform',
+    'Set transform',
+    'Moves, scales, crops, rounds corners, rotates, sets opacity, or animates keyframes on a visual clip.',
+    {
+      clip_id: str('Clip id.'),
+      scale: num('0.05..10.'),
+      x: num('Normalized X offset.'),
+      y: num('Normalized Y offset.'),
+      rotation: num('Rotation in degrees (-360..360).'),
+      opacity: num('Opacity (0..1).'),
+      crop_left: num('Left crop fraction (0..0.45).'),
+      crop_right: num('Right crop fraction (0..0.45).'),
+      crop_top: num('Top crop fraction (0..0.45).'),
+      crop_bottom: num('Bottom crop fraction (0..0.45).'),
+      corner_radius: num('Rounded corner radius fraction (0..0.5, e.g. 0.14).'),
+      keyframes: {
+        type: 'array',
+        items: { type: 'object' },
+        description: 'Optional keyframes [{time, scale, x, y, rotation, opacity, easing}].',
+      },
+      reset: bool('Reset transform.'),
+    },
+    ['clip_id']
+  ),
+  def(
+    'place_broll',
+    'Place B-Roll cutaway',
+    'Places a video/photo B-Roll cutaway on V2 (or higher track) over talking-head footage without interrupting V1/A1 dialogue, with optional muted B-Roll audio, frame-fill crop, and fade.',
+    {
+      asset_id: str('B-Roll asset id.'),
+      start: num('Timeline start seconds (default playhead).'),
+      duration: num('Duration in seconds (default 2.5s or asset length).'),
+      source_start: num('Source in-point seconds (default 0).'),
+      track: str('Target video track (defaults to V2).'),
+      mute_audio: bool('Mute/omit B-Roll audio so A1 speaker stays untouched (default true).'),
+      duck_db: num('If mute_audio=false, gain attenuation dB (default -12).'),
+      fade: num('Video fade-in/out duration seconds (default 0.12).'),
+      fill_frame: bool('Auto-crop & fill sequence aspect ratio cleanly (default true).'),
+    },
+    ['asset_id']
+  ),
+  def(
+    'place_pip',
+    'Place or style PiP / Split-Screen',
+    'Applies Picture-in-Picture corner card, split-screen, or center card layout (with safe-zone margins, aspect crop, rounded corners, and optional chroma key) to an existing clip or new overlay asset.',
+    {
+      clip_id: str('Existing visual clip id to style (optional if asset_id provided).'),
+      asset_id: str('Asset id to place on V2/free track if clip_id is omitted.'),
+      start: num('Timeline start when placing new asset (default playhead).'),
+      duration: num('Duration when placing new asset.'),
+      track: str('Video track when placing new asset (defaults to V2).'),
+      layout: {
+        type: 'string',
+        enum: [
+          'corner_br',
+          'corner_bl',
+          'corner_tr',
+          'corner_tl',
+          'split_left',
+          'split_right',
+          'split_top',
+          'split_bottom',
+          'center_card',
+          'full_frame',
+        ],
+        description: 'Preset layout position & split geometry.',
+      },
+      scale: num('Optional scale override (e.g. 0.28).'),
+      crop_aspect: {
+        type: 'string',
+        enum: ['source', '1:1', '4:3', '16:9', '9:16'],
+        description: 'Crop frame to target aspect ratio (corner PiPs default to 1:1).',
+      },
+      corner_radius: num('Rounded corner radius in 0..0.5 (default 0.14 for corner PiP, 0 for split).'),
+      chroma_key_color: str('Optional hex color to key out, e.g. #00FF00.'),
+      chroma_key_similarity: num('Optional key tolerance (0.05..0.5, default 0.18).'),
+    },
+    ['layout']
+  ),
+  def(
+    'j_cut',
+    'Apply J-Cut or L-Cut',
+    'Creates an audio-lead (J-Cut) or audio-trail (L-Cut) overlap on a clip with smooth crossfade without breaking video timing.',
+    {
+      clip_id: str('Video or audio clip id.'),
+      mode: { type: 'string', enum: ['j_cut', 'l_cut'], description: 'j_cut leads audio early; l_cut trails audio past video end.' },
+      offset_sec: num('Overlap seconds (0.1..1.5, default 0.35).'),
+      fade_sec: num('Fade duration seconds (0.03..0.5, default 0.08).'),
+    },
+    ['clip_id', 'mode']
+  ),
+  def(
+    'set_chroma_key',
+    'Set chroma key',
+    'Enables or removes green-screen / blue-screen chroma key transparency on clip(s).',
+    {
+      clip_id: str('Single clip id.'),
+      clip_ids: { type: 'array', items: { type: 'string' } },
+      enabled: bool('Enable (true) or remove chroma key (false). Default true.'),
+      color: str('Key color hex (default #00FF00).'),
+      similarity: num('Color similarity tolerance 0.02..0.6 (default 0.18).'),
+      blend: num('Edge feather blend 0..0.3 (default 0.08).'),
+    }
+  ),
+  def(
+    'set_stabilize',
+    'Set video stabilization',
+    'Configures FFmpeg shake stabilization on shaky handheld video clip(s).',
+    {
+      clip_id: str('Single clip id.'),
+      clip_ids: { type: 'array', items: { type: 'string' } },
+      mode: { type: 'string', enum: ['off', 'light', 'medium', 'strong'], description: 'Stabilization strength.' },
+    },
+    ['mode']
+  ),
   def('set_zoom', 'Set zoom', 'Applies or removes a smooth zoom/pan animation on a visual clip.', { clip_id: str('Clip id.'), mode: { type: 'string', enum: ['in', 'out', 'inOut', 'none'] }, amount: num('Target scale (1.05..3.0, default 1.2).') }, ['clip_id', 'mode']),
-  def('set_title_style', 'Title style', 'Updates text clip styling.', { clip_id: str('Title clip id.'), text: str('Words.'), font: str('Font family.'), size: num('12..600.'), bold: bool('Bold.'), color: str('Hex color.'), stroke_width: num('0..24.'), stroke_color: str('Hex color.'), bg_color: str('Hex color or "none".'), bg_padding: num('2..48.'), x: num('0..1.'), y: num('0..1.') }, ['clip_id']),
+  def(
+    'set_title_style',
+    'Title style',
+    'Updates text clip typography, tilt rotation, opacity, pill box, and entrance motion.',
+    {
+      clip_id: str('Title clip id.'),
+      text: str('Words.'),
+      font: str('Font family.'),
+      size: num('12..600.'),
+      bold: bool('Bold.'),
+      color: str('Hex color.'),
+      stroke_width: num('0..24.'),
+      stroke_color: str('Hex color.'),
+      bg_color: str('Hex color or "none".'),
+      bg_padding: num('2..48.'),
+      x: num('0..1.'),
+      y: num('0..1.'),
+      rotation: num('Rotation angle in degrees (-180..180).'),
+      opacity: num('Opacity (0..1).'),
+      entrance: { type: 'string', enum: ['none', 'pop', 'slideUp', 'fade'], description: 'Entrance animation.' },
+    },
+    ['clip_id']
+  ),
+  def(
+    'preview_code_motion',
+    'Preview Code-Motion keyframes',
+    'Fast keyframe design-sheet preview (~1s): renders 1-8 timestamps of a preset template, custom HTML, or local html_path scene (with audio/lyric runtime context injected) into a horizontal strip JPEG so you can verify layout, typography, transparency, and beat alignment before rendering the full video.',
+    {
+      template: {
+        type: 'string',
+        enum: ['flowchart_steps', 'code_walkthrough', 'pill_wall', 'bento_card', 'lyric_mv', 'before_after_grade', 'callout_focus', 'bilibili_captions', 'custom_html'],
+        description: 'Preset template, lyric_mv, or custom_html (defaults to custom_html when html_path is set).',
+      },
+      times: { type: 'array', items: { type: 'number' }, description: 'Timestamps in seconds to sample (default 5 evenly spaced points).' },
+      duration: num('Animation duration seconds (0.5..360, default 4 or audio_asset_id duration).'),
+      width: { type: 'integer', description: 'Render width px (defaults to sequence width).' },
+      height: { type: 'integer', description: 'Render height px (defaults to sequence height).' },
+      fps: { type: 'integer', description: 'Frame rate (10..60, default 24).' },
+      transparent: bool('Preview over transparency checkerboard for VP9 WebM overlays.'),
+      dark: bool('Dark theme.'),
+      accent_color: str('Hex brand accent (default #FF4A1C).'),
+      title: str('Main heading text.'),
+      subtitle: str('Optional subtitle text.'),
+      highlight_tag: str('Optional left badge/folder label.'),
+      badge: str('Top pill badge text.'),
+      target_x: num('Normalized 0..1 target X for callout_focus.'),
+      target_y: num('Normalized 0..1 target Y for callout_focus.'),
+      before_label: str('Left pill label for before_after_grade.'),
+      after_label: str('Right pill label for before_after_grade.'),
+      emphasis_words: { type: 'array', items: { type: 'string' }, description: 'Words to pop/highlight in bilibili_captions.' },
+      steps: { type: 'array', items: { type: 'object' } },
+      filename: str('Tab filename for code_walkthrough.'),
+      lines: { type: 'array', items: { type: 'object' } },
+      terminal_output: { type: 'array', items: { type: 'string' } },
+      items: { type: 'array', items: { type: 'object' } },
+      metrics: { type: 'array', items: { type: 'object' } },
+      lyrics: { type: 'array', items: { type: 'object' }, description: 'Lyric cues [{start, end, text, words?}].' },
+      audio_asset_id: str('Optional music/audio asset id to inject BPM, beats, and energy into window.__vectrailAudio.'),
+      transcript_asset_id: str('Optional transcribed asset id to inject timed words/lines into window.__vectrailLyrics.'),
+      bpm: num('Manual BPM fallback if no audio_asset_id is passed.'),
+      html: str('Inline custom HTML/CSS/SVG/JS motion scene.'),
+      html_path: str('Absolute path to a local multi-file HTML scene (may load local CSS/JS/images/Three.js).'),
+    },
+    [],
+    true
+  ),
+  def(
+    'render_code_motion',
+    'Render Code-Motion graphic video',
+    'Renders an AE/Remotion/Opus-style animated infographic, code walkthrough, bento metrics card, tilted pill wall, beat-synced lyric_mv, or custom HTML/CSS/SVG/Canvas/Three.js animation deterministically via Chromium (up to 360s) into an alpha-transparent WebM or crisp MP4 and places it on the timeline.',
+    {
+      template: {
+        type: 'string',
+        enum: ['flowchart_steps', 'code_walkthrough', 'pill_wall', 'bento_card', 'lyric_mv', 'before_after_grade', 'callout_focus', 'bilibili_captions', 'custom_html'],
+        description: 'Preset graphic template or custom_html for arbitrary LLM-authored HTML/CSS/SVG/Canvas scenes.',
+      },
+      start: num('Timeline start seconds (default playhead).'),
+      duration: num('Animation duration seconds (0.5..360, default 4 or audio_asset_id duration).'),
+      width: { type: 'integer', description: 'Render width px (defaults to sequence width).' },
+      height: { type: 'integer', description: 'Render height px (defaults to sequence height).' },
+      fps: { type: 'integer', description: 'Frame rate (10..60, default 24).' },
+      transparent: bool('Render transparent alpha VP9 WebM for overlays (default true for pill_wall, false otherwise).'),
+      dark: bool('Dark theme (default false for flowchart/bento, true for code_walkthrough).'),
+      accent_color: str('Hex brand accent (default #FF4A1C).'),
+      title: str('Main heading text.'),
+      subtitle: str('Optional subtitle text.'),
+      highlight_tag: str('Optional left badge/folder label for flowchart_steps.'),
+      badge: str('Top pill badge text for bento_card.'),
+      target_x: num('Normalized 0..1 target X for callout_focus.'),
+      target_y: num('Normalized 0..1 target Y for callout_focus.'),
+      before_label: str('Left pill label for before_after_grade.'),
+      after_label: str('Right pill label for before_after_grade.'),
+      emphasis_words: { type: 'array', items: { type: 'string' }, description: 'Words to pop/highlight in bilibili_captions.' },
+      steps: { type: 'array', items: { type: 'object' }, description: 'Flowchart steps [{label, cue_time}].' },
+      filename: str('Tab filename for code_walkthrough.'),
+      lines: { type: 'array', items: { type: 'object' }, description: 'Code lines [{text, highlight, cue_time}].' },
+      terminal_output: { type: 'array', items: { type: 'string' }, description: 'Optional terminal output lines.' },
+      items: { type: 'array', items: { type: 'object' }, description: 'Pill wall items [{text, angle, x, y, delay}].' },
+      metrics: { type: 'array', items: { type: 'object' }, description: 'Bento metrics [{label, value, accent}].' },
+      lyrics: { type: 'array', items: { type: 'object' }, description: 'Timed lyric lines [{start, end, text, words?}].' },
+      audio_asset_id: str('Music/audio asset id to inject BPM, beats[], energy[] into window.__vectrailAudio.'),
+      transcript_asset_id: str('Transcribed asset id to inject timed words/lines into window.__vectrailLyrics.'),
+      bpm: num('Manual BPM fallback when audio_asset_id is omitted.'),
+      html: str('Custom HTML/CSS/SVG/JS motion scene when template="custom_html". Uses CSS @keyframes or window.__vectrailSeek(t, frame, fps, total, duration).'),
+      html_path: str('Absolute path to a local multi-file HTML scene (receives window.__vectrailMotion, __vectrailAudio, __vectrailLyrics, and calls window.__vectrailSeek).'),
+      track: str('Target video track (default V2).'),
+      place: bool('Import and place onto timeline immediately (default true).'),
+    },
+    []
+  ),
+  def(
+    'compose_tech_split',
+    'Compose tech creator split-screen',
+    'One-call tech-creator layout: sets clean backdrop on V1, frames talking-head speaker into rounded left portrait card on V2 (preserving A1 speech), and renders + places animated flowchart/code/bento graphic on the right side on V3.',
+    {
+      speaker_clip_id: str('Talking-head video clip id on V1.'),
+      template: {
+        type: 'string',
+        enum: ['flowchart_steps', 'code_walkthrough', 'bento_card', 'custom_html'],
+        description: 'Right-panel animated graphic type.',
+      },
+      title: str('Right-panel heading.'),
+      subtitle: str('Optional subtitle.'),
+      highlight_tag: str('Optional folder/icon label (e.g. 去AI味).'),
+      badge: str('Optional top chip label.'),
+      steps: { type: 'array', items: { type: 'object' }, description: 'Steps [{label, cue_time}].' },
+      filename: str('Optional filename for code_walkthrough.'),
+      lines: { type: 'array', items: { type: 'object' }, description: 'Code lines [{text, highlight, cue_time}].' },
+      terminal_output: { type: 'array', items: { type: 'string' } },
+      metrics: { type: 'array', items: { type: 'object' } },
+      html: str('Custom HTML motion code when template="custom_html".'),
+      dark: bool('Use dark canvas backdrop (#0F111A) instead of light paper (#F6F7FB). Default false.'),
+      bg_color: str('Optional custom backdrop hex color.'),
+      accent_color: str('Accent hex color.'),
+      fps: { type: 'integer', description: 'Motion FPS (default 24).' },
+    },
+    ['speaker_clip_id', 'template']
+  ),
   def('set_sequence', 'Set sequence', 'Sets sequence resolution and frame rate.', { width: { type: 'integer' }, height: { type: 'integer' }, fps: num('Frame rate.') }),
   def('add_track', 'Add track', 'Adds an empty video or audio track.', { kind: { type: 'string', enum: ['video', 'audio'] } }, ['kind']),
   def('set_track', 'Set track', 'Updates track flags, gain, and audio ducking.', { track: str('V1.. or A1..'), hidden: bool('Video hidden.'), muted: bool('Audio muted.'), solo: bool('Audio solo.'), locked: bool('Locked.'), gain_db: num('-60..12.'), duck_under: str('Audio track name to duck under (e.g. A1), or "none".'), duck_db: num('Duck attenuation dB (-30..0).') }, ['track']),
   def('set_marker', 'Set marker', 'Adds or edits a timeline marker.', { marker_id: str('Existing marker id.'), time: num('Timeline seconds.'), name: str('Marker label.'), color: { type: 'string', enum: ['orange', 'red', 'yellow', 'green', 'blue', 'purple'] } }),
   def('delete_markers', 'Delete markers', 'Removes markers.', { marker_ids: { type: 'array', items: { type: 'string' } }, all: bool('Remove all markers.') }),
   def('set_in_out', 'Set in and out', 'Sets or clears timeline in/out range.', { in: num('In seconds.'), out: num('Out seconds.'), clear: bool('Clear range.') }),
-  def('set_captions', 'Set captions', 'Captions spoken clips or updates caption style/text.', { clip_ids: { type: 'array', items: { type: 'string' } }, remove: bool('Remove captions.'), size: num('28..140.'), position: num('0.1..0.95.'), highlight: bool('Word highlight.'), hidden: bool('Hide captions.'), edit: { type: 'array', items: { type: 'object' } } }),
+  def('set_captions', 'Set captions', 'Captions spoken clips or updates caption style/preset/layout/text.', { clip_ids: { type: 'array', items: { type: 'string' } }, remove: bool('Remove captions.'), size: num('28..140.'), position: num('0.1..0.95.'), highlight: bool('Word highlight.'), preset: { type: 'string', enum: ['classic', 'viralPill', 'neonGlow'], description: 'Caption visual style preset.' }, max_chars: num('Max weighted chars per line (10..60).'), emphasis_words: { type: 'array', items: { type: 'string' }, description: 'Keywords to emphasize continuously in captions.' }, hidden: bool('Hide captions.'), edit: { type: 'array', items: { type: 'object' } } }),
   def('playback', 'Playback', 'Play, pause, or seek playhead.', { action: { type: 'string', enum: ['play', 'pause', 'seek'] }, time: num('Seek target seconds.') }, ['action']),
   def('history', 'Undo or redo', 'Undoes or redoes the last edit.', { action: { type: 'string', enum: ['undo', 'redo'] } }, ['action']),
   def('auto_edit', 'Auto edit', 'Builds a beat-synced montage from library media.', { title: str('Optional opening or closing title text (empty string skips title).'), duration: num('Target duration in seconds.'), seconds: num('Alias for duration in seconds.'), pace: { type: 'string', enum: ['calm', 'normal', 'fast'], description: 'Cutting pace.' }, style: str('Optional style hint like beat_cut, calm, fast, highlights.'), look: str('Built-in look name or "none".'), song_asset_id: str('Specific audio asset id for music.'), music: { type: 'string', enum: ['auto', 'off'], description: 'Use background music or not.' }, shots: { type: 'integer', description: 'Target number of shots.' }, title_at_end: bool('Place title at end instead of opening.') }),
@@ -172,12 +486,188 @@ export const MCP_TOOL_DEFINITIONS: MCPToolDefinition[] = [
     [],
     true
   ),
+  def(
+    'inspect_timeline_strip',
+    'Inspect timeline strip',
+    'Renders a compact composite filmstrip + waveform + cut-boundary strip for [start, end] with aligned spoken words and silence gaps.',
+    {
+      start: num('Window start seconds (default 0).'),
+      end: num('Window end seconds (default min(duration, start + 10)).'),
+      steps: num('Number of sampled frames (2..8, default 5).'),
+    },
+    [],
+    true
+  ),
+  def(
+    'audit_cuts',
+    'Audit cut boundaries',
+    'Checks cut edges, tiny slivers, unintended V1 black gaps, portrait UI safe-zones (captions/titles), unrestored Log footage, and audio clipping risks.',
+    {
+      auto_fix_fades: bool('If true, automatically adds 30ms anti-pop fades to any touching audio cut edges missing them.'),
+      auto_fix: bool('If true, auto-repairs missing fades, closes unintended short V1 black gaps, and moves unsafe portrait captions into safe zone.'),
+    }
+  ),
+  def(
+    'detect_silence',
+    'Detect acoustic silence & loudness',
+    'Measures FFmpeg acoustic silence spans and integrated LUFS loudness on an asset or timeline clip (no transcript required), optionally ripple-cutting silences.',
+    {
+      asset_id: str('Asset id (if clip_id omitted).'),
+      clip_id: str('Timeline clip id to inspect/cut.'),
+      noise_db: num('Silence threshold dB (-60..-15, default -34).'),
+      min_duration: num('Minimum silence duration seconds (0.15..3, default 0.45).'),
+      apply: bool('If clip_id is given and apply=true, ripple-cuts silent segments inside that clip with 30ms fades.'),
+    }
+  ),
+  def(
+    'multicam_switch',
+    'Multi-cam speaker switch',
+    'Analyzes overlapping audio track waveforms (e.g. A1 vs A2) and switches/trims secondary camera clips on V2 automatically to show whichever camera/speaker has higher vocal energy.',
+    {
+      primary_track: str('Primary video track name (default V1).'),
+      secondary_track: str('Overlay/second-camera track name (default V2).'),
+      segment_sec: num('Evaluation window in seconds (0.8..6, default 2.0).'),
+    }
+  ),
+  def(
+    'clean_speech_cuts',
+    'Clean speech cuts',
+    'Detects and optionally ripple-deletes dead-air pauses, filler words, and repeated false-start retakes with 30ms anti-pop audio fades.',
+    {
+      remove_silence: bool('Detect/cut silence pauses (default true).'),
+      remove_fillers: bool('Detect/cut filler words like uh/umm/嗯/呃 (default true).'),
+      remove_retakes: bool('Detect/cut immediate false-start repeated takes (default true).'),
+      min_gap_sec: num('Minimum silence gap in seconds (default 0.55).'),
+      apply: bool('Apply the cuts immediately (default true; pass false for dry-run preview).'),
+    }
+  ),
+  def(
+    'export_nle_project',
+    'Export NLE project',
+    'Exports the current timeline to an external NLE format (.fcpxml for DaVinci Resolve / Final Cut Pro / Premiere, or Jianying/CapCut draft folder).',
+    {
+      format: str('"fcpxml" or "jianying".'),
+      output_path: str('Optional file path (.fcpxml) or folder path (for jianying draft).'),
+      name: str('Optional project/sequence title.'),
+    },
+    ['format']
+  ),
+  def(
+    'export_captions',
+    'Export captions file',
+    'Exports current timeline captions to standalone .srt or styled .ass subtitle file.',
+    {
+      format: { type: 'string', enum: ['srt', 'ass'], description: 'Subtitle file format (srt or ass).' },
+      output_path: str('Optional destination file path.'),
+      name: str('Optional base file name.'),
+    },
+    ['format']
+  ),
+  def(
+    'find_highlights',
+    'Find video highlights',
+    'Extracts high-retention highlight clips, hook scores, and social captions from a transcribed asset and optionally inserts them onto the timeline.',
+    {
+      asset_id: str('Target asset id.'),
+      min_duration: num('Minimum highlight clip seconds (default 12).'),
+      max_duration: num('Maximum highlight clip seconds (default 42).'),
+      max_clips: num('Maximum highlight suggestions (default 5).'),
+      apply_to_timeline: bool('If true, appends extracted highlights onto V1/A1 with 30ms fades.'),
+    },
+    ['asset_id']
+  ),
+  def(
+    'generate_voiceover',
+    'Generate Cloud AI voiceover',
+    'Synthesizes narration via Cloud TTS (OpenAI-compatible or ElevenLabs), imports it, adds aligned word transcripts, and places it on an audio track with optional BGM ducking.',
+    {
+      text: str('Narration script text.'),
+      voice: str('Voice name (nova, alloy, shimmer, onyx, echo, fable) or ElevenLabs voice id.'),
+      model: str('Optional TTS model (default tts-1 or eleven_multilingual_v2).'),
+      speed: num('Speech speed multiplier (0.25..4.0, default 1.0).'),
+      start: num('Timeline start seconds (defaults to playhead).'),
+      track: str('Optional target audio track name such as A1 or A2.'),
+      duck_music: bool('Auto-duck unlinked background audio tracks under this voiceover (default true).'),
+    },
+    ['text']
+  ),
+  def(
+    'translate_captions',
+    'Translate & dub captions',
+    'Translates active timeline captions into target_language via Cloud LLM, updates bilingual/translated caption fixes, and optionally synthesizes a dubbed Cloud TTS audio track.',
+    {
+      target_language: str('Target language name, e.g. English, 简体中文, 日本語, Español.'),
+      bilingual: bool('Keep original text alongside translation as bilingual captions (default true).'),
+      also_generate_dubbing: bool('Also synthesize a Cloud TTS dubbing track (default false).'),
+      voice: str('Optional voice name for dubbed track.'),
+    },
+    ['target_language']
+  ),
+  def(
+    'list_skills',
+    'List vertical editing & motion skills',
+    'Lists available on-demand vertical Skill playbooks (AE motion, Bilibili captions, talking-head polish, custom local skills).',
+    {},
+    [],
+    true
+  ),
+  def(
+    'get_skill',
+    'Read a vertical editing skill',
+    'Returns the full playbook Markdown instructions for a skill id returned by list_skills.',
+    { id: str('Skill identifier, e.g. code-motion-ae, bilibili-flower-captions, bilibili-tech-promo, talking-head-polish.') },
+    ['id'],
+    true
+  ),
+  def(
+    'get_action_history',
+    'Get recorded edit action history',
+    'Lists recorded timeline/edit steps with step index, actor role, label, and detail for batch undo or Action Replay.',
+    {},
+    [],
+    true
+  ),
+  def(
+    'batch_undo',
+    'Batch undo to step',
+    'Rolls back the project cleanly to just before target_index while preserving rolled-back steps on the redo stack.',
+    { target_index: { type: 'integer', description: 'Zero-based action_history index to roll back before.' } },
+    ['target_index']
+  ),
+  def(
+    'replay_actions',
+    'Replay recorded actions',
+    'Triggers Vectrail built-in high-density multi-cursor Action Replay (and optional capturePage MP4 recording) for a range of recorded steps.',
+    {
+      from_index: { type: 'integer', description: 'Start action index (default 0).' },
+      to_index: { type: 'integer', description: 'Exclusive end action index (defaults to latest).' },
+      speed: num('Replay speed multiplier (0.5..4.0, default 1.5).'),
+      record: bool('Record clean internal MP4 into Videos/Vectrail/Replays while replaying (default false).'),
+    }
+  ),
 ];
 
 let registeredMediaImportService: MediaImportService | null = null;
+let registeredHighlightClipperService: HighlightClipperService | null = null;
+let registeredVoiceDubbingService: VoiceDubbingService | null = null;
+let registeredReplayDispatcher: ((req: ReplayRequest) => Promise<{ ok: boolean; error?: string; outputPath?: string }>) | null = null;
 
 export function registerMediaImportServiceForMcp(service: MediaImportService | null): void {
   registeredMediaImportService = service;
+}
+
+export function registerHighlightClipperForMcp(service: HighlightClipperService | null): void {
+  registeredHighlightClipperService = service;
+}
+
+export function registerVoiceDubbingForMcp(service: VoiceDubbingService | null): void {
+  registeredVoiceDubbingService = service;
+}
+
+export function registerReplayDispatcherForMcp(
+  fn: ((req: ReplayRequest) => Promise<{ ok: boolean; error?: string; outputPath?: string }>) | null
+): void {
+  registeredReplayDispatcher = fn;
 }
 
 function resolveMediaImportService(store: ProjectStore): MediaImportService {
@@ -187,9 +677,224 @@ function resolveMediaImportService(store: ProjectStore): MediaImportService {
   return fallback;
 }
 
+function resolveHighlightClipperService(store: ProjectStore): HighlightClipperService {
+  if (registeredHighlightClipperService) return registeredHighlightClipperService;
+  const fallback = new HighlightClipperService(store);
+  registeredHighlightClipperService = fallback;
+  return fallback;
+}
+
+function resolveVoiceDubbingService(store: ProjectStore): VoiceDubbingService {
+  if (registeredVoiceDubbingService) return registeredVoiceDubbingService;
+  const fallback = new VoiceDubbingService(store);
+  registeredVoiceDubbingService = fallback;
+  return fallback;
+}
+
 const r3 = (n: number) => Math.round(n * 1000) / 1000;
 const asNum = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+
+function ensureVideoTrack(draft: Project, name: string): { id: string } {
+  const m = name.trim().toUpperCase().match(/^V(\d+)$/);
+  if (!m) throw new Error(`Unknown track ${name}`);
+  const idx = Math.min(16, Math.max(1, Number.parseInt(m[1], 10)));
+  while (draft.videoTracks.length < idx) addTrack(draft, 'video');
+  return draft.videoTracks[idx - 1];
+}
+
+function parseCodeMotionSpec(
+  args: Record<string, unknown>,
+  defaultWidth: number,
+  defaultHeight: number
+): CodeMotionSpec {
+  const htmlPath =
+    typeof args.html_path === 'string' && args.html_path.trim()
+      ? args.html_path.trim()
+      : undefined;
+  const template = String(
+    args.template ?? (htmlPath ? 'custom_html' : 'flowchart_steps')
+  ) as CodeMotionTemplateId;
+  const valid: CodeMotionTemplateId[] = [
+    'flowchart_steps',
+    'code_walkthrough',
+    'pill_wall',
+    'bento_card',
+    'lyric_mv',
+    'before_after_grade',
+    'callout_focus',
+    'bilibili_captions',
+    'custom_html',
+  ];
+  if (!valid.includes(template)) {
+    throw new Error(`Invalid code motion template: ${template}`);
+  }
+  const lyrics: CodeMotionLyricLine[] | undefined = Array.isArray(args.lyrics)
+    ? args.lyrics
+        .filter((l): l is Record<string, unknown> => Boolean(l && typeof l === 'object'))
+        .map((l) => {
+          const start = asNum(l.start) ?? 0;
+          const end = asNum(l.end) ?? start + 2;
+          const words = Array.isArray(l.words)
+            ? l.words
+                .filter((w): w is Record<string, unknown> => Boolean(w && typeof w === 'object'))
+                .map((w) => ({
+                  start: asNum(w.start) ?? start,
+                  end: asNum(w.end) ?? end,
+                  text: String(w.text ?? ''),
+                }))
+                .filter((w) => w.text.length > 0)
+            : undefined;
+          return { start, end, text: String(l.text ?? ''), ...(words?.length ? { words } : {}) };
+        })
+        .filter((l) => l.text.length > 0)
+    : undefined;
+  const bpm = asNum(args.bpm);
+  return {
+    template,
+    width: asNum(args.width) ?? defaultWidth,
+    height: asNum(args.height) ?? defaultHeight,
+    duration: asNum(args.duration) ?? 4,
+    fps: asNum(args.fps) ?? 24,
+    transparent: typeof args.transparent === 'boolean' ? args.transparent : undefined,
+    dark: typeof args.dark === 'boolean' ? args.dark : undefined,
+    accentColor: typeof args.accent_color === 'string' ? args.accent_color : undefined,
+    title: typeof args.title === 'string' ? args.title : undefined,
+    subtitle: typeof args.subtitle === 'string' ? args.subtitle : undefined,
+    highlightTag: typeof args.highlight_tag === 'string' ? args.highlight_tag : undefined,
+    badge: typeof args.badge === 'string' ? args.badge : undefined,
+    filename: typeof args.filename === 'string' ? args.filename : undefined,
+    lyrics,
+    ...(bpm ? { audioContext: { bpm } } : {}),
+    html: typeof args.html === 'string' ? args.html : undefined,
+    htmlPath,
+    targetX: asNum(args.target_x),
+    targetY: asNum(args.target_y),
+    beforeLabel: typeof args.before_label === 'string' ? args.before_label : undefined,
+    afterLabel: typeof args.after_label === 'string' ? args.after_label : undefined,
+    emphasisWords: Array.isArray(args.emphasis_words) ? args.emphasis_words.map(String) : undefined,
+    terminalOutput: Array.isArray(args.terminal_output) ? args.terminal_output.map(String) : undefined,
+    steps: Array.isArray(args.steps)
+      ? args.steps
+          .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'))
+          .map((s) => ({
+            label: String(s.label ?? ''),
+            cueTime: asNum(s.cue_time) ?? asNum(s.cueTime),
+          }))
+          .filter((s) => s.label.length > 0)
+      : undefined,
+    lines: Array.isArray(args.lines)
+      ? args.lines
+          .filter((l): l is Record<string, unknown> => Boolean(l && typeof l === 'object'))
+          .map((l) => ({
+            text: String(l.text ?? ''),
+            highlight: Boolean(l.highlight),
+            cueTime: asNum(l.cue_time) ?? asNum(l.cueTime),
+          }))
+      : undefined,
+    items: Array.isArray(args.items)
+      ? args.items
+          .filter((it): it is Record<string, unknown> => Boolean(it && typeof it === 'object'))
+          .map((it) => ({
+            text: String(it.text ?? ''),
+            angle: asNum(it.angle),
+            x: asNum(it.x),
+            y: asNum(it.y),
+            delay: asNum(it.delay),
+          }))
+          .filter((it) => it.text.length > 0)
+      : undefined,
+    metrics: Array.isArray(args.metrics)
+      ? args.metrics
+          .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === 'object'))
+          .map((m) => ({
+            label: String(m.label ?? ''),
+            value: String(m.value ?? ''),
+            accent: typeof m.accent === 'string' ? m.accent : undefined,
+          }))
+      : undefined,
+  };
+}
+
+function buildLyricLinesFromWords(
+  words: Array<{ start: number; end: number; text: string }>
+): CodeMotionLyricLine[] {
+  const lines: CodeMotionLyricLine[] = [];
+  let cur: Array<{ start: number; end: number; text: string }> = [];
+  let weight = 0;
+  const flush = () => {
+    if (!cur.length) return;
+    const hasLatin = cur.some((w) => /[a-zA-Z0-9]/.test(w.text));
+    lines.push({
+      start: cur[0].start,
+      end: cur[cur.length - 1].end,
+      text: cur.map((w) => w.text).join(hasLatin ? ' ' : ''),
+      words: cur,
+    });
+    cur = [];
+    weight = 0;
+  };
+  for (const w of words) {
+    const prev = cur[cur.length - 1];
+    const gap = prev ? w.start - prev.end : 0;
+    const wWeight = /[\u4e00-\u9fff]/.test(w.text) ? w.text.length : Math.max(1, Math.ceil(w.text.length / 2));
+    if (cur.length && (gap > 0.45 || weight + wWeight > 16)) {
+      flush();
+    }
+    cur.push(w);
+    weight += wWeight;
+    if (/[。！？.!?]$/.test(w.text)) flush();
+  }
+  flush();
+  return lines;
+}
+
+async function resolveCodeMotionSpecWithMedia(
+  args: Record<string, unknown>,
+  defaultWidth: number,
+  defaultHeight: number,
+  store: ProjectStore
+): Promise<CodeMotionSpec> {
+  const spec = parseCodeMotionSpec(args, defaultWidth, defaultHeight);
+  let audioContext: CodeMotionAudioContext | undefined = spec.audioContext;
+  if (typeof args.audio_asset_id === 'string' && args.audio_asset_id.trim()) {
+    const aId = args.audio_asset_id.trim();
+    const asset = store.project.assets.find((a) => a.id === aId);
+    if (!asset) throw new Error(`Unknown audio_asset_id: ${aId}`);
+    const ma = store.musicAnalyses[aId] ?? (await analyzeMusicAsset(asset));
+    if (ma) {
+      store.musicAnalyses[aId] = ma;
+      audioContext = {
+        bpm: ma.bpm,
+        duration: ma.duration,
+        beats: ma.beats,
+        energy: ma.energy,
+      };
+      if (asNum(args.duration) === undefined && ma.duration > 0) {
+        spec.duration = Math.min(360, Math.max(0.5, ma.duration));
+      }
+    }
+  }
+  spec.audioContext = audioContext;
+
+  if (typeof args.transcript_asset_id === 'string' && args.transcript_asset_id.trim()) {
+    const tId = args.transcript_asset_id.trim();
+    const tr = store.transcripts[tId];
+    if (!tr || !tr.words.length) {
+      throw new Error(`No transcript found for transcript_asset_id: ${tId}. Call transcribe_media first.`);
+    }
+    spec.lyricsContext = {
+      words: tr.words,
+      lines: spec.lyrics?.length ? spec.lyrics : buildLyricLinesFromWords(tr.words),
+    };
+  } else if (spec.lyrics?.length) {
+    spec.lyricsContext = {
+      lines: spec.lyrics,
+      words: spec.lyrics.flatMap((l) => l.words ?? []),
+    };
+  }
+  return spec;
+}
 
 function assetToJson(
   a: MediaAsset,
@@ -234,9 +939,12 @@ function clipToJson(c: Clip, p: Project) {
     gain_db: r3(c.gainDB ?? 0),
     fade_in: r3(c.fadeIn ?? 0),
     fade_out: r3(c.fadeOut ?? 0),
+    ...(c.audioEnhance && c.audioEnhance !== 'off' ? { audio_enhance: c.audioEnhance } : {}),
     link_id: c.linkID,
     grade: c.grade,
     transform: c.transform,
+    ...(c.chromaKey ? { chroma_key: c.chromaKey } : {}),
+    ...(c.stabilize && c.stabilize !== 'off' ? { stabilize: c.stabilize } : {}),
     transition_in: c.transitionIn,
     text: c.text
       ? {
@@ -313,11 +1021,114 @@ export type MCPContentBlock = { type: 'text'; text: string } | { type: 'image'; 
 const textOut = (text: string): MCPContentBlock[] => [{ type: 'text', text }];
 const jsonOut = (val: unknown): MCPContentBlock[] => textOut(JSON.stringify(val, null, 2));
 
+function userSkillsDir(): string {
+  const appData = process.env.APPDATA ?? path.join(os.homedir(), 'AppData', 'Roaming');
+  return path.join(appData, 'Vectrail', 'Skills');
+}
+
+function describeMcpAction(
+  name: string,
+  args: Record<string, unknown>,
+  clientName: string
+): {
+  actor: string;
+  role: ActionRole;
+  label: string;
+  detail?: string;
+  toolName: string;
+  clipID?: string;
+  assetID?: string;
+  time?: number;
+} {
+  const clipID = typeof args.clip_id === 'string' ? args.clip_id : undefined;
+  const assetID = typeof args.asset_id === 'string' ? args.asset_id : undefined;
+  const time = asNum(args.time) ?? asNum(args.start);
+  let role: ActionRole = 'Vectrail AI';
+  let label = name.replace(/_/g, ' ');
+  let detail: string | undefined;
+
+  if (name === 'add_clip' || name === 'place_broll' || name === 'place_pip') {
+    role = 'Cutter';
+    label = name === 'place_pip' ? 'Place PiP overlay' : name === 'place_broll' ? 'Insert B-Roll' : 'Place clip on track';
+    if (typeof args.track === 'string') detail = args.track;
+  } else if (name === 'split_clip' || name === 'trim_clip' || name === 'move_clip' || name === 'delete_clips') {
+    role = 'Cutter';
+    label =
+      name === 'split_clip'
+        ? `Split @ ${(asNum(args.time) ?? 0).toFixed(2)}s`
+        : name === 'trim_clip'
+        ? 'Trim clip range'
+        : name === 'move_clip'
+        ? 'Move clip'
+        : 'Delete clips';
+  } else if (name === 'clean_speech_cuts' || name === 'detect_silence' || name === 'multicam_switch') {
+    role = 'Cutter';
+    label = name === 'clean_speech_cuts' ? 'Clean speech & pauses' : name === 'detect_silence' ? 'Cut silence' : 'Multicam switch';
+  } else if (name === 'set_transition') {
+    role = 'Cutter';
+    label = `Transition: ${String(args.kind ?? 'dissolve')}`;
+  } else if (name === 'set_grade') {
+    role = 'Color';
+    label = typeof args.look === 'string' && args.look ? `Look: ${args.look}` : 'Adjust color grade';
+  } else if (name === 'set_zoom' || name === 'set_transform' || name === 'set_speed' || name === 'set_speed_ramp') {
+    role = 'Motion';
+    if (name === 'set_zoom') {
+      label = `Zoom ${String(args.mode ?? 'in')}`;
+    } else if (name === 'set_transform') {
+      const sc = asNum(args.scale);
+      label = sc !== undefined ? `Scale ${sc.toFixed(2)}x` : 'Set transform';
+    } else {
+      label = 'Adjust speed curve';
+    }
+  } else if (name === 'add_title' || name === 'set_title_style' || name === 'set_captions' || name === 'translate_captions') {
+    role = 'Titles';
+    label =
+      name === 'add_title'
+        ? `Title "${String(args.text ?? '').slice(0, 14)}"`
+        : name === 'set_captions'
+        ? 'Style captions'
+        : name === 'translate_captions'
+        ? 'Translate captions'
+        : 'Style title';
+  } else if (name === 'set_audio' || name === 'detach_audio' || name === 'j_cut' || name === 'generate_voiceover') {
+    role = 'Sound';
+    label =
+      name === 'j_cut'
+        ? 'Apply J-Cut audio'
+        : name === 'generate_voiceover'
+        ? 'AI voiceover'
+        : name === 'detach_audio'
+        ? 'Detach audio'
+        : 'Balance audio';
+  } else if (name === 'render_code_motion' || name === 'compose_tech_split') {
+    role = 'Motion';
+    const tpl = String(args.template ?? 'custom_html');
+    label = name === 'compose_tech_split' ? 'Compose Tech Split' : `CodeMotion: ${tpl}`;
+  } else if (name === 'auto_edit') {
+    role = 'Vectrail AI';
+    label = `Auto edit (${String(args.style ?? 'beat_cut')})`;
+  }
+
+  if (!detail && time !== undefined) detail = `${time.toFixed(2)}s`;
+  return { actor: clientName || 'Vectrail AI', role, label, detail, toolName: name, clipID, assetID, time };
+}
+
 export async function callMCPTool(
   name: string,
   args: Record<string, unknown>,
   store: ProjectStore,
   clientName = 'Agent'
+): Promise<MCPContentBlock[]> {
+  return runWithActionMeta(describeMcpAction(name, args, clientName), () =>
+    executeMCPTool(name, args, store, clientName)
+  );
+}
+
+async function executeMCPTool(
+  name: string,
+  args: Record<string, unknown>,
+  store: ProjectStore,
+  clientName: string
 ): Promise<MCPContentBlock[]> {
   const p = store.project;
   const touchCursor = (
@@ -630,22 +1441,42 @@ export async function callMCPTool(
       store.mutate((draft) => {
         let trackID: string;
         if (typeof args.track === 'string') {
-          const tr = resolveTrackByName(draft, args.track, 'video');
-          if (!tr) throw new Error(`Unknown track ${args.track}`);
-          trackID = tr.id;
+          trackID = ensureVideoTrack(draft, args.track).id;
         } else {
           const freeUpper = draft.videoTracks
             .slice(1)
             .find((t) => !draft.clips.some((c) => c.trackID === t.id && c.start < start + duration && clipEnd(c) > start));
           trackID = freeUpper?.id ?? addTrack(draft, 'video').id;
         }
+        const tColor = (typeof args.color === 'string' && hexToRgba(args.color)) || { r: 1, g: 1, b: 1, a: 1 };
+        const sColor = typeof args.stroke_color === 'string' ? hexToRgba(args.stroke_color) : undefined;
+        const bColor = typeof args.bg_color === 'string' && args.bg_color.toLowerCase() !== 'none'
+          ? hexToRgba(args.bg_color)
+          : undefined;
+        const entrance =
+          args.entrance === 'pop' || args.entrance === 'slideUp' || args.entrance === 'fade'
+            ? args.entrance
+            : undefined;
         created = {
           id: newId(),
           trackID,
           kind: 'text',
           start,
           duration,
-          text: { string: text, fontName: '', bold: true, size: 110, color: { r: 1, g: 1, b: 1, a: 1 }, x: 0.5, y: 0.5 },
+          text: {
+            string: text,
+            fontName: '',
+            bold: true,
+            size: asNum(args.size) !== undefined ? clamp(asNum(args.size)!, 12, 600) : 110,
+            color: tColor,
+            x: asNum(args.x) !== undefined ? clamp(asNum(args.x)!, 0, 1) : 0.5,
+            y: asNum(args.y) !== undefined ? clamp(asNum(args.y)!, 0, 1) : 0.5,
+            ...(asNum(args.rotation) !== undefined ? { rotation: clamp(asNum(args.rotation)!, -180, 180) } : {}),
+            ...(asNum(args.stroke_width) !== undefined ? { strokeWidth: clamp(asNum(args.stroke_width)!, 0, 24) } : {}),
+            ...(sColor ? { strokeColor: sColor } : {}),
+            ...(bColor ? { bgColor: { ...bColor, a: 0.92 } } : {}),
+            ...(entrance ? { entrance } : {}),
+          },
         };
         draft.clips.push(created);
         resolveOverlaps(draft, new Set([created.id]));
@@ -901,6 +1732,12 @@ export async function callMCPTool(
         if (asNum(args.gain_db) !== undefined) item.gainDB = clamp(asNum(args.gain_db)!, -60, 12);
         if (asNum(args.fade_in) !== undefined) item.fadeIn = clamp(asNum(args.fade_in)!, 0, item.duration);
         if (asNum(args.fade_out) !== undefined) item.fadeOut = clamp(asNum(args.fade_out)!, 0, item.duration);
+        if (typeof args.enhance === 'string') {
+          if (!['off', 'denoise', 'studio'].includes(args.enhance)) {
+            throw new Error('enhance must be off, denoise, or studio.');
+          }
+          item.audioEnhance = args.enhance as AudioEnhanceMode;
+        }
       });
       touchCursor('mixing audio', c.id, c.start);
       return jsonOut(clipToJson(store.project.clips.find((x) => x.id === c.id)!, store.project));
@@ -915,7 +1752,9 @@ export async function callMCPTool(
         if (kind === 'none') {
           item.transitionIn = undefined;
         } else {
-          if (!['dissolve', 'dipToBlack', 'wipe'].includes(kind)) throw new Error('kind must be dissolve, dipToBlack, wipe or none.');
+          if (!['dissolve', 'dipToBlack', 'wipe', 'slideLeft', 'slideUp', 'zoomIn'].includes(kind)) {
+            throw new Error('kind must be dissolve, dipToBlack, wipe, slideLeft, slideUp, zoomIn or none.');
+          }
           item.transitionIn = { kind: kind as TransitionKind, duration: Math.max(0.04, asNum(args.duration) ?? 0.5) };
         }
       });
@@ -933,15 +1772,273 @@ export async function callMCPTool(
           return;
         }
         const cur = item.transform ?? { scale: 1, x: 0, y: 0 };
+        let nextKeyframes = cur.keyframes;
+        if (Array.isArray(args.keyframes)) {
+          nextKeyframes = args.keyframes
+            .filter((k): k is Record<string, unknown> => Boolean(k && typeof k === 'object'))
+            .map((k) => {
+              const kf: TransformKeyframe = {
+                time: clamp(asNum(k.time) ?? 0, 0, item.duration),
+              };
+              if (asNum(k.scale) !== undefined) kf.scale = clamp(asNum(k.scale)!, 0.05, 10);
+              if (asNum(k.x) !== undefined) kf.x = asNum(k.x)!;
+              if (asNum(k.y) !== undefined) kf.y = asNum(k.y)!;
+              if (asNum(k.rotation) !== undefined) kf.rotation = clamp(asNum(k.rotation)!, -360, 360);
+              if (asNum(k.opacity) !== undefined) kf.opacity = clamp(asNum(k.opacity)!, 0, 1);
+              if (k.easing === 'linear' || k.easing === 'smooth') kf.easing = k.easing;
+              return kf;
+            })
+            .sort((a, b) => a.time - b.time);
+          if (!nextKeyframes.length) nextKeyframes = undefined;
+        }
+        const normCrop = normalizeCrop({
+          cropLeft: asNum(args.crop_left) ?? cur.cropLeft,
+          cropRight: asNum(args.crop_right) ?? cur.cropRight,
+          cropTop: asNum(args.crop_top) ?? cur.cropTop,
+          cropBottom: asNum(args.crop_bottom) ?? cur.cropBottom,
+        });
         item.transform = {
           ...cur,
           scale: asNum(args.scale) !== undefined ? clamp(asNum(args.scale)!, 0.05, 10) : cur.scale,
           x: asNum(args.x) ?? cur.x,
           y: asNum(args.y) ?? cur.y,
+          rotation: asNum(args.rotation) !== undefined ? clamp(asNum(args.rotation)!, -360, 360) : cur.rotation,
+          opacity: asNum(args.opacity) !== undefined ? clamp(asNum(args.opacity)!, 0, 1) : cur.opacity,
+          cropLeft: normCrop.left,
+          cropRight: normCrop.right,
+          cropTop: normCrop.top,
+          cropBottom: normCrop.bottom,
+          cornerRadius:
+            asNum(args.corner_radius) !== undefined
+              ? clamp(asNum(args.corner_radius)!, 0, 0.5)
+              : cur.cornerRadius,
+          keyframes: nextKeyframes,
         };
       });
       touchCursor('framing clip', c.id, c.start);
       return jsonOut(clipToJson(store.project.clips.find((x) => x.id === c.id)!, store.project));
+    }
+
+    case 'place_broll': {
+      const asset = requireAsset(args, p);
+      if (asset.kind === 'audio') throw new Error('place_broll requires a video or image asset.');
+      const start = Math.max(0, asNum(args.start) ?? store.playhead);
+      const srcStart = Math.max(0, asNum(args.source_start) ?? 0);
+      const availDur = asset.kind === 'image' ? 10 : Math.max(0.2, asset.duration - srcStart);
+      const dur = Math.min(availDur, Math.max(0.25, asNum(args.duration) ?? Math.min(2.5, availDur)));
+      const muteAudio = args.mute_audio !== false;
+      const fadeSec = Math.min(dur / 3, Math.max(0, asNum(args.fade) ?? 0.12));
+      const fillFrame = args.fill_frame !== false;
+
+      let createdVidId = '';
+      store.mutate((draft) => {
+        while (draft.videoTracks.length < 2) addTrack(draft, 'video');
+        let vTrack = typeof args.track === 'string' ? resolveTrackByName(draft, args.track, 'video') : draft.videoTracks[1];
+        if (!vTrack) vTrack = addTrack(draft, 'video');
+        const aTrackId =
+          (!muteAudio && asset.hasAudio ? freeTrack(draft, 'audio', start, dur) : undefined) ??
+          draft.audioTracks[0]?.id ??
+          addTrack(draft, 'audio').id;
+        const made = makeClipsForAsset(draft, asset, start, vTrack.id, aTrackId, srcStart, dur);
+        const kept = muteAudio ? made.filter((c) => c.kind !== 'audio') : made;
+        for (const item of kept) {
+          if (item.kind !== 'audio') {
+            if (muteAudio) delete item.linkID;
+            if (fadeSec > 0) {
+              item.fadeIn = fadeSec;
+              item.fadeOut = fadeSec;
+            }
+            if (fillFrame) {
+              item.transform = computePipLayoutTransform('full_frame', draft.width, draft.height, asset.width, asset.height);
+            }
+            createdVidId = item.id;
+          } else {
+            item.gainDB = clamp(asNum(args.duck_db) ?? -12, -60, 0);
+            if (fadeSec > 0) {
+              item.fadeIn = fadeSec;
+              item.fadeOut = fadeSec;
+            }
+          }
+          draft.clips.push(item);
+        }
+        resolveOverlaps(draft, new Set(kept.map((c) => c.id)));
+      });
+      const placed = store.project.clips.find((x) => x.id === createdVidId);
+      if (placed) touchCursor('placing B-Roll', placed.id, placed.start);
+      return jsonOut(placed ? clipToJson(placed, store.project) : { ok: true });
+    }
+
+    case 'place_pip': {
+      const layout = String(args.layout ?? 'corner_br') as PipLayoutPreset;
+      const validLayouts: PipLayoutPreset[] = [
+        'corner_br',
+        'corner_bl',
+        'corner_tr',
+        'corner_tl',
+        'split_left',
+        'split_right',
+        'split_top',
+        'split_bottom',
+        'center_card',
+        'full_frame',
+      ];
+      if (!validLayouts.includes(layout)) throw new Error(`Invalid layout: ${layout}`);
+
+      let targetId = typeof args.clip_id === 'string' ? args.clip_id : '';
+      store.mutate((draft) => {
+        let item = targetId ? draft.clips.find((x) => x.id === targetId) : undefined;
+        let sw = draft.width;
+        let sh = draft.height;
+        if (!item) {
+          const asset = requireAsset(args, draft);
+          if (asset.kind === 'audio') throw new Error('place_pip requires a video or image asset.');
+          const start = Math.max(0, asNum(args.start) ?? store.playhead);
+          const dur = Math.max(0.25, asNum(args.duration) ?? (asset.kind === 'image' ? 4 : asset.duration));
+          while (draft.videoTracks.length < 2) addTrack(draft, 'video');
+          const vTrack =
+            (typeof args.track === 'string' ? resolveTrackByName(draft, args.track, 'video') : undefined) ??
+            draft.videoTracks[1];
+          const aTrack =
+            (asset.hasAudio ? freeTrack(draft, 'audio', start, dur) : undefined) ??
+            draft.audioTracks[0]?.id ??
+            addTrack(draft, 'audio').id;
+          const made = makeClipsForAsset(draft, asset, start, vTrack.id, aTrack, 0, dur);
+          draft.clips.push(...made);
+          resolveOverlaps(draft, new Set(made.map((m) => m.id)));
+          item = made.find((m) => m.kind !== 'audio');
+          if (item) targetId = item.id;
+        }
+        if (!item) throw new Error('Could not find or create visual clip for PiP.');
+        if (item.assetID) {
+          const a = draft.assets.find((x) => x.id === item!.assetID);
+          if (a && a.width > 0 && a.height > 0) {
+            sw = a.width;
+            sh = a.height;
+          }
+        }
+        item.transform = computePipLayoutTransform(layout, draft.width, draft.height, sw, sh, {
+          scale: asNum(args.scale),
+          cropAspect: (typeof args.crop_aspect === 'string' ? args.crop_aspect : undefined) as CroppedAspectPreset | undefined,
+          cornerRadius: asNum(args.corner_radius) !== undefined ? clamp(asNum(args.corner_radius)!, 0, 0.5) : undefined,
+        });
+        if (typeof args.chroma_key_color === 'string') {
+          item.chromaKey = {
+            color: args.chroma_key_color,
+            similarity: clamp(asNum(args.chroma_key_similarity) ?? 0.18, 0.02, 0.6),
+            blend: 0.08,
+          };
+        }
+      });
+      const updated = store.project.clips.find((x) => x.id === targetId);
+      if (updated) touchCursor(`layout ${layout}`, updated.id, updated.start);
+      return jsonOut(updated ? clipToJson(updated, store.project) : { ok: true });
+    }
+
+    case 'j_cut': {
+      const c = requireClip(args, p);
+      const mode = args.mode === 'l_cut' ? 'l_cut' : 'j_cut';
+      const offset = clamp(asNum(args.offset_sec) ?? 0.35, 0.08, 2.0);
+      const fadeSec = clamp(asNum(args.fade_sec) ?? 0.08, 0.02, 0.5);
+      let resultAudioId = '';
+      store.mutate((draft) => {
+        const target = draft.clips.find((x) => x.id === c.id);
+        if (!target) throw new Error('Clip not found.');
+        const group = linkedIds(draft, [target.id]);
+        const vid = [...group].map((id) => draft.clips.find((x) => x.id === id)).find((x) => x && x.kind !== 'audio');
+        const aud = [...group].map((id) => draft.clips.find((x) => x.id === id)).find((x) => x && x.kind === 'audio');
+        if (!vid || !aud) throw new Error('j_cut requires a linked video+audio clip pair.');
+        detachAudioLinks(draft, [vid.id]);
+        const asset = aud.assetID ? draft.assets.find((a) => a.id === aud.assetID) : undefined;
+        resultAudioId = aud.id;
+
+        if (mode === 'j_cut') {
+          const srcAvail = Math.max(0, aud.sourceStart ?? 0);
+          const extendAudio = Math.min(offset, srcAvail, aud.start);
+          if (extendAudio >= 0.04) {
+            aud.start = snapFrame(aud.start - extendAudio, draft.fps);
+            aud.sourceStart = Math.max(0, (aud.sourceStart ?? 0) - extendAudio);
+            aud.duration += extendAudio;
+          } else {
+            // If already at sourceStart=0, delay video head slightly so audio leads smoothly.
+            const trimV = Math.min(offset, vid.duration * 0.35);
+            if (trimV > 0.04) trimClipHead(vid, snapFrame(vid.start + trimV, draft.fps));
+          }
+          aud.fadeIn = Math.max(aud.fadeIn ?? 0, fadeSec);
+        } else {
+          const curSrcEnd = (aud.sourceStart ?? 0) + clipSourceLength(aud);
+          const assetTailAvail = asset ? Math.max(0, asset.duration - curSrcEnd) : 0;
+          if (assetTailAvail >= 0.04) {
+            const extendTail = Math.min(offset, assetTailAvail);
+            aud.duration += extendTail;
+          } else {
+            const trimV = Math.min(offset, vid.duration * 0.35);
+            if (trimV > 0.04) trimClipTail(vid, snapFrame(clipEnd(vid) - trimV, draft.fps));
+          }
+          aud.fadeOut = Math.max(aud.fadeOut ?? 0, fadeSec);
+        }
+
+        // Place detached audio on a free track if overlapping an existing clip on the same track.
+        const collides = draft.clips.some(
+          (o) =>
+            o.id !== aud.id &&
+            o.trackID === aud.trackID &&
+            clipEnd(o) > aud.start + 1e-4 &&
+            o.start < clipEnd(aud) - 1e-4
+        );
+        if (collides) {
+          aud.trackID = freeTrack(draft, 'audio', aud.start, aud.duration) ?? addTrack(draft, 'audio').id;
+        }
+      });
+      const outClip = store.project.clips.find((x) => x.id === resultAudioId);
+      if (outClip) touchCursor(mode === 'j_cut' ? 'applying J-Cut' : 'applying L-Cut', outClip.id, outClip.start);
+      return jsonOut(outClip ? clipToJson(outClip, store.project) : { ok: true });
+    }
+
+    case 'set_chroma_key': {
+      const ids = Array.isArray(args.clip_ids)
+        ? args.clip_ids.map(String)
+        : typeof args.clip_id === 'string'
+        ? [args.clip_id]
+        : [];
+      if (!ids.length) throw new Error('clip_id or clip_ids required.');
+      const enabled = args.enabled !== false;
+      store.mutate((draft) => {
+        for (const id of ids) {
+          const item = draft.clips.find((x) => x.id === id);
+          if (!item || item.kind === 'audio') continue;
+          if (!enabled) {
+            item.chromaKey = undefined;
+          } else {
+            item.chromaKey = {
+              color: typeof args.color === 'string' ? args.color : item.chromaKey?.color ?? '#00FF00',
+              similarity: clamp(asNum(args.similarity) ?? item.chromaKey?.similarity ?? 0.18, 0.02, 0.6),
+              blend: clamp(asNum(args.blend) ?? item.chromaKey?.blend ?? 0.08, 0, 0.3),
+            };
+          }
+        }
+      });
+      return jsonOut(ids.map((id) => clipToJson(store.project.clips.find((x) => x.id === id)!, store.project)));
+    }
+
+    case 'set_stabilize': {
+      const ids = Array.isArray(args.clip_ids)
+        ? args.clip_ids.map(String)
+        : typeof args.clip_id === 'string'
+        ? [args.clip_id]
+        : [];
+      if (!ids.length) throw new Error('clip_id or clip_ids required.');
+      const mode = String(args.mode ?? 'medium') as StabilizeMode;
+      if (!['off', 'light', 'medium', 'strong'].includes(mode)) {
+        throw new Error('mode must be off, light, medium, or strong.');
+      }
+      store.mutate((draft) => {
+        for (const id of ids) {
+          const item = draft.clips.find((x) => x.id === id);
+          if (!item || item.kind !== 'video') continue;
+          item.stabilize = mode === 'off' ? undefined : mode;
+        }
+      });
+      return jsonOut(ids.map((id) => clipToJson(store.project.clips.find((x) => x.id === id)!, store.project)));
     }
 
     case 'set_zoom': {
@@ -999,9 +2096,166 @@ export async function callMCPTool(
           }
         }
         if (asNum(args.bg_padding) !== undefined) item.text.bgPadding = clamp(asNum(args.bg_padding)!, 2, 48);
+        if (asNum(args.rotation) !== undefined) item.text.rotation = clamp(asNum(args.rotation)!, -180, 180);
+        if (asNum(args.opacity) !== undefined) item.text.opacity = clamp(asNum(args.opacity)!, 0, 1);
+        if (typeof args.entrance === 'string') {
+          if (!['none', 'pop', 'slideUp', 'fade'].includes(args.entrance)) {
+            throw new Error('entrance must be none, pop, slideUp, or fade.');
+          }
+          item.text.entrance = args.entrance as NonNullable<Clip['text']>['entrance'];
+        }
       });
       touchCursor('styling title', c.id, c.start);
       return jsonOut(clipToJson(store.project.clips.find((x) => x.id === c.id)!, store.project));
+    }
+
+    case 'preview_code_motion': {
+      const spec = await resolveCodeMotionSpecWithMedia(args, p.width, p.height, store);
+      const times = Array.isArray(args.times)
+        ? args.times.map(Number).filter((t) => Number.isFinite(t) && t >= 0)
+        : undefined;
+      const prev = await previewCodeMotionFrames(spec, times);
+      return [
+        { type: 'image', data: prev.base64, mimeType: 'image/jpeg' },
+        {
+          type: 'text',
+          text: JSON.stringify(
+            {
+              times: prev.times,
+              width: prev.width,
+              height: prev.height,
+              duration: prev.duration,
+              transparent: prev.transparent,
+            },
+            null,
+            2
+          ),
+        },
+      ];
+    }
+
+    case 'render_code_motion': {
+      const start = snapFrame(Math.max(0, asNum(args.start) ?? store.playhead), p.fps);
+      const spec = await resolveCodeMotionSpecWithMedia(args, p.width, p.height, store);
+      const rendered = await renderCodeMotionVideo(spec);
+      const imported = await store.importFiles([rendered.filePath]);
+      const asset = imported[0] ?? store.project.assets.find((a) => a.path === rendered.filePath);
+      if (!asset) throw new Error('Failed to import rendered code motion asset.');
+      if (args.place === false) {
+        return jsonOut({ asset: assetToJson(asset), rendered });
+      }
+      let clipId = '';
+      store.mutate((draft) => {
+        while (draft.videoTracks.length < 2) addTrack(draft, 'video');
+        const vTrack =
+          (typeof args.track === 'string' ? ensureVideoTrack(draft, args.track) : undefined) ??
+          draft.videoTracks[1];
+        const aTrackId = draft.audioTracks[0]?.id ?? addTrack(draft, 'audio').id;
+        const made = makeClipsForAsset(draft, asset, start, vTrack.id, aTrackId, 0, rendered.duration);
+        const vOnly = made.filter((c) => c.kind !== 'audio');
+        for (const c of vOnly) {
+          delete c.linkID;
+          clipId = c.id;
+          draft.clips.push(c);
+        }
+        resolveOverlaps(draft, new Set(vOnly.map((c) => c.id)));
+      });
+      const placed = store.project.clips.find((x) => x.id === clipId);
+      if (placed) touchCursor('rendered code motion', placed.id, placed.start);
+      return jsonOut({
+        rendered,
+        asset: assetToJson(asset),
+        ...(placed ? { clip: clipToJson(placed, store.project) } : {}),
+      });
+    }
+
+    case 'compose_tech_split': {
+      const speaker = requireClip({ clip_id: args.speaker_clip_id }, p);
+      if (speaker.kind === 'audio') throw new Error('speaker_clip_id must reference a video clip.');
+      const spanStart = speaker.start;
+      const spanDur = speaker.duration;
+      const rightW = Math.max(160, Math.round((p.width * 0.6) / 2) * 2);
+      const rightH = Math.max(160, Math.round((p.height * 0.9) / 2) * 2);
+      const dark = Boolean(args.dark);
+      const spec = parseCodeMotionSpec(
+        {
+          ...args,
+          width: rightW,
+          height: rightH,
+          duration: spanDur,
+          transparent: true,
+          dark,
+        },
+        rightW,
+        rightH
+      );
+      const rendered = await renderCodeMotionVideo(spec);
+      const imported = await store.importFiles([rendered.filePath]);
+      const motionAsset = imported[0] ?? store.project.assets.find((a) => a.path === rendered.filePath);
+      if (!motionAsset) throw new Error('Failed to import rendered split-screen motion asset.');
+
+      const bgHex =
+        typeof args.bg_color === 'string' && args.bg_color.trim()
+          ? args.bg_color.trim()
+          : dark
+          ? '#0F111A'
+          : '#F6F7FB';
+      const bgRgba = hexToRgba(bgHex) ?? { r: 0.96, g: 0.97, b: 0.98, a: 1 };
+      let motionClipId = '';
+      let backdropClipId = '';
+      store.mutate((draft) => {
+        while (draft.videoTracks.length < 3) addTrack(draft, 'video');
+        const sp = draft.clips.find((c) => c.id === speaker.id);
+        if (!sp) return;
+        // Detach audio if linked so A1 stays continuous while V2 floats as left portrait card over V1 backdrop.
+        if (sp.linkID) detachAudioLinks(draft, [sp.id]);
+        sp.trackID = draft.videoTracks[1].id;
+        const spAsset = sp.assetID ? draft.assets.find((a) => a.id === sp.assetID) : undefined;
+        const cardTransform = computePipLayoutTransform(
+          'center_card',
+          draft.width,
+          draft.height,
+          spAsset?.width || draft.width,
+          spAsset?.height || draft.height,
+          { scale: 0.82, cropAspect: '9:16', cornerRadius: 0.06 }
+        );
+        sp.transform = { ...cardTransform, x: -0.31, y: -0.02 };
+
+        backdropClipId = newId();
+        draft.clips.push({
+          id: backdropClipId,
+          trackID: draft.videoTracks[0].id,
+          kind: 'solid',
+          start: spanStart,
+          duration: spanDur,
+          color: bgRgba,
+        });
+
+        const aTrackId = draft.audioTracks[0]?.id ?? addTrack(draft, 'audio').id;
+        const motionMade = makeClipsForAsset(
+          draft,
+          motionAsset,
+          spanStart,
+          draft.videoTracks[2].id,
+          aTrackId,
+          0,
+          spanDur
+        ).filter((c) => c.kind !== 'audio');
+        for (const mc of motionMade) {
+          delete mc.linkID;
+          mc.transform = { scale: 1, x: 0.2, y: 0 };
+          motionClipId = mc.id;
+          draft.clips.push(mc);
+        }
+        resolveOverlaps(draft, new Set([backdropClipId, sp.id, motionClipId].filter(Boolean)));
+      });
+      touchCursor('composed tech split', motionClipId || speaker.id, spanStart);
+      return jsonOut({
+        backdrop_clip_id: backdropClipId,
+        speaker_clip: clipToJson(store.project.clips.find((c) => c.id === speaker.id)!, store.project),
+        motion_clip: clipToJson(store.project.clips.find((c) => c.id === motionClipId)!, store.project),
+        rendered,
+      });
     }
 
     case 'set_sequence': {
@@ -1112,6 +2366,18 @@ export async function callMCPTool(
         if (asNum(args.size) !== undefined) draft.captions.size = clamp(asNum(args.size)!, 28, 140);
         if (asNum(args.position) !== undefined) draft.captions.position = clamp(asNum(args.position)!, 0.1, 0.95);
         if (typeof args.highlight === 'boolean') draft.captions.highlight = args.highlight;
+        if (typeof args.preset === 'string') {
+          if (!['classic', 'viralPill', 'neonGlow'].includes(args.preset)) {
+            throw new Error('preset must be classic, viralPill, or neonGlow.');
+          }
+          draft.captions.preset = args.preset as CaptionPreset;
+        }
+        if (asNum(args.max_chars) !== undefined) {
+          draft.captions.maxCharsPerLine = clamp(Math.round(asNum(args.max_chars)!), 10, 60);
+        }
+        if (Array.isArray(args.emphasis_words)) {
+          draft.captions.emphasisWords = args.emphasis_words.map(String).map((s) => s.trim()).filter(Boolean);
+        }
         if (typeof args.hidden === 'boolean') draft.captions.hidden = args.hidden;
         if (Array.isArray(args.clip_ids)) {
           const set = new Set(args.clip_ids.map(String));
@@ -1426,6 +2692,450 @@ export async function callMCPTool(
     case 'list_media_import_tasks': {
       const svc = resolveMediaImportService(store);
       return jsonOut(svc.listTasks());
+    }
+
+    case 'inspect_timeline_strip': {
+      const totalDur = projectDuration(p);
+      if (totalDur <= 0 || !p.clips.length) throw new Error('Timeline is empty.');
+      const start = Math.max(0, asNum(args.start) ?? 0);
+      const end = Math.min(totalDur, asNum(args.end) ?? Math.min(totalDur, start + 10));
+      const steps = clamp(Math.round(asNum(args.steps) ?? 5), 2, 8);
+      touchCursor('inspecting timeline strip', undefined, start, { targetKind: 'timeline' });
+      const strip = await renderTimelineStripComposite(p, start, end, store.transcripts, store.waveforms, steps);
+      if (!strip) throw new Error('Could not render timeline strip.');
+      return [
+        { type: 'image', data: strip.base64, mimeType: 'image/jpeg' },
+        {
+          type: 'text',
+          text: JSON.stringify(
+            {
+              window: { start: r3(start), end: r3(end) },
+              times: strip.times,
+              cuts: strip.cuts,
+              gaps: strip.gaps,
+              words: strip.words,
+            },
+            null,
+            2
+          ),
+        },
+      ];
+    }
+
+    case 'audit_cuts': {
+      let fixedFades = 0;
+      let fixesApplied: { fadesFixed: number; gapsClosed: number; safeZoneAdjusted: boolean } | undefined;
+      if (args.auto_fix) {
+        store.mutate((proj) => {
+          fixesApplied = applyAuditFixes(proj);
+          fixedFades = fixesApplied.fadesFixed;
+        });
+      } else if (args.auto_fix_fades) {
+        store.mutate((proj) => {
+          fixedFades = fixAllMissingAudioFades(proj, 0.03);
+        });
+      }
+      const report = auditProjectCuts(store.project, store.transcripts);
+      return jsonOut({
+        fixed_fades: fixedFades,
+        ...(fixesApplied ? { fixes_applied: fixesApplied } : {}),
+        ...report,
+      });
+    }
+
+    case 'detect_silence': {
+      const clip = typeof args.clip_id === 'string' ? p.clips.find((c) => c.id === args.clip_id) : undefined;
+      const asset = clip?.assetID
+        ? p.assets.find((a) => a.id === clip.assetID)
+        : requireAsset(args, p);
+      if (!asset) throw new Error('Asset not found.');
+      const noiseDb = clamp(asNum(args.noise_db) ?? -34, -60, -15);
+      const minDur = clamp(asNum(args.min_duration) ?? 0.45, 0.15, 3);
+      const [silences, loudness] = await Promise.all([
+        detectAcousticSilence(asset.path, { noiseDb, minDurationSec: minDur, totalDuration: asset.duration }),
+        measureAudioLoudness(asset.path),
+      ]);
+
+      let cutResult: { cutsApplied: number; removedSeconds: number; fadesApplied: number } | undefined;
+      if (args.apply && clip) {
+        const s0 = clip.sourceStart ?? 0;
+        const s1 = s0 + clipSourceLength(clip);
+        const pad = 0.08;
+        const timelineRanges = silences
+          .map((s) => {
+            const srcA = Math.max(s0, s.start + pad);
+            const srcB = Math.min(s1, s.end - pad);
+            if (srcB - srcA < 0.12) return null;
+            const tA = clip.start + (srcA - s0) / Math.max(0.05, clip.speed ?? 1);
+            const tB = clip.start + (srcB - s0) / Math.max(0.05, clip.speed ?? 1);
+            return { start: tA, end: tB };
+          })
+          .filter((x): x is { start: number; end: number } => Boolean(x));
+        if (timelineRanges.length) {
+          store.mutate((proj) => {
+            cutResult = applyTimelineCutRanges(proj, timelineRanges, { fadeSec: 0.03, scope: 'spoken_linked' });
+          });
+        }
+      }
+      return jsonOut({
+        asset_id: asset.id,
+        silence_count: silences.length,
+        silences: silences.map((s) => ({ start: r3(s.start), end: r3(s.end), duration: r3(s.duration) })),
+        loudness,
+        ...(cutResult ? { applied_cuts: cutResult, new_duration: r3(projectDuration(store.project)) } : {}),
+      });
+    }
+
+    case 'multicam_switch': {
+      const primaryName = typeof args.primary_track === 'string' ? args.primary_track : 'V1';
+      const secondaryName = typeof args.secondary_track === 'string' ? args.secondary_track : 'V2';
+      const pTrack = resolveTrackByName(p, primaryName, 'video');
+      const sTrack = resolveTrackByName(p, secondaryName, 'video');
+      if (!pTrack || !sTrack) throw new Error('Both primary and secondary video tracks must exist.');
+      const segSec = clamp(asNum(args.segment_sec) ?? 2.0, 0.6, 6.0);
+
+      // Ensure waveforms exist for all clips on V1 and V2
+      const assetsToSample = new Set<string>();
+      for (const c of p.clips) {
+        if ((c.trackID === pTrack.id || c.trackID === sTrack.id) && c.assetID) assetsToSample.add(c.assetID);
+      }
+      for (const aid of assetsToSample) {
+        if (!store.waveforms[aid]) {
+          const a = p.assets.find((x) => x.id === aid);
+          if (a && a.hasAudio && fs.existsSync(a.path)) {
+            store.waveforms[aid] = await extractWaveform(a.path, 120);
+          }
+        }
+      }
+
+      const energyAt = (clip: Clip, t0: number, t1: number): number => {
+        const wf = clip.assetID ? store.waveforms[clip.assetID] : undefined;
+        if (!wf?.peaks.length) return 0;
+        const src0 = clipSourceTimeAt(clip, t0);
+        const src1 = clipSourceTimeAt(clip, t1);
+        const i0 = Math.max(0, Math.floor(Math.min(src0, src1) * wf.peaksPerSecond));
+        const i1 = Math.min(wf.peaks.length - 1, Math.ceil(Math.max(src0, src1) * wf.peaksPerSecond));
+        let sum = 0;
+        let cnt = 0;
+        for (let idx = i0; idx <= i1; idx++) {
+          sum += wf.peaks[idx] ?? 0;
+          cnt++;
+        }
+        return cnt > 0 ? sum / cnt : 0;
+      };
+
+      let cutsMade = 0;
+      let removedSegments = 0;
+      store.mutate((draft) => {
+        const secClips = draft.clips.filter((c) => c.trackID === sTrack.id && c.kind !== 'audio');
+        for (const sc of secClips) {
+          const cStart = sc.start;
+          const cEnd = clipEnd(sc);
+          const splitEdges: number[] = [];
+          const keepWindows: Array<{ a: number; b: number; keepSec: boolean }> = [];
+          for (let t = cStart; t < cEnd - 0.1; t += segSec) {
+            const tEnd = Math.min(cEnd, t + segSec);
+            const pc = draft.clips.find(
+              (c) => c.trackID === pTrack.id && c.kind !== 'audio' && c.start < tEnd && clipEnd(c) > t
+            );
+            const eSec = energyAt(sc, t, tEnd);
+            const ePri = pc ? energyAt(pc, t, tEnd) : 0;
+            keepWindows.push({ a: t, b: tEnd, keepSec: eSec > ePri * 1.15 });
+            if (t > cStart + 0.05) splitEdges.push(t);
+          }
+          for (const edge of splitEdges) {
+            const hit = draft.clips.find(
+              (c) => c.trackID === sTrack.id && c.kind !== 'audio' && edge > c.start + 0.05 && edge < clipEnd(c) - 0.05
+            );
+            if (hit) {
+              splitClipsAt(draft, [hit.id], snapFrame(edge, draft.fps));
+              cutsMade++;
+            }
+          }
+          // Remove V2 pieces where primary camera had stronger/equal audio
+          const toDelete: string[] = [];
+          for (const win of keepWindows) {
+            if (win.keepSec) continue;
+            const mid = (win.a + win.b) / 2;
+            const segClip = draft.clips.find(
+              (c) => c.trackID === sTrack.id && c.kind !== 'audio' && mid >= c.start && mid <= clipEnd(c)
+            );
+            if (segClip) toDelete.push(segClip.id);
+          }
+          if (toDelete.length) {
+            removeClips(draft, new Set(toDelete), false);
+            removedSegments += toDelete.length;
+          }
+        }
+      });
+      return jsonOut({ cuts_made: cutsMade, removed_secondary_segments: removedSegments });
+    }
+
+    case 'clean_speech_cuts': {
+      const removeSilence = args.remove_silence !== false;
+      const removeFillers = args.remove_fillers !== false;
+      const removeRetakes = args.remove_retakes !== false;
+      const minGapSec = clamp(asNum(args.min_gap_sec) ?? 0.55, 0.25, 3);
+      const apply = args.apply !== false;
+
+      const detected = await detectSpeechCutsCloudFirst(p, store.transcripts, {
+        removeSilence,
+        removeFillers,
+        removeRetakes,
+        minGapSec,
+        preferCloud: true,
+      });
+      let candidates = detected.candidates;
+      let activeMode: string = detected.mode;
+
+      // Fallback to FFmpeg acoustic silence detection when no Whisper/Cloud transcript exists
+      if (!candidates.length && removeSilence) {
+        const acoustic: typeof candidates = [];
+        for (const clip of p.clips.filter((c) => c.kind === 'video' || c.kind === 'audio')) {
+          if (!clip.assetID || store.transcripts[clip.assetID]?.words.length) continue;
+          const asset = p.assets.find((a) => a.id === clip.assetID);
+          if (!asset || !asset.hasAudio || !fs.existsSync(asset.path)) continue;
+          const spans = await detectAcousticSilence(asset.path, {
+            noiseDb: -34,
+            minDurationSec: minGapSec,
+            totalDuration: asset.duration,
+          });
+          const s0 = clip.sourceStart ?? 0;
+          const s1 = s0 + clipSourceLength(clip);
+          for (const sp of spans) {
+            const aSrc = Math.max(s0, sp.start + 0.08);
+            const bSrc = Math.min(s1, sp.end - 0.08);
+            if (bSrc - aSrc < 0.2) continue;
+            const spd = Math.max(0.05, clip.speed ?? 1);
+            const tA = clip.start + (aSrc - s0) / spd;
+            const tB = clip.start + (bSrc - s0) / spd;
+            acoustic.push({
+              id: `acoustic:${clip.id}:${tA.toFixed(2)}`,
+              kind: 'silence',
+              start: tA,
+              end: tB,
+              duration: tB - tA,
+              label: `Acoustic silence (${(tB - tA).toFixed(2)}s)`,
+              tokenIds: [],
+            });
+          }
+        }
+        if (acoustic.length) {
+          candidates = acoustic;
+          activeMode = 'acoustic';
+        }
+      }
+
+      if (!apply || !candidates.length) {
+        return jsonOut({
+          applied: false,
+          mode: activeMode,
+          silence_count: Math.max(detected.silenceCount, candidates.filter((c) => c.kind === 'silence').length),
+          filler_count: detected.fillerCount,
+          retake_count: detected.retakeCount,
+          candidates: candidates.map((c) => ({
+            kind: c.kind,
+            start: r3(c.start),
+            end: r3(c.end),
+            duration: r3(c.duration),
+            label: c.label,
+          })),
+        });
+      }
+
+      let result = { cutsApplied: 0, removedSeconds: 0, fadesApplied: 0 };
+      store.mutate((proj) => {
+        result = applyTimelineCutRanges(proj, candidates, { fadeSec: 0.03, scope: 'spoken_linked' });
+      });
+      touchCursor('cleaned speech cuts', store.project.clips[0]?.id, 0);
+      return jsonOut({
+        applied: true,
+        mode: activeMode,
+        silence_count: Math.max(detected.silenceCount, candidates.filter((c) => c.kind === 'silence').length),
+        filler_count: detected.fillerCount,
+        retake_count: detected.retakeCount,
+        ...result,
+        new_duration: r3(projectDuration(store.project)),
+      });
+    }
+
+    case 'export_nle_project': {
+      if (!p.clips.length) throw new Error('Timeline is empty.');
+      const format = args.format === 'jianying' ? 'jianying' : 'fcpxml';
+      const base =
+        String(args.name ?? p.exportName ?? store.title)
+          .replace(/[\\/:*?"<>|]/g, '-')
+          .trim() || 'Vectrail-Project';
+      const defaultRoot =
+        p.exportDir && fs.existsSync(p.exportDir)
+          ? p.exportDir
+          : store.filePath
+          ? path.dirname(store.filePath)
+          : path.join(os.homedir(), 'Videos');
+      fs.mkdirSync(defaultRoot, { recursive: true });
+
+      if (format === 'fcpxml') {
+        const outPath =
+          typeof args.output_path === 'string' && args.output_path.trim()
+            ? path.resolve(args.output_path.trim())
+            : path.join(defaultRoot, `${base}.fcpxml`);
+        fs.mkdirSync(path.dirname(outPath), { recursive: true });
+        const xml = buildFcpxml(p, base);
+        fs.writeFileSync(outPath, xml, 'utf8');
+        return jsonOut({ format: 'fcpxml', file: outPath, clips: p.clips.length });
+      }
+
+      const draftDir =
+        typeof args.output_path === 'string' && args.output_path.trim()
+          ? path.resolve(args.output_path.trim())
+          : path.join(defaultRoot, `${base}-jianying-draft`);
+      const res = exportJianyingDraft(p, base, draftDir, store.transcripts);
+      return jsonOut({ format: 'jianying', ...res });
+    }
+
+    case 'export_captions': {
+      const blocks = buildCaptionBlocks(p, store.transcripts);
+      if (!blocks.length) throw new Error('No caption blocks found. Enable captions on spoken clips first.');
+      const fmt = args.format === 'ass' ? 'ass' : 'srt';
+      const base =
+        String(args.name ?? p.exportName ?? store.title)
+          .replace(/[\\/:*?"<>|]/g, '-')
+          .trim() || 'Vectrail-Captions';
+      const defaultRoot =
+        p.exportDir && fs.existsSync(p.exportDir)
+          ? p.exportDir
+          : store.filePath
+          ? path.dirname(store.filePath)
+          : path.join(os.homedir(), 'Videos');
+      fs.mkdirSync(defaultRoot, { recursive: true });
+      const outPath =
+        typeof args.output_path === 'string' && args.output_path.trim()
+          ? path.resolve(args.output_path.trim())
+          : path.join(defaultRoot, `${base}.${fmt}`);
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      const content =
+        fmt === 'ass'
+          ? buildAssCaptionsDocument(p, store.transcripts, { width: p.width, height: p.height })
+          : buildSrtCaptionsDocument(p, store.transcripts);
+      fs.writeFileSync(outPath, content, 'utf8');
+      return jsonOut({ format: fmt, path: outPath, blockCount: blocks.length });
+    }
+
+    case 'find_highlights': {
+      const asset = requireAsset(args, p);
+      const clipper = resolveHighlightClipperService(store);
+      const highlights = await clipper.extractHighlightsCloudFirst(asset.id, {
+        minDuration: asNum(args.min_duration),
+        maxDuration: asNum(args.max_duration),
+        maxClips: asNum(args.max_clips),
+      });
+      let inserted: { insertedClips: number; timelineStart: number; timelineEnd: number } | undefined;
+      if (args.apply_to_timeline && highlights.length) {
+        inserted = clipper.insertHighlightsToTimeline(asset.id, highlights, { fadeSec: 0.03, appendToEnd: true });
+        touchCursor('inserted highlight clips', store.project.clips[store.project.clips.length - 1]?.id, inserted.timelineStart);
+      }
+      return jsonOut({
+        asset_id: asset.id,
+        count: highlights.length,
+        highlights,
+        ...(inserted ? { inserted } : {}),
+      });
+    }
+
+    case 'generate_voiceover': {
+      const svc = resolveVoiceDubbingService(store);
+      const text = String(args.text ?? '').trim();
+      if (!text) throw new Error('text is required.');
+      const res = await svc.generateVoiceover({
+        text,
+        voice: typeof args.voice === 'string' ? args.voice : undefined,
+        model: typeof args.model === 'string' ? args.model : undefined,
+        speed: asNum(args.speed),
+        start: asNum(args.start),
+        trackName: typeof args.track === 'string' ? args.track : undefined,
+        duckMusic: args.duck_music !== false,
+      });
+      touchCursor('generated cloud voiceover', res.clipID, asNum(args.start) ?? store.playhead);
+      return jsonOut(res);
+    }
+
+    case 'translate_captions': {
+      const svc = resolveVoiceDubbingService(store);
+      const targetLanguage = String(args.target_language ?? '').trim();
+      if (!targetLanguage) throw new Error('target_language is required.');
+      const res = await svc.translateProjectCaptions({
+        targetLanguage,
+        bilingual: args.bilingual !== false,
+        alsoGenerateDubbing: Boolean(args.also_generate_dubbing),
+        voice: typeof args.voice === 'string' ? args.voice : undefined,
+      });
+      touchCursor(`translated captions to ${targetLanguage}`, undefined, 0);
+      return jsonOut(res);
+    }
+
+    case 'list_skills': {
+      const builtins = listBuiltinSkills();
+      const dir = userSkillsDir();
+      const custom: Array<{ id: string; title: string; category: string; summary: string; source: string }> = [];
+      if (fs.existsSync(dir)) {
+        for (const f of fs.readdirSync(dir)) {
+          if (!f.toLowerCase().endsWith('.md')) continue;
+          const id = f.slice(0, -3);
+          custom.push({
+            id,
+            title: id,
+            category: 'custom',
+            summary: `User skill loaded from ${path.join(dir, f)}`,
+            source: 'user',
+          });
+        }
+      }
+      return jsonOut({ skills: [...builtins.map((s) => ({ ...s, source: 'builtin' })), ...custom] });
+    }
+
+    case 'get_skill': {
+      const id = String(args.id ?? '').trim();
+      if (!id) throw new Error('id is required.');
+      const userFile = path.join(userSkillsDir(), `${id.replace(/[^a-zA-Z0-9._-]/g, '')}.md`);
+      if (fs.existsSync(userFile)) {
+        return jsonOut({ id, source: 'user', path: userFile, content: fs.readFileSync(userFile, 'utf8') });
+      }
+      const builtin = findBuiltinSkill(id);
+      if (!builtin) throw new Error(`Unknown skill id: ${id}`);
+      return jsonOut({ ...builtin, source: 'builtin' });
+    }
+
+    case 'get_action_history': {
+      return jsonOut({
+        count: store.undoEntries.length,
+        canRedo: store.redoStack.length,
+        entries: store.undoEntries.map((e, i) => ({ ...e, index: i })),
+      });
+    }
+
+    case 'batch_undo': {
+      const targetIndex = Math.floor(asNum(args.target_index) ?? -1);
+      if (targetIndex < 0 || targetIndex >= store.undoStack.length) {
+        throw new Error(`Invalid target_index ${targetIndex}; valid range is 0..${Math.max(0, store.undoStack.length - 1)}.`);
+      }
+      const ok = store.undoTo(targetIndex);
+      touchCursor(`batch undo to step #${targetIndex}`, undefined, 0, { targetKind: 'timeline' });
+      return jsonOut({ ok, remainingSteps: store.undoEntries.length, redoCount: store.redoStack.length });
+    }
+
+    case 'replay_actions': {
+      if (!store.undoStack.length) throw new Error('No recorded action history to replay yet.');
+      const fromIndex = Math.max(0, Math.floor(asNum(args.from_index) ?? 0));
+      const toIndex = args.to_index !== undefined ? Math.floor(asNum(args.to_index)!) : store.undoEntries.length;
+      const speed = clamp(asNum(args.speed) ?? 1.5, 0.5, 4);
+      const record = Boolean(args.record);
+      const req: ReplayRequest = { fromIndex, toIndex, speed, record };
+      if (!registeredReplayDispatcher) {
+        const pair = store.getReplayPair(fromIndex, toIndex);
+        return jsonOut({ ok: true, mode: 'headless_plan_only', stepCount: pair?.entries.length ?? 0 });
+      }
+      const res = await registeredReplayDispatcher(req);
+      return jsonOut(res);
     }
 
     default:

@@ -36,6 +36,7 @@ Vectrail is a desktop editing studio built around speed and control. It keeps he
 | **Media** | Hover-scrub thumbnails, source `I/O` ranges, proxy/remux support for difficult formats, Whisper transcription, and automatic scene tags. |
 | **Export** | Hardware H.264/HEVC with software fallback, Lanczos + CAS upscaling, loudness normalization, caption burn-in, and social aspect presets. |
 | **AI & Automation** | Magic AI bar, OpenAI-compatible Cloud AI, Codex/Claude connectors, and a local 48-tool MCP server (including `resolve_media_link`, `import_media_link`, `list_media_import_tasks`). |
+| **Action Replay** | Scrolling action log with range batch undo, multi-cursor high-density replay of recorded edits, and one-click MP4 capture into `Videos/Vectrail/Replays`. |
 | **Camera Import** | DJI wireless discovery, live diagnostics, resumable original-file transfer, USB mass-storage ingest, checksum verification, and auto project import. |
 
 ## Features

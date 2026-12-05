@@ -1,20 +1,43 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, ClipboardPaste, Copy, RotateCcw } from 'lucide-react';
-import { Clip, ColorGrade, FadeCurve, Project, TransitionKind, WheelPoint } from '../../shared/types';
+import {
+  AudioEnhanceMode,
+  CaptionPreset,
+  Clip,
+  ColorGrade,
+  FadeCurve,
+  Project,
+  StabilizeMode,
+  Transcript,
+  TransitionKind,
+  WheelPoint,
+} from '../../shared/types';
 import { BUILT_IN_LOOKS } from '../../shared/colorGrade';
 import { clipName, formatDB, hexToRgba, rgbaToHex, snapFrame, STANDARD_FPS } from '../../shared/project';
 import { retimeClip } from '../../shared/speedRamp';
-import { starterZoomMove } from '../../shared/zoomMove';
+import {
+  computePipLayoutTransform,
+  PipLayoutPreset,
+  removeTransformKeyframe,
+  sortedKeyframes,
+  starterZoomMove,
+  transformAt,
+  upsertTransformKeyframe,
+} from '../../shared/zoomMove';
 import { defaultCaptionStyle } from '../../shared/captions';
 import { useI18n } from '../i18n';
+import { TranscriptCutPanel } from './TranscriptCutPanel';
 
 interface InspectorViewProps {
   project: Project;
   selectedClip?: Clip;
+  transcripts?: Record<string, Transcript>;
+  playhead?: number;
   copiedGrade?: ColorGrade;
   width?: number;
   onUpdateClip: (clipID: string, fn: (c: Clip) => void) => void;
   onUpdateSequence: (fn: (p: Project) => void) => void;
+  onSeek?: (t: number) => void;
   onCopyGrade: (grade: ColorGrade) => void;
   onFreezeFrame: (clipID: string) => void;
   onReverseClip: (clipID: string) => void;
@@ -158,10 +181,13 @@ const SliderRow: React.FC<{
 export const InspectorView: React.FC<InspectorViewProps> = ({
   project,
   selectedClip,
+  transcripts = {},
+  playhead = 0,
   copiedGrade,
   width = 296,
   onUpdateClip,
   onUpdateSequence,
+  onSeek,
   onCopyGrade,
   onFreezeFrame,
   onReverseClip,
@@ -169,9 +195,9 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
   onTranscribeAll,
 }) => {
   const { L } = useI18n();
-  const [tab, setTab] = useState<'clip' | 'sequence'>('clip');
+  const [tab, setTab] = useState<'clip' | 'sequence' | 'transcript'>('clip');
 
-  const activeTab = selectedClip ? tab : 'sequence';
+  const activeTab = tab === 'transcript' ? 'transcript' : selectedClip ? tab : 'sequence';
 
   return (
     <div
@@ -205,6 +231,16 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
           >
             {L('序列', 'SEQUENCE')}
           </button>
+          <button
+            onClick={() => setTab('transcript')}
+            className="px-2 py-0.5 rounded text-[10px] font-semibold tracking-[0.06em]"
+            style={{
+              background: activeTab === 'transcript' ? 'var(--raised)' : 'transparent',
+              color: activeTab === 'transcript' ? 'var(--text)' : 'var(--text-dim)',
+            }}
+          >
+            {L('文稿', 'TEXT')}
+          </button>
         </div>
         {selectedClip && (
           <span className="truncate max-w-[120px] text-[11px]" style={{ color: 'var(--text-dim)' }}>
@@ -213,7 +249,16 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
         )}
       </div>
 
-      {activeTab === 'sequence' || !selectedClip ? (
+      {activeTab === 'transcript' ? (
+        <TranscriptCutPanel
+          project={project}
+          transcripts={transcripts}
+          playhead={playhead}
+          onSeek={(t) => onSeek?.(t)}
+          onUpdateProject={onUpdateSequence}
+          onTranscribeAll={onTranscribeAll}
+        />
+      ) : activeTab === 'sequence' || !selectedClip ? (
         <>
           <Section title={L('序列设置', 'SEQUENCE')}>
             <div className="grid grid-cols-2 gap-2">
@@ -371,6 +416,76 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                     }
                   />
                 </label>
+                <div className="flex items-center justify-between pt-0.5">
+                  <span className="text-[11px]" style={{ color: 'var(--text-dim)' }}>
+                    {L('字幕样式预设', 'Caption Style')}
+                  </span>
+                  <select
+                    value={project.captions.preset ?? 'classic'}
+                    onChange={(e) => {
+                      const val = e.target.value as CaptionPreset;
+                      onUpdateSequence((p) => {
+                        if (p.captions) p.captions.preset = val;
+                      });
+                    }}
+                    className="px-2 py-0.5 rounded text-[11px] outline-none"
+                    style={{ background: 'var(--field)', color: 'var(--text)', border: '1px solid var(--stroke)' }}
+                  >
+                    <option value="classic">{L('经典描边', 'Classic')}</option>
+                    <option value="viralPill">{L('爆款胶囊 (Submagic)', 'Viral Pill')}</option>
+                    <option value="neonGlow">{L('霓虹高亮', 'Karaoke Neon')}</option>
+                  </select>
+                </div>
+                <SliderRow
+                  label={L('单行字数', 'Line Width')}
+                  value={project.captions.maxCharsPerLine ?? (project.height > project.width ? 22 : 38)}
+                  min={10}
+                  max={56}
+                  step={2}
+                  display={`${Math.round(project.captions.maxCharsPerLine ?? (project.height > project.width ? 22 : 38))}`}
+                  onChange={(v) =>
+                    onUpdateSequence((p) => {
+                      if (p.captions) p.captions.maxCharsPerLine = v;
+                    })
+                  }
+                />
+                <div className="space-y-1">
+                  <span className="text-[11px]" style={{ color: 'var(--text-dim)' }}>
+                    {L('强调关键词（逗号分隔）', 'Emphasis Keywords (comma-separated)')}
+                  </span>
+                  <input
+                    type="text"
+                    value={(project.captions.emphasisWords ?? []).join(', ')}
+                    placeholder={L('例：免费, 核心, 爆款', 'e.g. free, core, hook')}
+                    onChange={(e) => {
+                      const list = e.target.value
+                        .split(/[,，]/)
+                        .map((s) => s.trim())
+                        .filter(Boolean);
+                      onUpdateSequence((p) => {
+                        if (p.captions) p.captions.emphasisWords = list;
+                      });
+                    }}
+                    className="w-full px-2 py-1 rounded text-[11px] outline-none"
+                    style={{ background: 'var(--field)', color: 'var(--text)', border: '1px solid var(--stroke)' }}
+                  />
+                </div>
+                <div className="flex items-center gap-1.5 pt-1">
+                  <button
+                    onClick={() => void window.vectrail.exportCaptions('srt')}
+                    className="flex-1 py-1 rounded text-[11px]"
+                    style={{ background: 'var(--button)', color: 'var(--text)' }}
+                  >
+                    {L('导出 .SRT', 'Export .SRT')}
+                  </button>
+                  <button
+                    onClick={() => void window.vectrail.exportCaptions('ass')}
+                    className="flex-1 py-1 rounded text-[11px]"
+                    style={{ background: 'var(--button)', color: 'var(--text)' }}
+                  >
+                    {L('导出 .ASS', 'Export .ASS')}
+                  </button>
+                </div>
               </>
             )}
           </Section>
@@ -484,6 +599,113 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                     })
                   }
                 />
+                <SliderRow
+                  label={L('旋转', 'Rotation')}
+                  value={selectedClip.transform?.rotation ?? 0}
+                  min={-180}
+                  max={180}
+                  step={1}
+                  display={`${Math.round(selectedClip.transform?.rotation ?? 0)}°`}
+                  onChange={(val) =>
+                    onUpdateClip(selectedClip.id, (c) => {
+                      c.transform = { ...(c.transform ?? { scale: 1, x: 0, y: 0 }), rotation: val };
+                    })
+                  }
+                />
+                <SliderRow
+                  label={L('不透明度', 'Opacity')}
+                  value={selectedClip.transform?.opacity ?? 1}
+                  min={0}
+                  max={1}
+                  step={0.02}
+                  display={`${Math.round((selectedClip.transform?.opacity ?? 1) * 100)}%`}
+                  onChange={(val) =>
+                    onUpdateClip(selectedClip.id, (c) => {
+                      c.transform = { ...(c.transform ?? { scale: 1, x: 0, y: 0 }), opacity: val };
+                    })
+                  }
+                />
+                <div className="pt-1 space-y-1.5 border-t" style={{ borderColor: 'var(--stroke)' }}>
+                  <div className="flex items-center justify-between pt-1">
+                    <span className="text-[11px]" style={{ color: 'var(--text-dim)' }}>
+                      {L('关键帧动画', 'Keyframes')}
+                    </span>
+                    <div className="flex items-center gap-1">
+                      <button
+                        onClick={() =>
+                          onUpdateClip(selectedClip.id, (c) => {
+                            const localT = Math.max(0, Math.min(c.duration, (playhead ?? c.start) - c.start));
+                            const cur = c.transform ?? { scale: 1, x: 0, y: 0 };
+                            const ev = transformAt(cur, localT);
+                            c.transform = {
+                              ...cur,
+                              zoom: undefined,
+                              keyframes: upsertTransformKeyframe(cur.keyframes, {
+                                time: localT,
+                                scale: cur.keyframes?.length ? cur.scale : ev.scale,
+                                x: cur.keyframes?.length ? cur.x : ev.x,
+                                y: cur.keyframes?.length ? cur.y : ev.y,
+                                rotation: cur.keyframes?.length ? (cur.rotation ?? 0) : ev.rotation,
+                                opacity: cur.keyframes?.length ? (cur.opacity ?? 1) : ev.opacity,
+                                easing: 'smooth',
+                              }),
+                            };
+                          })
+                        }
+                        className="px-2 py-0.5 rounded text-[10px] font-medium"
+                        style={{ background: 'var(--accent)', color: '#FFF' }}
+                        title={L('在当前播放头记录变换关键帧', 'Add or update keyframe at playhead')}
+                      >
+                        {L('◆ 打关键帧', '◆ Add KF')}
+                      </button>
+                      {(selectedClip.transform?.keyframes?.length ?? 0) > 0 && (
+                        <button
+                          onClick={() =>
+                            onUpdateClip(selectedClip.id, (c) => {
+                              if (c.transform) c.transform.keyframes = undefined;
+                            })
+                          }
+                          className="px-1.5 py-0.5 rounded text-[10px]"
+                          style={{ background: 'var(--button)', color: 'var(--text-dim)' }}
+                        >
+                          {L('清空', 'Clear')}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {(selectedClip.transform?.keyframes?.length ?? 0) > 0 && (
+                    <div className="flex flex-wrap gap-1">
+                      {sortedKeyframes(selectedClip.transform?.keyframes).map((kf) => (
+                        <div
+                          key={kf.time}
+                          className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] mono-num"
+                          style={{ background: 'var(--field)', border: '1px solid var(--stroke)', color: 'var(--text)' }}
+                        >
+                          <button
+                            onClick={() => onSeek?.(selectedClip.start + kf.time)}
+                            className="hover:underline"
+                            title={L('跳转到此关键帧', 'Seek to keyframe')}
+                          >
+                            ◆ {kf.time.toFixed(2)}s
+                          </button>
+                          <button
+                            onClick={() =>
+                              onUpdateClip(selectedClip.id, (c) => {
+                                if (c.transform) {
+                                  c.transform.keyframes = removeTransformKeyframe(c.transform.keyframes, kf.time);
+                                }
+                              })
+                            }
+                            style={{ color: 'var(--text-dim)' }}
+                            title={L('删除此关键帧', 'Remove keyframe')}
+                          >
+                            ×
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
                 <div className="flex items-center justify-between pt-1">
                   <span className="text-[11px]" style={{ color: 'var(--text-dim)' }}>
                     {L('动态推拉', 'Zoom Move')}
@@ -526,6 +748,113 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                       </button>
                     ))}
                   </div>
+                </div>
+                <SliderRow
+                  label={L('圆角', 'Corner Rad')}
+                  value={selectedClip.transform?.cornerRadius ?? 0}
+                  min={0}
+                  max={0.5}
+                  step={0.02}
+                  display={`${Math.round((selectedClip.transform?.cornerRadius ?? 0) * 100)}%`}
+                  onChange={(val) =>
+                    onUpdateClip(selectedClip.id, (c) => {
+                      c.transform = { ...(c.transform ?? { scale: 1, x: 0, y: 0 }), cornerRadius: val };
+                    })
+                  }
+                />
+                <div className="pt-1 space-y-1">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px]" style={{ color: 'var(--text-dim)' }}>
+                      {L('画中画/分屏', 'PiP & Split')}
+                    </span>
+                    <div className="flex flex-wrap gap-1 justify-end">
+                      {(
+                        [
+                          { id: 'corner_br', label: L('右下角', 'BR') },
+                          { id: 'corner_bl', label: L('左下角', 'BL') },
+                          { id: 'split_left', label: L('左分屏', 'Split L') },
+                          { id: 'split_right', label: L('右分屏', 'Split R') },
+                        ] as Array<{ id: PipLayoutPreset; label: string }>
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          onClick={() =>
+                            onUpdateClip(selectedClip.id, (c) => {
+                              const asset = c.assetID ? project.assets.find((a) => a.id === c.assetID) : undefined;
+                              c.transform = computePipLayoutTransform(
+                                opt.id,
+                                project.width,
+                                project.height,
+                                asset?.width || project.width,
+                                asset?.height || project.height
+                              );
+                            })
+                          }
+                          className="px-1.5 py-0.5 rounded text-[10px]"
+                          style={{ background: 'var(--button)', color: 'var(--chip)' }}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+                <div className="pt-1 space-y-1.5">
+                  <span className="block text-[10px] font-semibold tracking-[0.06em]" style={{ color: 'var(--text-dim)' }}>
+                    {L('边缘裁剪 CROP', 'CROP')}
+                  </span>
+                  <SliderRow
+                    label={L('左裁', 'Crop L')}
+                    value={selectedClip.transform?.cropLeft ?? 0}
+                    min={0}
+                    max={0.45}
+                    step={0.01}
+                    display={`${Math.round((selectedClip.transform?.cropLeft ?? 0) * 100)}%`}
+                    onChange={(val) =>
+                      onUpdateClip(selectedClip.id, (c) => {
+                        c.transform = { ...(c.transform ?? { scale: 1, x: 0, y: 0 }), cropLeft: val };
+                      })
+                    }
+                  />
+                  <SliderRow
+                    label={L('右裁', 'Crop R')}
+                    value={selectedClip.transform?.cropRight ?? 0}
+                    min={0}
+                    max={0.45}
+                    step={0.01}
+                    display={`${Math.round((selectedClip.transform?.cropRight ?? 0) * 100)}%`}
+                    onChange={(val) =>
+                      onUpdateClip(selectedClip.id, (c) => {
+                        c.transform = { ...(c.transform ?? { scale: 1, x: 0, y: 0 }), cropRight: val };
+                      })
+                    }
+                  />
+                  <SliderRow
+                    label={L('上裁', 'Crop T')}
+                    value={selectedClip.transform?.cropTop ?? 0}
+                    min={0}
+                    max={0.45}
+                    step={0.01}
+                    display={`${Math.round((selectedClip.transform?.cropTop ?? 0) * 100)}%`}
+                    onChange={(val) =>
+                      onUpdateClip(selectedClip.id, (c) => {
+                        c.transform = { ...(c.transform ?? { scale: 1, x: 0, y: 0 }), cropTop: val };
+                      })
+                    }
+                  />
+                  <SliderRow
+                    label={L('下裁', 'Crop B')}
+                    value={selectedClip.transform?.cropBottom ?? 0}
+                    min={0}
+                    max={0.45}
+                    step={0.01}
+                    display={`${Math.round((selectedClip.transform?.cropBottom ?? 0) * 100)}%`}
+                    onChange={(val) =>
+                      onUpdateClip(selectedClip.id, (c) => {
+                        c.transform = { ...(c.transform ?? { scale: 1, x: 0, y: 0 }), cropBottom: val };
+                      })
+                    }
+                  />
                 </div>
               </Section>
 
@@ -709,6 +1038,101 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                   />
                 </div>
               </Section>
+              <Section
+                title={L('抠像与防抖', 'KEYING & STABILIZE')}
+                defaultCollapsed={!selectedClip.chromaKey && (!selectedClip.stabilize || selectedClip.stabilize === 'off')}
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px]" style={{ color: 'var(--text-dim)' }}>
+                    {L('绿幕抠像', 'Chroma Key')}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    {selectedClip.chromaKey && (
+                      <input
+                        type="color"
+                        value={selectedClip.chromaKey.color}
+                        onChange={(e) =>
+                          onUpdateClip(selectedClip.id, (c) => {
+                            if (c.chromaKey) c.chromaKey = { ...c.chromaKey, color: e.target.value };
+                          })
+                        }
+                      />
+                    )}
+                    <button
+                      onClick={() =>
+                        onUpdateClip(selectedClip.id, (c) => {
+                          c.chromaKey = c.chromaKey
+                            ? undefined
+                            : { color: '#00FF00', similarity: 0.18, blend: 0.08 };
+                        })
+                      }
+                      className="px-2 py-0.5 rounded text-[10px] font-medium"
+                      style={{
+                        background: selectedClip.chromaKey ? 'var(--accent)' : 'var(--button)',
+                        color: selectedClip.chromaKey ? '#FFF' : 'var(--text)',
+                      }}
+                    >
+                      {selectedClip.chromaKey ? L('已开启', 'On') : L('开启', 'Off')}
+                    </button>
+                  </div>
+                </div>
+                {selectedClip.chromaKey && (
+                  <>
+                    <SliderRow
+                      label={L('容差', 'Similarity')}
+                      value={selectedClip.chromaKey.similarity}
+                      min={0.04}
+                      max={0.5}
+                      step={0.01}
+                      display={selectedClip.chromaKey.similarity.toFixed(2)}
+                      onChange={(val) =>
+                        onUpdateClip(selectedClip.id, (c) => {
+                          if (c.chromaKey) c.chromaKey = { ...c.chromaKey, similarity: val };
+                        })
+                      }
+                    />
+                    <SliderRow
+                      label={L('羽化', 'Blend')}
+                      value={selectedClip.chromaKey.blend ?? 0.08}
+                      min={0}
+                      max={0.25}
+                      step={0.01}
+                      display={(selectedClip.chromaKey.blend ?? 0.08).toFixed(2)}
+                      onChange={(val) =>
+                        onUpdateClip(selectedClip.id, (c) => {
+                          if (c.chromaKey) c.chromaKey = { ...c.chromaKey, blend: val };
+                        })
+                      }
+                    />
+                  </>
+                )}
+                {selectedClip.kind === 'video' && (
+                  <div className="flex items-center justify-between pt-1">
+                    <span className="text-[11px]" style={{ color: 'var(--text-dim)' }}>
+                      {L('画面防抖', 'Stabilize')}
+                    </span>
+                    <div className="flex gap-1">
+                      {(['off', 'light', 'medium', 'strong'] as StabilizeMode[]).map((m) => (
+                        <button
+                          key={m}
+                          onClick={() =>
+                            onUpdateClip(selectedClip.id, (c) => {
+                              c.stabilize = m === 'off' ? undefined : m;
+                            })
+                          }
+                          className="px-1.5 py-0.5 rounded text-[10px]"
+                          style={{
+                            background: (selectedClip.stabilize ?? 'off') === m ? 'var(--accent)' : 'var(--button)',
+                            color: (selectedClip.stabilize ?? 'off') === m ? '#FFF' : 'var(--chip)',
+                          }}
+                        >
+                          {m === 'off' ? L('关', 'Off') : m === 'light' ? L('轻', 'Light') : m === 'medium' ? L('中', 'Med') : L('强', 'Strong')}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </Section>
             </>
           )}
 
@@ -792,6 +1216,43 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                   })
                 }
               />
+              <SliderRow
+                label={L('旋转', 'Rotation')}
+                value={selectedClip.text.rotation ?? 0}
+                min={-180}
+                max={180}
+                step={1}
+                display={`${Math.round(selectedClip.text.rotation ?? 0)}°`}
+                onChange={(v) =>
+                  onUpdateClip(selectedClip.id, (c) => {
+                    if (c.text) c.text.rotation = v;
+                  })
+                }
+              />
+              <div className="flex items-center justify-between pt-0.5">
+                <span className="text-[11px]" style={{ color: 'var(--text-dim)' }}>
+                  {L('入场动效', 'Entrance')}
+                </span>
+                <div className="flex gap-1">
+                  {(['none', 'pop', 'slideUp', 'fade'] as const).map((ent) => (
+                    <button
+                      key={ent}
+                      onClick={() =>
+                        onUpdateClip(selectedClip.id, (c) => {
+                          if (c.text) c.text.entrance = ent === 'none' ? undefined : ent;
+                        })
+                      }
+                      className="px-1.5 py-0.5 rounded text-[10px]"
+                      style={{
+                        background: (selectedClip.text?.entrance ?? 'none') === ent ? 'var(--accent)' : 'var(--button)',
+                        color: (selectedClip.text?.entrance ?? 'none') === ent ? '#FFF' : 'var(--chip)',
+                      }}
+                    >
+                      {ent === 'none' ? L('无', 'None') : ent === 'pop' ? L('弹跳', 'Pop') : ent === 'slideUp' ? L('上滑', 'Slide') : L('淡入', 'Fade')}
+                    </button>
+                  ))}
+                </div>
+              </div>
               <div className="flex items-center justify-between">
                 <span className="text-[11px]" style={{ color: 'var(--text-dim)' }}>
                   {L('文字颜色', 'Color')}
@@ -1030,6 +1491,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
               </>
             )}
             {selectedClip.kind === 'audio' && (
+              <>
               <SliderRow
                 label={L('音量增益', 'Gain')}
                 value={selectedClip.gainDB ?? 0}
@@ -1043,6 +1505,27 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                   })
                 }
               />
+              <div className="flex items-center justify-between pt-0.5">
+                <span className="text-[11px]" style={{ color: 'var(--text-dim)' }}>
+                  {L('人声降噪 / 增强', 'Voice Enhance')}
+                </span>
+                <select
+                  value={selectedClip.audioEnhance ?? 'off'}
+                  onChange={(e) => {
+                    const val = e.target.value as AudioEnhanceMode;
+                    onUpdateClip(selectedClip.id, (c) => {
+                      c.audioEnhance = val;
+                    });
+                  }}
+                  className="px-2 py-1 rounded text-[11px] outline-none"
+                  style={{ background: 'var(--field)', color: 'var(--text)', border: '1px solid var(--stroke)' }}
+                >
+                  <option value="off">{L('关闭', 'Off')}</option>
+                  <option value="denoise">{L('智能降噪', 'Denoise')}</option>
+                  <option value="studio">{L('Studio 人声增强', 'Studio Sound')}</option>
+                </select>
+              </div>
+              </>
             )}
             <SliderRow
               label={L('淡入', 'Fade In')}
@@ -1118,6 +1601,9 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                     <option value="dissolve">{L('叠化 (Dissolve)', 'Dissolve')}</option>
                     <option value="dipToBlack">{L('黑场过渡', 'Dip to Black')}</option>
                     <option value="wipe">{L('擦除 (Wipe)', 'Wipe')}</option>
+                    <option value="slideLeft">{L('左推入 (Slide Left)', 'Slide Left')}</option>
+                    <option value="slideUp">{L('上推入 (Slide Up)', 'Slide Up')}</option>
+                    <option value="zoomIn">{L('缩放切入 (Zoom In)', 'Zoom In')}</option>
                   </select>
                 </div>
                 {selectedClip.transitionIn && (

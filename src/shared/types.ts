@@ -32,6 +32,9 @@ export interface TextStyle {
   color: RGBA;
   x: number;
   y: number;
+  rotation?: number;
+  opacity?: number;
+  entrance?: 'none' | 'pop' | 'slideUp' | 'fade';
   strokeColor?: RGBA;
   strokeWidth?: number;
   bgColor?: RGBA;
@@ -58,7 +61,7 @@ export interface ColorGrade {
   highlights?: WheelPoint;
 }
 
-export type TransitionKind = 'dissolve' | 'dipToBlack' | 'wipe';
+export type TransitionKind = 'dissolve' | 'dipToBlack' | 'wipe' | 'slideLeft' | 'slideUp' | 'zoomIn';
 
 export interface Transition {
   kind: TransitionKind;
@@ -76,12 +79,45 @@ export interface ZoomMove {
   smooth?: boolean;
 }
 
+export type KeyframeEasing = 'linear' | 'smooth';
+
+export interface TransformKeyframe {
+  time: number;
+  scale?: number;
+  x?: number;
+  y?: number;
+  rotation?: number;
+  opacity?: number;
+  easing?: KeyframeEasing;
+}
+
 export interface ClipTransform {
   scale: number;
   x: number;
   y: number;
+  rotation?: number;
+  opacity?: number;
+  cropLeft?: number;
+  cropRight?: number;
+  cropTop?: number;
+  cropBottom?: number;
+  cornerRadius?: number;
   zoom?: ZoomMove;
+  keyframes?: TransformKeyframe[];
 }
+
+export interface ChromaKeyConfig {
+  /** Hex color to key out, e.g. #00FF00. */
+  color: string;
+  /** Euclidean RGB tolerance in 0.02..0.6 (typical green screen: 0.16..0.24). */
+  similarity: number;
+  /** Edge feather blend in 0..0.3 (typical: 0.08). */
+  blend?: number;
+}
+
+export type StabilizeMode = 'off' | 'light' | 'medium' | 'strong';
+
+export type AudioEnhanceMode = 'off' | 'denoise' | 'studio';
 
 export interface SpeedRamp {
   inFrom: number;
@@ -111,11 +147,14 @@ export interface Clip {
   fadeInCurve?: FadeCurve;
   fadeOutCurve?: FadeCurve;
   gainDB?: number;
+  audioEnhance?: AudioEnhanceMode;
   linkID?: string;
   color?: RGBA;
   text?: TextStyle;
   grade?: ColorGrade;
   transform?: ClipTransform;
+  chromaKey?: ChromaKeyConfig;
+  stabilize?: StabilizeMode;
   transitionIn?: Transition;
   freeze?: boolean;
   reversedFrom?: ReverseSource;
@@ -155,11 +194,16 @@ export interface PlayRange {
   out: number;
 }
 
+export type CaptionPreset = 'classic' | 'viralPill' | 'neonGlow';
+
 export interface CaptionStyle {
   size: number;
   position: number;
   highlight: boolean;
   hidden?: boolean;
+  preset?: CaptionPreset;
+  maxCharsPerLine?: number;
+  emphasisWords?: string[];
 }
 
 export interface CaptionFix {
@@ -350,6 +394,10 @@ export interface CloudAiConfig {
   baseUrl: string;
   apiKey: string;
   model: string;
+  asrProvider?: 'openai' | 'elevenlabs';
+  asrBaseUrl?: string;
+  asrApiKey?: string;
+  asrModel?: string;
 }
 
 export interface AppUpdateInfo {
@@ -367,4 +415,43 @@ export interface ExportJobInfo {
   progress: number;
   sizeLabel: string;
   error?: string;
+}
+
+export type ActionRole =
+  | 'User'
+  | 'Vectrail AI'
+  | 'Cutter'
+  | 'Color'
+  | 'Sound'
+  | 'Titles'
+  | 'Motion';
+
+export interface ActionHistoryEntry {
+  id: string;
+  index: number;
+  timestamp: number;
+  actor: string;
+  role: ActionRole;
+  label: string;
+  detail?: string;
+  toolName?: string;
+  time?: number;
+  trackID?: string;
+  clipID?: string;
+  assetID?: string;
+}
+
+export interface ReplayCaptureStatus {
+  active: boolean;
+  frames: number;
+  startedAt?: number;
+  outputPath?: string;
+  error?: string;
+}
+
+export interface ReplayRequest {
+  fromIndex: number;
+  toIndex: number;
+  speed: number;
+  record: boolean;
 }

@@ -1,5 +1,5 @@
 import { clipName, cloneProject, sanitizeProject } from './project';
-import { Clip, ColorGrade, Project, TransitionKind } from './types';
+import { ActionHistoryEntry, Clip, ColorGrade, Project, TransitionKind } from './types';
 
 export type MagicStepKind =
   | 'remove'
@@ -30,6 +30,8 @@ export interface MagicChoreoStep {
   time: number;
   duration: number;
   label: string;
+  detail?: string;
+  scaleTarget?: number;
   grade?: ColorGrade;
   transitionKind?: TransitionKind;
   snapTimes?: number[];
@@ -50,15 +52,18 @@ const AGENT_COLORS: Record<string, string> = {
   Claude: '#D97757',
   Codex: '#10A37F',
   ChatGPT: '#10A37F',
+  'Vectrail AI': '#FF6B35',
+  User: '#EAECEF',
   'Cloud AI': '#FF6B35',
   Local: '#EAECEF',
   Cutter: '#58A6FF',
   Color: '#F5A623',
   Sound: '#30D158',
   Titles: '#BF5AF2',
+  Motion: '#FF375F',
 };
 
-function colorFor(name: string, fallbackIdx = 0): string {
+export function colorFor(name: string, fallbackIdx = 0): string {
   if (AGENT_COLORS[name]) return AGENT_COLORS[name];
   const palette = ['#58A6FF', '#F5A623', '#30D158', '#BF5AF2', '#FF6B35'];
   return palette[fallbackIdx % palette.length];
@@ -74,6 +79,30 @@ function transitionChanged(a?: Clip['transitionIn'], b?: Clip['transitionIn']): 
 
 function zoomChanged(a?: Clip['transform'], b?: Clip['transform']): boolean {
   return JSON.stringify(a ?? null) !== JSON.stringify(b ?? null);
+}
+
+function formatZoomDetail(t?: Clip['transform']): { label: string; detail?: string; scaleTarget?: number } {
+  if (!t) return { label: 'Framing zoom' };
+  const kfLast = t.keyframes?.[t.keyframes.length - 1];
+  const sc = kfLast?.scale ?? t.scale ?? 1;
+  if (t.keyframes?.length) {
+    return {
+      label: `Zoom ${sc.toFixed(2)}x`,
+      detail: `${t.keyframes.length} keyframes`,
+      scaleTarget: sc,
+    };
+  }
+  if (t.cornerRadius) {
+    return {
+      label: `PiP ${sc.toFixed(2)}x`,
+      detail: `Radius ${Math.round(t.cornerRadius * 100)}%`,
+      scaleTarget: sc,
+    };
+  }
+  return {
+    label: `Scale ${sc.toFixed(2)}x`,
+    scaleTarget: sc,
+  };
 }
 
 function audioChanged(a: Clip, b: Clip): boolean {
@@ -97,6 +126,7 @@ export function buildMagicPlan(before: Project, after: Project, worker: string):
   const colorActor: MagicActor = { id: 'color', name: 'Color', color: colorFor('Color') };
   const soundActor: MagicActor = { id: 'sound', name: 'Sound', color: colorFor('Sound') };
   const titlesActor: MagicActor = { id: 'titles', name: 'Titles', color: colorFor('Titles') };
+  const motionActor: MagicActor = { id: 'motion', name: 'Motion', color: colorFor('Motion') };
 
   const rawSteps: Array<Omit<MagicChoreoStep, 'startMs' | 'endMs'>> = [];
 
@@ -193,6 +223,21 @@ export function buildMagicPlan(before: Project, after: Project, worker: string):
         transitionKind: nextClip.transitionIn.kind,
       });
     }
+    if (nextClip.transform && (Math.abs((nextClip.transform.scale ?? 1) - 1) > 0.01 || nextClip.transform.keyframes?.length || nextClip.transform.cornerRadius)) {
+      const zd = formatZoomDetail(nextClip.transform);
+      rawSteps.push({
+        id: `zoom-${nextClip.id}`,
+        kind: 'zoom',
+        actor: motionActor,
+        clipId: nextClip.id,
+        trackId: nextClip.trackID,
+        time: nextClip.start + nextClip.duration * 0.5,
+        duration: nextClip.duration,
+        label: zd.label,
+        detail: zd.detail,
+        scaleTarget: zd.scaleTarget,
+      });
+    }
   }
 
   for (const nextClip of after.clips) {
@@ -255,15 +300,18 @@ export function buildMagicPlan(before: Project, after: Project, worker: string):
       });
     }
     if (zoomChanged(prevClip.transform, nextClip.transform)) {
+      const zd = formatZoomDetail(nextClip.transform);
       rawSteps.push({
         id: `zoom-${nextClip.id}`,
         kind: 'zoom',
-        actor: primary,
+        actor: motionActor,
         clipId: nextClip.id,
         trackId: nextClip.trackID,
         time: nextClip.start + nextClip.duration * 0.5,
         duration: nextClip.duration,
-        label: 'Framing zoom',
+        label: zd.label,
+        detail: zd.detail,
+        scaleTarget: zd.scaleTarget,
       });
     }
     if (audioChanged(prevClip, nextClip)) {
@@ -336,6 +384,69 @@ export function buildMagicPlan(before: Project, after: Project, worker: string):
 }
 
 /**
+ * Builds a high-density multi-actor Action Replay choreography from a recorded batch
+ * of ActionHistoryEntry items plus the before/after project states.
+ */
+export function buildReplayPlan(
+  before: Project,
+  after: Project,
+  entries: ActionHistoryEntry[],
+  speed = 1
+): MagicChoreography {
+  const spd = Math.max(0.5, Math.min(4, speed || 1));
+  const primaryLabel = entries.find((e) => e.role !== 'User')?.actor || entries[0]?.actor || 'Vectrail AI';
+  const base = buildMagicPlan(before, after, primaryLabel);
+
+  // Enrich matched steps with human-readable action entry metadata when available
+  const enrichedRaw: MagicChoreoStep[] = base.steps.map((s) => {
+    const match = entries.find(
+      (e) =>
+        (s.clipId && e.clipID === s.clipId) ||
+        (s.kind === 'grade' && e.role === 'Color') ||
+        (s.kind === 'zoom' && (e.role === 'Motion' || e.toolName === 'set_zoom' || e.toolName === 'set_transform')) ||
+        (s.kind === 'captions' && e.toolName === 'set_captions')
+    );
+    if (!match) return { ...s };
+    return {
+      ...s,
+      label: s.label.startsWith('Scale') || s.label.startsWith('Zoom') || s.label.startsWith('Look:') ? s.label : match.label,
+      detail: s.detail ?? match.detail,
+    };
+  });
+
+  // Pack dense overlapping swarm timings scaled by speed
+  const count = Math.max(1, enrichedRaw.length);
+  const targetTotalMs = (count <= 4 ? Math.max(1600, count * 640) : Math.min(8200, 1800 + count * 280)) / spd;
+  const stepSpanMs = Math.max(300, Math.min(880, (targetTotalMs / Math.max(1, Math.min(count, 6))) * 0.85));
+  const staggerMs = count <= 1 ? 0 : Math.max(120, (targetTotalMs - stepSpanMs) / (count - 1));
+
+  const actorEnd = new Map<string, number>();
+  const steps: MagicChoreoStep[] = enrichedRaw.map((s, idx) => {
+    const prev = actorEnd.get(s.actor.id) ?? 0;
+    const startMs = Math.max(idx * staggerMs, prev * 0.62);
+    const dur =
+      s.kind === 'grade' || s.kind === 'zoom'
+        ? Math.max(stepSpanMs, 640 / spd)
+        : stepSpanMs;
+    const endMs = startMs + dur;
+    actorEnd.set(s.actor.id, endMs);
+    return { ...s, startMs, endMs };
+  });
+
+  const actorsMap = new Map<string, MagicActor>();
+  for (const s of steps) actorsMap.set(s.actor.id, s.actor);
+  const maxEnd = steps.reduce((acc, s) => Math.max(acc, s.endMs), 800 / spd);
+
+  return {
+    before: base.before,
+    after: base.after,
+    actors: [...actorsMap.values()],
+    steps,
+    totalDurationMs: maxEnd + Math.round(420 / spd),
+  };
+}
+
+/**
  * Progressively applies a completed choreographic step onto a working project clone
  * so clips/grades/transitions land live as each AI cursor finishes its action.
  */
@@ -377,6 +488,7 @@ export function applyMagicStep(working: Project, step: MagicChoreoStep, target: 
     if (step.kind === 'place') {
       delete placed.grade;
       delete placed.transitionIn;
+      delete placed.transform;
     }
     next.clips.push(placed);
   } else {

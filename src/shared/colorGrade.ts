@@ -216,6 +216,32 @@ export const LookMath = {
     c = splitTone(c, [0.03, 0, 0.05], [0.01, 0, 0.012]);
     return softSaturate(c, 0.8);
   },
+  djiDLogM(rgb: RGB): RGB {
+    // DJI D-Log M to Rec.709 tone + gamut expansion
+    let c = eachRGB(rgb, (v) => {
+      const x = clamp01((v - 0.068) / 0.86);
+      const lin = x <= 0.12 ? x * 0.42 : 0.0504 + Math.pow((x - 0.12) / 0.88, 1.55) * 0.95;
+      const mapped = (lin / (lin + 0.28)) * 1.28;
+      return clamp01(Math.pow(clamp01(mapped), 1 / 2.15));
+    });
+    c = softContrast(c, 0.16);
+    c = softSaturate(c, 1.36);
+    return addRGB(c, [0.008, 0.002, -0.006]);
+  },
+  hlgTo709(rgb: RGB): RGB {
+    // ARIB STD-B67 HLG inverse OETF + Rec.709 rolloff
+    const a = 0.17883277;
+    const b = 1 - 4 * a;
+    const cConst = 0.5 - a * Math.log(4 * a);
+    let c = eachRGB(rgb, (v) => {
+      const x = clamp01(v);
+      const scene = x <= 0.5 ? (x * x) / 3 : (Math.exp((x - cConst) / a) + b) / 12;
+      const tone = (scene * 1.85) / (scene * 1.45 + 0.38);
+      return clamp01(Math.pow(clamp01(tone), 1 / 2.2));
+    });
+    c = softContrast(c, 0.08);
+    return softSaturate(c, 1.14);
+  },
 };
 
 export const BUILT_IN_LOOKS: Array<{ name: string; recipe: GradeRecipe }> = [
@@ -227,6 +253,8 @@ export const BUILT_IN_LOOKS: Array<{ name: string; recipe: GradeRecipe }> = [
   { name: 'Bleach bypass', recipe: { custom: LookMath.bleachBypass } },
   { name: 'Mono', recipe: { contrast: 14, saturation: -100 } },
   { name: 'Cool night', recipe: { exposure: -0.25, contrast: 6, saturation: -15, temperature: -22 } },
+  { name: 'DJI D-Log M', recipe: { custom: LookMath.djiDLogM } },
+  { name: 'HLG to Rec.709', recipe: { custom: LookMath.hlgTo709 } },
 ];
 
 const RETIRED_LOOKS: Array<{ name: string; recipe: GradeRecipe }> = [

@@ -7,6 +7,7 @@ import {
   Clock,
   Download,
   FolderOpen,
+  History,
   Languages,
   Loader2,
   Minus,
@@ -21,8 +22,9 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
-import { ExportJobInfo, MagicBackend, MagicStage } from '../../shared/types';
+import { ActionHistoryEntry, ExportJobInfo, MagicBackend, MagicStage, ReplayCaptureStatus } from '../../shared/types';
 import { useI18n } from '../i18n';
+import { ActionHistoryPopover } from './ActionHistoryPopover';
 
 interface TitleBarProps {
   title: string;
@@ -35,6 +37,9 @@ interface TitleBarProps {
   magicOpen?: boolean;
   magicBackend?: MagicBackend;
   magicStatus?: { worker: string; stage: MagicStage; status?: string } | null;
+  actionHistory?: ActionHistoryEntry[];
+  replayCapture?: ReplayCaptureStatus;
+  replayBusy?: boolean;
   recentProjects?: string[];
   onNew: () => void;
   onOpen: () => void;
@@ -44,6 +49,8 @@ interface TitleBarProps {
   onImport: () => void;
   onUndo: () => void;
   onRedo: () => void;
+  onUndoTo?: (index: number) => void;
+  onReplayActions?: (from: number, to: number, opts: { record: boolean; importResult: boolean }) => void;
   onOpenMagic: () => void;
   onStopMagic?: () => void;
   onOpenExport: () => void;
@@ -65,6 +72,9 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   magicOpen = false,
   magicBackend = 'local',
   magicStatus = null,
+  actionHistory = [],
+  replayCapture = { active: false, frames: 0 },
+  replayBusy = false,
   recentProjects = [],
   onNew,
   onOpen,
@@ -74,6 +84,8 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   onImport,
   onUndo,
   onRedo,
+  onUndoTo,
+  onReplayActions,
   onOpenMagic,
   onStopMagic,
   onOpenExport,
@@ -86,6 +98,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   const { locale, toggleLocale, L } = useI18n();
   const [exportsOpen, setExportsOpen] = useState(false);
   const [recentsOpen, setRecentsOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [dismissedFinished, setDismissedFinished] = useState(false);
   const activeExport = exportsList.find((j) => j.status === 'running');
   const waitingCount = exportsList.filter((j) => j.status === 'waiting').length;
@@ -253,6 +266,52 @@ export const TitleBar: React.FC<TitleBarProps> = ({
         >
           <Redo2 size={13} strokeWidth={1.5} />
         </button>
+        <div className="relative titlebar-nodrag flex items-center">
+          <button
+            className={btnClass}
+            style={{
+              color: historyOpen ? 'var(--text)' : 'var(--text-dim)',
+              background: historyOpen ? 'var(--raised)' : 'transparent',
+            }}
+            onClick={() => setHistoryOpen((v) => !v)}
+            onMouseDown={(event) => event.stopPropagation()}
+            title={L('操作日志 / 批量撤回 / 回放录制', 'Action log, batch undo & replay recording')}
+          >
+            <History size={13} strokeWidth={1.5} />
+            {actionHistory.length > 0 && (
+              <span
+                className="mono-num text-[9px] px-1 rounded-full leading-[14px]"
+                style={{ background: 'var(--raised)', color: 'var(--text-dim)' }}
+              >
+                {actionHistory.length > 99 ? '99+' : actionHistory.length}
+              </span>
+            )}
+            {replayCapture.active && (
+              <span
+                className="w-1.5 h-1.5 rounded-full animate-pulse"
+                style={{ background: '#FF375F' }}
+                title={L('正在录制回放', 'Replay capture running')}
+              />
+            )}
+          </button>
+          {historyOpen && (
+            <ActionHistoryPopover
+              entries={actionHistory}
+              captureActive={replayCapture.active}
+              captureFrames={replayCapture.frames}
+              busy={replayBusy}
+              onClose={() => setHistoryOpen(false)}
+              onUndoTo={(index) => {
+                setHistoryOpen(false);
+                onUndoTo?.(index);
+              }}
+              onReplay={(from, to, opts) => {
+                setHistoryOpen(false);
+                onReplayActions?.(from, to, opts);
+              }}
+            />
+          )}
+        </div>
       </div>
 
       <div className="flex items-center justify-center gap-1.5 text-[12px] font-medium justify-self-center min-w-0 max-w-[260px]" style={{ color: 'var(--text-dim)' }}>
@@ -527,3 +586,4 @@ export const TitleBar: React.FC<TitleBarProps> = ({
     </div>
   );
 };
+

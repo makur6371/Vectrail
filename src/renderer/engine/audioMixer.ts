@@ -6,6 +6,9 @@ import { duckGainAt, trackAudioActivity, WaveformEnvelopeInput } from '../../sha
 interface AudioNodeChain {
   el: HTMLAudioElement;
   gain?: GainNode;
+  highpass?: BiquadFilterNode;
+  presence?: BiquadFilterNode;
+  compressor?: DynamicsCompressorNode;
 }
 
 export class AudioMixer {
@@ -48,9 +51,26 @@ export class AudioMixer {
       if (this.ctx && this.masterGain) {
         try {
           const src = this.ctx.createMediaElementSource(el);
+          const highpass = this.ctx.createBiquadFilter();
+          highpass.type = 'highpass';
+          highpass.frequency.value = 10;
+          const presence = this.ctx.createBiquadFilter();
+          presence.type = 'peaking';
+          presence.frequency.value = 3200;
+          presence.Q.value = 1.2;
+          presence.gain.value = 0;
+          const compressor = this.ctx.createDynamicsCompressor();
+          compressor.threshold.value = 0;
+          compressor.ratio.value = 1;
           const gain = this.ctx.createGain();
-          src.connect(gain);
+          src.connect(highpass);
+          highpass.connect(presence);
+          presence.connect(compressor);
+          compressor.connect(gain);
           gain.connect(this.masterGain);
+          chain.highpass = highpass;
+          chain.presence = presence;
+          chain.compressor = compressor;
           chain.gain = gain;
         } catch {
           // fallback to HTMLAudioElement volume
@@ -108,6 +128,13 @@ export class AudioMixer {
         activePaths.add(mediaPath);
         const chain = this.getChain(mediaPath);
         const el = chain.el;
+        const enhance = clip.audioEnhance ?? 'off';
+        if (chain.highpass && chain.presence && chain.compressor) {
+          chain.highpass.frequency.value = enhance === 'off' ? 10 : enhance === 'denoise' ? 85 : 95;
+          chain.presence.gain.value = enhance === 'studio' ? 3.2 : 0;
+          chain.compressor.threshold.value = enhance === 'studio' ? -20 : 0;
+          chain.compressor.ratio.value = enhance === 'studio' ? 3 : 1;
+        }
         const gain = dbToLinear((clip.gainDB ?? 0) + (track.gainDB ?? 0)) * clipFadeGainAt(clip, playhead) * duckMult;
         if (chain.gain) {
           chain.gain.gain.value = Math.max(0, gain);
