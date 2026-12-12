@@ -22,6 +22,9 @@ import type {
 import type { EditorSnapshot } from '../main/state';
 import type { WhisperStatus } from '../main/engine/analyzer';
 import type { ReplayCaptureResult } from '../main/engine/replayRecorder';
+import type { PreviewCodeMotionResult, RenderedCodeMotionResult } from '../main/engine/codeMotion';
+import type { CodeMotionSpec } from '../shared/codeMotionTemplates';
+import type { EditingTemplateRecipe } from '../shared/editingTemplates';
 import type { FfmpegStatus } from '../main/engine/ffmpeg';
 import type { MagicBackend } from '../main/magic/agentConnect';
 import type { HighlightClipSuggestion } from '../main/plugins/highlight-clipper/service';
@@ -168,6 +171,16 @@ export interface VectrailBridgeAPI {
   onMediaImportLogs: (cb: (logs: MediaImportLogEntry[]) => void) => () => void;
   installMediaImportDtk: () => Promise<MediaImportHealthReport>;
   updateMediaImportYtDlp: () => Promise<MediaImportHealthReport>;
+  listUserTemplates: () => Promise<EditingTemplateRecipe[]>;
+  saveUserTemplate: (tpl: Partial<EditingTemplateRecipe>) => Promise<EditingTemplateRecipe[]>;
+  deleteUserTemplate: (id: string) => Promise<EditingTemplateRecipe[]>;
+  exportUserTemplatesDialog: () => Promise<{ canceled: boolean; filePath?: string }>;
+  importUserTemplatesDialog: () => Promise<{ canceled: boolean; importedCount: number; templates: EditingTemplateRecipe[] }>;
+  previewCodeMotion: (spec: CodeMotionSpec) => Promise<PreviewCodeMotionResult>;
+  renderCodeMotion: (
+    spec: CodeMotionSpec,
+    options?: { start?: number; trackIndex?: number }
+  ) => Promise<{ snapshot: EditorSnapshot; rendered: RenderedCodeMotionResult; assetId: string; clipId: string }>;
   minimizeWindow: () => void;
   maximizeWindow: () => void;
   closeWindow: () => void;
@@ -306,6 +319,13 @@ const api: VectrailBridgeAPI = {
   },
   installMediaImportDtk: () => ipcRenderer.invoke('vectrail:media-import-install-dtk'),
   updateMediaImportYtDlp: () => ipcRenderer.invoke('vectrail:media-import-update-ytdlp'),
+  listUserTemplates: () => ipcRenderer.invoke('vectrail:list-user-templates'),
+  saveUserTemplate: (tpl) => ipcRenderer.invoke('vectrail:save-user-template', tpl),
+  deleteUserTemplate: (id) => ipcRenderer.invoke('vectrail:delete-user-template', id),
+  exportUserTemplatesDialog: () => ipcRenderer.invoke('vectrail:export-user-templates-dialog'),
+  importUserTemplatesDialog: () => ipcRenderer.invoke('vectrail:import-user-templates-dialog'),
+  previewCodeMotion: (spec) => ipcRenderer.invoke('vectrail:preview-code-motion', spec),
+  renderCodeMotion: (spec, options) => ipcRenderer.invoke('vectrail:render-code-motion', spec, options),
   minimizeWindow: () => ipcRenderer.send('vectrail:win-minimize'),
   maximizeWindow: () => ipcRenderer.send('vectrail:win-maximize'),
   closeWindow: () => ipcRenderer.send('vectrail:win-close'),

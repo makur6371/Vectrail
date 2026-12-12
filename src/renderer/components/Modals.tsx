@@ -37,9 +37,10 @@ import { DEFAULT_SHORTCUTS, formatEventCombo, mergeShortcutBindings, ShortcutAct
 import type { WhisperStatus } from '../../main/engine/analyzer';
 import type { FfmpegStatus } from '../../main/engine/ffmpeg';
 import type { PluginSummary } from '../../shared/djiTypes';
-import { EDITING_SKILLS_32, EDITING_TEMPLATES } from '../../shared/editingTemplates';
+import type { EditorSnapshot } from '../../main/state';
 import { PreviewCompositor } from '../engine/compositor';
 import { useI18n } from '../i18n';
+import { TemplateStudio } from './TemplateStudio';
 
 const THEME_LABELS_ZH: Record<AppThemeName, string> = {
   dark: '深黑',
@@ -561,6 +562,8 @@ export const MagicPopover: React.FC<{
   onClearRecords: () => void;
   onOpenSettings: () => void;
   onClose: () => void;
+  onSnapshotApplied?: (snap: EditorSnapshot, placedClipId?: string) => void;
+  onNotify?: (msg: string, tone?: 'info' | 'error') => void;
 }> = ({
   project,
   assets,
@@ -585,6 +588,8 @@ export const MagicPopover: React.FC<{
   onClearRecords,
   onOpenSettings,
   onClose,
+  onSnapshotApplied,
+  onNotify,
 }) => {
   const { locale, L } = useI18n();
   const [cloudReady, setCloudReady] = useState(false);
@@ -610,8 +615,6 @@ export const MagicPopover: React.FC<{
   const [mentionIndex, setMentionIndex] = useState(0);
   const [recordFilter, setRecordFilter] = useState<'all' | MagicBackend | 'external'>('all');
   const [expandedRunId, setExpandedRunId] = useState<string | null>(() => records[0]?.id ?? null);
-  const [showSkillMatrix, setShowSkillMatrix] = useState(false);
-  const [skillTierFilter, setSkillTierFilter] = useState<'core16' | 'all32'>('core16');
 
   useEffect(() => {
     void window.vectrail.getCloudAiConfig().then((cfg) => {
@@ -724,10 +727,6 @@ export const MagicPopover: React.FC<{
   };
 
   const latestRecord = records[0];
-  const visibleSkills = useMemo(
-    () => (skillTierFilter === 'core16' ? EDITING_SKILLS_32.filter((s) => s.tier === 'core16') : EDITING_SKILLS_32),
-    [skillTierFilter]
-  );
 
   return (
     <div
@@ -1170,138 +1169,20 @@ export const MagicPopover: React.FC<{
             )}
           </div>
         ) : panelTab === 'templates' ? (
-          <div className="flex flex-col min-h-0 flex-1 space-y-2">
-            <div className="flex items-center justify-between gap-2 shrink-0">
-              <span className="text-[10.5px]" style={{ color: 'var(--text-dim)' }}>
-                {L('模块化技能拼接模板（点击即用）', 'Composable skill-chain templates')}
-              </span>
-              <button
-                onClick={() => setShowSkillMatrix((v) => !v)}
-                className="vt-btn px-2 py-0.5 rounded-full text-[10px]"
-                style={{ background: 'var(--button)', color: showSkillMatrix ? 'var(--accent)' : 'var(--text-dim)' }}
-              >
-                {showSkillMatrix ? L('返回模板', 'Templates') : L('16/32 技能库', '16/32 Skills')}
-              </button>
-            </div>
-
-            {showSkillMatrix ? (
-              <div className="flex-1 min-h-0 flex flex-col gap-2">
-                <div className="flex items-center gap-1 shrink-0">
-                  <button
-                    onClick={() => setSkillTierFilter('core16')}
-                    className="px-2 py-0.5 rounded-full text-[10px]"
-                    style={{
-                      background: skillTierFilter === 'core16' ? 'var(--accent)' : 'var(--button)',
-                      color: skillTierFilter === 'core16' ? '#FFF' : 'var(--text-dim)',
-                    }}
-                  >
-                    {L('核心 16 技能', 'Core 16 Skills')}
-                  </button>
-                  <button
-                    onClick={() => setSkillTierFilter('all32')}
-                    className="px-2 py-0.5 rounded-full text-[10px]"
-                    style={{
-                      background: skillTierFilter === 'all32' ? 'var(--accent)' : 'var(--button)',
-                      color: skillTierFilter === 'all32' ? '#FFF' : 'var(--text-dim)',
-                    }}
-                  >
-                    {L('全量 32 技能', 'Full 32 Skills')}
-                  </button>
-                </div>
-                <div className="flex-1 min-h-0 overflow-y-auto space-y-1.5 pr-0.5">
-                  {visibleSkills.map((sk) => (
-                    <div
-                      key={sk.id}
-                      className="p-2 rounded-lg space-y-0.5"
-                      style={{ background: 'var(--bg)', border: '1px solid var(--stroke)' }}
-                    >
-                      <div className="flex items-center justify-between gap-2 text-[10.5px]">
-                        <span className="font-semibold">
-                          #{sk.index} {locale === 'zh' ? sk.nameZh : sk.name}
-                        </span>
-                        <span
-                          className="px-1.5 py-0.2 rounded text-[9px] shrink-0"
-                          style={{
-                            background:
-                              sk.vectrailSupport === 'native'
-                                ? 'rgba(48,209,88,0.14)'
-                                : sk.vectrailSupport === 'mcp'
-                                ? 'rgba(255,107,53,0.14)'
-                                : 'var(--button)',
-                            color:
-                              sk.vectrailSupport === 'native'
-                                ? '#30D158'
-                                : sk.vectrailSupport === 'mcp'
-                                ? 'var(--accent)'
-                                : 'var(--text-faint)',
-                          }}
-                        >
-                          {sk.vectrailSupport === 'native'
-                            ? L('内置', 'Native')
-                            : sk.vectrailSupport === 'mcp'
-                            ? 'MCP'
-                            : L('扩展规划', 'Planned')}
-                        </span>
-                      </div>
-                      <div className="text-[10px] leading-snug" style={{ color: 'var(--text-dim)' }}>
-                        {locale === 'zh' ? sk.summaryZh : sk.summary}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            ) : (
-              <div className="flex-1 min-h-0 overflow-y-auto space-y-2 pr-0.5">
-                {EDITING_TEMPLATES.map((tpl) => (
-                  <div
-                    key={tpl.id}
-                    className="p-2.5 rounded-lg space-y-1.5"
-                    style={{ background: 'var(--bg)', border: '1px solid var(--stroke)' }}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11.5px] font-semibold">
-                        {locale === 'zh' ? tpl.nameZh : tpl.name}
-                      </span>
-                      <span
-                        className="px-1.5 py-0.5 rounded text-[9.5px] shrink-0"
-                        style={{ background: 'var(--raised)', color: 'var(--accent)' }}
-                      >
-                        {locale === 'zh' ? tpl.badgeZh : tpl.badge}
-                      </span>
-                    </div>
-                    <div className="text-[10px] leading-relaxed" style={{ color: 'var(--text-dim)' }}>
-                      {locale === 'zh' ? tpl.descriptionZh : tpl.description}
-                    </div>
-                    <div className="flex items-center justify-end gap-1.5 pt-1">
-                      <button
-                        onClick={() => {
-                          onChangePrompt(locale === 'zh' ? tpl.promptZh : tpl.prompt);
-                          onChangePanelTab('run');
-                        }}
-                        className="vt-btn px-2.5 py-1 rounded-full text-[10px]"
-                        style={{ background: 'var(--button)', color: 'var(--text)' }}
-                      >
-                        {L('编辑指令', 'Customize')}
-                      </button>
-                      <button
-                        disabled={isRunning}
-                        onClick={() =>
-                          onSubmit(locale === 'zh' ? tpl.promptZh : tpl.prompt, backend, {
-                            model: backend === 'claude' || backend === 'codex' ? cliModels[backend] || undefined : undefined,
-                            effort: backend === 'claude' || backend === 'codex' ? cliEffort || undefined : undefined,
-                          })
-                        }
-                        className="px-2.5 py-1 rounded-full text-[10px] font-semibold disabled:opacity-40"
-                        style={{ background: 'var(--accent)', color: '#FFF' }}
-                      >
-                        {L('一键套用', 'Apply Now')}
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
+          <TemplateStudio
+            project={project}
+            backend={backend}
+            isRunning={isRunning}
+            cliModels={cliModels}
+            cliEffort={cliEffort}
+            onApplyPrompt={(nextPrompt) => {
+              onChangePrompt(nextPrompt);
+              onChangePanelTab('run');
+            }}
+            onSubmitTemplate={onSubmit}
+            onSnapshotApplied={onSnapshotApplied}
+            onNotify={onNotify}
+          />
         ) : (
           <div className="flex flex-col min-h-0 flex-1 space-y-2">
             <div className="flex items-center justify-between gap-1.5 shrink-0">

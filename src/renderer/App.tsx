@@ -1512,6 +1512,11 @@ export const App: React.FC = () => {
                 setMagicNote(null);
                 setModal('settings');
               }}
+              onSnapshotApplied={(nextSnap, placedClipId) => {
+                setSnap(nextSnap);
+                if (placedClipId) setSelectedIds([placedClipId]);
+              }}
+              onNotify={(msg, tone) => showToast(msg, tone)}
               onClose={() => setMagicOpen(false)}
             />
           </>

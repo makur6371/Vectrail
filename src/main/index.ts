@@ -5,7 +5,15 @@ import path from 'node:path';
 import { CloudAiConfig, ExportSettings, Project, ReplayRequest } from '../shared/types';
 import type { DjiPluginSettings } from '../shared/djiTypes';
 import type { MediaImportPluginSettings, VideoImportMedia } from '../shared/mediaImportTypes';
-import { computeExportRenderSize } from '../shared/project';
+import type { CodeMotionSpec } from '../shared/codeMotionTemplates';
+import { addTrack, computeExportRenderSize, makeClipsForAsset, resolveOverlaps, snapFrame } from '../shared/project';
+import { previewCodeMotionFrames, renderCodeMotionVideo } from './engine/codeMotion';
+import {
+  deleteUserTemplate,
+  importUserTemplates,
+  listUserTemplates,
+  saveUserTemplate,
+} from './engine/templateStore';
 import { loadSavedShortcuts, ProjectStore, saveShortcutsConfig } from './state';
 import {
   checkForAppUpdates,
@@ -857,6 +865,85 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     if (res.canceled || !res.filePaths[0]) return mediaImportPlugin.getSettings();
     return mediaImportPlugin.saveSettings({ downloadDir: res.filePaths[0] });
   });
+  ipcMain.handle('vectrail:list-user-templates', () => listUserTemplates());
+  ipcMain.handle('vectrail:save-user-template', (_e, raw: unknown) => saveUserTemplate(raw));
+  ipcMain.handle('vectrail:delete-user-template', (_e, id: string) => deleteUserTemplate(id));
+  ipcMain.handle('vectrail:export-user-templates-dialog', async () => {
+    if (!mainWindow) return { canceled: true };
+    const templates = listUserTemplates();
+    const res = await dialog.showSaveDialog(mainWindow, {
+      title: 'Export Vectrail Templates',
+      defaultPath: path.join(os.homedir(), 'Documents', 'vectrail-templates.json'),
+      filters: [{ name: 'JSON', extensions: ['json'] }],
+    });
+    if (res.canceled || !res.filePath) return { canceled: true };
+    fs.writeFileSync(
+      res.filePath,
+      JSON.stringify({ version: 1, exportedAt: new Date().toISOString(), templates }, null, 2),
+      'utf8'
+    );
+    return { canceled: false, filePath: res.filePath };
+  });
+  ipcMain.handle('vectrail:import-user-templates-dialog', async () => {
+    if (!mainWindow) return { canceled: true, importedCount: 0, templates: listUserTemplates() };
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: 'Import Vectrail Templates',
+      properties: ['openFile'],
+      filters: [{ name: 'JSON', extensions: ['json'] }],
+    });
+    if (res.canceled || !res.filePaths[0]) {
+      return { canceled: true, importedCount: 0, templates: listUserTemplates() };
+    }
+    const parsed = JSON.parse(fs.readFileSync(res.filePaths[0], 'utf8')) as unknown;
+    const out = importUserTemplates(parsed);
+    return { canceled: false, ...out };
+  });
+  ipcMain.handle('vectrail:preview-code-motion', async (_e, spec: CodeMotionSpec) => {
+    const p = store.project;
+    return previewCodeMotionFrames({
+      ...spec,
+      width: spec.width ?? p.width,
+      height: spec.height ?? p.height,
+      fps: spec.fps ?? p.fps,
+    });
+  });
+  ipcMain.handle(
+    'vectrail:render-code-motion',
+    async (_e, spec: CodeMotionSpec, options?: { start?: number; trackIndex?: number }) => {
+      const p = store.project;
+      const normalizedSpec: CodeMotionSpec = {
+        ...spec,
+        width: spec.width ?? p.width,
+        height: spec.height ?? p.height,
+        fps: spec.fps ?? p.fps,
+      };
+      const rendered = await renderCodeMotionVideo(normalizedSpec);
+      const imported = await store.importFiles([rendered.filePath]);
+      const asset = imported[0] ?? store.project.assets.find((a) => a.path === rendered.filePath);
+      if (!asset) throw new Error('Failed to import rendered code motion asset.');
+      const start = snapFrame(Math.max(0, options?.start ?? store.playhead), p.fps);
+      let clipId = '';
+      store.mutate(
+        (draft) => {
+          while (draft.videoTracks.length < 2) addTrack(draft, 'video');
+          const idx = options?.trackIndex ?? (draft.clips.some((c) => c.kind !== 'audio') ? 1 : 0);
+          const vTrack = draft.videoTracks[Math.max(0, Math.min(draft.videoTracks.length - 1, idx))];
+          const aTrackId = draft.audioTracks[0]?.id ?? addTrack(draft, 'audio').id;
+          const made = makeClipsForAsset(draft, asset, start, vTrack.id, aTrackId, 0, rendered.duration);
+          const vOnly = made.filter((c) => c.kind !== 'audio');
+          for (const c of vOnly) {
+            delete c.linkID;
+            clipId = c.id;
+            draft.clips.push(c);
+          }
+          resolveOverlaps(draft, new Set(vOnly.map((c) => c.id)));
+        },
+        true,
+        { role: 'Motion', actor: 'Template Studio', label: `Code Motion: ${spec.title || spec.template}`, toolName: 'render_code_motion' }
+      );
+      return { snapshot: store.snapshot(), rendered, assetId: asset.id, clipId };
+    }
+  );
   ipcMain.on('vectrail:win-minimize', () => mainWindow?.minimize());
   ipcMain.on('vectrail:win-maximize', () => {
     if (!mainWindow) return;

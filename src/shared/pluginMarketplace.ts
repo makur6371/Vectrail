@@ -144,19 +144,19 @@ export const PLUGIN_MARKETPLACE_CATALOG: MarketplacePluginEntry[] = [
     name: '16/32 Editing Skills & Templates',
     nameZh: '16/32 剪辑技能与模板引擎',
     tagline: 'Composable 32-skill editing recipes inside Magic Studio',
-    taglineZh: '内置 16 核心 / 32 全量剪辑技能与 6 套可拼接成片模板',
+    taglineZh: '内置 16 核心 / 32 全量剪辑技能、7 套成片模板与 8 套代码动效模板',
     description:
       'Combines probe, dead-air trim, beat sync, J/L-cut, B-roll coverage, zoom punch-ins, and pre-delivery QA checks into one-click Magic Studio recipes.',
     descriptionZh:
       '将探针、气口裁剪、BPM 踩点、J/L-Cut、B-Roll 覆盖、跳切轻推与成片自检组合为一键配方，支持直接装配进 Magic 工作台。',
     capabilities: [
       '16 Core + 16 Pro composable editing skills',
-      '6 vertical presets (Vlog / Talking Head / 9:16 / Unboxing)',
+      '7 vertical presets & 8 renderable Code Motion scenes',
       'Works with Local, Cloud AI, Codex & Claude backends',
     ],
     capabilitiesZh: [
       '16 核心 + 16 进阶模块化剪辑技能自由拼接',
-      '覆盖旅拍 Vlog、口播精剪、9:16 强钩子、开箱评测等 6 套模板',
+      '覆盖口播、旅拍、9:16 快剪、科技分屏等 7 套成片配方与 8 套透明动效',
       '兼容本地规则与云端/Codex/Claude 智能执行',
     ],
     tags: ['16/32 Skills', 'Vlog', '口播', '9:16'],

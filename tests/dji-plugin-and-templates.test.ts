@@ -20,7 +20,27 @@ import { MediaImportService } from '../src/main/plugins/media-import/service';
 import { DjiDownloadQueue } from '../src/main/plugins/dji-wireless-import/downloadQueue';
 import { MockDjiCameraServer } from '../src/main/plugins/dji-wireless-import/mockCamera';
 import { hashFileSha256 } from '../src/main/plugins/dji-wireless-import/integrity';
-import { CORE_16_SKILLS, EDITING_SKILLS_32, EDITING_TEMPLATES } from '../src/shared/editingTemplates';
+import {
+  buildTemplateFromProject,
+  CORE_16_SKILLS,
+  EDITING_SKILLS_32,
+  EDITING_TEMPLATES,
+  sanitizeUserTemplateList,
+} from '../src/shared/editingTemplates';
+import {
+  applyCodeMotionPresetLines,
+  buildCodeMotionHtml,
+  CODE_MOTION_PRESETS,
+  formatCodeMotionPresetLines,
+} from '../src/shared/codeMotionTemplates';
+import { createEmptyProject } from '../src/shared/project';
+import { planLocalMagic } from '../src/shared/localMagic';
+import {
+  deleteUserTemplate,
+  importUserTemplates,
+  listUserTemplates,
+  saveUserTemplate,
+} from '../src/main/engine/templateStore';
 import { PLUGIN_MARKETPLACE_CATALOG, filterMarketplacePlugins } from '../src/shared/pluginMarketplace';
 import { getVectrailVersion } from '../src/main/version';
 import { FFMPEG_BIN } from '../src/main/engine/ffmpeg';
@@ -502,6 +522,116 @@ describe('Editing skills (16 Core / 32 Full) and composable templates', () => {
         expect(idSet.has(sid)).toBe(true);
       }
     }
+  });
+
+  it('snapshots active project into reusable templates and persists custom bundles cleanly', () => {
+    prevCacheDir = process.env.VECTRAIL_CACHE_DIR;
+    process.env.VECTRAIL_CACHE_DIR = makeTempDir('vectrail-tpl-cache-');
+
+    const proj = createEmptyProject(1080, 1920, 30);
+    proj.captions = {
+      preset: 'viralPill',
+      size: 44,
+      position: 0.84,
+      highlight: true,
+    };
+    proj.clips.push({
+      id: 'c-speaker',
+      trackID: proj.videoTracks[0].id,
+      kind: 'video',
+      start: 0,
+      duration: 12,
+      transform: { scale: 0.43, x: -0.27, y: 0, cornerRadius: 0.14 },
+      grade: { look: 'Film print', lookIntensity: 1 },
+    });
+
+    const built = buildTemplateFromProject(proj);
+    expect(built.aspect).toBe('9:16');
+    expect(built.category).toBe('custom');
+    expect(built.isCustom).toBe(true);
+    expect(built.skillIds).toContain('pip-split-screen');
+    expect(built.skillIds).toContain('unified-grade');
+    expect(built.skillIds).toContain('styled-captions');
+
+    const saved = saveUserTemplate(built);
+    expect(saved).toHaveLength(1);
+    expect(listUserTemplates()[0].id).toBe(built.id);
+
+    const imported = importUserTemplates({
+      templates: [
+        { id: 'imp-1', name: 'Imported Vlog', prompt: 'Make a 20s 16:9 travel montage.', aspect: '16:9' },
+        { id: 'invalid-missing-prompt', name: 'Bad' },
+      ],
+    });
+    expect(imported.importedCount).toBe(1);
+    expect(listUserTemplates()).toHaveLength(2);
+    expect(sanitizeUserTemplateList([{ name: 'Ok', prompt: 'Do cut' }, { name: 'NoPrompt' }])).toHaveLength(1);
+
+    const afterDel = deleteUserTemplate('imp-1');
+    expect(afterDel).toHaveLength(1);
+    expect(afterDel[0].id).toBe(built.id);
+  });
+
+  it('provides 8 renderable Code Motion presets and executes compound template prompts in localMagic', () => {
+    expect(CODE_MOTION_PRESETS).toHaveLength(8);
+    for (const preset of CODE_MOTION_PRESETS) {
+      const formatted = formatCodeMotionPresetLines(preset, preset.defaultSpec);
+      const updated = applyCodeMotionPresetLines(preset, formatted || 'Line 1\nLine 2', preset.defaultSpec);
+      const html = buildCodeMotionHtml(updated);
+      expect(html).toContain('__vectrailSeek');
+    }
+
+    const proj = createEmptyProject();
+    proj.assets.push(
+      { id: 'a-main', name: 'speaker.mp4', path: 'C:/tmp/speaker.mp4', kind: 'video', duration: 8, width: 1920, height: 1080, fps: 30, hasAudio: true },
+      { id: 'a-broll', name: 'broll.mp4', path: 'C:/tmp/broll.mp4', kind: 'video', duration: 4, width: 1920, height: 1080, fps: 30, hasAudio: false }
+    );
+    proj.clips.push(
+      { id: 'cv1', trackID: proj.videoTracks[0].id, kind: 'video', assetID: 'a-main', start: 0, duration: 8, sourceStart: 0, linkID: 'lnk1' },
+      { id: 'ca1', trackID: proj.audioTracks[0].id, kind: 'audio', assetID: 'a-main', start: 0, duration: 8, sourceStart: 0, linkID: 'lnk1' }
+    );
+
+    const oralTpl = EDITING_TEMPLATES.find((t) => t.id === 'oral-talking-head')!;
+    const oralRes = planLocalMagic(oralTpl.promptZh, {
+      project: proj,
+      pointers: { playhead: 0, selected: [] },
+      clipAnalyses: {},
+      musicAnalyses: {},
+      transcripts: {
+        'a-main': {
+          duration: 8,
+          words: [
+            { start: 0.2, end: 1.5, text: 'hello' },
+            { start: 3.0, end: 5.5, text: 'world' },
+          ],
+        },
+      },
+      waveforms: {},
+    });
+    expect(oralRes.changed).toBe(true);
+    expect(oralRes.nextProject?.width).toBe(1080);
+    expect(oralRes.nextProject?.height).toBe(1920);
+    expect(oralRes.nextProject?.captions?.hidden).toBe(false);
+    expect(oralRes.nextProject?.clips.some((c) => c.grade?.look === 'Film print')).toBe(true);
+    expect(oralRes.nextProject?.clips.some((c) => c.trackID === oralRes.nextProject?.videoTracks[1]?.id)).toBe(true);
+
+    const techTpl = EDITING_TEMPLATES.find((t) => t.id === 'tech-creator-explainer')!;
+    const techRes = planLocalMagic(techTpl.promptZh, {
+      project: proj,
+      pointers: { playhead: 0, selected: [] },
+      clipAnalyses: {},
+      musicAnalyses: {},
+      transcripts: {},
+      waveforms: {},
+    });
+    expect(techRes.changed).toBe(true);
+    expect(techRes.nextProject?.captions?.preset).toBe('viralPill');
+    expect(techRes.nextProject?.clips.some((c) => c.kind === 'solid')).toBe(true);
+    expect(
+      techRes.nextProject?.clips.some(
+        (c) => (c.transform?.cornerRadius ?? 0) > 0.1 && (c.transform?.x ?? 0) < -0.2
+      )
+    ).toBe(true);
   });
 });
 

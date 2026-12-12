@@ -1,3 +1,6 @@
+import type { Project } from './types';
+import { projectDuration } from './project';
+
 export type EditingSkillCategory =
   | 'ingest'
   | 'audio'
@@ -24,7 +27,7 @@ export interface EditingTemplateRecipe {
   id: string;
   name: string;
   nameZh: string;
-  category: 'vlog' | 'talking_head' | 'short_form' | 'review' | 'podcast' | 'cinematic';
+  category: 'vlog' | 'talking_head' | 'short_form' | 'review' | 'podcast' | 'cinematic' | 'custom';
   aspect: '16:9' | '9:16' | '1:1' | '4:5';
   targetSeconds: number;
   badge: string;
@@ -34,7 +37,26 @@ export interface EditingTemplateRecipe {
   skillIds: string[];
   prompt: string;
   promptZh: string;
+  isCustom?: boolean;
+  createdAt?: number;
 }
+
+export interface EditingTemplateCategoryMeta {
+  id: 'all' | EditingTemplateRecipe['category'];
+  label: string;
+  labelZh: string;
+}
+
+export const EDITING_TEMPLATE_CATEGORIES: EditingTemplateCategoryMeta[] = [
+  { id: 'all', label: 'All', labelZh: '全部' },
+  { id: 'talking_head', label: 'Talking Head', labelZh: '口播' },
+  { id: 'vlog', label: 'Vlog', labelZh: '旅拍' },
+  { id: 'short_form', label: 'Short Form', labelZh: '快剪' },
+  { id: 'review', label: 'Review', labelZh: '评测' },
+  { id: 'podcast', label: 'Podcast', labelZh: '播客' },
+  { id: 'cinematic', label: 'Story', labelZh: '叙事' },
+  { id: 'custom', label: 'Mine', labelZh: '我的' },
+];
 
 export const EDITING_SKILLS_32: EditingSkillSpec[] = [
   {
@@ -449,8 +471,8 @@ export const EDITING_TEMPLATES: EditingTemplateRecipe[] = [
       'safe-zone-guard',
       'delivery-qa',
     ],
-    prompt: 'Clean up this talking-head footage into a tight 9:16 vertical video: remove pauses and slow starts, add subtle punch-in zooms, equalize audio levels, add captions, and apply Film print look.',
-    promptZh: '将口播素材精剪为紧凑的 9:16 竖屏成片：裁剪卡顿停顿与拖沓开头，跳切处添加轻推放大，均衡人声音量，生成动态字幕并应用「胶片冲印」影调。',
+    prompt: 'Clean up this talking-head footage into a tight 9:16 vertical video: remove pauses and slow starts, add subtle punch-in zooms, overlay B-roll cutaways, equalize audio levels, add captions, and apply Film print look.',
+    promptZh: '将口播素材精剪为紧凑的 9:16 竖屏成片：裁剪卡顿停顿与拖沓开头，跳切处添加轻推放大并穿插 B-Roll，均衡人声音量，生成动态字幕并应用「胶片冲印」影调。',
   },
   {
     id: 'viral-vertical-hook',
@@ -588,3 +610,190 @@ export const EDITING_TEMPLATES: EditingTemplateRecipe[] = [
     promptZh: '清理口播气口静音，调用 compose_tech_split 把人像放左侧圆角卡片、右侧生成代码/步骤流程图动画，开启底部高亮字幕并用 get_frame 核验画面。',
   },
 ];
+
+const VALID_ASPECTS = new Set<EditingTemplateRecipe['aspect']>(['16:9', '9:16', '1:1', '4:5']);
+const VALID_CATS = new Set<EditingTemplateRecipe['category']>([
+  'vlog',
+  'talking_head',
+  'short_form',
+  'review',
+  'podcast',
+  'cinematic',
+  'custom',
+]);
+const VALID_SKILL_ID_SET = new Set(EDITING_SKILLS_32.map((s) => s.id));
+
+/**
+ * Infers aspect ratio label from pixel dimensions.
+ */
+export function inferTemplateAspect(width: number, height: number): EditingTemplateRecipe['aspect'] {
+  const ratio = width / Math.max(1, height);
+  if (ratio < 0.7) return '9:16';
+  if (ratio < 0.92) return '4:5';
+  if (ratio <= 1.15) return '1:1';
+  return '16:9';
+}
+
+/**
+ * Snapshots the active timeline's aspect, looks, captions, split/PiP layout, audio enhancement,
+ * and transitions into a reusable custom template recipe.
+ */
+export function buildTemplateFromProject(
+  project: Project,
+  overrides?: {
+    id?: string;
+    name?: string;
+    description?: string;
+    prompt?: string;
+  }
+): EditingTemplateRecipe {
+  const aspect = inferTemplateAspect(project.width, project.height);
+  const dur = Math.max(5, Math.round(projectDuration(project) || 30));
+  const videoClips = project.clips.filter((c) => c.kind === 'video' || c.kind === 'image');
+  const audioClips = project.clips.filter((c) => c.kind === 'audio');
+  const primaryTrackId = project.videoTracks[0]?.id;
+  const hasOverlayTrack = videoClips.some((c) => c.trackID !== primaryTrackId);
+  const hasRoundedSplit = videoClips.some(
+    (c) => (c.transform?.cornerRadius ?? 0) > 0.02 || Math.abs(c.transform?.x ?? 0) > 0.12
+  );
+  const hasZoom = videoClips.some((c) => Boolean(c.transform?.zoom) || (c.transform?.keyframes?.length ?? 0) > 0);
+  const transitions = videoClips.map((c) => c.transitionIn?.kind).filter((k): k is NonNullable<typeof k> => Boolean(k));
+  const looks = [...new Set(videoClips.map((c) => c.grade?.look).filter((l): l is string => Boolean(l)))];
+  const hasCaptions = Boolean(project.captions && !project.captions.hidden);
+  const hasStudioAudio = audioClips.some((c) => c.audioEnhance && c.audioEnhance !== 'off');
+  const hasMusicDuck = project.audioTracks.some((t) => Boolean(t.duckUnder));
+  const hasTitles = project.clips.some((c) => c.kind === 'text');
+
+  const skillIds = ['probe-metadata'];
+  if (videoClips.length > 1) skillIds.push('scene-tag-score');
+  if (hasRoundedSplit) skillIds.push('pip-split-screen');
+  else if (hasOverlayTrack) skillIds.push('broll-overlay-cutaway');
+  if (hasZoom) skillIds.push('punch-zoom');
+  if (looks.length) skillIds.push('unified-grade');
+  if (transitions.length) skillIds.push('transition-rhythm');
+  if (hasTitles) skillIds.push('kinetic-title-card');
+  if (hasStudioAudio) skillIds.push('loudness-norm');
+  if (hasMusicDuck) skillIds.push('bgm-ducking');
+  if (hasCaptions) skillIds.push('styled-captions');
+  skillIds.push('delivery-qa');
+
+  const zhParts: string[] = [`剪出约 ${dur} 秒 ${aspect} 成片`];
+  const enParts: string[] = [`Assemble a ${dur}s ${aspect} edit`];
+  if (hasRoundedSplit) {
+    zhParts.push('左侧圆角人像分屏布局');
+    enParts.push('rounded split-screen speaker layout');
+  } else if (hasOverlayTrack) {
+    zhParts.push('在 V2 穿插辅助画面');
+    enParts.push('overlay B-roll cutaways on V2');
+  }
+  if (looks[0]) {
+    zhParts.push(`应用「${looks[0]}」调色`);
+    enParts.push(`apply ${looks[0]} look`);
+  }
+  if (transitions[0]) {
+    zhParts.push(`添加 ${transitions[0]} 转场`);
+    enParts.push(`add ${transitions[0]} transitions`);
+  }
+  if (hasZoom) {
+    zhParts.push('加入推拉缩放动态');
+    enParts.push('add smooth zoom motion');
+  }
+  if (hasCaptions) {
+    zhParts.push(`开启${project.captions?.preset === 'viralPill' ? '高亮胶囊' : ''}字幕`);
+    enParts.push(`enable ${project.captions?.preset ?? 'styled'} captions`);
+  }
+  if (hasStudioAudio || audioClips.length > 0) {
+    zhParts.push('均衡人声音量');
+    enParts.push('equalize audio levels');
+  }
+
+  const baseTitleEn = overrides?.name?.trim() || `Custom ${aspect} Cut`;
+  const baseTitleZh = overrides?.name?.trim() || `自定义 ${aspect} 模板`;
+  const promptZh = overrides?.prompt?.trim() || `${zhParts.join('，')}。`;
+  const promptEn = overrides?.prompt?.trim() || `${enParts.join(', ')}.`;
+  const descDefaultZh = `${aspect} · 约 ${dur}s · 包含 ${skillIds.length} 项剪辑特征${looks[0] ? `（${looks[0]}）` : ''}`;
+  const descDefaultEn = `${aspect} · ~${dur}s · ${skillIds.length} editing skills${looks[0] ? ` (${looks[0]})` : ''}`;
+
+  return {
+    id: overrides?.id?.trim() || `custom-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    name: baseTitleEn,
+    nameZh: baseTitleZh,
+    category: 'custom',
+    aspect,
+    targetSeconds: dur,
+    badge: `Custom · ${aspect}`,
+    badgeZh: `自定义 · ${aspect}`,
+    description: overrides?.description?.trim() || descDefaultEn,
+    descriptionZh: overrides?.description?.trim() || descDefaultZh,
+    skillIds,
+    prompt: promptEn,
+    promptZh,
+    isCustom: true,
+    createdAt: Date.now(),
+  };
+}
+
+/**
+ * Validates and normalizes an untrusted custom template payload from disk or JSON import.
+ */
+export function sanitizeUserTemplate(raw: unknown): EditingTemplateRecipe | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Record<string, unknown>;
+  const prompt = String(obj.prompt ?? obj.promptZh ?? '').trim();
+  const promptZh = String(obj.promptZh ?? obj.prompt ?? '').trim();
+  const name = String(obj.name ?? obj.nameZh ?? '').trim();
+  const nameZh = String(obj.nameZh ?? obj.name ?? '').trim();
+  if (!prompt || !name) return undefined;
+
+  const aspectRaw = String(obj.aspect ?? '16:9') as EditingTemplateRecipe['aspect'];
+  const aspect = VALID_ASPECTS.has(aspectRaw) ? aspectRaw : '16:9';
+  const catRaw = String(obj.category ?? 'custom') as EditingTemplateRecipe['category'];
+  const category = VALID_CATS.has(catRaw) ? catRaw : 'custom';
+  const targetSeconds = Math.max(3, Math.min(900, Math.round(Number(obj.targetSeconds) || 30)));
+  const rawSkills = Array.isArray(obj.skillIds)
+    ? obj.skillIds.map((x) => String(x)).filter((id) => VALID_SKILL_ID_SET.has(id))
+    : [];
+  const skillIds = rawSkills.length ? [...new Set(rawSkills)] : ['probe-metadata', 'delivery-qa'];
+  const id =
+    typeof obj.id === 'string' && obj.id.trim()
+      ? obj.id.trim().slice(0, 80)
+      : `custom-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+
+  return {
+    id,
+    name: name.slice(0, 80),
+    nameZh: nameZh.slice(0, 80),
+    category,
+    aspect,
+    targetSeconds,
+    badge: String(obj.badge ?? `Custom · ${aspect}`).slice(0, 40),
+    badgeZh: String(obj.badgeZh ?? `自定义 · ${aspect}`).slice(0, 40),
+    description: String(obj.description ?? obj.descriptionZh ?? `${aspect} custom template`).slice(0, 220),
+    descriptionZh: String(obj.descriptionZh ?? obj.description ?? `${aspect} 自定义剪辑模板`).slice(0, 220),
+    skillIds,
+    prompt: prompt.slice(0, 2000),
+    promptZh: promptZh.slice(0, 2000),
+    isCustom: true,
+    createdAt: typeof obj.createdAt === 'number' ? obj.createdAt : Date.now(),
+  };
+}
+
+/**
+ * Parses an imported/stored JSON template array into deduplicated valid entries.
+ */
+export function sanitizeUserTemplateList(raw: unknown): EditingTemplateRecipe[] {
+  const arr = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === 'object' && Array.isArray((raw as { templates?: unknown[] }).templates)
+    ? (raw as { templates: unknown[] }).templates
+    : [];
+  const out: EditingTemplateRecipe[] = [];
+  const seen = new Set<string>();
+  for (const item of arr) {
+    const tpl = sanitizeUserTemplate(item);
+    if (!tpl || seen.has(tpl.id)) continue;
+    seen.add(tpl.id);
+    out.push(tpl);
+  }
+  return out;
+}

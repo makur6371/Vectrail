@@ -17,6 +17,8 @@ import {
   clipName,
   cloneProject,
   closeAllGaps,
+  createSolidClip,
+  detachAudioLinks,
   freeTrack,
   isTrackLocked,
   linkedIds,
@@ -64,6 +66,11 @@ export interface LocalRecipe {
   titleAtEnd: boolean;
   zoom?: 'in' | 'out' | 'inOut' | 'none';
   transition?: 'dissolve' | 'wipe' | 'dipToBlack' | 'slideLeft' | 'slideUp' | 'zoomIn' | 'none';
+  captions?: 'viralPill' | 'clean' | 'off';
+  speechCleanup: boolean;
+  splitScreen: boolean;
+  broll: boolean;
+  isCompound: boolean;
   levelAudio: boolean;
   levelGains: Map<string, number>;
   levelSilentNames: string[];
@@ -115,7 +122,7 @@ function parseLookFromRequest(lower: string): string | undefined {
   if (saysAny(lower, ['teal and orange', 'teal & orange', 'cinematic', 'blockbuster', 'cyber', '青橙', '电影感', '大片感', '赛博'])) return 'Teal and orange';
   if (saysAny(lower, ['bleach bypass', 'bleach', 'gritty', 'high contrast', 'dramatic', '漂白', '高对比'])) return 'Bleach bypass';
   if (saysAny(lower, ['cool night', 'night', 'moody', 'cool tone', '冷夜', '冷色调', '冷调'])) return 'Cool night';
-  if (saysAny(lower, ['film print', 'filmic', 'print', 'documentary', '胶片打印', '质感', '高级感'])) return 'Film print';
+  if (saysAny(lower, ['film print', 'filmic', 'print', 'documentary', '胶片冲印', '胶片打印', '质感', '高级感'])) return 'Film print';
   if (saysAny(lower, ['pastel', '柔和', '粉彩'])) return 'Pastel';
   if (saysAny(lower, ['d-log', 'dlog', 'log', '灰片', '大疆还原'])) return 'DJI D-Log M';
   if (saysAny(lower, ['hlg', 'hdr', 'rec.709', 'rec709'])) return 'HLG to Rec.709';
@@ -299,7 +306,7 @@ export function parseLocalRecipe(request: string, ctx: LocalMagicContext): Local
 
   const zoom: LocalRecipe['zoom'] = saysAny(lower, ['no zoom', 'remove zoom', '去掉缩放', '取消缩放'])
     ? 'none'
-    : saysAny(lower, ['zoom', '推拉', '缩放'])
+    : saysAny(lower, ['zoom', '推拉', '缩放', '轻推'])
     ? (lower.includes('inout') || lower.includes('in-out') || lower.includes('in and out')
         ? 'inOut'
         : lower.includes('out')
@@ -359,10 +366,69 @@ export function parseLocalRecipe(request: string, ctx: LocalMagicContext): Local
     }
   }
 
+  const speechCleanup = saysAny(lower, [
+    'remove pause',
+    'remove pauses',
+    'cut silence',
+    'dead air',
+    'filler word',
+    'tighten slow',
+    '去静音',
+    '去气口',
+    '剪气口',
+    '删停顿',
+    '卡顿停顿',
+    '清理口播',
+  ]);
+  const captions: LocalRecipe['captions'] = saysAny(lower, [
+    'no caption',
+    'no subtitle',
+    'remove caption',
+    '去掉字幕',
+    '关闭字幕',
+    '删除字幕',
+  ])
+    ? 'off'
+    : saysAny(lower, ['viralpill', '高亮字幕', '爆款字幕'])
+    ? 'viralPill'
+    : saysAny(lower, ['caption', 'captions', 'subtitle', 'subtitles', '字幕'])
+    ? 'clean'
+    : undefined;
+  const splitScreen = saysAny(lower, [
+    'compose_tech_split',
+    'split-screen',
+    'split screen',
+    '分屏',
+    '左侧圆角',
+  ]);
+  const broll = saysAny(lower, ['b-roll', 'broll', 'cutaway', '穿插']);
+  const intentCount =
+    Number(frame !== 'unchanged') +
+    Number(look !== undefined) +
+    Number(pace !== 'unchanged') +
+    Number(zoom !== undefined) +
+    Number(transition !== undefined) +
+    Number(levelAudio) +
+    Number(speechCleanup) +
+    Number(captions !== undefined) +
+    Number(splitScreen) +
+    Number(broll) +
+    Number(music !== 'unchanged');
+  const isCompound = intentCount >= 2 || wholeLibrary;
+
   const clearRest = keepOnly.size > 0 && saysAny(lower, ['nothing else', 'only those', 'clear the rest', '只留这些']);
   const onlyAsked =
     !saysAny(lower, ['improve', 'better', 'tighten', 'tidy', 'clean', 'polish', '优化', '精剪', '润色']) &&
-    (speed !== undefined || look !== undefined || zoom !== undefined || transition !== undefined || levelAudio || keepOnly.size > 0 || takeOut.size > 0);
+    (speed !== undefined ||
+      look !== undefined ||
+      zoom !== undefined ||
+      transition !== undefined ||
+      captions !== undefined ||
+      splitScreen ||
+      broll ||
+      levelAudio ||
+      keepOnly.size > 0 ||
+      takeOut.size > 0);
 
   return {
     seconds,
@@ -384,6 +450,11 @@ export function parseLocalRecipe(request: string, ctx: LocalMagicContext): Local
     titleAtEnd,
     zoom,
     transition,
+    captions,
+    speechCleanup,
+    splitScreen,
+    broll,
+    isCompound,
     levelAudio,
     levelGains,
     levelSilentNames,
@@ -664,33 +735,15 @@ function tryLocalPointed(request: string, recipe: LocalRecipe, ctx: LocalMagicCo
   return undefined;
 }
 
-function tryLocalSpeechCut(request: string, ctx: LocalMagicContext): LocalMagicOutcome | undefined {
-  const lower = request.toLowerCase();
-  if (
-    !saysAny(lower, [
-      'dead space',
-      'dead air',
-      'pause',
-      'pauses',
-      'silence',
-      'silent',
-      'filler',
-      'jump cut',
-      'jumpcut',
-      'tighten the talk',
-      'tighten the speech',
-      '去静音',
-      '去气口',
-      '剪气口',
-      '删停顿',
-    ])
-  ) {
-    return undefined;
-  }
-  const p = ctx.project;
+function cutSpeechPausesInPlace(
+  p: Project,
+  ctx: LocalMagicContext
+): { changed: boolean; summary: string; cutsCount: number } {
   const mainTrack = p.videoTracks.find((vt) => p.clips.some((c) => c.trackID === vt.id && c.kind === 'video'));
-  if (!mainTrack) return { changed: false, summary: 'There are no video shots on the timeline.' };
-  if (isTrackLocked(p, mainTrack.id)) return { changed: false, summary: 'The main video track is locked.' };
+  if (!mainTrack) return { changed: false, summary: 'There are no video shots on the timeline.', cutsCount: 0 };
+  if (isTrackLocked(p, mainTrack.id)) {
+    return { changed: false, summary: 'The main video track is locked.', cutsCount: 0 };
+  }
 
   const shots = p.clips
     .filter((c) => c.trackID === mainTrack.id && c.kind === 'video')
@@ -745,6 +798,7 @@ function tryLocalSpeechCut(request: string, ctx: LocalMagicContext): LocalMagicO
   if (talking === 0) {
     return {
       changed: false,
+      cutsCount: 0,
       summary:
         unheard > 0
           ? 'No speech transcripts are ready yet. Transcribe the speaking clips first.'
@@ -752,68 +806,193 @@ function tryLocalSpeechCut(request: string, ctx: LocalMagicContext): LocalMagicO
     };
   }
   if (!cuts.length) {
-    return { changed: false, summary: 'The talking is already tight: no pauses long enough to cut.' };
+    return { changed: false, cutsCount: 0, summary: 'The talking is already tight: no pauses long enough to cut.' };
   }
 
-  const next = cloneProject(p);
-  const soundLinks = new Set(
-    next.clips.filter((c) => c.trackID === mainTrack.id && c.linkID).map((c) => c.linkID!)
-  );
+  const soundLinks = new Set(p.clips.filter((c) => c.trackID === mainTrack.id && c.linkID).map((c) => c.linkID!));
   const syncTracks = new Set(
     [
       mainTrack.id,
-      ...next.clips.filter((c) => c.trackID !== mainTrack.id && c.linkID && soundLinks.has(c.linkID)).map((c) => c.trackID),
-    ].filter((tid) => !isTrackLocked(next, tid))
+      ...p.clips.filter((c) => c.trackID !== mainTrack.id && c.linkID && soundLinks.has(c.linkID)).map((c) => c.trackID),
+    ].filter((tid) => !isTrackLocked(p, tid))
   );
 
   const totalRemoved = cuts.reduce((acc, x) => acc + (x.end - x.start), 0);
   for (const cut of cuts.sort((a, b) => b.start - a.start)) {
-    rippleDeleteRange(next, cut.start, cut.end, syncTracks);
+    rippleDeleteRange(p, cut.start, cut.end, syncTracks);
+  }
+  sanitizeProject(p);
+  return {
+    changed: true,
+    cutsCount: cuts.length,
+    summary: `Cut ${cuts.length} pause${cuts.length === 1 ? '' : 's'} (${totalRemoved.toFixed(1)}s) from ${talking} speaking shot${talking === 1 ? '' : 's'}.`,
+  };
+}
+
+function tryLocalSpeechCut(request: string, recipe: LocalRecipe, ctx: LocalMagicContext): LocalMagicOutcome | undefined {
+  if (recipe.isCompound) return undefined;
+  const lower = request.toLowerCase();
+  if (
+    !saysAny(lower, [
+      'dead space',
+      'dead air',
+      'pause',
+      'pauses',
+      'silence',
+      'silent',
+      'filler',
+      'jump cut',
+      'jumpcut',
+      'tighten the talk',
+      'tighten the speech',
+      '去静音',
+      '去气口',
+      '剪气口',
+      '删停顿',
+    ])
+  ) {
+    return undefined;
+  }
+  const next = cloneProject(ctx.project);
+  const res = cutSpeechPausesInPlace(next, ctx);
+  return res.changed ? { changed: true, summary: res.summary, nextProject: next } : { changed: false, summary: res.summary };
+}
+
+function applyCaptionsInPlace(
+  p: Project,
+  ctx: LocalMagicContext,
+  mode: 'viralPill' | 'clean' | 'off'
+): { changed: boolean; note?: string } {
+  if (mode === 'off') {
+    if (!p.captions) return { changed: false };
+    p.captions = undefined;
+    p.captionFixes = undefined;
+    for (const c of p.clips) c.captioned = undefined;
+    return { changed: true, note: 'removed captions' };
+  }
+  const selected = new Set(ctx.pointers.selected);
+  const audioTargets = p.clips.filter(
+    (c) =>
+      c.kind === 'audio' &&
+      !isTrackLocked(p, c.trackID) &&
+      (selected.size === 0 || selected.has(c.id) || (c.linkID && p.clips.some((v) => v.linkID === c.linkID && selected.has(v.id))))
+  );
+  if (!audioTargets.length) return { changed: false };
+  for (const c of audioTargets) c.captioned = true;
+  const baseStyle = p.captions ?? defaultCaptionStyle();
+  p.captions =
+    mode === 'viralPill'
+      ? { ...baseStyle, hidden: false, preset: 'viralPill', highlight: true }
+      : { ...baseStyle, hidden: false };
+  const blocks = buildCaptionBlocks(p, ctx.transcripts);
+  return {
+    changed: true,
+    note: blocks.length > 0 ? `captioned ${blocks.length} block(s)` : 'enabled captions',
+  };
+}
+
+function tryLocalCaptions(request: string, recipe: LocalRecipe, ctx: LocalMagicContext): LocalMagicOutcome | undefined {
+  if (recipe.isCompound) return undefined;
+  const lower = request.toLowerCase();
+  if (!saysAny(lower, ['caption', 'captions', 'subtitle', 'subtitles', '字幕'])) return undefined;
+  if (parseQuotedWords(request)) return undefined;
+  const mode = recipe.captions ?? 'clean';
+  const next = cloneProject(ctx.project);
+  const res = applyCaptionsInPlace(next, ctx, mode);
+  if (!res.changed) {
+    return {
+      changed: false,
+      summary: mode === 'off' ? 'There are no captions to remove.' : 'There is no audio clip on the timeline to caption.',
+    };
   }
   sanitizeProject(next);
   return {
     changed: true,
-    summary: `Cut ${cuts.length} pause${cuts.length === 1 ? '' : 's'} (${totalRemoved.toFixed(1)}s) from ${talking} speaking shot${talking === 1 ? '' : 's'}.`,
+    summary: mode === 'off' ? 'Removed the captions.' : `Enabled ${res.note}.`,
     nextProject: next,
   };
 }
 
-function tryLocalCaptions(request: string, ctx: LocalMagicContext): LocalMagicOutcome | undefined {
-  const lower = request.toLowerCase();
-  if (!saysAny(lower, ['caption', 'captions', 'subtitle', 'subtitles', '字幕'])) return undefined;
-  if (parseQuotedWords(request)) return undefined;
-  const p = ctx.project;
-  const removes = saysAny(lower, ['remove', 'delete', 'take off', 'no caption', 'no subtitle', 'hide', '去掉', '关闭', '删除']);
-  const next = cloneProject(p);
-  if (removes) {
-    if (!next.captions) return { changed: false, summary: 'There are no captions to remove.' };
-    next.captions = undefined;
-    next.captionFixes = undefined;
-    for (const c of next.clips) c.captioned = undefined;
-    return { changed: true, summary: 'Removed the captions.', nextProject: next };
+function applyTemplatePostSteps(
+  next: Project,
+  recipe: LocalRecipe,
+  ctx: LocalMagicContext,
+  summaryParts: string[]
+): void {
+  if (recipe.speechCleanup) {
+    const speechRes = cutSpeechPausesInPlace(next, ctx);
+    if (speechRes.changed) summaryParts.push(`trimmed ${speechRes.cutsCount} pause(s)`);
   }
-  const selected = new Set(ctx.pointers.selected);
-  const audioTargets = next.clips.filter(
-    (c) =>
-      c.kind === 'audio' &&
-      !isTrackLocked(next, c.trackID) &&
-      (selected.size === 0 || selected.has(c.id) || (c.linkID && next.clips.some((v) => v.linkID === c.linkID && selected.has(v.id))))
-  );
-  if (!audioTargets.length) {
-    return { changed: false, summary: 'There is no audio clip on the timeline to caption.' };
+
+  if (recipe.broll) {
+    const v1Track = next.videoTracks[0];
+    const mainAssetIds = new Set(
+      next.clips.filter((c) => v1Track && c.trackID === v1Track.id && c.assetID).map((c) => c.assetID!)
+    );
+    const brollAssets = next.assets.filter(
+      (a) => (a.kind === 'video' || a.kind === 'image') && !mainAssetIds.has(a.id)
+    );
+    const total = projectDuration(next);
+    if (brollAssets.length > 0 && total > 1.2) {
+      while (next.videoTracks.length < 2) addTrack(next, 'video');
+      const v2 = next.videoTracks[1];
+      const aTrackId = next.audioTracks[0]?.id ?? addTrack(next, 'audio').id;
+      const count = Math.min(3, brollAssets.length);
+      let placed = 0;
+      for (let i = 0; i < count; i++) {
+        const asset = brollAssets[i];
+        const rawSlot = Math.min(2.4, Math.max(0.8, asset.kind === 'image' ? 2.2 : asset.duration * 0.7));
+        const slotDur = snapFrame(Math.min(rawSlot, Math.max(0.6, (total * 0.55) / count)), next.fps);
+        const at = snapFrame((total * (i + 1)) / (count + 1) - slotDur * 0.5, next.fps);
+        if (slotDur < 0.5 || at < 0.1 || at + slotDur > total - 0.05) continue;
+        const made = makeClipsForAsset(next, asset, at, v2.id, aTrackId, 0, slotDur);
+        const visual = made.filter((c) => c.kind !== 'audio');
+        for (const c of visual) {
+          delete c.linkID;
+          c.fadeIn = 0.15;
+          c.fadeOut = 0.15;
+          next.clips.push(c);
+        }
+        resolveOverlaps(next, new Set(visual.map((c) => c.id)));
+        placed += visual.length;
+      }
+      if (placed > 0) summaryParts.push(`placed ${placed} B-Roll cutaway(s) on V2`);
+    }
   }
-  for (const c of audioTargets) c.captioned = true;
-  if (!next.captions) next.captions = defaultCaptionStyle();
-  const blocks = buildCaptionBlocks(next, ctx.transcripts);
-  sanitizeProject(next);
-  return {
-    changed: true,
-    summary:
-      blocks.length > 0
-        ? `Captioned speech: ${blocks.length} caption block${blocks.length === 1 ? '' : 's'}.`
-        : 'Enabled caption track for speaking clips.',
-    nextProject: next,
-  };
+
+  if (recipe.splitScreen) {
+    const v1 = next.videoTracks[0];
+    const speakerClips = next.clips
+      .filter((c) => v1 && c.trackID === v1.id && (c.kind === 'video' || c.kind === 'image'))
+      .sort((a, b) => a.start - b.start);
+    const alreadySplit = next.clips.some((c) => (c.transform?.cornerRadius ?? 0) > 0.04 && Math.abs(c.transform?.x ?? 0) > 0.15);
+    if (speakerClips.length > 0 && !alreadySplit && !isTrackLocked(next, v1.id)) {
+      while (next.videoTracks.length < 2) addTrack(next, 'video');
+      const v2 = next.videoTracks[1];
+      const spanStart = speakerClips[0].start;
+      const spanEnd = Math.max(...speakerClips.map((c) => clipEnd(c)));
+      const spanDur = Math.max(0.5, spanEnd - spanStart);
+      for (const sc of speakerClips) {
+        if (sc.linkID) detachAudioLinks(next, [sc.id]);
+        sc.trackID = v2.id;
+        sc.transform = {
+          ...(sc.transform ?? { scale: 1, x: 0, y: 0 }),
+          scale: 0.43,
+          x: -0.27,
+          y: 0,
+          cornerRadius: 0.14,
+        };
+      }
+      const backdrop = createSolidClip(next, '#0F111A', spanStart, spanDur, v1.id);
+      next.clips.push(backdrop);
+      summaryParts.push('set rounded left speaker split-screen');
+    }
+  }
+
+  if (recipe.captions) {
+    const capRes = applyCaptionsInPlace(next, ctx, recipe.captions);
+    if (capRes.changed && capRes.note) summaryParts.push(capRes.note);
+  }
 }
 
 function tryLocalTitle(request: string, ctx: LocalMagicContext): LocalMagicOutcome | undefined {
@@ -1038,9 +1217,9 @@ function improveExistingEdit(recipe: LocalRecipe, ctx: LocalMagicContext): Local
   }
 
   const pacedDur = (c: Clip): number => {
+    if (focused || recipe.speechCleanup) return c.duration;
     if (recipe.pace === 'calm') return c.duration > 6 ? Math.max(4, c.duration * 0.8) : c.duration;
     if (recipe.pace === 'fast') return c.duration > 2 ? Math.max(1.2, Math.min(2.5, c.duration * 0.5)) : c.duration;
-    if (focused) return c.duration;
     return c.duration > 3.5 ? Math.min(c.duration, Math.max(2.5, Math.min(4.5, c.duration * 0.6))) : c.duration;
   };
   const planned = new Map<string, number>(keep.map((c) => [c.id, pacedDur(c)]));
@@ -1243,7 +1422,6 @@ function improveExistingEdit(recipe: LocalRecipe, ctx: LocalMagicContext): Local
     });
   }
   closeAllGaps(next);
-  sanitizeProject(next);
 
   const summaryParts: string[] = [];
   if (repeats > 0) summaryParts.push(`${repeats} repeat(s) removed`);
@@ -1256,6 +1434,8 @@ function improveExistingEdit(recipe: LocalRecipe, ctx: LocalMagicContext): Local
   if (recipe.transition) summaryParts.push(recipe.transition === 'none' ? 'removed transitions' : `${recipe.transition} transitions`);
   if (recipe.title) summaryParts.push(`title "${recipe.title}"`);
   if (recipe.frame !== 'unchanged') summaryParts.push(recipe.frame);
+  applyTemplatePostSteps(next, recipe, ctx, summaryParts);
+  sanitizeProject(next);
   if (!summaryParts.length) summaryParts.push(`polished ${keep.length} shots (${cursor.toFixed(1)}s)`);
   return { changed: true, summary: summaryParts.join(' · '), nextProject: next };
 }
@@ -1268,10 +1448,10 @@ export function planLocalMagic(request: string, ctx: LocalMagicContext): LocalMa
   const pointed = tryLocalPointed(trimmed, recipe, ctx);
   if (pointed) return pointed;
 
-  const speech = tryLocalSpeechCut(trimmed, ctx);
+  const speech = tryLocalSpeechCut(trimmed, recipe, ctx);
   if (speech) return speech;
 
-  const captions = tryLocalCaptions(trimmed, ctx);
+  const captions = tryLocalCaptions(trimmed, recipe, ctx);
   if (captions) return captions;
 
   const zt = tryLocalZoomOrTransition(trimmed, recipe, ctx);
@@ -1338,6 +1518,10 @@ export function planLocalMagic(request: string, ctx: LocalMagicContext): LocalMa
     sanitizeProject(next);
   }
   const dur = projectDuration(next);
-  const summary = `Built ${decision.shots.length}-shot edit (${dur.toFixed(1)}s)${decision.bpm ? ` at ${Math.round(decision.bpm)} BPM` : ''}${decision.look ? ` · ${decision.look}` : ''}.`;
+  const extraParts: string[] = [];
+  applyTemplatePostSteps(next, recipe, ctx, extraParts);
+  sanitizeProject(next);
+  const suffix = extraParts.length ? ` · ${extraParts.join(' · ')}` : '';
+  const summary = `Built ${decision.shots.length}-shot edit (${dur.toFixed(1)}s)${decision.bpm ? ` at ${Math.round(decision.bpm)} BPM` : ''}${decision.look ? ` · ${decision.look}` : ''}${suffix}.`;
   return { changed: true, summary, nextProject: next };
 }

@@ -760,3 +760,296 @@ export function buildCodeMotionHtml(spec: CodeMotionSpec): string {
     extraCss: css,
   });
 }
+
+export type CodeMotionPresetFieldKind =
+  | 'steps'
+  | 'lines'
+  | 'metrics'
+  | 'items'
+  | 'before_after'
+  | 'callout'
+  | 'lyrics';
+
+export interface CodeMotionPresetMeta {
+  id: Exclude<CodeMotionTemplateId, 'custom_html'>;
+  name: string;
+  nameZh: string;
+  badge: string;
+  badgeZh: string;
+  description: string;
+  descriptionZh: string;
+  fieldKind: CodeMotionPresetFieldKind;
+  defaultSpec: CodeMotionSpec;
+}
+
+export const CODE_MOTION_PRESETS: CodeMotionPresetMeta[] = [
+  {
+    id: 'flowchart_steps',
+    name: 'Workflow Flowchart',
+    nameZh: '步骤流程图',
+    badge: 'Diagram · 16:9',
+    badgeZh: '流程卡片 · 透明可叠',
+    description: 'Animated step-by-step cards with active beam highlight.',
+    descriptionZh: '逐步骤点亮的流程图卡片，适合方法论拆解与科技博主分屏右侧动画。',
+    fieldKind: 'steps',
+    defaultSpec: {
+      template: 'flowchart_steps',
+      title: 'AI 自动剪辑流水线',
+      subtitle: 'Vectrail MCP Workflow',
+      highlightTag: '3 STEPS',
+      duration: 4.5,
+      fps: 24,
+      transparent: true,
+      dark: true,
+      accentColor: '#FF4A1C',
+      steps: [
+        { label: '导入素材并自动转写语音' },
+        { label: '一键清理气口停顿与废片' },
+        { label: '渲染透明动效与高亮字幕' },
+      ],
+    },
+  },
+  {
+    id: 'code_walkthrough',
+    name: 'Code Walkthrough',
+    nameZh: '代码高亮演示',
+    badge: 'IDE · Dark',
+    badgeZh: '代码敲击 · IDE 卡片',
+    description: 'macOS-style editor card with line-by-line focus and terminal output.',
+    descriptionZh: '编辑器风格的代码逐行高亮与终端输出卡片，适合技术教程与功能演示。',
+    fieldKind: 'lines',
+    defaultSpec: {
+      template: 'code_walkthrough',
+      title: 'MCP 一键编排时间线',
+      filename: 'auto_edit.ts',
+      duration: 4.5,
+      fps: 24,
+      transparent: true,
+      dark: true,
+      accentColor: '#FF4A1C',
+      lines: [
+        { text: 'await mcp.call("clean_speech_cuts", { max_pause: 0.35 });' },
+        { text: 'await mcp.call("compose_tech_split", { speaker_clip_id });', highlight: true },
+        { text: 'await mcp.call("set_captions", { preset: "viralPill" });' },
+        { text: 'await mcp.call("export", { quality: "high", codec: "h264" });' },
+      ],
+      terminalOutput: ['✓ 0 black gaps · Ready for 4K H.264 export'],
+    },
+  },
+  {
+    id: 'bento_card',
+    name: 'Bento Metrics',
+    nameZh: 'Bento 数据指标卡',
+    badge: 'KPI · Grid',
+    badgeZh: '数据卡片 · 弹入动效',
+    description: 'Spring-animated metric cards for specs, benchmarks, and results.',
+    descriptionZh: '弹性浮现的多格 KPI/对比数据卡，适合评测参数、性能跑分和成果收尾。',
+    fieldKind: 'metrics',
+    defaultSpec: {
+      template: 'bento_card',
+      badge: 'BENCHMARK',
+      title: '全流程效率提升',
+      duration: 4.0,
+      fps: 24,
+      transparent: true,
+      dark: true,
+      accentColor: '#FF4A1C',
+      metrics: [
+        { label: '粗剪耗时', value: '-78%', accent: '#FF4A1C' },
+        { label: 'MCP 工具链', value: '66+', accent: '#38BDF8' },
+        { label: '实时预览', value: '60fps', accent: '#30D158' },
+      ],
+    },
+  },
+  {
+    id: 'pill_wall',
+    name: 'Kinetic Pill Wall',
+    nameZh: '斜飞关键词弹幕墙',
+    badge: 'Overlay · Alpha',
+    badgeZh: '透明弹幕 · 氛围铺垫',
+    description: 'Transparent angled spring badges popping across the screen.',
+    descriptionZh: '带弹性旋转与透底效果的关键词胶囊墙，叠加在 V2 增强 Hook 视觉冲击力。',
+    fieldKind: 'items',
+    defaultSpec: {
+      template: 'pill_wall',
+      duration: 3.5,
+      fps: 24,
+      transparent: true,
+      dark: true,
+      accentColor: '#FF4A1C',
+      items: [
+        { text: '零帧卡顿', angle: -7 },
+        { text: '1-Click MCP', angle: 5 },
+        { text: 'WebCodecs 硬解', angle: -4 },
+        { text: '透明 WebM 动效', angle: 6 },
+        { text: '自动去气口', angle: -5 },
+      ],
+    },
+  },
+  {
+    id: 'before_after_grade',
+    name: 'Before / After Wipe',
+    nameZh: '前后效果对比条',
+    badge: 'Compare · Alpha',
+    badgeZh: '双态对比 · 扫描线',
+    description: 'Animated split divider showing Original vs Graded / Edited state.',
+    descriptionZh: '带左右扫描线和标签的对比提示层，直观展示 Log 还原调色或粗剪前后差异。',
+    fieldKind: 'before_after',
+    defaultSpec: {
+      template: 'before_after_grade',
+      title: 'DJI D-Log M 色彩还原',
+      beforeLabel: '原片 Log',
+      afterLabel: '成片调色',
+      duration: 4.0,
+      fps: 24,
+      transparent: true,
+      dark: true,
+      accentColor: '#FF4A1C',
+    },
+  },
+  {
+    id: 'callout_focus',
+    name: 'Target Callout Pin',
+    nameZh: '焦点准星标注',
+    badge: 'HUD · Pin',
+    badgeZh: '局部圈点 · 引导标注',
+    description: 'Animated focus reticle + pointer line highlighting UI or product details.',
+    descriptionZh: '高精度脉冲准星与引线标注卡，精准指向界面按钮或商品特写卖点。',
+    fieldKind: 'callout',
+    defaultSpec: {
+      template: 'callout_focus',
+      title: 'AI 自动避让与响度均衡',
+      subtitle: '-14 LUFS Studio Sound',
+      targetX: 0.56,
+      targetY: 0.44,
+      duration: 3.8,
+      fps: 24,
+      transparent: true,
+      dark: true,
+      accentColor: '#FF4A1C',
+    },
+  },
+  {
+    id: 'lyric_mv',
+    name: 'Beat-Synced Lyric MV',
+    nameZh: '节拍歌词 MV 舞台',
+    badge: 'Audio · Sync',
+    badgeZh: '音乐踩点 · 逐词舞台',
+    description: 'Rhythmic kinetic typography locked to BPM beats and audio energy.',
+    descriptionZh: '跟随音乐 BPM 脉冲律动的大字歌词舞台，适合片头氛围与 MV 切片。',
+    fieldKind: 'lyrics',
+    defaultSpec: {
+      template: 'lyric_mv',
+      title: 'Midnight Frame',
+      subtitle: '124 BPM',
+      duration: 4.5,
+      fps: 24,
+      transparent: false,
+      dark: true,
+      accentColor: '#FF4A1C',
+      audioContext: { bpm: 124 },
+      lyrics: [
+        { start: 0.2, end: 2.2, text: '每一帧都在节拍上落位' },
+        { start: 2.3, end: 4.3, text: 'Cut sharp, render clean' },
+      ],
+    },
+  },
+  {
+    id: 'bilibili_captions',
+    name: 'Bilibili Flower Captions',
+    nameZh: 'B站高能动态花字',
+    badge: 'Word Pop · Alpha',
+    badgeZh: '逐词弹跳 · 透明叠加',
+    description: 'Transparent lower-third animated captions with highlighted power words.',
+    descriptionZh: '透明底逐词弹跳花字层，关键词自动放大高亮，适合叠在 V3/V4 顶层。',
+    fieldKind: 'lyrics',
+    defaultSpec: {
+      template: 'bilibili_captions',
+      duration: 4.2,
+      fps: 24,
+      transparent: true,
+      dark: true,
+      accentColor: '#FF4A1C',
+      emphasisWords: ['爆款', '60fps', '一键'],
+      lyrics: [
+        { start: 0.2, end: 2.1, text: '三步一键做出 60fps 爆款剪辑' },
+        { start: 2.2, end: 4.0, text: '零卡顿实时合成即刻导出' },
+      ],
+    },
+  },
+];
+
+/**
+ * Parses newline-delimited UI editor text into the structured items expected by a Code Motion preset.
+ */
+export function applyCodeMotionPresetLines(
+  preset: CodeMotionPresetMeta,
+  rawText: string,
+  base: CodeMotionSpec
+): CodeMotionSpec {
+  const cleanLines = rawText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (!cleanLines.length) return base;
+
+  if (preset.fieldKind === 'steps') {
+    return { ...base, steps: cleanLines.slice(0, 8).map((label) => ({ label })) };
+  }
+  if (preset.fieldKind === 'lines') {
+    return {
+      ...base,
+      lines: cleanLines.slice(0, 12).map((text, idx) => ({ text, highlight: idx === 1 || text.startsWith('*') })),
+    };
+  }
+  if (preset.fieldKind === 'metrics') {
+    const metrics: BentoMetricSpec[] = cleanLines.slice(0, 6).map((line, i) => {
+      const parts = line.split(/[:：|]/).map((s) => s.trim());
+      const label = parts[0] || `指标 ${i + 1}`;
+      const value = parts[1] || '100%';
+      const palette = ['#FF4A1C', '#38BDF8', '#30D158', '#A78BFA', '#FBBF24', '#F472B6'];
+      return { label, value, accent: palette[i % palette.length] };
+    });
+    return { ...base, metrics };
+  }
+  if (preset.fieldKind === 'items') {
+    const angles = [-7, 5, -4, 6, -5, 4, -6, 3];
+    return {
+      ...base,
+      items: cleanLines.slice(0, 10).map((text, i) => ({ text, angle: angles[i % angles.length] })),
+    };
+  }
+  if (preset.fieldKind === 'lyrics') {
+    const dur = Math.max(1.5, base.duration ?? 4.2);
+    const span = (dur - 0.3) / cleanLines.length;
+    const lyrics: CodeMotionLyricLine[] = cleanLines.slice(0, 10).map((text, i) => ({
+      start: Number((0.15 + i * span).toFixed(2)),
+      end: Number((0.15 + (i + 1) * span - 0.06).toFixed(2)),
+      text,
+    }));
+    return { ...base, lyrics };
+  }
+  return base;
+}
+
+/**
+ * Formats a CodeMotionSpec's primary array fields as editable newline-delimited text for the UI.
+ */
+export function formatCodeMotionPresetLines(preset: CodeMotionPresetMeta, spec: CodeMotionSpec): string {
+  if (preset.fieldKind === 'steps') {
+    return (spec.steps ?? []).map((s) => s.label).join('\n');
+  }
+  if (preset.fieldKind === 'lines') {
+    return (spec.lines ?? []).map((l) => l.text).join('\n');
+  }
+  if (preset.fieldKind === 'metrics') {
+    return (spec.metrics ?? []).map((m) => `${m.label}: ${m.value}`).join('\n');
+  }
+  if (preset.fieldKind === 'items') {
+    return (spec.items ?? []).map((it) => it.text).join('\n');
+  }
+  if (preset.fieldKind === 'lyrics') {
+    return (spec.lyrics ?? []).map((ly) => ly.text).join('\n');
+  }
+  return '';
+}
