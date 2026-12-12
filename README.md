@@ -11,32 +11,38 @@ Fast timeline, real-time WebGL grading, FFmpeg export, local transcription, agen
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6)](#download)
 [![License](https://img.shields.io/badge/License-MIT-30D158)](LICENSE)
 
-[Download](#download) · [Features](#features) · [AI & MCP](#ai-agent-integration) · [Build](#development--testing)
+[Website & Demo](https://makur.top/vectrail/) · [Download](#download) · [Features](#features) · [AI & MCP](#ai-agent-integration) · [Build](#development--testing)
 
 </div>
 
-<div align="center">
-
-https://github.com/makur6371/Vectrail/releases/download/v1.2.0/vectrail-teaser-v2.0.0.mp4
-
-**4K 60fps product teaser** — click to watch.
-
-</div>
+<p align="center">
+  <a href="https://makur.top/vectrail/">
+    <img src="docs/vectrail-preview.webp" alt="Vectrail Promo V3 & Real Action Replay Preview" width="840" />
+  </a>
+  <br />
+  <sub><strong>Inline animated preview (auto-plays on GitHub)</strong> · <a href="https://makur.top/vectrail/">Watch full 1080p Promo V3 with audio &amp; interactive web demo ↗</a></sub>
+</p>
 
 ---
 
 ## Why Vectrail
 
-Vectrail is a desktop editing studio built around speed and control. It keeps heavy media work local, exposes real timeline and color tools, and adds AI where it is useful — planning cuts, understanding media, and driving the editor through MCP.
+Vectrail is a native Windows video studio (MIT open source) built around **4 core pillars**:
+
+1. **AI Agent Editing via MCP (71 Tools)**: Connect **Codex**, **Claude Code**, **Claude Desktop**, or any MCP agent directly to `127.0.0.1:47920/mcp` — inspect frames visually, automate cuts & grading, undo ranges (`batch_undo`), and record 30fps **Action Replay** videos.
+2. **Vertical, Production-Ready Auto-Editing**: Whisper speech transcription, filler/retake/silence cleanup, `audit_cuts` safety checks (no clipped words, auto audio fades, caption safe zones), multi-cam switching, plus **Jianying/CapCut draft & `.fcpxml` export**.
+3. **Code Motion Engine (Remotion-Style Video in Timeline)**: Deterministically render HTML, CSS, SVG, Canvas, and **Three.js** graphics synced to audio BPM into alpha-transparent WebM or MP4 overlays (9 templates including `bilibili_captions`, `bento_card`, `code_walkthrough`, `lyric_mv`, and `custom_html` up to 360s).
+4. **Rich Extension Marketplace**: Expandable plugin ecosystem with **DJI wireless/USB ingest**, **universal social link importer** (Douyin, TikTok, Bilibili, Xiaohongshu, YouTube), **16/32 editing skills**, **highlight clipper**, **cloud dubbing**, and upcoming iPhone/digital-human pipelines.
 
 | Area | What you get |
 | --- | --- |
 | **Timeline** | Multi-track video/audio, ripple delete, speed ramps, reverse, freeze frames, ducking, linked clips, snapping, markers, and editable shortcuts. |
-| **Color & Preview** | Real-time WebGL2 compositing, 11 built-in looks, `.cube` LUT import/bake, color wheels, direct canvas transform handles, and frame-accurate scrubbing. |
+| **Color & Preview** | Real-time WebGL2 compositing, Mediabunny + WebCodecs multi-slot preview decoding, 11 built-in looks, `.cube` LUT import/bake, and frame-accurate scrubbing. |
 | **Media** | Hover-scrub thumbnails, source `I/O` ranges, proxy/remux support for difficult formats, Whisper transcription, and automatic scene tags. |
+| **Code Motion** | Offscreen Chromium alpha `.webm` / composited rendering with BPM beat sync (`bilibili_captions`, `bento_card`, `before_after_grade`, `lyric_mv`). |
 | **Export** | Hardware H.264/HEVC with software fallback, Lanczos + CAS upscaling, loudness normalization, caption burn-in, and social aspect presets. |
-| **AI & Automation** | Magic AI bar, OpenAI-compatible Cloud AI, Codex/Claude connectors, and a local 48-tool MCP server (including `resolve_media_link`, `import_media_link`, `list_media_import_tasks`). |
-| **Action Replay** | Scrolling action log with range batch undo, multi-cursor high-density replay of recorded edits, and one-click MP4 capture into `Videos/Vectrail/Replays`. |
+| **AI & Automation** | Magic AI bar, OpenAI-compatible Cloud AI, Codex/Claude connectors, and a local 71-tool MCP server (`http://127.0.0.1:47920/mcp` + stdio bridge). |
+| **Action Replay** | Scrolling action log with range batch undo, multi-cursor high-density replay of recorded edits, and 30fps MP4 capture into `Videos/Vectrail/Replays`. |
 | **Camera Import** | DJI wireless discovery, live diagnostics, resumable original-file transfer, USB mass-storage ingest, checksum verification, and auto project import. |
 
 ## Features
@@ -143,6 +149,7 @@ The script imports fixtures, builds a beat-synced cut, applies grading, seeks th
 ## Documentation
 
 - [DJI plugin architecture & compatibility](docs/DJI_PLUGIN_REPORT.md)
+- [Universal media link importer architecture](docs/MEDIA_LINK_IMPORT_REPORT.md)
 - [Editing skills and templates](docs/VIDEO_EDITING_SKILLS_AND_TEMPLATES.md)
 - [Project notes and roadmap](docs/TODO.md)
 
