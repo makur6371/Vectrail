@@ -1,6 +1,6 @@
 import { Project } from '../../shared/types';
 import { clipEnd, clipFadeGainAt, dbToLinear } from '../../shared/project';
-import { clipSourceTimeAt } from '../../shared/speedRamp';
+import { clipSourceTimeAt, clipSpeedAt } from '../../shared/speedRamp';
 import { duckGainAt, trackAudioActivity, WaveformEnvelopeInput } from '../../shared/audioLevels';
 
 interface AudioNodeChain {
@@ -20,6 +20,31 @@ export class AudioMixer {
   private meterBuf = new Float32Array(256);
   private lastScrubMs = 0;
   private scrubStopTimer: number | null = null;
+  private activityCache: {
+    project: Project;
+    waveforms: Record<string, WaveformEnvelopeInput>;
+    byTrack: Map<string, ReturnType<typeof trackAudioActivity>>;
+  } | null = null;
+
+  private getTrackActivity(
+    trackId: string,
+    project: Project,
+    waveforms: Record<string, WaveformEnvelopeInput>
+  ): ReturnType<typeof trackAudioActivity> {
+    if (
+      !this.activityCache ||
+      this.activityCache.project !== project ||
+      this.activityCache.waveforms !== waveforms
+    ) {
+      this.activityCache = { project, waveforms, byTrack: new Map() };
+    }
+    let spans = this.activityCache.byTrack.get(trackId);
+    if (!spans) {
+      spans = trackAudioActivity(trackId, project, waveforms);
+      this.activityCache.byTrack.set(trackId, spans);
+    }
+    return spans;
+  }
 
   private ensureContext(): void {
     if (this.ctx || typeof AudioContext === 'undefined') return;
@@ -40,13 +65,20 @@ export class AudioMixer {
     this.rightAnalyser = ra;
   }
 
-  private getChain(pathStr: string): AudioNodeChain {
-    let chain = this.chains.get(pathStr);
+  private getChain(pathStr: string, slotKey = pathStr): AudioNodeChain {
+    let chain = this.chains.get(slotKey);
     if (!chain) {
       const el = document.createElement('audio');
       el.crossOrigin = 'anonymous';
       el.src = `vectrail-media://local?path=${encodeURIComponent(pathStr)}`;
       el.preload = 'auto';
+      el.addEventListener('loadedmetadata', () => {
+        const pending = Number(el.dataset.pendingSeek);
+        if (Number.isFinite(pending) && pending >= 0) {
+          el.currentTime = pending;
+          delete el.dataset.pendingSeek;
+        }
+      });
       chain = { el };
       if (this.ctx && this.masterGain) {
         try {
@@ -76,7 +108,7 @@ export class AudioMixer {
           // fallback to HTMLAudioElement volume
         }
       }
-      this.chains.set(pathStr, chain);
+      this.chains.set(slotKey, chain);
     }
     return chain;
   }
@@ -103,7 +135,9 @@ export class AudioMixer {
       if (this.ctx?.state === 'suspended') void this.ctx.resume().catch(() => {});
     }
     const anySolo = project.audioTracks.some((t) => t.solo);
-    const activePaths = new Set<string>();
+    const activeSlotKeys = new Set<string>();
+    const pathOccurrence = new Map<string, number>();
+    const upcoming: Array<{ mediaPath: string; preSrc: number }> = [];
     let maxLevel = 0;
 
     for (const track of project.audioTracks) {
@@ -113,7 +147,7 @@ export class AudioMixer {
         const underTrack = project.audioTracks.find((t) => t.id === track.duckUnder);
         const underAudible = underTrack && !underTrack.muted && (!anySolo || underTrack.solo);
         if (underAudible) {
-          const spans = trackAudioActivity(track.duckUnder, project, waveforms);
+          const spans = this.getTrackActivity(track.duckUnder, project, waveforms);
           if (spans.length) {
             duckMult = duckGainAt(playhead, spans, dbToLinear(track.duckDB ?? -10));
           }
@@ -121,12 +155,21 @@ export class AudioMixer {
       }
       for (const clip of project.clips) {
         if (clip.trackID !== track.id || clip.kind !== 'audio' || !clip.assetID) continue;
-        if (playhead < clip.start || playhead > clipEnd(clip)) continue;
         const asset = project.assets.find((a) => a.id === clip.assetID);
         if (!asset) continue;
         const mediaPath = asset.playablePath ?? asset.path;
-        activePaths.add(mediaPath);
-        const chain = this.getChain(mediaPath);
+        if (playhead < clip.start || playhead > clipEnd(clip)) {
+          if (playing && !clip.reversed && clip.start > playhead && clip.start - playhead <= 1.2) {
+            const preSrc = Math.max(0, Math.min(Math.max(0, asset.duration - 0.02), clip.sourceStart ?? 0));
+            upcoming.push({ mediaPath, preSrc });
+          }
+          continue;
+        }
+        const occ = pathOccurrence.get(mediaPath) ?? 0;
+        pathOccurrence.set(mediaPath, occ + 1);
+        const slotKey = `${mediaPath}#${occ}`;
+        activeSlotKeys.add(slotKey);
+        const chain = this.getChain(mediaPath, slotKey);
         const el = chain.el;
         const enhance = clip.audioEnhance ?? 'off';
         if (chain.highpass && chain.presence && chain.compressor) {
@@ -151,9 +194,11 @@ export class AudioMixer {
           )
         );
         if (playing && !clip.reversed) {
-          const baseSpeed = Math.min(4, Math.max(0.25, clip.speed ?? 1));
+          const baseSpeed = Math.min(4, Math.max(0.25, clipSpeedAt(clip, playhead - clip.start) || 1));
           const drift = targetSrc - el.currentTime;
-          if (Math.abs(drift) > 0.5 && !el.seeking) {
+          if (el.readyState < 1) {
+            el.dataset.pendingSeek = String(targetSrc);
+          } else if (Math.abs(drift) > 0.5 && !el.seeking) {
             el.currentTime = targetSrc;
             el.playbackRate = baseSpeed;
           } else if (!el.paused && Math.abs(drift) > 0.08) {
@@ -169,7 +214,22 @@ export class AudioMixer {
     }
 
     for (const [p, chain] of this.chains.entries()) {
-      if (!activePaths.has(p) && !chain.el.paused) chain.el.pause();
+      if (!activeSlotKeys.has(p) && !chain.el.paused) chain.el.pause();
+    }
+
+    if (playing && upcoming.length > 0) {
+      for (const { mediaPath, preSrc } of upcoming) {
+        const slotKey = `${mediaPath}#0`;
+        if (activeSlotKeys.has(slotKey)) continue;
+        const chain = this.getChain(mediaPath, slotKey);
+        const el = chain.el;
+        if (!el.paused) el.pause();
+        if (el.readyState < 1) {
+          el.dataset.pendingSeek = String(preSrc);
+        } else if (!el.seeking && Math.abs(el.currentTime - preSrc) > 0.15) {
+          el.currentTime = preSrc;
+        }
+      }
     }
 
     if (!playing) return { left: 0, right: 0 };

@@ -671,6 +671,8 @@ export function buildCodeMotionHtml(spec: CodeMotionSpec): string {
 
   if (spec.template === 'bilibili_captions') {
     const emphasisSet = (spec.emphasisWords ?? []).map((w) => w.trim().toLowerCase()).filter(Boolean);
+    const bcSf = Math.min(width / 1080, height / 1080);
+    const padBottom = width > height ? '5.5%' : '8.5%';
     const lines = spec.lyrics?.length
       ? spec.lyrics
       : spec.lyricsContext?.lines?.length
@@ -679,9 +681,9 @@ export function buildCodeMotionHtml(spec: CodeMotionSpec): string {
     const subLabel = spec.subtitle || '';
     const body = `<div class="bc-stage">${subLabel ? `<div class="bc-tag">${escHtml(subLabel)}</div>` : ''}<div class="bc-line" id="bcLine"></div></div>`;
     const css = [
-      '.bc-stage { position:relative; width:100%; height:100%; display:flex; flex-direction:column; align-items:center; justify-content:flex-end; padding-bottom:8.5%; pointer-events:none; }',
-      `.bc-tag { margin-bottom:12px; padding:4px 14px; border-radius:999px; background:rgba(15,17,23,0.82); border:1px solid ${accent}; color:#FDE68A; font-size:${Math.max(13, Math.round(16 * sf))}px; font-weight:800; letter-spacing:0.08em; }`,
-      `.bc-line { max-width:86%; text-align:center; display:flex; flex-wrap:wrap; justify-content:center; align-items:baseline; gap:6px 10px; padding:10px 22px; border-radius:16px; background:rgba(9,11,18,0.46); backdrop-filter:blur(6px); font-size:${Math.max(30, Math.round(48 * sf))}px; font-weight:900; line-height:1.25; }`,
+      `.bc-stage { position:relative; width:100%; height:100%; display:flex; flex-direction:column; align-items:center; justify-content:flex-end; padding-bottom:${padBottom}; pointer-events:none; }`,
+      `.bc-tag { margin-bottom:12px; padding:4px 14px; border-radius:999px; background:rgba(15,17,23,0.82); border:1px solid ${accent}; color:#FDE68A; font-size:${Math.max(13, Math.round(18 * bcSf))}px; font-weight:800; letter-spacing:0.08em; }`,
+      `.bc-line { max-width:86%; text-align:center; display:flex; flex-wrap:wrap; justify-content:center; align-items:baseline; gap:6px 12px; padding:10px 22px; border-radius:16px; background:rgba(9,11,18,0.48); backdrop-filter:blur(6px); font-size:${Math.max(28, Math.round(50 * bcSf))}px; font-weight:900; line-height:1.25; }`,
       '.bc-w { display:inline-block; color:#FFFFFF; -webkit-text-stroke:2px #0B0D14; paint-order:stroke fill; text-shadow:0 4px 16px rgba(0,0,0,0.75); transition:none; }',
       `.bc-w.emph { color:${accent}; text-shadow:0 0 22px ${accent}99, 0 4px 16px rgba(0,0,0,0.85); }`,
       '.bc-w.dim { opacity:0.35; }',
@@ -697,7 +699,7 @@ export function buildCodeMotionHtml(spec: CodeMotionSpec): string {
       '  const active = lines.find(l => t >= l.start && t <= l.end);',
       '  if (!active) { lineEl.style.opacity = "0"; lineEl.innerHTML = ""; return; }',
       '  const age = Math.max(0, t - active.start);',
-      '  const pop = mot.spring(age * (fps || 30), fps || 30, { stiffness: 260, damping: 18 });',
+      '  const pop = mot.spring(Math.max(0.6, age * (fps || 30)), fps || 30, { stiffness: 260, damping: 18 });',
       '  const fadeOut = active.end - t < 0.14 ? mot.clamp((active.end - t) / 0.14, 0, 1) : 1;',
       '  lineEl.style.opacity = String(mot.clamp(pop * fadeOut, 0, 1));',
       '  lineEl.style.transform = `translateY(${((1 - pop) * 14).toFixed(1)}px) scale(${(0.92 + 0.08 * pop).toFixed(3)})`;',

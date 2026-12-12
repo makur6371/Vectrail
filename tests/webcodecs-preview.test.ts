@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ALL_FORMATS, BufferSource, Input } from 'mediabunny';
-import { FFMPEG_BIN } from '../src/main/engine/ffmpeg';
+import { ensurePlayableProxy, FFMPEG_BIN, FFPROBE_BIN } from '../src/main/engine/ffmpeg';
 import { isWebCodecsAvailable, WebCodecsVideoProvider } from '../src/renderer/engine/webcodecsPlayer';
 import type { MediaAsset } from '../src/shared/types';
 
@@ -70,9 +70,79 @@ describe('Mediabunny + WebCodecs preview provider', () => {
     };
     expect(provider.isAssetUnsupported(asset)).toBe(true);
     expect(provider.isAssetReady(asset)).toBe(false);
-    provider.syncClip(asset, 0.5, true, false);
-    expect(provider.getFrame(asset, 0.5, true)).toBeNull();
+    provider.syncClip(asset, 0.5, true, false, 'clip-a');
+    provider.prefetchClip(asset, 2.5, false, 'clip-b');
+    expect(provider.getFrame(asset, 0.5, true, 'clip-a')).toBeNull();
+    provider.pruneSlots(new Set(['clip-a']));
     provider.pauseAll();
     provider.dispose();
+  });
+
+  it('builds a short-GOP proxy for sparse-keyframe H.264 MP4 files', async () => {
+    const dir = makeTempDir('vectrail-gop-');
+    const longGopPath = path.join(dir, 'long-gop.mp4');
+    await new Promise<void>((resolve, reject) => {
+      const child = spawn(
+        FFMPEG_BIN,
+        [
+          '-y',
+          '-f',
+          'lavfi',
+          '-i',
+          'testsrc=size=320x240:rate=24:duration=4.0',
+          '-c:v',
+          'libx264',
+          '-g',
+          '250',
+          '-keyint_min',
+          '250',
+          '-sc_threshold',
+          '0',
+          '-pix_fmt',
+          'yuv420p',
+          longGopPath,
+        ],
+        { windowsHide: true }
+      );
+      child.on('error', reject);
+      child.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`ffmpeg exit ${code}`))));
+    });
+
+    const asset: MediaAsset = {
+      id: 'long-gop',
+      name: 'long-gop.mp4',
+      path: longGopPath,
+      kind: 'video',
+      duration: 4.0,
+      width: 320,
+      height: 240,
+      fps: 24,
+      hasAudio: false,
+    };
+
+    const proxy = await ensurePlayableProxy(asset);
+    expect(proxy).toBeDefined();
+    expect(proxy!).toContain('gop24');
+    expect(fs.existsSync(proxy!)).toBe(true);
+
+    const probeKeys = await new Promise<number>((resolve, reject) => {
+      let out = '';
+      const child = spawn(
+        FFPROBE_BIN,
+        ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'packet=flags', '-of', 'csv=p=0', proxy!],
+        { windowsHide: true }
+      );
+      child.stdout?.on('data', (d: Buffer) => {
+        out += d.toString('utf8');
+      });
+      child.on('error', reject);
+      child.on('close', (code) => {
+        if (code !== 0) return reject(new Error(`ffprobe exit ${code}`));
+        const keyCount = out.split(/\r?\n/).filter((l) => l.includes('K')).length;
+        resolve(keyCount);
+      });
+    });
+    expect(probeKeys).toBeGreaterThanOrEqual(3);
+    fs.rmSync(proxy!, { force: true });
   });
 });

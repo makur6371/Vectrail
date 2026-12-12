@@ -107,7 +107,7 @@ app.whenReady().then(async () => {
       if (paintResolve) {
         const r = paintResolve;
         paintResolve = null;
-        r(img && !img.isEmpty() ? img : lastValidImg);
+        r(img && !img.isEmpty() ? img : null);
       }
     });
     const waitFramePaint = () => new Promise((resolve) => {
@@ -115,21 +115,30 @@ app.whenReady().then(async () => {
       paintResolve = resolve;
       win.webContents.invalidate();
       setTimeout(() => {
-        if (paintResolve) { paintResolve = null; resolve(lastValidImg); }
-      }, 350);
+        if (paintResolve) { paintResolve = null; resolve(null); }
+      }, 500);
     });
     await win.loadFile(${JSON.stringify(config.htmlPath)});
     await win.webContents.executeJavaScript('(document.fonts && document.fonts.ready) ? document.fonts.ready : Promise.resolve()');
     await win.webContents.executeJavaScript(${JSON.stringify(config.bootstrapJs)});
+    const [availW, availH] = win.getContentSize();
+    const fitScale = (availW < ${config.width} || availH < ${config.height}) ? Math.min(availW / ${config.width}, availH / ${config.height}) : 1;
+    if (fitScale < 0.999) {
+      win.webContents.setZoomFactor(fitScale);
+      await win.webContents.executeJavaScript('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))');
+      await new Promise((r) => setTimeout(r, 80));
+    }
     const steps = ${JSON.stringify(config.steps)};
     for (let i = 0; i < steps.length; i++) {
       const { time: t, frame: f } = steps[i];
-      frameImg = null;
       await win.webContents.executeJavaScript(
-        'if (window.__vectrailSeek) window.__vectrailSeek(' + t.toFixed(5) + ',' + f + ',${config.fps},${config.totalFrames},${config.duration.toFixed(5)}); new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))'
+        'if (window.__vectrailSeek) window.__vectrailSeek(' + t.toFixed(5) + ',' + f + ',${config.fps},${config.totalFrames},${config.duration.toFixed(5)}); void document.body.offsetHeight; new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r))))'
       );
-      let img = await waitFramePaint();
-      if (!img) img = await win.webContents.capturePage();
+      let img = await win.webContents.capturePage();
+      if (!img || img.isEmpty()) {
+        frameImg = null;
+        img = await waitFramePaint();
+      }
       if (!img || img.isEmpty()) img = lastValidImg;
       if (!img || img.isEmpty()) throw new Error('Offscreen Electron returned empty frame ' + i);
       const name = 'frame-' + String(i).padStart(5, '0') + '.png';
@@ -152,10 +161,12 @@ async function captureFramesInProcess(config: CaptureConfig): Promise<void> {
     app?: { isReady?: () => boolean };
     BrowserWindow?: new (opts: Record<string, unknown>) => {
       loadFile: (p: string) => Promise<void>;
+      getContentSize: () => [number, number];
       isDestroyed: () => boolean;
       close: () => void;
       webContents: {
         on: (ev: string, fn: (e: unknown, d: unknown, img: { toPNG: () => Buffer }) => void) => void;
+        setZoomFactor: (factor: number) => void;
         invalidate: () => void;
         executeJavaScript: (code: string) => Promise<unknown>;
         capturePage: () => Promise<{ toPNG: () => Buffer }>;
@@ -194,7 +205,7 @@ async function captureFramesInProcess(config: CaptureConfig): Promise<void> {
     if (paintResolve) {
       const r = paintResolve;
       paintResolve = null;
-      r(ni && !ni.isEmpty() ? ni : lastValidImg);
+      r(ni && !ni.isEmpty() ? ni : null);
     }
   });
   const waitFramePaint = () =>
@@ -208,9 +219,9 @@ async function captureFramesInProcess(config: CaptureConfig): Promise<void> {
       setTimeout(() => {
         if (paintResolve) {
           paintResolve = null;
-          resolve(lastValidImg);
+          resolve(null);
         }
-      }, 350);
+      }, 500);
     });
 
   try {
@@ -219,14 +230,27 @@ async function captureFramesInProcess(config: CaptureConfig): Promise<void> {
       '(document.fonts && document.fonts.ready) ? document.fonts.ready : Promise.resolve()'
     );
     await win.webContents.executeJavaScript(config.bootstrapJs);
+    // Windows clamps offscreen BrowserWindow height to the display work area; zoom down to fit so bottom regions never clip.
+    const [availW, availH] = win.getContentSize();
+    const fitScale =
+      availW < config.width || availH < config.height
+        ? Math.min(availW / config.width, availH / config.height)
+        : 1;
+    if (fitScale < 0.999) {
+      win.webContents.setZoomFactor(fitScale);
+      await win.webContents.executeJavaScript('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))');
+      await new Promise((r) => setTimeout(r, 80));
+    }
     for (let i = 0; i < config.steps.length; i++) {
       const { time: t, frame: f } = config.steps[i];
-      frameImg = null;
       await win.webContents.executeJavaScript(
-        `if (window.__vectrailSeek) window.__vectrailSeek(${t.toFixed(5)}, ${f}, ${config.fps}, ${config.totalFrames}, ${config.duration.toFixed(5)}); new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`
+        `if (window.__vectrailSeek) window.__vectrailSeek(${t.toFixed(5)}, ${f}, ${config.fps}, ${config.totalFrames}, ${config.duration.toFixed(5)}); void document.body.offsetHeight; new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r))))`
       );
-      let img = await waitFramePaint();
-      if (!img) img = (await win.webContents.capturePage()) as unknown as NativeImg;
+      let img: NativeImg | null = (await win.webContents.capturePage()) as unknown as NativeImg | null;
+      if (!img || img.isEmpty()) {
+        frameImg = null;
+        img = await waitFramePaint();
+      }
       if (!img || img.isEmpty()) img = lastValidImg;
       if (!img || img.isEmpty()) throw new Error(`Offscreen capture returned empty frame ${i}`);
       const frameFile = path.join(config.framesDir, `frame-${String(i).padStart(5, '0')}.png`);

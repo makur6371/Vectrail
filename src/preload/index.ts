@@ -60,6 +60,7 @@ export interface VectrailBridgeAPI {
   startReplayCapture: (fps?: number) => Promise<{ ok: boolean; outputPath: string }>;
   stopReplayCapture: (importResult?: boolean) => Promise<ReplayCaptureResult>;
   notifyReplayFinished: (payload: { ok: boolean; error?: string; capture?: ReplayCaptureResult }) => Promise<void>;
+  pollReplayRequest: () => Promise<ReplayRequest | null>;
   onReplayRequest: (cb: (req: ReplayRequest) => void) => () => void;
   setPlayhead: (t: number) => Promise<void>;
   setPlaying: (playing: boolean) => Promise<void>;
@@ -188,6 +189,7 @@ const api: VectrailBridgeAPI = {
   startReplayCapture: (fps = 30) => ipcRenderer.invoke('vectrail:start-replay-capture', fps),
   stopReplayCapture: (importResult = false) => ipcRenderer.invoke('vectrail:stop-replay-capture', importResult),
   notifyReplayFinished: (payload) => ipcRenderer.invoke('vectrail:replay-finished', payload),
+  pollReplayRequest: () => ipcRenderer.invoke('vectrail:poll-replay'),
   onReplayRequest: (cb) => {
     const listener = (_e: Electron.IpcRendererEvent, req: ReplayRequest) => cb(req);
     ipcRenderer.on('vectrail:replay-request', listener);

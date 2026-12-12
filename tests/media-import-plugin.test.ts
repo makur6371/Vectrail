@@ -268,6 +268,7 @@ describe('Media Link Import plugin architecture & isolation', () => {
       await new Promise((r) => setTimeout(r, 200));
       const afterCancel = svc.listTasks().find((t) => t.id === slowTask.id);
       expect(afterCancel?.status).toBe('cancelled');
+      await store.waitForIdle();
       await svc.dispose();
     } finally {
       clearInterval(slowStreamTimer);

@@ -450,6 +450,7 @@ export interface ReplayCaptureStatus {
 }
 
 export interface ReplayRequest {
+  requestId?: string;
   fromIndex: number;
   toIndex: number;
   speed: number;

@@ -209,6 +209,8 @@ export const App: React.FC = () => {
   const activeMagicRunIdRef = useRef<string | null>(null);
   const magicPhaseRef = useRef<'idle' | 'thinking' | 'showing'>('idle');
   const replayRecordRef = useRef<{ importResult: boolean } | null>(null);
+  const handledReplayIdsRef = useRef<Set<string>>(new Set());
+  const startReplayRef = useRef<((req: ReplayRequest, importResult?: boolean) => Promise<void>) | null>(null);
   const magicAnimatedRef = useRef(magicAnimated);
   magicAnimatedRef.current = magicAnimated;
 
@@ -217,9 +219,12 @@ export const App: React.FC = () => {
   const snapRef = useRef<EditorSnapshot | null>(null);
   snapRef.current = snap;
   const livePlayheadRef = useRef<number>(0);
+  const liveMeterRef = useRef<{ left: number; right: number }>({ left: 0, right: 0 });
+  const externalSeekEpochRef = useRef<number>(0);
   if (!snap?.playing) {
     livePlayheadRef.current = snap?.playhead ?? 0;
   }
+  const activePlayhead = () => (snapRef.current?.playing ? livePlayheadRef.current : snapRef.current?.playhead ?? 0);
   const toastTimerRef = useRef<number | null>(null);
   const showToast = (text: string, kind: 'info' | 'error' = 'info') => {
     setToast({ text, kind });
@@ -236,11 +241,40 @@ export const App: React.FC = () => {
     void window.vectrail.getFfmpegStatus().then(setFfmpegStatus);
     void window.vectrail.getDjiState().then(setDjiState);
     void window.vectrail.listPlugins().then(setPlugins);
-    const unsub = window.vectrail.onSnapshot(setSnap);
+    const unsub = window.vectrail.onSnapshot((next) => {
+      const prev = snapRef.current;
+      if (next.playing && prev?.playing && Math.abs(next.playhead - prev.playhead) > 1e-4) {
+        livePlayheadRef.current = next.playhead;
+        externalSeekEpochRef.current += 1;
+      }
+      setSnap(next);
+    });
     const unsubDji = window.vectrail.onDjiState(setDjiState);
     const unsubReplay = window.vectrail.onReplayRequest((req) => {
-      void startReplay(req, false);
+      const fn = startReplayRef.current;
+      if (!fn) return;
+      void fn(req, false).catch((err: unknown) => {
+        const message = err instanceof Error ? err.message : String(err);
+        console.error('[Vectrail] replay request failed:', err);
+        void window.vectrail.notifyReplayFinished({ ok: false, error: message }).catch(() => undefined);
+        showToast(`回放启动失败：${message}`, 'error');
+      });
     });
+    const replayPoll = window.setInterval(() => {
+      void window.vectrail
+        .pollReplayRequest()
+        .then((req) => {
+          if (req && startReplayRef.current) {
+            void startReplayRef.current(req, false).catch((err: unknown) => {
+              const message = err instanceof Error ? err.message : String(err);
+              console.error('[Vectrail] polled replay failed:', err);
+              void window.vectrail.notifyReplayFinished({ ok: false, error: message }).catch(() => undefined);
+              showToast(`回放启动失败：${message}`, 'error');
+            });
+          }
+        })
+        .catch(() => undefined);
+    }, 500);
     const unsubMagic = window.vectrail.onMagicProgress((ev) => {
       if (ev.runId === activeMagicRunIdRef.current && magicPhaseRef.current === 'thinking') {
         setMagicThinking(ev);
@@ -301,6 +335,7 @@ export const App: React.FC = () => {
       unsub();
       unsubDji();
       unsubReplay();
+      window.clearInterval(replayPoll);
       unsubMagic();
       unsubMcpActivity();
     };
@@ -388,19 +423,24 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (!snap?.playing) {
       mixerRef.current?.pauseAll();
+      liveMeterRef.current = { left: 0, right: 0 };
       setMeter({ left: 0, right: 0 });
       setShuttleRate(1);
       return;
     }
     let last = performance.now();
-    let lastUiSync = 0;
     let curTime = snapRef.current?.playhead ?? 0;
+    let seenSeekEpoch = externalSeekEpochRef.current;
     livePlayheadRef.current = curTime;
     let raf = 0;
 
     const tick = (now: number) => {
       const latestSnap = snapRef.current;
       if (!latestSnap) return;
+      if (seenSeekEpoch !== externalSeekEpochRef.current) {
+        curTime = livePlayheadRef.current;
+        seenSeekEpoch = externalSeekEpochRef.current;
+      }
       const dt = (now - last) / 1000;
       last = now;
       const dur = Math.max(0.1, projectDuration(latestSnap.project));
@@ -428,11 +468,7 @@ export const App: React.FC = () => {
           left: 0,
           right: 0,
         };
-      if (now - lastUiSync >= 50) {
-        lastUiSync = now;
-        setMeter(m);
-        setSnap((prev) => (prev ? { ...prev, playhead: curTime } : prev));
-      }
+      liveMeterRef.current = m;
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
@@ -521,7 +557,7 @@ export const App: React.FC = () => {
 
   const handleSplitAtPlayhead = () => {
     if (!snap) return;
-    const t = snapFrame(snap.playhead, snap.project.fps);
+    const t = snapFrame(activePlayhead(), snap.project.fps);
     mutate((p) => {
       const targets =
         selectedIds.length > 0
@@ -542,8 +578,9 @@ export const App: React.FC = () => {
 
   const handleAddText = () => {
     if (!snap) return;
+    const curT = activePlayhead();
     mutate((p) => {
-      const start = snapFrame(snap.playhead, p.fps);
+      const start = snapFrame(curT, p.fps);
       const dur = 3;
       const upper = p.videoTracks.slice(1).find((tr) => !p.clips.some((c) => c.trackID === tr.id && c.start < start + dur && clipEnd(c) > start));
       const trackID = upper?.id ?? addTrack(p, 'video').id;
@@ -560,8 +597,9 @@ export const App: React.FC = () => {
 
   const handleAddSolid = () => {
     if (!snap) return;
+    const curT = activePlayhead();
     mutate((p) => {
-      const clip = createSolidClip(p, '#111216', snap.playhead, 3);
+      const clip = createSolidClip(p, '#111216', curT, 3);
       setSelectedIds([clip.id]);
     });
   };
@@ -591,8 +629,9 @@ export const App: React.FC = () => {
 
   const handlePasteClips = () => {
     if (!snap || clipClipboard.length === 0) return;
+    const curT = activePlayhead();
     mutate((p) => {
-      const created = pasteClipGroup(p, clipClipboard, snap.playhead);
+      const created = pasteClipGroup(p, clipClipboard, curT);
       if (created.length) setSelectedIds(created.map((c) => c.id));
     });
   };
@@ -663,46 +702,51 @@ export const App: React.FC = () => {
         if (!snap.playing) void window.vectrail.setPlaying(true);
       } else if (action === 'stepBack') {
         e.preventDefault();
-        void window.vectrail.setPlayhead(Math.max(0, snap.playhead - 1 / snap.project.fps));
+        void window.vectrail.setPlayhead(Math.max(0, activePlayhead() - 1 / snap.project.fps));
       } else if (action === 'stepForward') {
         e.preventDefault();
-        void window.vectrail.setPlayhead(snap.playhead + 1 / snap.project.fps);
+        void window.vectrail.setPlayhead(activePlayhead() + 1 / snap.project.fps);
       } else if (action === 'previousEdit') {
         e.preventDefault();
-        const prev = nearestEditPoint(snap.project, snap.playhead, false);
+        const prev = nearestEditPoint(snap.project, activePlayhead(), false);
         if (prev !== undefined) void window.vectrail.setPlayhead(prev);
       } else if (action === 'nextEdit') {
         e.preventDefault();
-        const next = nearestEditPoint(snap.project, snap.playhead, true);
+        const next = nearestEditPoint(snap.project, activePlayhead(), true);
         if (next !== undefined) void window.vectrail.setPlayhead(next);
       } else if (action === 'addDissolve') {
         e.preventDefault();
+        const curT = activePlayhead();
         mutate((p) => {
           const target =
             (selectedIds.length ? p.clips.find((c) => selectedIds.includes(c.id) && c.kind !== 'audio') : undefined) ??
-            p.clips.find((c) => c.kind !== 'audio' && snap.playhead >= c.start && snap.playhead <= clipEnd(c));
+            p.clips.find((c) => c.kind !== 'audio' && curT >= c.start && curT <= clipEnd(c));
           if (target) target.transitionIn = { kind: 'dissolve', duration: Math.min(0.5, target.duration) };
         });
       } else if (action === 'rippleTrimStart') {
         e.preventDefault();
-        mutate((p) => rippleTrimEdge(p, selectedIds, snap.playhead, true));
+        const curT = activePlayhead();
+        mutate((p) => rippleTrimEdge(p, selectedIds, curT, true));
       } else if (action === 'rippleTrimEnd') {
         e.preventDefault();
-        mutate((p) => rippleTrimEdge(p, selectedIds, snap.playhead, false));
+        const curT = activePlayhead();
+        mutate((p) => rippleTrimEdge(p, selectedIds, curT, false));
       } else if (action === 'closeAllGaps') {
         e.preventDefault();
         mutate((p) => closeAllGaps(p));
       } else if (action === 'markIn') {
         e.preventDefault();
+        const curT = activePlayhead();
         mutate((p) => {
-          const t = snapFrame(snap.playhead, p.fps);
+          const t = snapFrame(curT, p.fps);
           const out = Math.max(t + 0.1, p.playRange?.out ?? Math.max(t + 1, projectDuration(p)));
           p.playRange = { in: t, out };
         });
       } else if (action === 'markOut') {
         e.preventDefault();
+        const curT = activePlayhead();
         mutate((p) => {
-          const t = snapFrame(snap.playhead, p.fps);
+          const t = snapFrame(curT, p.fps);
           const inn = Math.min(t - 0.1, p.playRange?.in ?? 0);
           p.playRange = { in: Math.max(0, inn), out: Math.max(0.1, t) };
         });
@@ -713,9 +757,10 @@ export const App: React.FC = () => {
         });
       } else if (action === 'addMarker') {
         e.preventDefault();
+        const curT = activePlayhead();
         mutate((p) => {
           if (!p.markers) p.markers = [];
-          p.markers.push({ id: newId(), time: snap.playhead, name: 'Marker', color: 'orange' });
+          p.markers.push({ id: newId(), time: curT, name: 'Marker', color: 'orange' });
         });
       } else if (action === 'selectTool') setTool('select');
       else if (action === 'cutTool') setTool('cut');
@@ -961,7 +1006,15 @@ export const App: React.FC = () => {
       await window.vectrail.notifyReplayFinished({ ok, error });
       return;
     }
-    const capture = await window.vectrail.stopReplayCapture(meta.importResult).catch(
+    const capture = await Promise.race([
+      window.vectrail.stopReplayCapture(meta.importResult),
+      new Promise<ReplayCaptureResult>((resolve) =>
+        window.setTimeout(
+          () => resolve({ ok: false, frames: 0, durationSec: 0, error: 'Capture stop timed out.' }),
+          8000
+        )
+      ),
+    ]).catch(
       (err: unknown): ReplayCaptureResult => ({
         ok: false,
         frames: 0,
@@ -987,6 +1040,14 @@ export const App: React.FC = () => {
   };
 
   const startReplay = async (req: ReplayRequest, importResult = false) => {
+    if (req.requestId) {
+      if (handledReplayIdsRef.current.has(req.requestId)) return;
+      handledReplayIdsRef.current.add(req.requestId);
+      if (handledReplayIdsRef.current.size > 60) {
+        const first = handledReplayIdsRef.current.values().next().value;
+        if (first) handledReplayIdsRef.current.delete(first);
+      }
+    }
     if (magicPhaseRef.current !== 'idle') {
       await window.vectrail.notifyReplayFinished({
         ok: false,
@@ -996,12 +1057,14 @@ export const App: React.FC = () => {
       return;
     }
     const pair = await window.vectrail.getReplayPair(req.fromIndex, req.toIndex);
+    (window as unknown as { __replayStage?: string }).__replayStage = 'pair';
     if (!pair || !pair.entries.length) {
       await window.vectrail.notifyReplayFinished({ ok: false, error: 'No action history to replay.' });
       showToast(L('没有可回放的操作记录', 'No action history to replay'), 'error');
       return;
     }
     const choreography = buildReplayPlan(pair.before, pair.after, pair.entries, req.speed || 1.5);
+    (window as unknown as { __replayStage?: string }).__replayStage = 'plan';
     if (!choreography.steps.length) {
       await window.vectrail.notifyReplayFinished({
         ok: false,
@@ -1014,9 +1077,19 @@ export const App: React.FC = () => {
     if (req.record && !record) {
       showToast(L('动画已关闭，本次仅回放不录制', 'Animations are off; replaying without recording'), 'error');
     }
+    let captureStarted = record;
     if (record) {
       try {
-        await window.vectrail.startReplayCapture(30);
+        await Promise.race([
+          window.vectrail.startReplayCapture(30).then(() => true),
+          new Promise<boolean>((resolve) => window.setTimeout(() => resolve(false), 4000)),
+        ]).then((started) => {
+          if (!started) {
+            captureStarted = false;
+            console.warn('[Vectrail] replay capture did not start within 4s; replaying without recording');
+            replayRecordRef.current = null;
+          }
+        });
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         await window.vectrail.notifyReplayFinished({ ok: false, error: message });
@@ -1024,7 +1097,8 @@ export const App: React.FC = () => {
         return;
       }
     }
-    replayRecordRef.current = record ? { importResult } : null;
+    replayRecordRef.current = captureStarted ? { importResult } : null;
+    (window as unknown as { __replayStage?: string }).__replayStage = 'showing';
     magicPhaseRef.current = 'showing';
     setMagicPanelTab('activity');
     setMagicShow({
@@ -1038,9 +1112,11 @@ export const App: React.FC = () => {
       changed: false,
     });
   };
+  startReplayRef.current = startReplay;
 
   const handleMagicShowComplete = (session: MagicShowSession) => {
     if (session.kind === 'replay') {
+      (window as unknown as { __replayStage?: string }).__replayStage = 'complete';
       activeMagicRunIdRef.current = null;
       magicPhaseRef.current = 'idle';
       setMagicThinking(null);
@@ -1329,6 +1405,7 @@ export const App: React.FC = () => {
           project={displayProject}
           playhead={snap.playhead}
           livePlayheadRef={livePlayheadRef}
+          liveMeterRef={liveMeterRef}
           playing={snap.playing}
           loop={loop}
           meter={meter}
@@ -1345,10 +1422,10 @@ export const App: React.FC = () => {
           onTogglePlay={() => void window.vectrail.setPlaying(!snap.playing)}
           onSeek={(t) => void window.vectrail.setPlayhead(t)}
           onStep={(frames) =>
-            void window.vectrail.setPlayhead(Math.max(0, snap.playhead + frames / snap.project.fps))
+            void window.vectrail.setPlayhead(Math.max(0, activePlayhead() + frames / snap.project.fps))
           }
           onJumpEdit={(forward) => {
-            const target = nearestEditPoint(snap.project, snap.playhead, forward);
+            const target = nearestEditPoint(snap.project, activePlayhead(), forward);
             if (target !== undefined) void window.vectrail.setPlayhead(target);
           }}
           onToggleLoop={() => setLoop((l) => !l)}
@@ -1382,7 +1459,7 @@ export const App: React.FC = () => {
           }}
           onFreezeFrame={(id) =>
             mutate((p) => {
-              freezeFrameClip(p, id, snap.playhead, 2);
+              freezeFrameClip(p, id, activePlayhead(), 2);
             })
           }
           onReverseClip={(id) =>
@@ -1452,6 +1529,8 @@ export const App: React.FC = () => {
       <TimelinePanel
         project={displayProject}
         playhead={snap.playhead}
+        livePlayheadRef={livePlayheadRef}
+        playing={snap.playing}
         selectedIds={selectedIds}
         theme={theme}
         tool={tool}
@@ -1485,7 +1564,7 @@ export const App: React.FC = () => {
         onAddMarker={() =>
           mutate((p) => {
             if (!p.markers) p.markers = [];
-            p.markers.push({ id: newId(), time: snap.playhead, name: 'Marker', color: 'orange' });
+            p.markers.push({ id: newId(), time: activePlayhead(), name: 'Marker', color: 'orange' });
           })
         }
         onAutoEdit={() => void handleRunMagic('Make a beat-synced highlight cut.', 'local')}
@@ -1500,7 +1579,7 @@ export const App: React.FC = () => {
         }
         onFreezeFrame={(clipID) =>
           mutate((p) => {
-            freezeFrameClip(p, clipID, snap.playhead, 2);
+            freezeFrameClip(p, clipID, activePlayhead(), 2);
           })
         }
         onReverseClip={(clipID) =>

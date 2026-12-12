@@ -5,6 +5,7 @@ import {
   clipFadeGainAt,
   hexToRgba,
   rgbaToHex,
+  TransitionPlan,
   transitionEdgeProgress,
   transitionPlanForClip,
 } from '../../shared/project';
@@ -364,7 +365,7 @@ export interface DrawVisualExtras {
 class WebGLSceneRenderer {
   private gl: WebGL2RenderingContext;
   private program: WebGLProgram;
-  private dynamicTex: WebGLTexture;
+  private slotTextures = new Map<string, { tex: WebGLTexture; lastKey: string | null }>();
   private lutTex: WebGLTexture;
   private uRectLoc: WebGLUniformLocation | null;
   private uCanvasSizeLoc: WebGLUniformLocation | null;
@@ -385,7 +386,6 @@ class WebGLSceneRenderer {
   private uKeySimLoc: WebGLUniformLocation | null;
   private uKeyBlendLoc: WebGLUniformLocation | null;
   private lastLutRef: Uint8Array | null = null;
-  private lastDynamicTexKey: string | null = null;
   private textCache = new Map<string, { canvas: HTMLCanvasElement; tex: WebGLTexture }>();
   private captionCache: { key: string; canvas: HTMLCanvasElement; tex: WebGLTexture } | null = null;
 
@@ -418,7 +418,6 @@ class WebGLSceneRenderer {
     gl.enableVertexAttribArray(locCorner);
     gl.vertexAttribPointer(locCorner, 2, gl.FLOAT, false, 0, 0);
 
-    this.dynamicTex = this.create2DTex(gl);
     this.lutTex = gl.createTexture()!;
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_3D, this.lutTex);
@@ -533,17 +532,35 @@ class WebGLSceneRenderer {
     flip = false,
     texCacheKey?: string,
     angleRad = 0,
-    extras?: DrawVisualExtras
+    extras?: DrawVisualExtras,
+    slotKey = 'default'
   ): void {
     const gl = this.gl;
     gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.dynamicTex);
-    if (!texCacheKey || this.lastDynamicTexKey !== texCacheKey) {
+    let entry = this.slotTextures.get(slotKey);
+    if (!entry) {
+      if (this.slotTextures.size >= 12) {
+        const oldestKey = this.slotTextures.keys().next().value;
+        if (oldestKey !== undefined) {
+          const old = this.slotTextures.get(oldestKey);
+          if (old) gl.deleteTexture(old.tex);
+          this.slotTextures.delete(oldestKey);
+        }
+      }
+      entry = { tex: this.create2DTex(gl), lastKey: null };
+      this.slotTextures.set(slotKey, entry);
+    } else {
+      // Refresh LRU position
+      this.slotTextures.delete(slotKey);
+      this.slotTextures.set(slotKey, entry);
+    }
+    gl.bindTexture(gl.TEXTURE_2D, entry.tex);
+    if (!texCacheKey || entry.lastKey !== texCacheKey) {
       try {
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
-        this.lastDynamicTexKey = texCacheKey ?? null;
+        entry.lastKey = texCacheKey ?? null;
       } catch {
-        this.lastDynamicTexKey = null;
+        entry.lastKey = null;
         return;
       }
     }
@@ -651,7 +668,6 @@ class WebGLSceneRenderer {
     const dx = ox * (1 - s);
     const dy = oy * (1 - s) + ent.dyFrac * H;
     this.bindLutAndDraw(0, dx, dy, W * s, H * s, null, finalAlpha);
-    this.lastDynamicTexKey = null;
   }
 
   drawCachedCaption(
@@ -688,7 +704,6 @@ class WebGLSceneRenderer {
       gl.bindTexture(gl.TEXTURE_2D, this.captionCache.tex);
     }
     this.bindLutAndDraw(0, 0, 0, W, H, null, 1);
-    this.lastDynamicTexKey = null;
   }
 }
 
@@ -859,7 +874,40 @@ export class PreviewCompositor {
   private grader = new WebGLGrader(this.luts);
   private glRenderers = new WeakMap<HTMLCanvasElement, WebGLSceneRenderer>();
   private failedGlCanvases = new WeakSet<HTMLCanvasElement>();
+  private transitionPlanCache = new WeakMap<Project, Map<string, TransitionPlan>>();
+  private captionBlocksCache: {
+    project: Project;
+    transcripts: Record<string, Transcript>;
+    blocks: CaptionBlock[];
+  } | null = null;
   private onReady?: () => void;
+
+  private getTransitionPlan(project: Project, clip: Project['clips'][number]): TransitionPlan {
+    let byClip = this.transitionPlanCache.get(project);
+    if (!byClip) {
+      byClip = new Map<string, TransitionPlan>();
+      this.transitionPlanCache.set(project, byClip);
+    }
+    let plan = byClip.get(clip.id);
+    if (!plan) {
+      plan = transitionPlanForClip(project, clip);
+      byClip.set(clip.id, plan);
+    }
+    return plan;
+  }
+
+  private getCaptionBlocks(project: Project, transcripts: Record<string, Transcript>): CaptionBlock[] {
+    if (
+      this.captionBlocksCache &&
+      this.captionBlocksCache.project === project &&
+      this.captionBlocksCache.transcripts === transcripts
+    ) {
+      return this.captionBlocksCache.blocks;
+    }
+    const blocks = buildCaptionBlocks(project, transcripts);
+    this.captionBlocksCache = { project, transcripts, blocks };
+    return blocks;
+  }
 
   private getGlRenderer(canvas: HTMLCanvasElement): WebGLSceneRenderer | null {
     if (this.failedGlCanvases.has(canvas)) return null;
@@ -1073,22 +1121,24 @@ export class PreviewCompositor {
 
   syncMediaElements(project: Project, playhead: number, playing: boolean): void {
     const activeAssetIDs = new Set<string>();
+    const activeSlotKeys = new Set<string>();
     if (!playing) this.webcodecs.pauseAll();
     for (const track of project.videoTracks) {
       if (track.hidden) continue;
       for (const clip of project.clips) {
         if (clip.trackID !== track.id || clip.kind !== 'video' || !clip.assetID) continue;
-        const plan = transitionPlanForClip(project, clip);
-        const isUpcoming = playing && clip.start > playhead && clip.start - playhead <= 1.5;
+        const plan = this.getTransitionPlan(project, clip);
+        const isUpcoming = playing && clip.start > playhead && clip.start - playhead <= 2.2;
         const inWindow = playhead >= clip.start - plan.leadIn && playhead <= clipEnd(clip) + plan.tailOut;
         if (!inWindow && !isUpcoming) continue;
         const asset = project.assets.find((a) => a.id === clip.assetID);
         if (!asset) continue;
         activeAssetIDs.add(asset.id);
+        activeSlotKeys.add(clip.id);
         if (clip.grade?.look) void this.luts.ensureExternalCube(clip.grade.look);
         if (!inWindow && isUpcoming) {
           const preSrc = Math.max(0, Math.min(asset.duration - 0.02, clip.sourceStart ?? 0));
-          this.webcodecs.prefetchClip(asset, preSrc, Boolean(clip.reversed));
+          this.webcodecs.prefetchClip(asset, preSrc, Boolean(clip.reversed), clip.id);
           if (!this.webcodecs.isAssetReady(asset)) {
             const el = this.getVideo(asset);
             if (!el.paused) el.pause();
@@ -1105,7 +1155,7 @@ export class PreviewCompositor {
           0,
           Math.min(asset.duration - 0.02, clip.reversed ? asset.duration - rawSrc : rawSrc)
         );
-        this.webcodecs.syncClip(asset, targetSrc, playing && !clip.freeze, Boolean(clip.reversed));
+        this.webcodecs.syncClip(asset, targetSrc, playing && !clip.freeze, Boolean(clip.reversed), clip.id);
         if (this.webcodecs.isAssetReady(asset)) {
           const existingFallback = this.videos.get(asset.playablePath ?? asset.path);
           if (existingFallback && !existingFallback.paused) existingFallback.pause();
@@ -1142,6 +1192,9 @@ export class PreviewCompositor {
         if (el && !el.paused) el.pause();
       }
     }
+    if (playing) {
+      this.webcodecs.pruneSlots(activeSlotKeys);
+    }
   }
 
   renderFrame(
@@ -1170,13 +1223,13 @@ export class PreviewCompositor {
       const active = project.clips
         .filter((c) => {
           if (c.trackID !== track.id || c.kind === 'audio') return false;
-          const plan = transitionPlanForClip(project, c);
+          const plan = this.getTransitionPlan(project, c);
           return playhead >= c.start - plan.leadIn && playhead <= clipEnd(c) + plan.tailOut;
         })
         .sort((a, b) => a.start - b.start);
 
       for (const clip of active) {
-        const plan = transitionPlanForClip(project, clip);
+        const plan = this.getTransitionPlan(project, clip);
         const fadeT = Math.min(Math.max(playhead, clip.start), clipEnd(clip));
         let alpha = clipFadeGainAt(clip, fadeT);
         let transDx = 0;
@@ -1326,7 +1379,7 @@ export class PreviewCompositor {
     }
 
     if (project.captions && !project.captions.hidden) {
-      const blocks = buildCaptionBlocks(project, transcripts);
+      const blocks = this.getCaptionBlocks(project, transcripts);
       const active = blocks.find((b) => playhead >= b.start && playhead <= b.end);
       if (active) {
         drawCaptionOverlay(ctx, project.captions, active, playhead, W, H);
@@ -1339,14 +1392,14 @@ export class PreviewCompositor {
     clip: Project['clips'][number],
     playhead: number,
     playing: boolean
-  ): { drawable: TexImageSource; mw: number; mh: number; rotation: number; flip: boolean; texKey?: string } | null {
+  ): { drawable: TexImageSource; mw: number; mh: number; rotation: number; flip: boolean; texKey?: string; slotKey: string } | null {
     if (!clip.assetID) return null;
     const asset = project.assets.find((a) => a.id === clip.assetID);
     if (!asset) return null;
     if (asset.kind === 'image') {
       const img = this.getImage(asset);
       if (img.complete && img.naturalWidth > 0) {
-        return { drawable: img, mw: img.naturalWidth, mh: img.naturalHeight, rotation: 0, flip: false, texKey: `img:${asset.path}` };
+        return { drawable: img, mw: img.naturalWidth, mh: img.naturalHeight, rotation: 0, flip: false, texKey: `img:${asset.path}`, slotKey: clip.id };
       }
       return null;
     }
@@ -1355,7 +1408,7 @@ export class PreviewCompositor {
       0,
       Math.min(Math.max(0, asset.duration - 0.02), clip.reversed ? asset.duration - rawSrc : rawSrc)
     );
-    const wc = this.webcodecs.getFrame(asset, targetSrc, playing && !clip.freeze && !clip.reversed);
+    const wc = this.webcodecs.getFrame(asset, targetSrc, playing && !clip.freeze && !clip.reversed, clip.id);
     if (wc) {
       return {
         drawable: wc.frame,
@@ -1364,26 +1417,28 @@ export class PreviewCompositor {
         rotation: wc.rotation,
         flip: wc.flip,
         texKey: `wc:${asset.id}:${wc.timestamp}`,
+        slotKey: clip.id,
       };
     }
     const vid = this.getVideo(asset);
+    const wcOwned = this.webcodecs.isAssetReady(asset);
     const videoSettled =
       vid.readyState >= 2 &&
       vid.videoWidth > 0 &&
       !vid.seeking &&
       Math.abs(vid.currentTime - targetSrc) <= 0.12;
-    if (playing && vid.readyState >= 2 && vid.videoWidth > 0) {
-      return { drawable: vid, mw: vid.videoWidth || asset.width, mh: vid.videoHeight || asset.height, rotation: 0, flip: false, texKey: `vid:${asset.id}:${vid.currentTime}` };
+    if (playing && !wcOwned && vid.readyState >= 2 && vid.videoWidth > 0) {
+      return { drawable: vid, mw: vid.videoWidth || asset.width, mh: vid.videoHeight || asset.height, rotation: 0, flip: false, texKey: `vid:${asset.id}:${vid.currentTime}`, slotKey: clip.id };
     }
     if (videoSettled) {
-      return { drawable: vid, mw: vid.videoWidth || asset.width, mh: vid.videoHeight || asset.height, rotation: 0, flip: false, texKey: `vid:${asset.id}:${vid.currentTime}` };
+      return { drawable: vid, mw: vid.videoWidth || asset.width, mh: vid.videoHeight || asset.height, rotation: 0, flip: false, texKey: `vid:${asset.id}:${vid.currentTime}`, slotKey: clip.id };
     }
     const scrubImg = this.getScrubFrame(asset.id, targetSrc);
     if (scrubImg) {
-      return { drawable: scrubImg, mw: scrubImg.naturalWidth || asset.width, mh: scrubImg.naturalHeight || asset.height, rotation: 0, flip: false, texKey: `scrub:${scrubImg.src}` };
+      return { drawable: scrubImg, mw: scrubImg.naturalWidth || asset.width, mh: scrubImg.naturalHeight || asset.height, rotation: 0, flip: false, texKey: `scrub:${scrubImg.src}`, slotKey: clip.id };
     }
     if (vid.readyState >= 2 && vid.videoWidth > 0) {
-      return { drawable: vid, mw: vid.videoWidth || asset.width, mh: vid.videoHeight || asset.height, rotation: 0, flip: false, texKey: `vid:${asset.id}:${vid.currentTime}` };
+      return { drawable: vid, mw: vid.videoWidth || asset.width, mh: vid.videoHeight || asset.height, rotation: 0, flip: false, texKey: `vid:${asset.id}:${vid.currentTime}`, slotKey: clip.id };
     }
     return null;
   }
@@ -1403,13 +1458,13 @@ export class PreviewCompositor {
       const active = project.clips
         .filter((c) => {
           if (c.trackID !== track.id || c.kind === 'audio') return false;
-          const plan = transitionPlanForClip(project, c);
+          const plan = this.getTransitionPlan(project, c);
           return playhead >= c.start - plan.leadIn && playhead <= clipEnd(c) + plan.tailOut;
         })
         .sort((a, b) => a.start - b.start);
 
       for (const clip of active) {
-        const plan = transitionPlanForClip(project, clip);
+        const plan = this.getTransitionPlan(project, clip);
         const fadeT = Math.min(Math.max(playhead, clip.start), clipEnd(clip));
         let alpha = clipFadeGainAt(clip, fadeT);
         let transDx = 0;
@@ -1452,7 +1507,7 @@ export class PreviewCompositor {
         } else {
           const resolved = this.resolveVisualDrawable(project, clip, playhead, playing);
           if (resolved) {
-            const { drawable, mw, mh, rotation, flip, texKey } = resolved;
+            const { drawable, mw, mh, rotation, flip, texKey, slotKey } = resolved;
             const tr = trClip;
             const crop = normalizeCrop(clip.transform);
             const effMw = mw * Math.max(0.1, 1 - crop.left - crop.right);
@@ -1489,7 +1544,7 @@ export class PreviewCompositor {
                       : undefined,
                   }
                 : undefined;
-            glRenderer.drawSource(drawable, dx, dy, dw, dh, lut, alpha, rotation, flip, texKey, angleRad, extras);
+            glRenderer.drawSource(drawable, dx, dy, dw, dh, lut, alpha, rotation, flip, texKey, angleRad, extras, slotKey);
           }
         }
       }
@@ -1497,7 +1552,7 @@ export class PreviewCompositor {
     glRenderer.setWipeWidth(null, H);
 
     if (project.captions && !project.captions.hidden) {
-      const blocks = buildCaptionBlocks(project, transcripts);
+      const blocks = this.getCaptionBlocks(project, transcripts);
       const active = blocks.find((b) => playhead >= b.start && playhead <= b.end);
       if (active) {
         glRenderer.drawCachedCaption(project.captions, active, playhead, W, H);

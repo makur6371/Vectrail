@@ -17,24 +17,36 @@ interface VideoAssetDecoderState {
   status: 'loading' | 'ready' | 'unsupported';
   input?: Input<UrlSource>;
   track?: InputVideoTrack;
-  sink?: VideoSampleSink;
+  scrubSink?: VideoSampleSink;
   lastUsedMs: number;
-  // Ordered lookahead ring buffer for smooth forward playback
-  queue: DecodedVideoFrameEntry[];
-  // Most recent single frame from playback or scrub seek
-  current: DecodedVideoFrameEntry | null;
-  // Active sequential playback iterator control
-  streamGen: number;
-  streamIterator?: AsyncGenerator<VideoSample, void, unknown>;
-  streamNextAnchor?: number;
-  // Single-flight latest-wins scrub state
+  // Single-frame scrub cache (used when paused / scrubbing / fallback)
+  scrubCurrent: DecodedVideoFrameEntry | null;
   scrubInFlight: boolean;
   pendingScrubTime: number | null;
 }
 
-const MAX_DECODER_CACHE = 6;
-const LOOKAHEAD_FRAMES = 12;
-const STALE_SEEK_GAP_S = 0.6;
+interface PlaybackStreamSlot {
+  slotKey: string;
+  srcPath: string;
+  sink?: VideoSampleSink;
+  lastUsedMs: number;
+  // Ordered lookahead ring buffer for smooth forward playback
+  queue: DecodedVideoFrameEntry[];
+  // Most recent frame emitted by this playback slot
+  current: DecodedVideoFrameEntry | null;
+  // Active sequential playback iterator control
+  streamGen: number;
+  streamIterator?: AsyncGenerator<VideoSample, void, unknown>;
+  streamStartAt?: number;
+  streamNextAnchor?: number;
+  pendingStartAt: number | null;
+}
+
+const MAX_DECODER_CACHE = 8;
+const MAX_PLAYBACK_SLOTS = 10;
+const LOOKAHEAD_FRAMES = 20;
+const FORWARD_SEEK_GAP_S = 0.65;
+const BACKWARD_SEEK_GAP_S = 0.12;
 
 export function isWebCodecsAvailable(): boolean {
   return (
@@ -42,6 +54,17 @@ export function isWebCodecsAvailable(): boolean {
     typeof VideoFrame !== 'undefined' &&
     typeof fetch !== 'undefined'
   );
+}
+
+function cloneEntry(entry: DecodedVideoFrameEntry): DecodedVideoFrameEntry | null {
+  try {
+    return {
+      ...entry,
+      frame: entry.frame.clone(),
+    };
+  } catch {
+    return null;
+  }
 }
 
 function closeEntry(entry: DecodedVideoFrameEntry | null): void {
@@ -53,7 +76,7 @@ function closeEntry(entry: DecodedVideoFrameEntry | null): void {
   }
 }
 
-function clearQueue(state: VideoAssetDecoderState): void {
+function clearQueue(state: { queue: DecodedVideoFrameEntry[] }): void {
   while (state.queue.length > 0) {
     closeEntry(state.queue.shift() ?? null);
   }
@@ -87,6 +110,7 @@ function sampleToEntry(sample: VideoSample): DecodedVideoFrameEntry {
  */
 export class WebCodecsVideoProvider {
   private states = new Map<string, VideoAssetDecoderState>();
+  private slots = new Map<string, PlaybackStreamSlot>();
   private onReady?: () => void;
 
   setOnReady(cb?: () => void): void {
@@ -120,14 +144,25 @@ export class WebCodecsVideoProvider {
     }
   }
 
+  private evictSlotsIfNeeded(): void {
+    if (this.slots.size <= MAX_PLAYBACK_SLOTS) return;
+    const sorted = [...this.slots.values()].sort((a, b) => a.lastUsedMs - b.lastUsedMs);
+    while (this.slots.size > MAX_PLAYBACK_SLOTS && sorted.length > 0) {
+      const victim = sorted.shift()!;
+      this.disposeSlot(victim);
+      this.slots.delete(victim.slotKey);
+    }
+  }
+
   private disposeState(state: VideoAssetDecoderState): void {
-    state.streamGen += 1;
-    const iter = state.streamIterator;
-    state.streamIterator = undefined;
-    if (iter) void iter.return().catch(() => {});
-    clearQueue(state);
-    closeEntry(state.current);
-    state.current = null;
+    for (const [key, slot] of [...this.slots.entries()]) {
+      if (slot.srcPath === state.srcPath) {
+        this.disposeSlot(slot);
+        this.slots.delete(key);
+      }
+    }
+    closeEntry(state.scrubCurrent);
+    state.scrubCurrent = null;
     try {
       state.input?.dispose();
     } catch {
@@ -135,7 +170,25 @@ export class WebCodecsVideoProvider {
     }
   }
 
+  private disposeSlot(slot: PlaybackStreamSlot): void {
+    this.stopSlotStream(slot);
+    closeEntry(slot.current);
+    slot.current = null;
+  }
+
+  private stopSlotStream(slot: PlaybackStreamSlot): void {
+    slot.streamGen += 1;
+    const iter = slot.streamIterator;
+    slot.streamIterator = undefined;
+    slot.streamStartAt = undefined;
+    slot.streamNextAnchor = undefined;
+    if (iter) void iter.return().catch(() => {});
+    clearQueue(slot);
+  }
+
   dispose(): void {
+    for (const slot of this.slots.values()) this.disposeSlot(slot);
+    this.slots.clear();
     for (const state of this.states.values()) {
       this.disposeState(state);
     }
@@ -158,9 +211,7 @@ export class WebCodecsVideoProvider {
       url: this.mediaUrl(srcPath),
       status: 'loading',
       lastUsedMs: performance.now(),
-      queue: [],
-      current: null,
-      streamGen: 0,
+      scrubCurrent: null,
       scrubInFlight: false,
       pendingScrubTime: null,
     };
@@ -168,6 +219,26 @@ export class WebCodecsVideoProvider {
     this.evictIfNeeded();
     void this.initDecoder(state);
     return state;
+  }
+
+  private getOrCreateSlot(slotKey: string, state: VideoAssetDecoderState): PlaybackStreamSlot {
+    let slot = this.slots.get(slotKey);
+    if (!slot || slot.srcPath !== state.srcPath) {
+      if (slot) this.disposeSlot(slot);
+      slot = {
+        slotKey,
+        srcPath: state.srcPath,
+        lastUsedMs: performance.now(),
+        queue: [],
+        current: null,
+        streamGen: 0,
+        pendingStartAt: null,
+      };
+      this.slots.set(slotKey, slot);
+      this.evictSlotsIfNeeded();
+    }
+    slot.lastUsedMs = performance.now();
+    return slot;
   }
 
   private async initDecoder(state: VideoAssetDecoderState): Promise<void> {
@@ -184,12 +255,19 @@ export class WebCodecsVideoProvider {
       }
       state.input = input;
       state.track = track;
-      state.sink = new VideoSampleSink(track, { optimizeForLatency: true });
+      state.scrubSink = new VideoSampleSink(track, { optimizeForLatency: true });
       state.status = 'ready';
       if (state.pendingScrubTime !== null) {
         const t = state.pendingScrubTime;
         state.pendingScrubTime = null;
         void this.pumpScrub(state, t);
+      }
+      for (const slot of this.slots.values()) {
+        if (slot.srcPath === state.srcPath && slot.pendingStartAt !== null) {
+          const startAt = slot.pendingStartAt;
+          slot.pendingStartAt = null;
+          this.ensurePlaybackStream(state, slot, startAt);
+        }
       }
       this.onReady?.();
     } catch {
@@ -197,52 +275,51 @@ export class WebCodecsVideoProvider {
     }
   }
 
-  private stopStream(state: VideoAssetDecoderState): void {
-    state.streamGen += 1;
-    const iter = state.streamIterator;
-    state.streamIterator = undefined;
-    state.streamNextAnchor = undefined;
-    if (iter) void iter.return().catch(() => {});
-    clearQueue(state);
-  }
-
-  private ensurePlaybackStream(state: VideoAssetDecoderState, targetTime: number): void {
-    if (state.status !== 'ready' || !state.sink) return;
+  private ensurePlaybackStream(state: VideoAssetDecoderState, slot: PlaybackStreamSlot, targetTime: number): void {
+    if (state.status !== 'ready' || !state.track) {
+      slot.pendingStartAt = targetTime;
+      return;
+    }
+    slot.pendingStartAt = null;
+    if (!slot.sink) {
+      slot.sink = new VideoSampleSink(state.track, { optimizeForLatency: true });
+    }
     // Check if current active iterator covers near-future playback cleanly without restarting.
-    const queueHead = state.queue[0];
-    const latestQueuedEnd = state.queue.at(-1)?.endTimestamp ?? state.current?.endTimestamp ?? -1;
+    const queueHead = slot.queue[0];
+    const earliestCovered = queueHead?.timestamp ?? slot.current?.timestamp ?? slot.streamStartAt;
+    const latestQueuedEnd = slot.queue.at(-1)?.endTimestamp ?? slot.current?.endTimestamp ?? -1;
     const needsRestart =
-      !state.streamIterator ||
-      targetTime < (state.streamNextAnchor ?? targetTime) - STALE_SEEK_GAP_S ||
-      (latestQueuedEnd >= 0 && targetTime > latestQueuedEnd + STALE_SEEK_GAP_S) ||
-      (queueHead && targetTime < queueHead.timestamp - STALE_SEEK_GAP_S);
+      !slot.streamIterator ||
+      (earliestCovered !== undefined && targetTime < earliestCovered - BACKWARD_SEEK_GAP_S) ||
+      (latestQueuedEnd >= 0 && targetTime > latestQueuedEnd + FORWARD_SEEK_GAP_S);
 
     if (!needsRestart) return;
 
-    this.stopStream(state);
-    const gen = state.streamGen;
+    this.stopSlotStream(slot);
+    const gen = slot.streamGen;
     const startAt = Math.max(0, targetTime);
-    state.streamNextAnchor = startAt;
-    const iter = state.sink.samples(startAt);
-    state.streamIterator = iter;
+    slot.streamStartAt = startAt;
+    slot.streamNextAnchor = startAt;
+    const iter = slot.sink.samples(startAt);
+    slot.streamIterator = iter;
 
     const pump = async () => {
       try {
-        while (state.streamGen === gen) {
-          if (state.queue.length >= LOOKAHEAD_FRAMES) {
+        while (slot.streamGen === gen) {
+          if (slot.queue.length >= LOOKAHEAD_FRAMES) {
             await new Promise((r) => setTimeout(r, 8));
             continue;
           }
           const next = await iter.next();
-          if (state.streamGen !== gen || next.done) break;
+          if (slot.streamGen !== gen || next.done) break;
           const entry = sampleToEntry(next.value);
-          if (state.streamGen !== gen) {
+          if (slot.streamGen !== gen) {
             closeEntry(entry);
             break;
           }
-          state.queue.push(entry);
-          state.streamNextAnchor = entry.endTimestamp;
-          if (!state.current) {
+          slot.queue.push(entry);
+          slot.streamNextAnchor = entry.endTimestamp;
+          if (!slot.current && slot.queue.length === 1) {
             this.onReady?.();
           }
         }
@@ -254,7 +331,7 @@ export class WebCodecsVideoProvider {
   }
 
   private async pumpScrub(state: VideoAssetDecoderState, targetTime: number): Promise<void> {
-    if (state.status !== 'ready' || !state.sink) {
+    if (state.status !== 'ready' || !state.scrubSink) {
       state.pendingScrubTime = targetTime;
       return;
     }
@@ -266,12 +343,12 @@ export class WebCodecsVideoProvider {
     let requested = targetTime;
     try {
       while (true) {
-        const sample = await state.sink.getSample(Math.max(0, requested));
+        const sample = await state.scrubSink.getSample(Math.max(0, requested));
         if (sample) {
           const nextEntry = sampleToEntry(sample);
-          if (state.current !== nextEntry) {
-            closeEntry(state.current);
-            state.current = nextEntry;
+          if (state.scrubCurrent !== nextEntry) {
+            closeEntry(state.scrubCurrent);
+            state.scrubCurrent = nextEntry;
           }
           this.onReady?.();
         }
@@ -289,14 +366,22 @@ export class WebCodecsVideoProvider {
     }
   }
 
-  syncClip(asset: MediaAsset, targetTime: number, playing: boolean, reversed: boolean): void {
+  syncClip(
+    asset: MediaAsset,
+    targetTime: number,
+    playing: boolean,
+    reversed: boolean,
+    slotKey: string = asset.playablePath ?? asset.path
+  ): void {
     const state = this.getOrInitState(asset);
     if (!state) return;
     if (playing && !reversed) {
-      this.ensurePlaybackStream(state, targetTime);
+      const slot = this.getOrCreateSlot(slotKey, state);
+      this.ensurePlaybackStream(state, slot, targetTime);
     } else {
-      if (state.streamIterator) this.stopStream(state);
-      const cur = state.current;
+      const slot = this.slots.get(slotKey);
+      if (slot?.streamIterator) this.stopSlotStream(slot);
+      const cur = state.scrubCurrent;
       const curMatches = cur && targetTime >= cur.timestamp - 0.02 && targetTime <= cur.endTimestamp + 0.02;
       if (!curMatches) {
         void this.pumpScrub(state, targetTime);
@@ -305,61 +390,86 @@ export class WebCodecsVideoProvider {
   }
 
   /**
-   * Warms a decoder for an upcoming clip without disturbing an active playback stream.
-   * Crucially, it never stops a running iterator: on fragmented timelines the same asset is
-   * often both the clip on screen and the next clip 1.5s ahead, and tearing the stream down
-   * there drains the lookahead queue on every frame (visible as playback stutter).
+   * Pre-warms a dedicated per-clip playback stream ahead of an edit cut so frames starting
+   * at `targetTime` are already decoded past any preceding keyframe before the cut arrives.
    */
-  prefetchClip(asset: MediaAsset, targetTime: number, reversed: boolean): void {
-    const state = this.getOrInitState(asset);
-    if (!state || state.status !== 'ready') return;
-    if (state.streamIterator) return;
+  prefetchClip(
+    asset: MediaAsset,
+    targetTime: number,
+    reversed: boolean,
+    slotKey: string = asset.playablePath ?? asset.path
+  ): void {
     if (reversed) return;
-    const cur = state.current;
-    const covered =
-      (cur && targetTime >= cur.timestamp - 0.25 && targetTime <= cur.endTimestamp + 0.25) ||
-      (state.queue.length > 0 &&
-        targetTime >= state.queue[0].timestamp - 0.25 &&
-        targetTime <= (state.queue.at(-1)?.endTimestamp ?? 0) + 0.25);
-    if (covered) return;
-    if (!state.scrubInFlight) void this.pumpScrub(state, targetTime);
+    const state = this.getOrInitState(asset);
+    if (!state) return;
+    const slot = this.getOrCreateSlot(slotKey, state);
+    this.ensurePlaybackStream(state, slot, targetTime);
+  }
+
+  pruneSlots(activeSlotKeys: Set<string>): void {
+    for (const [key, slot] of [...this.slots.entries()]) {
+      if (!activeSlotKeys.has(key)) {
+        this.disposeSlot(slot);
+        this.slots.delete(key);
+      }
+    }
   }
 
   pauseAll(): void {
-    for (const state of this.states.values()) {
-      if (state.streamIterator) this.stopStream(state);
+    for (const slot of this.slots.values()) {
+      if (slot.current) {
+        const state = this.states.get(slot.srcPath);
+        if (state && !state.scrubCurrent) {
+          state.scrubCurrent = cloneEntry(slot.current);
+        }
+      }
+      if (slot.streamIterator || slot.queue.length > 0 || slot.pendingStartAt !== null) {
+        slot.pendingStartAt = null;
+        this.stopSlotStream(slot);
+      }
     }
   }
 
   /** Returns a live WebCodecs VideoFrame near `targetTime` if ready, else null (caller falls back to HTMLVideoElement). */
-  getFrame(asset: MediaAsset, targetTime: number, playing: boolean): DecodedVideoFrameEntry | null {
+  getFrame(
+    asset: MediaAsset,
+    targetTime: number,
+    playing: boolean,
+    slotKey: string = asset.playablePath ?? asset.path
+  ): DecodedVideoFrameEntry | null {
     const state = this.getOrInitState(asset);
     if (!state || state.status !== 'ready') return null;
 
-    if (playing && state.queue.length > 0) {
-      // Advance queue up to the newest frame with timestamp <= targetTime (+small presentation slack)
-      while (state.queue.length > 0 && state.queue[0].timestamp <= targetTime + 0.012) {
-        const next = state.queue.shift()!;
-        closeEntry(state.current);
-        state.current = next;
-      }
-      // If queue only starts slightly ahead on initial startup, display earliest decoded frame rather than dropping
-      if (!state.current && state.queue.length > 0 && Math.abs(state.queue[0].timestamp - targetTime) <= 0.25) {
-        state.current = state.queue.shift()!;
+    if (playing) {
+      const slot = this.slots.get(slotKey);
+      if (slot) {
+        slot.lastUsedMs = performance.now();
+        if (slot.queue.length > 0) {
+          // Advance queue up to the newest frame with timestamp <= targetTime (+small presentation slack)
+          while (slot.queue.length > 0 && slot.queue[0].timestamp <= targetTime + 0.012) {
+            const next = slot.queue.shift()!;
+            closeEntry(slot.current);
+            slot.current = next;
+          }
+          // If queue only starts slightly ahead on initial startup, display earliest decoded frame rather than dropping
+          if (!slot.current && slot.queue.length > 0 && Math.abs(slot.queue[0].timestamp - targetTime) <= 0.35) {
+            slot.current = slot.queue.shift()!;
+          }
+        }
+        if (slot.current) {
+          return slot.current;
+        }
       }
     }
 
-    if (state.current) {
-      const tolerance = playing ? 0.35 : 0.08;
+    if (state.scrubCurrent) {
+      const tolerance = playing ? 0.25 : 0.08;
       if (
-        targetTime >= state.current.timestamp - tolerance &&
-        targetTime <= state.current.endTimestamp + tolerance
+        targetTime >= state.scrubCurrent.timestamp - tolerance &&
+        targetTime <= state.scrubCurrent.endTimestamp + tolerance
       ) {
-        return state.current;
+        return state.scrubCurrent;
       }
-      // Hold the last decoded frame instead of returning null mid-playback: falling back to a
-      // paused HTMLVideoElement (or a scrub thumbnail) there reads as a hard stutter at cuts.
-      if (playing) return state.current;
     }
     return null;
   }

@@ -53,6 +53,8 @@ const MARKER_HEX: Record<MarkerTint, string> = {
 interface TimelinePanelProps {
   project: Project;
   playhead: number;
+  livePlayheadRef?: React.MutableRefObject<number>;
+  playing?: boolean;
   selectedIds: string[];
   theme?: AppThemeName;
   tool: 'select' | 'cut';
@@ -115,6 +117,8 @@ function rowYToGainDb(y: number, rowY: number, rowH: number): number {
 export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   project,
   playhead,
+  livePlayheadRef,
+  playing = false,
   selectedIds,
   theme = 'dark',
   tool,
@@ -160,6 +164,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const staticCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const scrollerRef = useRef<HTMLDivElement | null>(null);
+  const liveNeedleRef = useRef<HTMLDivElement | null>(null);
+  const liveNeedleLabelRef = useRef<HTMLSpanElement | null>(null);
   const imgCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const [thumbLoadTick, setThumbLoadTick] = useState(0);
   const [staticVersion, setStaticVersion] = useState(0);
@@ -527,32 +533,34 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       ctx.fill();
     }
 
-    const px = playhead * zoomPx;
-    ctx.strokeStyle = colAccent;
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.moveTo(px, RULER_H);
-    ctx.lineTo(px, totalH);
-    ctx.stroke();
+    if (!playing) {
+      const px = playhead * zoomPx;
+      ctx.strokeStyle = colAccent;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(px, RULER_H);
+      ctx.lineTo(px, totalH);
+      ctx.stroke();
 
-    ctx.fillStyle = colAccent;
-    ctx.beginPath();
-    ctx.moveTo(px - 6, 2);
-    ctx.lineTo(px + 6, 2);
-    ctx.lineTo(px + 6, 12);
-    ctx.lineTo(px, 18);
-    ctx.lineTo(px - 6, 12);
-    ctx.closePath();
-    ctx.fill();
+      ctx.fillStyle = colAccent;
+      ctx.beginPath();
+      ctx.moveTo(px - 6, 2);
+      ctx.lineTo(px + 6, 2);
+      ctx.lineTo(px + 6, 12);
+      ctx.lineTo(px, 18);
+      ctx.lineTo(px - 6, 12);
+      ctx.closePath();
+      ctx.fill();
 
-    const readout = formatTimecode(playhead, project.fps);
-    ctx.fillStyle = colAccent;
-    ctx.beginPath();
-    ctx.roundRect(px + 8, 3, 74, 15, 3);
-    ctx.fill();
-    ctx.fillStyle = '#FFFFFF';
-    ctx.font = '600 10px "JetBrains Mono", Consolas, monospace';
-    ctx.fillText(readout, px + 12, 5);
+      const readout = formatTimecode(playhead, project.fps);
+      ctx.fillStyle = colAccent;
+      ctx.beginPath();
+      ctx.roundRect(px + 8, 3, 74, 15, 3);
+      ctx.fill();
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = '600 10px "JetBrains Mono", Consolas, monospace';
+      ctx.fillText(readout, px + 12, 5);
+    }
 
     if (marquee) {
       const mx = Math.min(marquee.x1, marquee.x2);
@@ -577,7 +585,30 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       ctx.stroke();
       ctx.setLineDash([]);
     }
-  }, [playhead, project.fps, theme, zoomPx, skim, skimX, snapGuide, marquee, totalW, totalH, staticVersion]);
+  }, [playhead, playing, project.fps, theme, zoomPx, skim, skimX, snapGuide, marquee, totalW, totalH, staticVersion]);
+
+  useEffect(() => {
+    if (!playing) return;
+    let raf = 0;
+    let lastText = '';
+    const updateNeedle = () => {
+      const t = livePlayheadRef ? livePlayheadRef.current : playhead;
+      const px = t * zoomPx;
+      if (liveNeedleRef.current) {
+        liveNeedleRef.current.style.transform = `translate3d(${px}px, 0, 0)`;
+      }
+      if (liveNeedleLabelRef.current) {
+        const nextText = formatTimecode(t, project.fps);
+        if (nextText !== lastText) {
+          lastText = nextText;
+          liveNeedleLabelRef.current.textContent = nextText;
+        }
+      }
+      raf = requestAnimationFrame(updateNeedle);
+    };
+    updateNeedle();
+    return () => cancelAnimationFrame(raf);
+  }, [playing, zoomPx, project.fps, livePlayheadRef]);
 
   const hitTestClip = (
     x: number,
@@ -1412,17 +1443,61 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             onDropAsset(assetID, snapFrame(x / zoomPx, project.fps), row?.track.id);
           }}
         >
-          <canvas
-            ref={canvasRef}
-            style={{ width: totalW, height: totalH, display: 'block', cursor: hoverCursor }}
-            onContextMenu={(e) => e.preventDefault()}
-            onMouseDown={handleMouseDown}
-            onMouseMove={handleMouseMove}
-            onMouseLeave={() => {
-              if (skimX !== null) setSkimX(null);
-              onSkimTime?.(null);
-            }}
-          />
+          <div className="relative" style={{ width: totalW, height: totalH }}>
+            <canvas
+              ref={canvasRef}
+              style={{ width: totalW, height: totalH, display: 'block', cursor: hoverCursor }}
+              onContextMenu={(e) => e.preventDefault()}
+              onMouseDown={handleMouseDown}
+              onMouseMove={handleMouseMove}
+              onMouseLeave={() => {
+                if (skimX !== null) setSkimX(null);
+                onSkimTime?.(null);
+              }}
+            />
+            {playing && (
+              <div
+                ref={liveNeedleRef}
+                className="pointer-events-none absolute top-0 left-0 bottom-0"
+                style={{ width: 0, willChange: 'transform', zIndex: 5 }}
+              >
+                <div
+                  className="absolute"
+                  style={{
+                    left: -6,
+                    top: 2,
+                    width: 12,
+                    height: 16,
+                    background: (THEMES[theme] ?? THEMES.dark).accent,
+                    clipPath: 'polygon(0 0, 100% 0, 100% 62%, 50% 100%, 0 62%)',
+                  }}
+                />
+                <div
+                  className="absolute bottom-0"
+                  style={{
+                    left: -0.75,
+                    top: RULER_H,
+                    width: 1.5,
+                    background: (THEMES[theme] ?? THEMES.dark).accent,
+                  }}
+                />
+                <span
+                  ref={liveNeedleLabelRef}
+                  className="mono-num absolute rounded text-[10px] font-semibold leading-none whitespace-nowrap"
+                  style={{
+                    left: 8,
+                    top: 3,
+                    height: 15,
+                    padding: '2.5px 4px',
+                    background: (THEMES[theme] ?? THEMES.dark).accent,
+                    color: '#FFFFFF',
+                  }}
+                >
+                  {formatTimecode(playhead, project.fps)}
+                </span>
+              </div>
+            )}
+          </div>
         </div>
       </div>
 

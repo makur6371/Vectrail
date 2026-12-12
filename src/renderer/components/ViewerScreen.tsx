@@ -29,6 +29,7 @@ interface ViewerScreenProps {
   project: Project;
   playhead: number;
   livePlayheadRef?: React.MutableRefObject<number>;
+  liveMeterRef?: React.MutableRefObject<{ left: number; right: number }>;
   playing: boolean;
   loop: boolean;
   meter: { left: number; right: number };
@@ -54,6 +55,7 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
   project,
   playhead,
   livePlayheadRef,
+  liveMeterRef,
   playing,
   loop,
   meter,
@@ -78,6 +80,8 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const compositorRef = useRef<PreviewCompositor | null>(null);
+  const timecodeRef = useRef<HTMLSpanElement | null>(null);
+  const meterBarRefs = useRef<[HTMLDivElement | null, HTMLDivElement | null]>([null, null]);
   const [editingTime, setEditingTime] = useState(false);
   const [timeInput, setTimeInput] = useState('');
   const [snapGuides, setSnapGuides] = useState<{ x: boolean; y: boolean }>({ x: false, y: false });
@@ -125,6 +129,7 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
   useEffect(() => {
     if (!playing || activeSource) return;
     let raf = 0;
+    let lastTimecode = '';
     const loopFrame = () => {
       const canvas = canvasRef.current;
       const latest = latestRef.current;
@@ -132,12 +137,30 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
         const t = livePlayheadRef ? livePlayheadRef.current : latest.playhead;
         compositorRef.current.syncMediaElements(latest.project, t, true);
         compositorRef.current.renderFrame(canvas, latest.project, t, latest.transcripts, true);
+        if (timecodeRef.current) {
+          const formatted = formatTimecode(t, latest.project.fps);
+          if (formatted !== lastTimecode) {
+            lastTimecode = formatted;
+            timecodeRef.current.textContent = formatted;
+          }
+        }
+        if (liveMeterRef) {
+          const m = liveMeterRef.current;
+          const levels: [number, number] = [m.left, m.right];
+          for (let i = 0; i < 2; i++) {
+            const bar = meterBarRefs.current[i];
+            if (!bar) continue;
+            const lvl = levels[i];
+            bar.style.width = `${Math.min(100, Math.round(lvl * 100))}%`;
+            bar.style.background = lvl > 0.9 ? 'var(--accent)' : 'var(--meter-low)';
+          }
+        }
       }
       raf = requestAnimationFrame(loopFrame);
     };
     raf = requestAnimationFrame(loopFrame);
     return () => cancelAnimationFrame(raf);
-  }, [playing, activeSource, livePlayheadRef]);
+  }, [playing, activeSource, livePlayheadRef, liveMeterRef]);
 
   // Immediate single-frame draw when paused, skimming, previewing source clips, or mutating the timeline.
   useEffect(() => {
@@ -485,14 +508,14 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
           ) : (
             <button
               onClick={() => {
-                setTimeInput(formatTimecode(playhead, project.fps));
+                setTimeInput(formatTimecode(livePlayheadRef && playing ? livePlayheadRef.current : playhead, project.fps));
                 setEditingTime(true);
               }}
               className="mono-num text-[15px] font-medium tracking-tight hover:opacity-80"
               style={{ color: 'var(--text)' }}
               title={L('点击输入时间码跳转', 'Click to enter timecode')}
             >
-              {formatTimecode(playhead, project.fps)}
+              <span ref={timecodeRef}>{formatTimecode(playhead, project.fps)}</span>
             </button>
           )}
           <span className="mono-num text-[11px]" style={{ color: 'var(--text-faint)' }}>
@@ -552,6 +575,9 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
             {[meter.left, meter.right].map((lvl, idx) => (
               <div key={idx} className="h-1 rounded-full overflow-hidden" style={{ background: 'var(--well)' }}>
                 <div
+                  ref={(el) => {
+                    meterBarRefs.current[idx] = el;
+                  }}
                   className="h-full transition-all duration-75"
                   style={{
                     width: `${Math.min(100, Math.round(lvl * 100))}%`,

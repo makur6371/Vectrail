@@ -138,6 +138,7 @@ if (process.argv.includes('--mcp')) {
 
   const replayRecorder = new ReplayCaptureController(store);
   let pendingReplayWaiter: ((res: { ok: boolean; error?: string; capture?: ReplayCaptureResult }) => void) | null = null;
+  let pendingReplayRequest: ReplayRequest | null = null;
 
   registerReplayDispatcherForMcp(async (req: ReplayRequest) => {
     if (!mainWindow || mainWindow.isDestroyed()) {
@@ -145,6 +146,10 @@ if (process.argv.includes('--mcp')) {
     }
     const pair = store.getReplayPair(req.fromIndex, req.toIndex);
     if (!pair) return { ok: false, error: 'No action history available to replay.' };
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+    const reqWithId: ReplayRequest = { ...req, requestId: `rep-${Date.now()}-${Math.random().toString(36).slice(2, 7)}` };
     const donePromise = new Promise<{ ok: boolean; error?: string; capture?: ReplayCaptureResult }>((resolve) => {
       const timer = setTimeout(() => {
         pendingReplayWaiter = null;
@@ -156,13 +161,12 @@ if (process.argv.includes('--mcp')) {
         resolve(payload);
       };
     });
-    mainWindow.webContents.send('vectrail:replay-request', req);
-    const res = await donePromise;
-    return {
-      ok: res.ok,
-      error: res.error,
-      ...(res.capture?.filePath ? { outputPath: res.capture.filePath } : {}),
-    };
+    pendingReplayRequest = reqWithId;
+    mainWindow.webContents.send('vectrail:replay-request', reqWithId);
+    // Fire-and-forget: keep the MCP call short so renderer IPC keeps flowing.
+    // Completion still resolves `donePromise` (recorded in the action log / capture folder).
+    void donePromise;
+    return { ok: true, started: true };
   });
 
   const getMcpStatus = () => ({
@@ -192,6 +196,7 @@ if (process.argv.includes('--mcp')) {
         preload: path.resolve(__dirname, '../preload/index.js'),
         contextIsolation: true,
         nodeIntegration: false,
+        backgroundThrottling: false,
       },
     });
 
@@ -446,6 +451,11 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   });
   ipcMain.handle('vectrail:get-replay-pair', (_e, fromIndex = 0, toIndex?: number) => {
     return store.getReplayPair(fromIndex, toIndex);
+  });
+  ipcMain.handle('vectrail:poll-replay', () => {
+    const next = pendingReplayRequest;
+    pendingReplayRequest = null;
+    return next;
   });
   ipcMain.handle('vectrail:start-replay-capture', async (_e, fps = 30) => {
     if (!mainWindow || mainWindow.isDestroyed()) throw new Error('Main window unavailable.');

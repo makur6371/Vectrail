@@ -495,8 +495,52 @@ const CHROMIUM_NATIVE_VCODECS = new Set(['h264', 'vp8', 'vp9', 'av1']);
 const CHROMIUM_NATIVE_ACODECS = new Set(['aac', 'mp3', 'opus', 'vorbis', 'flac']);
 const pendingProxies = new Map<string, Promise<string | undefined>>();
 
+async function hasSparseKeyframes(filePath: string, duration: number): Promise<boolean> {
+  if (duration <= 2.8) return false;
+  try {
+    const { stdout } = await execFileAsync(
+      FFPROBE_BIN,
+      [
+        '-v',
+        'quiet',
+        '-select_streams',
+        'v:0',
+        '-read_intervals',
+        '%+15',
+        '-show_entries',
+        'packet=pts_time,flags',
+        '-of',
+        'csv=p=0',
+        filePath,
+      ],
+      { windowsHide: true, timeout: 6000 }
+    );
+    const keyTimes: number[] = [];
+    for (const rawLine of stdout.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const [tStr, flags = ''] = line.split(',');
+      if (!flags.includes('K')) continue;
+      const t = Number.parseFloat(tStr);
+      if (Number.isFinite(t)) keyTimes.push(t);
+    }
+    if (keyTimes.length === 0) return true;
+    if (keyTimes[0] > 2.0) return true;
+    for (let i = 1; i < keyTimes.length; i++) {
+      if (keyTimes[i] - keyTimes[i - 1] > 2.5) return true;
+    }
+    const spanEnd = Math.min(duration, 15);
+    if (spanEnd - keyTimes[keyTimes.length - 1] > 3.0) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 export async function ensurePlayableProxy(asset: MediaAsset): Promise<string | undefined> {
   if (asset.kind !== 'video' || !fs.existsSync(asset.path)) return undefined;
+  const playableDir = getCacheDir('Playable');
+  if (path.resolve(asset.path).startsWith(path.resolve(playableDir))) return undefined;
   const ext = path.extname(asset.path).toLowerCase();
   let vCodec = '';
   let aCodec = '';
@@ -515,14 +559,18 @@ export async function ensurePlayableProxy(asset: MediaAsset): Promise<string | u
 
   const vOk = !vCodec || CHROMIUM_NATIVE_VCODECS.has(vCodec);
   const aOk = !aCodec || CHROMIUM_NATIVE_ACODECS.has(aCodec);
-  if (CHROMIUM_NATIVE_VIDEO_EXTS.has(ext) && vOk && aOk) {
-    return undefined;
-  }
-  if (ext === '.mov' && vCodec === 'h264' && aOk) {
+  const oversized = asset.width > 1920 || asset.height > 1920;
+  const sparseKeyframes = vOk && !oversized ? await hasSparseKeyframes(asset.path, asset.duration) : false;
+  const containerNative =
+    (CHROMIUM_NATIVE_VIDEO_EXTS.has(ext) && vOk && aOk) || (ext === '.mov' && vCodec === 'h264' && aOk);
+
+  if (containerNative && !oversized && !sparseKeyframes) {
     return undefined;
   }
 
-  const proxyPath = path.join(getCacheDir('Playable'), `${fileHashKey(asset.path)}-1080p.mp4`);
+  const needsVideoTranscode = !vOk || oversized || sparseKeyframes;
+  const suffix = needsVideoTranscode ? '-gop24-1080p.mp4' : '-1080p.mp4';
+  const proxyPath = path.join(playableDir, `${fileHashKey(asset.path)}${suffix}`);
   if (fs.existsSync(proxyPath)) return proxyPath;
   const inFlight = pendingProxies.get(proxyPath);
   if (inFlight) return inFlight;
@@ -531,7 +579,7 @@ export async function ensurePlayableProxy(asset: MediaAsset): Promise<string | u
     const tmpPath = `${proxyPath}.tmp.mp4`;
     const buildArgs = (videoEncoder: string): string[] => {
       const args: string[] = ['-hide_banner', '-v', 'error', '-y', '-i', asset.path];
-      if (vCodec === 'h264') {
+      if (vCodec === 'h264' && !needsVideoTranscode) {
         args.push('-c:v', 'copy');
       } else {
         // Preserve up to 1920px on the long edge (even dimensions) so vertical 1080x1920 stays crisp.
@@ -542,15 +590,15 @@ export async function ensurePlayableProxy(asset: MediaAsset): Promise<string | u
           videoEncoder
         );
         if (videoEncoder === 'h264_nvenc') {
-          args.push('-preset', 'p4', '-cq', '19', '-g', '30', '-pix_fmt', 'yuv420p');
+          args.push('-preset', 'p4', '-cq', '19', '-g', '24', '-pix_fmt', 'yuv420p');
         } else if (videoEncoder === 'h264_qsv' || videoEncoder === 'h264_amf') {
-          args.push('-global_quality', '20', '-g', '30', '-pix_fmt', 'yuv420p');
+          args.push('-global_quality', '20', '-g', '24', '-pix_fmt', 'yuv420p');
         } else {
-          args.push('-preset', 'veryfast', '-crf', '18', '-g', '30', '-pix_fmt', 'yuv420p');
+          args.push('-preset', 'veryfast', '-crf', '18', '-g', '24', '-pix_fmt', 'yuv420p');
         }
       }
       if (aCodec) {
-        if (aCodec === 'aac' && vCodec === 'h264') {
+        if (aCodec === 'aac') {
           args.push('-c:a', 'copy');
         } else {
           args.push('-c:a', 'aac', '-b:a', '160k', '-ar', '48000');
@@ -563,7 +611,7 @@ export async function ensurePlayableProxy(asset: MediaAsset): Promise<string | u
     };
     try {
       if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-      const { h264 } = vCodec === 'h264' ? { h264: 'copy' } : await checkHardwareEncoders();
+      const { h264 } = !needsVideoTranscode && vCodec === 'h264' ? { h264: 'copy' } : await checkHardwareEncoders();
       try {
         await execFileAsync(FFMPEG_BIN, buildArgs(h264), { windowsHide: true, timeout: 120000 });
       } catch {
