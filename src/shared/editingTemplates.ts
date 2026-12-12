@@ -609,6 +609,31 @@ export const EDITING_TEMPLATES: EditingTemplateRecipe[] = [
     prompt: 'Clean dead air, set up a tech-creator split-screen using compose_tech_split with a step-by-step flowchart and rounded left speaker card, add viralPill captions, and verify with get_frame.',
     promptZh: '清理口播气口静音，调用 compose_tech_split 把人像放左侧圆角卡片、右侧生成代码/步骤流程图动画，开启底部高亮字幕并用 get_frame 核验画面。',
   },
+  {
+    id: 'oral-seven-mnemonics',
+    name: '7-Rule Oral Rhythm Master',
+    nameZh: '口播七句口诀 · 全套节奏模板',
+    category: 'talking_head',
+    aspect: '9:16',
+    targetSeconds: 45,
+    badge: '7 Rules · 9:16',
+    badgeZh: '七句口诀 · Agent 全链',
+    description: 'Applies all 7 talking-head mnemonics: apply_speech_rhythm (zoom emphasis / pull negative), mask focus, cutout opinions, keyframe + warp pops, B-roll illustrations, and safe-zone guides.',
+    descriptionZh: '按「口播剪辑七句口诀」全套编排：重点放大/负面缩小语义关键帧、圆形蒙版突出、观点抠像字在人后、事实插B-Roll、钩子创意变形并开启安全区辅助线。',
+    skillIds: [
+      'asr-transcribe',
+      'silence-trim',
+      'filler-cut',
+      'punch-zoom',
+      'broll-overlay-cutaway',
+      'pip-split-screen',
+      'styled-captions',
+      'safe-zone-guard',
+      'delivery-qa',
+    ],
+    prompt: 'Follow oral-7-rules-playbook: turn on safeZone guides, clean speech pauses, run apply_speech_rhythm with creative_warp on the talking clip, place B-roll or bento_card on V2 for facts, apply viralPill captions, and verify with get_frame.',
+    promptZh: '按 oral-7-rules-playbook 七句口诀精剪为 9:16 竖屏：开启安全区辅助线、清理气口停顿、运行 apply_speech_rhythm 重点放大负面缩小并附带微变形、在事实处穿插 B-Roll 与数据卡、开启高亮字幕并用 get_frame 核验。',
+  },
 ];
 
 const VALID_ASPECTS = new Set<EditingTemplateRecipe['aspect']>(['16:9', '9:16', '1:1', '4:5']);

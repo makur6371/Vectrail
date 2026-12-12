@@ -89,6 +89,34 @@ export const BUILTIN_VERTICAL_SKILLS: VerticalSkillEntry[] = [
 5. Apply uniform LUT (\`set_grade\`, e.g., \`Teal and orange\` or \`Golden hour\`) across primary shots and normalize loudness toward \`-14 LUFS\`.
 `,
   },
+  {
+    id: 'oral-7-rules-playbook',
+    title: '7 Golden Rules of Talking-Head Editing',
+    category: 'talking-head',
+    summary:
+      'Agent playbook implementing the 7 talking-head mnemonics: emphasis zoom-in, negative pull-back, shape masks, foreground cutouts for opinions, keyframe motion + guides, B-roll illustrations, and creative warp.',
+    tags: ['talking-head', 'oral-7-rules', 'mask', 'keying', 'warp', 'keyframes', 'guides'],
+    content: `# 口播剪辑七句万能口诀 · Agent 实战总纲
+
+## Rule-to-MCP Execution Map
+1. **说重点就放大，负面词就缩小 (Emphasis Zoom-In / Negative Pull-Back)**:
+   - Ensure transcript exists (\`transcribe_media\`), clean dead air (\`clean_speech_cuts\`).
+   - Call \`apply_speech_rhythm(clip_id, emphasis_scale=1.18, negative_scale=0.90, creative_warp=true)\` to auto-generate smooth keyframes around key takeaways and negative warnings.
+2. **想突出用蒙版 (Spotlight & Subject Isolation Mask)**:
+   - Call \`set_mask(clip_id, shape="circle" | "rect" | "linear", x=0.5, y=0.45, width=0.58, height=0.72, feather=0.06)\` to spotlight a product, face, or half-screen comparison.
+   - For a spotlight dim effect, duplicate or keep base dim clip on \`V1\` and masked bright highlight clip on \`V2\`.
+3. **观点多用抠像 (Text-Behind-Speaker Foreground Cutout)**:
+   - When speaker lists multiple viewpoints, call \`compose_opinion_cutout(speaker_clip_id, points=[...], matte_mode="chroma" | "luma_dark" | "luma_light" | "mask_circle")\` so animated points render on \`V2\` **behind** the keyed speaker on \`V3\`, or combine \`set_chroma_key\` / \`set_luma_key\` manually.
+4. **要移动关键帧 + 辅助线 (Keyframe Motion & Composition Guides)**:
+   - Enable framing alignment via \`set_viewer_guides(mode="all" | "thirds" | "safeZone")\`.
+   - Animate smooth trajectories via \`set_transform(clip_id, keyframes=[{time, scale, x, y, rotation, skewX, skewY, opacity, easing:"smooth"}])\`.
+5. **讲事实加插图 (Illustrate Facts & Evidence)**:
+   - Whenever speaker cites data, tools, or examples, insert \`place_broll\` on \`V2\` (preserving \`A1\` voice) or render \`bento_card\` / \`flowchart_steps\` via \`render_code_motion\`.
+6. **要创意就变形 (Creative Skew, Squash & Stretch)**:
+   - Add kinetic energy on hook/punchlines using \`set_transform(clip_id, warp="tiltLeft" | "tiltRight" | "squash" | "stretch")\` or animate \`skewX / skewY / scaleX / scaleY\` inside keyframes.
+7. **Visual QA**: Always inspect critical beats with \`get_frame\` and \`audit_cuts\` before export.
+`,
+  },
 ];
 
 export function listBuiltinSkills(): Array<Omit<VerticalSkillEntry, 'content'>> {

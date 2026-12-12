@@ -2,7 +2,7 @@ import { spawn, ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Clip, ExportJobInfo, ExportSettings, Project, TextStyle, Transcript } from '../../shared/types';
+import { Clip, ExportJobInfo, ExportSettings, LumaKeyConfig, MaskConfig, Project, TextStyle, Transcript } from '../../shared/types';
 import {
   clipEnd,
   computeExportRenderSize,
@@ -59,6 +59,14 @@ function buildChromaKeyFilter(chromaKey?: Clip['chromaKey']): string | undefined
   return `chromakey=color=${hex}:similarity=${sim}:blend=${blend}`;
 }
 
+function buildLumaKeyFilter(lumaKey?: LumaKeyConfig): string | undefined {
+  if (!lumaKey) return undefined;
+  const threshold = Math.min(1, Math.max(0, lumaKey.threshold)).toFixed(3);
+  const tolerance = Math.min(0.5, Math.max(0.005, lumaKey.tolerance)).toFixed(3);
+  const softness = Math.min(0.5, Math.max(0, lumaKey.softness ?? 0.04)).toFixed(3);
+  return `lumakey=threshold=${threshold}:tolerance=${tolerance}:softness=${softness}`;
+}
+
 function buildStabilizeFilter(stabilize?: Clip['stabilize']): string | undefined {
   if (!stabilize || stabilize === 'off') return undefined;
   const range = stabilize === 'light' ? 16 : stabilize === 'strong' ? 48 : 32;
@@ -82,7 +90,66 @@ function computeFittedDimensions(
   };
 }
 
-function writeRoundedMaskPgm(dir: string, seed: number, w: number, h: number, cornerRadius: number): string {
+function buildPerspectiveSkewOps(
+  w: number,
+  h: number,
+  skewXExpr: string,
+  skewYExpr: string,
+  maxAbsSkewXDeg: number,
+  maxAbsSkewYDeg: number,
+  evalPerFrame: boolean
+): string[] {
+  const maxKx = Math.tan((Math.min(42, Math.max(0, maxAbsSkewXDeg)) * Math.PI) / 180);
+  const maxKy = Math.tan((Math.min(42, Math.max(0, maxAbsSkewYDeg)) * Math.PI) / 180);
+  if (maxKx < 0.001 && maxKy < 0.001) return [];
+  const padX = Math.max(2, Math.ceil(maxKx * h * 0.5) + 4);
+  const padY = Math.max(2, Math.ceil(maxKy * w * 0.5) + 4);
+  const padW = Math.max(2, Math.ceil((w + padX * 2) / 2) * 2);
+  const padH = Math.max(2, Math.ceil((h + padY * 2) / 2) * 2);
+  const hw = (padW * 0.5).toFixed(2);
+  const hh = (padH * 0.5).toFixed(2);
+  const padOp = `pad=w=${padW}:h=${padH}:x=${Math.floor((padW - w) / 2)}:y=${Math.floor((padH - h) / 2)}:color=black@0`;
+  if (!evalPerFrame) {
+    const kx = Math.tan((Number(skewXExpr) * Math.PI) / 180);
+    const ky = Math.tan((Number(skewYExpr) * Math.PI) / 180);
+    const dx = (kx * padH * 0.5).toFixed(2);
+    const dy = (ky * padW * 0.5).toFixed(2);
+    const x0 = (-Number(dx)).toFixed(2);
+    const y0 = (-Number(dy)).toFixed(2);
+    const x1 = (padW - Number(dx)).toFixed(2);
+    const y1 = Number(dy).toFixed(2);
+    const x2 = Number(dx).toFixed(2);
+    const y2 = (padH - Number(dy)).toFixed(2);
+    const x3 = (padW + Number(dx)).toFixed(2);
+    const y3 = (padH + Number(dy)).toFixed(2);
+    return [
+      padOp,
+      `perspective=x0='${x0}':y0='${y0}':x1='${x1}':y1='${y1}':x2='${x2}':y2='${y2}':x3='${x3}':y3='${y3}':interpolation=linear:sense=destination`,
+    ];
+  }
+  // FFmpeg `perspective` does not expose `t`/`T` in expressions; use `geq` for animated skew keyframes.
+  const kx = maxAbsSkewXDeg > 0.05 ? `tan((${skewXExpr})*PI/180)` : '0';
+  const ky = maxAbsSkewYDeg > 0.05 ? `tan((${skewYExpr})*PI/180)` : '0';
+  const rawDet = maxAbsSkewXDeg > 0.05 && maxAbsSkewYDeg > 0.05 ? `(1-(${kx})*(${ky}))` : '1';
+  const safeDet = rawDet === '1' ? '1' : `if(lt(abs(${rawDet}),0.05),0.05,${rawDet})`;
+  const u = `(X-${hw})`;
+  const v = `(Y-${hh})`;
+  const sx = `(${hw}+((${u})-${kx === '0' ? '0' : `(${kx})*${v}`})/${safeDet})`;
+  const sy = `(${hh}+((${v})-${ky === '0' ? '0' : `(${ky})*${u}`})/${safeDet})`;
+  return [
+    padOp,
+    `geq=r='r(${sx},${sy})':g='g(${sx},${sy})':b='b(${sx},${sy})':a='alpha(${sx},${sy})'`,
+  ];
+}
+
+function writeClipMaskPgm(
+  dir: string,
+  seed: number,
+  w: number,
+  h: number,
+  cornerRadius: number,
+  mask?: MaskConfig
+): string {
   const maskPath = path.join(dir, `mask-${seed}.pgm`);
   const header = Buffer.from(`P5\n${w} ${h}\n255\n`, 'ascii');
   const pixels = Buffer.allocUnsafe(w * h);
@@ -91,15 +158,54 @@ function writeRoundedMaskPgm(dir: string, seed: number, w: number, h: number, co
   const rad = Math.min(0.5, Math.max(0, cornerRadius)) * Math.min(w, h);
   const innerW = halfW - rad;
   const innerH = halfH - rad;
+  const hasRound = cornerRadius > 0.001;
+  const mcx = (mask?.x ?? 0.5) * w;
+  const mcy = (mask?.y ?? 0.5) * h;
+  const mhw = Math.max(2, (mask?.width ?? 0.6) * w * 0.5);
+  const mhh = Math.max(2, (mask?.height ?? 0.6) * h * 0.5);
+  const mMinHalf = Math.min(mhw, mhh);
+  const mRot = -((mask?.rotation ?? 0) * Math.PI) / 180;
+  const mCos = Math.cos(mRot);
+  const mSin = Math.sin(mRot);
+  const mFeatherHalf = Math.max(0.75, Math.min(0.5, Math.max(0, mask?.feather ?? 0.04)) * Math.min(w, h) * 0.5);
+  const smoothstep01 = (edge0: number, edge1: number, x: number): number => {
+    const t = Math.min(1, Math.max(0, (x - edge0) / Math.max(1e-5, edge1 - edge0)));
+    return t * t * (3 - 2 * t);
+  };
+
   for (let y = 0; y < h; y++) {
-    const py = Math.abs(y + 0.5 - halfH) - innerH;
+    const yc = y + 0.5;
+    const py = Math.abs(yc - halfH) - innerH;
     const qy = py > 0 ? py : 0;
     const rowOff = y * w;
     for (let x = 0; x < w; x++) {
-      const px = Math.abs(x + 0.5 - halfW) - innerW;
-      const qx = px > 0 ? px : 0;
-      const sdf = Math.hypot(qx, qy) + Math.min(Math.max(px, py), 0) - rad;
-      const cov = sdf <= -0.75 ? 1 : sdf >= 0.75 ? 0 : (0.75 - sdf) / 1.5;
+      const xc = x + 0.5;
+      let cov = 1;
+      if (hasRound) {
+        const px = Math.abs(xc - halfW) - innerW;
+        const qx = px > 0 ? px : 0;
+        const sdf = Math.hypot(qx, qy) + Math.min(Math.max(px, py), 0) - rad;
+        cov *= sdf <= -0.75 ? 1 : sdf >= 0.75 ? 0 : (0.75 - sdf) / 1.5;
+      }
+      if (mask) {
+        const dx = xc - mcx;
+        const dy = yc - mcy;
+        const rx = dx * mCos - dy * mSin;
+        const ry = dx * mSin + dy * mCos;
+        let mSdf = 0;
+        if (mask.shape === 'circle') {
+          mSdf = (Math.hypot(rx / mhw, ry / mhh) - 1) * mMinHalf;
+        } else if (mask.shape === 'rect') {
+          const bx = Math.abs(rx) - mhw;
+          const by = Math.abs(ry) - mhh;
+          mSdf = Math.hypot(Math.max(0, bx), Math.max(0, by)) + Math.min(Math.max(bx, by), 0);
+        } else {
+          mSdf = rx;
+        }
+        let mCov = 1 - smoothstep01(-mFeatherHalf, mFeatherHalf, mSdf);
+        if (mask.invert) mCov = 1 - mCov;
+        cov *= mCov;
+      }
       pixels[rowOff + x] = Math.max(0, Math.min(255, Math.round(cov * 255)));
     }
   }
@@ -374,8 +480,16 @@ export async function renderTimelineFrameJpeg(
         const cropOp = buildNormalizedCropFilter(clip.transform);
         if (cropOp) ops.push(cropOp);
         const cornerRadius = clip.transform?.cornerRadius ?? 0;
-        const exactBox = cornerRadius > 0.001
-          ? computeFittedDimensions(asset.width, asset.height, scaledW, scaledH, clip.transform)
+        const trAtTime = transformAt(clip.transform, time - clip.start);
+        const hasMask = cornerRadius > 0.001 || Boolean(clip.mask);
+        const hasStretch = Math.abs(trAtTime.scaleX - 1) > 0.01 || Math.abs(trAtTime.scaleY - 1) > 0.01;
+        const hasSkew = Math.abs(trAtTime.skewX) > 0.05 || Math.abs(trAtTime.skewY) > 0.05;
+        const fitted = computeFittedDimensions(asset.width, asset.height, scaledW, scaledH, clip.transform);
+        const exactBox = hasMask || hasStretch || hasSkew
+          ? {
+              w: Math.max(2, Math.round((fitted.w * trAtTime.scaleX) / 2) * 2),
+              h: Math.max(2, Math.round((fitted.h * trAtTime.scaleY) / 2) * 2),
+            }
           : undefined;
         ops.push(
           exactBox
@@ -386,9 +500,12 @@ export async function renderTimelineFrameJpeg(
         if (lut) ops.push(lut);
         ops.push('format=rgba');
         const keyOp = buildChromaKeyFilter(clip.chromaKey);
-        const trAtTime = transformAt(clip.transform, time - clip.start);
-        if (cornerRadius > 0.001 && exactBox) {
-          const maskPath = writeRoundedMaskPgm(tmpDir, layer, exactBox.w, exactBox.h, cornerRadius);
+        const lumaOp = buildLumaKeyFilter(clip.lumaKey);
+        const skewOps = exactBox && hasSkew
+          ? buildPerspectiveSkewOps(exactBox.w, exactBox.h, String(trAtTime.skewX), String(trAtTime.skewY), Math.abs(trAtTime.skewX), Math.abs(trAtTime.skewY), false)
+          : [];
+        if (hasMask && exactBox) {
+          const maskPath = writeClipMaskPgm(tmpDir, layer, exactBox.w, exactBox.h, cornerRadius, clip.mask);
           const maskIdx = inputs.length;
           inputs.push(maskPath);
           args.push('-i', maskPath);
@@ -396,6 +513,8 @@ export async function renderTimelineFrameJpeg(
           filterSteps.push(`[${inIdx}:v]${ops.join(',')}${preTag}`);
           const postMaskOps: string[] = [];
           if (keyOp) postMaskOps.push(keyOp);
+          if (lumaOp) postMaskOps.push(lumaOp);
+          postMaskOps.push(...skewOps);
           if (Math.abs(trAtTime.rotation) > 0.05) {
             const rad = ((trAtTime.rotation * Math.PI) / 180).toFixed(6);
             postMaskOps.push(`rotate=${rad}:ow='rotw(${rad})':oh='roth(${rad})':c=black@0`);
@@ -408,6 +527,8 @@ export async function renderTimelineFrameJpeg(
           );
         } else {
           if (keyOp) ops.push(keyOp);
+          if (lumaOp) ops.push(lumaOp);
+          ops.push(...skewOps);
           if (Math.abs(trAtTime.rotation) > 0.05) {
             const rad = ((trAtTime.rotation * Math.PI) / 180).toFixed(6);
             ops.push(`rotate=${rad}:ow='rotw(${rad})':oh='roth(${rad})':c=black@0`);
@@ -1042,25 +1163,39 @@ export class ExportManager {
     ) => {
       let currentInput = inputExpr;
       let localOps = ops;
+      const needsClipMask = (clip.transform?.cornerRadius ?? 0) > 0.001 || Boolean(clip.mask);
       if (
         clip.kind !== 'solid' &&
         clip.kind !== 'text' &&
-        (clip.transform?.cornerRadius ?? 0) > 0.001 &&
-        !clip.transform?.keyframes?.length &&
+        needsClipMask &&
         plan.reveal?.kind !== 'zoomIn' &&
         clip.assetID
       ) {
         const clipAsset = project.assets.find((a) => a.id === clip.assetID);
         if (clipAsset) {
           const baseScaled = buildScaledOffset(clip, size);
-          const exactBox = computeFittedDimensions(clipAsset.width, clipAsset.height, baseScaled.scaledW, baseScaled.scaledH, clip.transform);
-          const maskPath = writeRoundedMaskPgm(tmpDir, idxSeed, exactBox.w, exactBox.h, clip.transform!.cornerRadius!);
+          const hasAnimScale = Boolean(clip.transform?.keyframes?.some((k) => k.scale !== undefined || k.scaleX !== undefined || k.scaleY !== undefined));
+          const exactBox = computeFittedDimensions(
+            clipAsset.width,
+            clipAsset.height,
+            hasAnimScale ? size.width : baseScaled.scaledW,
+            hasAnimScale ? size.height : baseScaled.scaledH,
+            clip.transform
+          );
+          const maskPath = writeClipMaskPgm(tmpDir, idxSeed, exactBox.w, exactBox.h, clip.transform?.cornerRadius ?? 0, clip.mask);
           const maskIdx = addInput(maskPath, ['-loop', '1', '-framerate', String(Math.max(1, project.fps)), '-t', layerDur.toFixed(4)]);
           const preMaskTag = `[vmpre${idxSeed}]`;
           const maskedTag = `[vmmask${idxSeed}]`;
-          // Apply rounded alpha mask right after chroma/LUT RGBA conversion (before rotation/opacity/fades)
+          // Apply alpha mask right after chroma/luma/LUT RGBA conversion (before skew/rotation/opacity/fades)
           const rotIdx = localOps.findIndex(
-            (o) => o.startsWith('chromakey=') || o.startsWith('rotate=') || o.startsWith('colorchannelmixer=') || o.startsWith('geq=')
+            (o) =>
+              o.startsWith('chromakey=') ||
+              o.startsWith('lumakey=') ||
+              o.startsWith('pad=') ||
+              o.startsWith('perspective=') ||
+              o.startsWith('rotate=') ||
+              o.startsWith('colorchannelmixer=') ||
+              o.startsWith('geq=')
           );
           const headOps = rotIdx >= 0 ? localOps.slice(0, rotIdx) : localOps;
           const tailOps = rotIdx >= 0 ? localOps.slice(rotIdx) : [];
@@ -1180,8 +1315,27 @@ export class ExportManager {
     const cropOp = buildNormalizedCropFilter(tf);
     const stabOp = clip.kind === 'video' ? buildStabilizeFilter(clip.stabilize) : undefined;
     const keyOp = buildChromaKeyFilter(clip.chromaKey);
+    const lumaOp = buildLumaKeyFilter(clip.lumaKey);
+    const hasDeformBase =
+      Math.abs(baseTr.scaleX - 1) > 0.01 ||
+      Math.abs(baseTr.scaleY - 1) > 0.01 ||
+      Math.abs(baseTr.skewX) > 0.05 ||
+      Math.abs(baseTr.skewY) > 0.05;
 
-    if (!hasKfs && !cropOp && !keyOp && !stabOp && !(tf?.cornerRadius && tf.cornerRadius > 0.001) && tf?.zoom && tf.scale >= 1.0 && Math.abs(baseTr.rotation) < 0.05 && baseTr.opacity >= 0.999) {
+    if (
+      !hasKfs &&
+      !cropOp &&
+      !keyOp &&
+      !lumaOp &&
+      !clip.mask &&
+      !hasDeformBase &&
+      !stabOp &&
+      !(tf?.cornerRadius && tf.cornerRadius > 0.001) &&
+      tf?.zoom &&
+      tf.scale >= 1.0 &&
+      Math.abs(baseTr.rotation) < 0.05 &&
+      baseTr.opacity >= 0.999
+    ) {
       ops.push(
         'format=rgba',
         `scale=${size.width}:${size.height}:force_original_aspect_ratio=decrease:flags=lanczos+accurate_rnd`,
@@ -1197,21 +1351,45 @@ export class ExportManager {
     const layerLocalTGeQ = `(T-${leadIn.toFixed(4)})`;
     const timelineClipLocalT = `(t-${clip.start.toFixed(4)})`;
     const scaleKf = buildKeyframeTimeExpr(tf?.keyframes, (k) => k.scale, tf?.scale ?? 1, layerLocalT);
+    const scaleXKf = buildKeyframeTimeExpr(tf?.keyframes, (k) => k.scaleX, tf?.scaleX ?? 1, layerLocalT);
+    const scaleYKf = buildKeyframeTimeExpr(tf?.keyframes, (k) => k.scaleY, tf?.scaleY ?? 1, layerLocalT);
     const xKf = buildKeyframeTimeExpr(tf?.keyframes, (k) => k.x, tf?.x ?? 0, timelineClipLocalT);
     const yKf = buildKeyframeTimeExpr(tf?.keyframes, (k) => k.y, tf?.y ?? 0, timelineClipLocalT);
     const rotKf = buildKeyframeTimeExpr(tf?.keyframes, (k) => k.rotation, tf?.rotation ?? 0, layerLocalT);
+    const skewXKf = buildKeyframeTimeExpr(tf?.keyframes, (k) => k.skewX, tf?.skewX ?? 0, layerLocalT);
+    const skewYKf = buildKeyframeTimeExpr(tf?.keyframes, (k) => k.skewY, tf?.skewY ?? 0, layerLocalT);
+    const skewXGeQ = buildKeyframeTimeExpr(tf?.keyframes, (k) => k.skewX, tf?.skewX ?? 0, layerLocalTGeQ);
+    const skewYGeQ = buildKeyframeTimeExpr(tf?.keyframes, (k) => k.skewY, tf?.skewY ?? 0, layerLocalTGeQ);
     const opKf = buildKeyframeTimeExpr(tf?.keyframes, (k) => k.opacity, tf?.opacity ?? 1, layerLocalTGeQ);
 
     const { scaledW, scaledH, xExpr, yExpr } = buildScaledOffset(clip, size);
     if (stabOp) ops.push(stabOp);
     if (cropOp) ops.push(cropOp);
-    if (scaleKf.animated) {
-      ops.push(`scale=${size.width}:${size.height}:force_original_aspect_ratio=decrease:flags=lanczos+accurate_rnd`);
+    const hasClipMask = (tf?.cornerRadius ?? 0) > 0.001 || Boolean(clip.mask);
+    const hasAnyDynamicScale = scaleKf.animated || scaleXKf.animated || scaleYKf.animated;
+    const hasStaticMaskedStretch =
+      !hasAnyDynamicScale &&
+      hasClipMask &&
+      (Math.abs(baseTr.scaleX - 1) > 0.01 || Math.abs(baseTr.scaleY - 1) > 0.01);
+    const baseBox = computeFittedDimensions(
+      asset.width,
+      asset.height,
+      hasAnyDynamicScale ? size.width : scaledW,
+      hasAnyDynamicScale ? size.height : scaledH,
+      tf
+    );
+    if (hasAnyDynamicScale) {
+      ops.push(
+        hasClipMask
+          ? `scale=${baseBox.w}:${baseBox.h}:flags=lanczos+accurate_rnd`
+          : `scale=${size.width}:${size.height}:force_original_aspect_ratio=decrease:flags=lanczos+accurate_rnd`
+      );
     } else if (plan.reveal?.kind === 'zoomIn') {
       ops.push(`scale=${scaledW}:${scaledH}:force_original_aspect_ratio=decrease:flags=lanczos+accurate_rnd`);
-    } else if ((tf?.cornerRadius ?? 0) > 0.001 && !hasKfs) {
-      const exactBox = computeFittedDimensions(asset.width, asset.height, scaledW, scaledH, tf);
-      ops.push(`scale=${exactBox.w}:${exactBox.h}:flags=lanczos+accurate_rnd`);
+    } else if (hasClipMask || Math.abs(baseTr.scaleX - 1) > 0.01 || Math.abs(baseTr.scaleY - 1) > 0.01) {
+      const stretchW = Math.max(2, Math.round((baseBox.w * (hasClipMask ? 1 : baseTr.scaleX)) / 2) * 2);
+      const stretchH = Math.max(2, Math.round((baseBox.h * (hasClipMask ? 1 : baseTr.scaleY)) / 2) * 2);
+      ops.push(`scale=${stretchW}:${stretchH}:flags=lanczos+accurate_rnd`);
     } else {
       ops.push(`scale=${scaledW}:${scaledH}:force_original_aspect_ratio=decrease:flags=lanczos+accurate_rnd`);
     }
@@ -1220,9 +1398,37 @@ export class ExportManager {
     if (lut) ops.push(lut);
     ops.push('format=rgba');
     if (keyOp) ops.push(keyOp);
+    if (lumaOp) ops.push(lumaOp);
+    const maxAbsSkewX = Math.max(
+      Math.abs(tf?.skewX ?? 0),
+      ...(tf?.keyframes?.map((k) => Math.abs(k.skewX ?? 0)) ?? [0])
+    );
+    const maxAbsSkewY = Math.max(
+      Math.abs(tf?.skewY ?? 0),
+      ...(tf?.keyframes?.map((k) => Math.abs(k.skewY ?? 0)) ?? [0])
+    );
+    if (maxAbsSkewX > 0.05 || maxAbsSkewY > 0.05) {
+      const skewAnimated = skewXKf.animated || skewYKf.animated;
+      ops.push(
+        ...buildPerspectiveSkewOps(
+          baseBox.w,
+          baseBox.h,
+          skewAnimated ? skewXGeQ.expr : skewXKf.expr,
+          skewAnimated ? skewYGeQ.expr : skewYKf.expr,
+          maxAbsSkewX,
+          maxAbsSkewY,
+          skewAnimated
+        )
+      );
+    }
     let dynamicScaleOp: string | undefined;
-    if (scaleKf.animated) {
-      dynamicScaleOp = `scale=w='max(2,trunc(iw*(${scaleKf.expr})/2)*2)':h=-2:eval=frame:flags=lanczos`;
+    if (hasAnyDynamicScale || hasStaticMaskedStretch) {
+      const wMul = scaleXKf.animated || Math.abs(baseTr.scaleX - 1) > 0.01 ? `*(${scaleXKf.expr})` : '';
+      const hMul = scaleYKf.animated || Math.abs(baseTr.scaleY - 1) > 0.01 ? `*(${scaleYKf.expr})` : '';
+      const hExpr = hMul
+        ? `max(2,trunc(ih*(${scaleKf.expr})${hMul}/2)*2)`
+        : '-2';
+      dynamicScaleOp = `scale=w='max(2,trunc(iw*(${scaleKf.expr})${wMul}/2)*2)':h='${hExpr}':eval=frame:flags=lanczos`;
     } else if (plan.reveal?.kind === 'zoomIn') {
       const rStart = Math.max(0, plan.reveal.start - layerStart);
       const rDur = Math.max(0.02, plan.reveal.end - plan.reveal.start);

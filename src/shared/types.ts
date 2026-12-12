@@ -84,18 +84,26 @@ export type KeyframeEasing = 'linear' | 'smooth';
 export interface TransformKeyframe {
   time: number;
   scale?: number;
+  scaleX?: number;
+  scaleY?: number;
   x?: number;
   y?: number;
   rotation?: number;
+  skewX?: number;
+  skewY?: number;
   opacity?: number;
   easing?: KeyframeEasing;
 }
 
 export interface ClipTransform {
   scale: number;
+  scaleX?: number;
+  scaleY?: number;
   x: number;
   y: number;
   rotation?: number;
+  skewX?: number;
+  skewY?: number;
   opacity?: number;
   cropLeft?: number;
   cropRight?: number;
@@ -114,6 +122,37 @@ export interface ChromaKeyConfig {
   /** Edge feather blend in 0..0.3 (typical: 0.08). */
   blend?: number;
 }
+
+export type MaskShape = 'circle' | 'rect' | 'linear';
+
+export interface MaskConfig {
+  shape: MaskShape;
+  /** Normalized mask center X inside clip box (0..1, default 0.5). */
+  x: number;
+  /** Normalized mask center Y inside clip box (0..1, default 0.5). */
+  y: number;
+  /** Normalized mask width inside clip box (0.05..1.5, default 0.6). */
+  width: number;
+  /** Normalized mask height inside clip box (0.05..1.5, default 0.6). */
+  height: number;
+  /** Edge feather width (0..0.5, default 0.04). */
+  feather: number;
+  /** Mask rotation in degrees (-180..180). */
+  rotation?: number;
+  /** Inverts the mask cutout region when true. */
+  invert?: boolean;
+}
+
+export interface LumaKeyConfig {
+  /** Luma threshold in 0..1 (e.g. 0.08 for dark studio, 0.92 for white backdrop). */
+  threshold: number;
+  /** Luma tolerance width in 0.01..0.5. */
+  tolerance: number;
+  /** Edge feather softness in 0..0.5. */
+  softness?: number;
+}
+
+export type ViewerGuideMode = 'off' | 'thirds' | 'center' | 'safeZone' | 'all';
 
 export type StabilizeMode = 'off' | 'light' | 'medium' | 'strong';
 
@@ -154,6 +193,8 @@ export interface Clip {
   grade?: ColorGrade;
   transform?: ClipTransform;
   chromaKey?: ChromaKeyConfig;
+  lumaKey?: LumaKeyConfig;
+  mask?: MaskConfig;
   stabilize?: StabilizeMode;
   transitionIn?: Transition;
   freeze?: boolean;
@@ -256,6 +297,7 @@ export interface Project {
   exportDir?: string;
   exportName?: string;
   magicHistory?: MagicHistoryEntry[];
+  viewerGuides?: ViewerGuideMode;
 }
 
 export interface MagicHistoryEntry {

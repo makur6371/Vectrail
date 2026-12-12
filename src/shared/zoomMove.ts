@@ -4,9 +4,13 @@ const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
 
 export interface EvaluatedTransform {
   scale: number;
+  scaleX: number;
+  scaleY: number;
   x: number;
   y: number;
   rotation: number;
+  skewX: number;
+  skewY: number;
   opacity: number;
 }
 
@@ -150,29 +154,53 @@ export function fitTransformKeyframes(
 }
 
 export function transformAt(t: ClipTransform | undefined, u: number): EvaluatedTransform {
-  if (!t) return { scale: 1, x: 0, y: 0, rotation: 0, opacity: 1 };
+  if (!t) {
+    return { scale: 1, scaleX: 1, scaleY: 1, x: 0, y: 0, rotation: 0, skewX: 0, skewY: 0, opacity: 1 };
+  }
   const baseRotation = t.rotation ?? 0;
+  const baseScaleX = t.scaleX ?? 1;
+  const baseScaleY = t.scaleY ?? 1;
+  const baseSkewX = t.skewX ?? 0;
+  const baseSkewY = t.skewY ?? 0;
   const baseOpacity = clamp01(t.opacity ?? 1);
   if (t.keyframes?.length) {
     const sorted = sortedKeyframes(t.keyframes);
     return {
       scale: Math.max(0.05, interpolateKeyframeProp(sorted, u, (k) => k.scale, t.scale)),
+      scaleX: Math.max(0.1, interpolateKeyframeProp(sorted, u, (k) => k.scaleX, baseScaleX)),
+      scaleY: Math.max(0.1, interpolateKeyframeProp(sorted, u, (k) => k.scaleY, baseScaleY)),
       x: interpolateKeyframeProp(sorted, u, (k) => k.x, t.x),
       y: interpolateKeyframeProp(sorted, u, (k) => k.y, t.y),
       rotation: interpolateKeyframeProp(sorted, u, (k) => k.rotation, baseRotation),
+      skewX: interpolateKeyframeProp(sorted, u, (k) => k.skewX, baseSkewX),
+      skewY: interpolateKeyframeProp(sorted, u, (k) => k.skewY, baseSkewY),
       opacity: clamp01(interpolateKeyframeProp(sorted, u, (k) => k.opacity, baseOpacity)),
     };
   }
   const o = zoomedOffset(t);
   if (!t.zoom) {
-    return { scale: t.scale, x: o.x, y: o.y, rotation: baseRotation, opacity: baseOpacity };
+    return {
+      scale: t.scale,
+      scaleX: baseScaleX,
+      scaleY: baseScaleY,
+      x: o.x,
+      y: o.y,
+      rotation: baseRotation,
+      skewX: baseSkewX,
+      skewY: baseSkewY,
+      opacity: baseOpacity,
+    };
   }
   const k = zoomAmountAt(t.zoom, u);
   return {
     scale: 1 + (t.scale - 1) * k,
+    scaleX: 1 + (baseScaleX - 1) * k,
+    scaleY: 1 + (baseScaleY - 1) * k,
     x: o.x * k,
     y: o.y * k,
     rotation: baseRotation,
+    skewX: baseSkewX,
+    skewY: baseSkewY,
     opacity: baseOpacity,
   };
 }

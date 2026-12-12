@@ -12,6 +12,7 @@ import {
   ColorGrade,
   ExportSettings,
   MarkerTint,
+  MaskShape,
   MediaAsset,
   Project,
   ReplayRequest,
@@ -20,10 +21,12 @@ import {
   TrackKind,
   TransformKeyframe,
   TransitionKind,
+  ViewerGuideMode,
   WheelPoint,
   ZoomMode,
 } from '../../shared/types';
 import { findBuiltinSkill, listBuiltinSkills } from '../../shared/skillsRegistry';
+import { planSpeechRhythmKeyframes } from '../../shared/speechRhythm';
 import { BUILT_IN_LOOKS, findBuiltInLook, isGradeNeutral, parseCubeText } from '../../shared/colorGrade';
 import {
   addTrack,
@@ -104,7 +107,7 @@ import {
 } from '../engine/analyzer';
 
 export const MCP_INSTRUCTIONS =
-  'Vectrail is an AI-native Windows video editor. Times are in seconds. Video tracks are V1, V2, ... (V1 is bottom; higher tracks overlay lower ones) and audio tracks are A1, A2, .... A video with sound is placed as a linked pair unless muted/detached. Start with get_project and list_media; analyze_media finds best moments or music beats; look_at_media shows contact sheets and get_frame / inspect_timeline_strip lets you inspect the actual composited cut; note_media persists shot notes. Use place_broll for V2 cutaways over dialogue without cutting A1 speech; place_pip for Picture-in-Picture corners or split-screen layouts; preview_code_motion to inspect a fast keyframe design sheet before full rendering; render_code_motion for AE/Remotion/Opus-style animated flowcharts, code walkthroughs, bento metrics, tilted pill walls, beat-synced lyric_mv, or multi-file custom HTML/CSS/SVG/Canvas/Three.js scenes (via html or html_path, up to 360s) with injected window.__vectrailMotion, window.__vectrailAudio (beatPulse/energyAt), and window.__vectrailLyrics; compose_tech_split for instant rounded speaker + animated right-side flowchart/code split layouts; j_cut for J-Cut/L-Cut audio transitions; set_chroma_key and set_stabilize for green-screen keying and shake cleanup; clean_speech_cuts / detect_silence for pause/filler removal; set_captions + export_captions for styled/bilingual subtitles; and audit_cuts + get_frame before export or export_nle_project.';
+  'Vectrail is an AI-native Windows video editor. Times are in seconds. Video tracks are V1, V2, ... (V1 is bottom; higher tracks overlay lower ones) and audio tracks are A1, A2, .... A video with sound is placed as a linked pair unless muted/detached. Start with get_project and list_media; read vertical playbooks via list_skills/get_skill (including oral-7-rules-playbook for the 7 talking-head rules: apply_speech_rhythm to zoom in on emphasis & pull back on negative words, set_mask for circle/rect/linear focus & spotlight masks, set_chroma_key / set_luma_key / compose_opinion_cutout for text-behind-speaker foreground cutouts, set_transform with keyframes + skew_x/skew_y/scale_x/scale_y/warp for kinetic motion & creative deformation, place_broll / bento_card for facts & illustrations, and set_viewer_guides for thirds/center/safe-zone guides). Always inspect with get_frame / inspect_timeline_strip and audit_cuts before export or export_nle_project.';
 
 export interface MCPToolDefinition {
   name: string;
@@ -198,9 +201,18 @@ export const MCP_TOOL_DEFINITIONS: MCPToolDefinition[] = [
     {
       clip_id: str('Clip id.'),
       scale: num('0.05..10.'),
+      scale_x: num('Horizontal stretch multiplier (0.2..4, default 1).'),
+      scale_y: num('Vertical stretch multiplier (0.2..4, default 1).'),
       x: num('Normalized X offset.'),
       y: num('Normalized Y offset.'),
       rotation: num('Rotation in degrees (-360..360).'),
+      skew_x: num('Creative horizontal skew/shear in degrees (-40..40).'),
+      skew_y: num('Creative vertical perspective skew in degrees (-40..40).'),
+      warp: {
+        type: 'string',
+        enum: ['tiltLeft', 'tiltRight', 'squash', 'stretch', 'none'],
+        description: 'Quick creative deformation preset (maps to skew/stretch).',
+      },
       opacity: num('Opacity (0..1).'),
       crop_left: num('Left crop fraction (0..0.45).'),
       crop_right: num('Right crop fraction (0..0.45).'),
@@ -210,11 +222,75 @@ export const MCP_TOOL_DEFINITIONS: MCPToolDefinition[] = [
       keyframes: {
         type: 'array',
         items: { type: 'object' },
-        description: 'Optional keyframes [{time, scale, x, y, rotation, opacity, easing}].',
+        description: 'Optional keyframes [{time, scale, scaleX, scaleY, x, y, rotation, skewX, skewY, opacity, easing}].',
       },
       reset: bool('Reset transform.'),
     },
     ['clip_id']
+  ),
+  def(
+    'apply_speech_rhythm',
+    'Apply semantic speech rhythm',
+    'Scans spoken transcript on a clip and auto-adds smooth keyframes: zooms in on emphasis words ("说重点就放大") and pulls back on negative/warning words ("负面词就缩小").',
+    {
+      clip_id: str('Talking-head video clip id.'),
+      emphasis_words: { type: 'array', items: { type: 'string' }, description: 'Optional custom emphasis cues.' },
+      negative_words: { type: 'array', items: { type: 'string' }, description: 'Optional custom negative/warning cues.' },
+      emphasis_scale: num('Target scale for emphasis cues (default 1.18).'),
+      negative_scale: num('Target scale for negative cues (default 0.90).'),
+      creative_warp: bool('Add subtle squash/stretch/tilt pop on semantic hits (default false).'),
+    },
+    ['clip_id']
+  ),
+  def(
+    'set_mask',
+    'Set shape mask',
+    'Applies or clears a feathered circle, rectangle, or linear split mask on clip(s) ("想突出用蒙版").',
+    {
+      clip_id: str('Single clip id.'),
+      clip_ids: { type: 'array', items: { type: 'string' } },
+      shape: { type: 'string', enum: ['circle', 'rect', 'linear', 'none'], description: 'Mask shape, or "none" to clear.' },
+      x: num('Normalized mask center X (0..1, default 0.5).'),
+      y: num('Normalized mask center Y (0..1, default 0.5).'),
+      width: num('Normalized mask width (0.05..1.5, default 0.6).'),
+      height: num('Normalized mask height (0.05..1.5, default 0.6).'),
+      feather: num('Edge softness (0..0.5, default 0.05).'),
+      rotation: num('Mask rotation degrees (-180..180).'),
+      invert: bool('Invert mask cutout (default false).'),
+    },
+    ['shape']
+  ),
+  def(
+    'set_luma_key',
+    'Set luma key',
+    'Enables or removes luminance-based transparency (ideal for dark studio or pure white backdrops).',
+    {
+      clip_id: str('Single clip id.'),
+      clip_ids: { type: 'array', items: { type: 'string' } },
+      enabled: bool('Enable (true) or remove luma key (false). Default true.'),
+      threshold: num('Target luma 0..1 (e.g. 0.08 for dark, 0.94 for white).'),
+      tolerance: num('Luma tolerance 0.005..0.5 (default 0.08).'),
+      softness: num('Edge feather softness 0..0.5 (default 0.05).'),
+    }
+  ),
+  def(
+    'compose_opinion_cutout',
+    'Compose text-behind-speaker cutout',
+    '3-layer talking-head multi-point layout ("观点多用抠像"): backdrop on V1, animated opinion cards/pills on V2 behind the speaker, and chroma/luma/masked speaker foreground on V3.',
+    {
+      speaker_clip_id: str('Talking-head clip id.'),
+      points: { type: 'array', items: { type: 'string' }, description: '2-5 short opinion points to place behind/around speaker.' },
+      title: str('Optional heading for behind-speaker graphic.'),
+      matte_mode: {
+        type: 'string',
+        enum: ['chroma', 'luma_dark', 'luma_light', 'mask_circle', 'mask_rect'],
+        description: 'Foreground cutout strategy (default chroma).',
+      },
+      chroma_color: str('Chroma key color hex when matte_mode="chroma" (default #00FF00).'),
+      bg_color: str('Backdrop solid hex color (default #0E121E).'),
+      accent_color: str('Graphic accent hex color (default #FF4A1C).'),
+    },
+    ['speaker_clip_id', 'points']
   ),
   def(
     'place_broll',
@@ -447,6 +523,15 @@ export const MCP_TOOL_DEFINITIONS: MCPToolDefinition[] = [
     ['speaker_clip_id', 'template']
   ),
   def('set_sequence', 'Set sequence', 'Sets sequence resolution and frame rate.', { width: { type: 'integer' }, height: { type: 'integer' }, fps: num('Frame rate.') }),
+  def(
+    'set_viewer_guides',
+    'Set viewer composition guides',
+    'Shows or hides framing overlay guides (rule-of-thirds, center crosshair, vertical 9:16 social safe-zone) in the preview monitor ("辅助线").',
+    {
+      mode: { type: 'string', enum: ['off', 'thirds', 'center', 'safeZone', 'all'], description: 'Guide overlay mode.' },
+    },
+    ['mode']
+  ),
   def('add_track', 'Add track', 'Adds an empty video or audio track.', { kind: { type: 'string', enum: ['video', 'audio'] } }, ['kind']),
   def('set_track', 'Set track', 'Updates track flags, gain, and audio ducking.', { track: str('V1.. or A1..'), hidden: bool('Video hidden.'), muted: bool('Audio muted.'), solo: bool('Audio solo.'), locked: bool('Locked.'), gain_db: num('-60..12.'), duck_under: str('Audio track name to duck under (e.g. A1), or "none".'), duck_db: num('Duck attenuation dB (-30..0).') }, ['track']),
   def('set_marker', 'Set marker', 'Adds or edits a timeline marker.', { marker_id: str('Existing marker id.'), time: num('Timeline seconds.'), name: str('Marker label.'), color: { type: 'string', enum: ['orange', 'red', 'yellow', 'green', 'blue', 'purple'] } }),
@@ -944,6 +1029,8 @@ function clipToJson(c: Clip, p: Project) {
     grade: c.grade,
     transform: c.transform,
     ...(c.chromaKey ? { chroma_key: c.chromaKey } : {}),
+    ...(c.lumaKey ? { luma_key: c.lumaKey } : {}),
+    ...(c.mask ? { mask: c.mask } : {}),
     ...(c.stabilize && c.stabilize !== 'off' ? { stabilize: c.stabilize } : {}),
     transition_in: c.transitionIn,
     text: c.text
@@ -969,6 +1056,7 @@ function projectToJson(store: ProjectStore) {
     fps: p.fps,
     duration: r3(projectDuration(p)),
     playhead: r3(store.playhead),
+    viewer_guides: p.viewerGuides ?? 'off',
     play_range: p.playRange,
     tracks: {
       video: p.videoTracks.map((t, i) => ({ name: `V${i + 1}`, id: t.id, hidden: Boolean(t.hidden), locked: Boolean(t.locked) })),
@@ -1070,10 +1158,24 @@ function describeMcpAction(
   } else if (name === 'set_grade') {
     role = 'Color';
     label = typeof args.look === 'string' && args.look ? `Look: ${args.look}` : 'Adjust color grade';
-  } else if (name === 'set_zoom' || name === 'set_transform' || name === 'set_speed' || name === 'set_speed_ramp') {
+  } else if (
+    name === 'set_zoom' ||
+    name === 'set_transform' ||
+    name === 'set_speed' ||
+    name === 'set_speed_ramp' ||
+    name === 'apply_speech_rhythm' ||
+    name === 'set_mask' ||
+    name === 'set_luma_key'
+  ) {
     role = 'Motion';
     if (name === 'set_zoom') {
       label = `Zoom ${String(args.mode ?? 'in')}`;
+    } else if (name === 'apply_speech_rhythm') {
+      label = 'Apply speech rhythm';
+    } else if (name === 'set_mask') {
+      label = `Mask: ${String(args.shape ?? 'circle')}`;
+    } else if (name === 'set_luma_key') {
+      label = 'Set luma key';
     } else if (name === 'set_transform') {
       const sc = asNum(args.scale);
       label = sc !== undefined ? `Scale ${sc.toFixed(2)}x` : 'Set transform';
@@ -1100,10 +1202,15 @@ function describeMcpAction(
         : name === 'detach_audio'
         ? 'Detach audio'
         : 'Balance audio';
-  } else if (name === 'render_code_motion' || name === 'compose_tech_split') {
+  } else if (name === 'render_code_motion' || name === 'compose_tech_split' || name === 'compose_opinion_cutout') {
     role = 'Motion';
     const tpl = String(args.template ?? 'custom_html');
-    label = name === 'compose_tech_split' ? 'Compose Tech Split' : `CodeMotion: ${tpl}`;
+    label =
+      name === 'compose_tech_split'
+        ? 'Compose Tech Split'
+        : name === 'compose_opinion_cutout'
+        ? 'Compose Opinion Cutout'
+        : `CodeMotion: ${tpl}`;
   } else if (name === 'auto_edit') {
     role = 'Vectrail AI';
     label = `Auto edit (${String(args.style ?? 'beat_cut')})`;
@@ -1781,9 +1888,13 @@ async function executeMCPTool(
                 time: clamp(asNum(k.time) ?? 0, 0, item.duration),
               };
               if (asNum(k.scale) !== undefined) kf.scale = clamp(asNum(k.scale)!, 0.05, 10);
+              if (asNum(k.scaleX ?? k.scale_x) !== undefined) kf.scaleX = clamp(asNum(k.scaleX ?? k.scale_x)!, 0.2, 4);
+              if (asNum(k.scaleY ?? k.scale_y) !== undefined) kf.scaleY = clamp(asNum(k.scaleY ?? k.scale_y)!, 0.2, 4);
               if (asNum(k.x) !== undefined) kf.x = asNum(k.x)!;
               if (asNum(k.y) !== undefined) kf.y = asNum(k.y)!;
               if (asNum(k.rotation) !== undefined) kf.rotation = clamp(asNum(k.rotation)!, -360, 360);
+              if (asNum(k.skewX ?? k.skew_x) !== undefined) kf.skewX = clamp(asNum(k.skewX ?? k.skew_x)!, -40, 40);
+              if (asNum(k.skewY ?? k.skew_y) !== undefined) kf.skewY = clamp(asNum(k.skewY ?? k.skew_y)!, -40, 40);
               if (asNum(k.opacity) !== undefined) kf.opacity = clamp(asNum(k.opacity)!, 0, 1);
               if (k.easing === 'linear' || k.easing === 'smooth') kf.easing = k.easing;
               return kf;
@@ -1797,12 +1908,39 @@ async function executeMCPTool(
           cropTop: asNum(args.crop_top) ?? cur.cropTop,
           cropBottom: asNum(args.crop_bottom) ?? cur.cropBottom,
         });
+        const warpMode = typeof args.warp === 'string' ? args.warp : undefined;
+        let nextScaleX = asNum(args.scale_x) !== undefined ? clamp(asNum(args.scale_x)!, 0.2, 4) : cur.scaleX;
+        let nextScaleY = asNum(args.scale_y) !== undefined ? clamp(asNum(args.scale_y)!, 0.2, 4) : cur.scaleY;
+        let nextSkewX = asNum(args.skew_x) !== undefined ? clamp(asNum(args.skew_x)!, -40, 40) : cur.skewX;
+        let nextSkewY = asNum(args.skew_y) !== undefined ? clamp(asNum(args.skew_y)!, -40, 40) : cur.skewY;
+        if (warpMode === 'tiltLeft') {
+          nextSkewX = -10;
+          nextSkewY = -6;
+        } else if (warpMode === 'tiltRight') {
+          nextSkewX = 10;
+          nextSkewY = 6;
+        } else if (warpMode === 'squash') {
+          nextScaleX = 1.18;
+          nextScaleY = 0.84;
+        } else if (warpMode === 'stretch') {
+          nextScaleX = 0.86;
+          nextScaleY = 1.16;
+        } else if (warpMode === 'none') {
+          nextScaleX = undefined;
+          nextScaleY = undefined;
+          nextSkewX = undefined;
+          nextSkewY = undefined;
+        }
         item.transform = {
           ...cur,
           scale: asNum(args.scale) !== undefined ? clamp(asNum(args.scale)!, 0.05, 10) : cur.scale,
+          scaleX: nextScaleX,
+          scaleY: nextScaleY,
           x: asNum(args.x) ?? cur.x,
           y: asNum(args.y) ?? cur.y,
           rotation: asNum(args.rotation) !== undefined ? clamp(asNum(args.rotation)!, -360, 360) : cur.rotation,
+          skewX: nextSkewX,
+          skewY: nextSkewY,
           opacity: asNum(args.opacity) !== undefined ? clamp(asNum(args.opacity)!, 0, 1) : cur.opacity,
           cropLeft: normCrop.left,
           cropRight: normCrop.right,
@@ -1817,6 +1955,83 @@ async function executeMCPTool(
       });
       touchCursor('framing clip', c.id, c.start);
       return jsonOut(clipToJson(store.project.clips.find((x) => x.id === c.id)!, store.project));
+    }
+
+    case 'apply_speech_rhythm': {
+      const c = requireClip(args, p);
+      if (c.kind !== 'video') throw new Error('apply_speech_rhythm requires a video clip.');
+      const tr = c.assetID ? store.transcripts[c.assetID] : undefined;
+      if (!tr?.words?.length) {
+        throw new Error('No transcript found for this clip. Call transcribe_media first.');
+      }
+      const plan = planSpeechRhythmKeyframes(c, tr, {
+        emphasisWords: Array.isArray(args.emphasis_words) ? args.emphasis_words.map(String) : undefined,
+        negativeWords: Array.isArray(args.negative_words) ? args.negative_words.map(String) : undefined,
+        emphasisScale: asNum(args.emphasis_scale),
+        negativeScale: asNum(args.negative_scale),
+        creativeWarp: Boolean(args.creative_warp),
+      });
+      if (!plan.hits.length) {
+        return jsonOut({
+          clip_id: c.id,
+          hits_count: 0,
+          emphasis_count: 0,
+          negative_count: 0,
+          hits: [],
+          message: 'No emphasis or negative cue words matched in transcript.',
+        });
+      }
+      store.mutate((draft) => {
+        const item = draft.clips.find((x) => x.id === c.id);
+        if (!item) return;
+        item.transform = {
+          ...(item.transform ?? { scale: 1, x: 0, y: 0 }),
+          keyframes: plan.keyframes,
+        };
+      });
+      touchCursor('applying speech rhythm', c.id, c.start);
+      return jsonOut({
+        clip_id: c.id,
+        hits_count: plan.hits.length,
+        emphasis_count: plan.hits.filter((h) => h.kind === 'emphasis').length,
+        negative_count: plan.hits.filter((h) => h.kind === 'negative').length,
+        hits: plan.hits,
+        clip: clipToJson(store.project.clips.find((x) => x.id === c.id)!, store.project),
+      });
+    }
+
+    case 'set_mask': {
+      const ids = Array.isArray(args.clip_ids)
+        ? args.clip_ids.map(String)
+        : typeof args.clip_id === 'string'
+        ? [args.clip_id]
+        : [];
+      if (!ids.length) throw new Error('clip_id or clip_ids required.');
+      const shapeRaw = String(args.shape ?? 'circle');
+      if (!['circle', 'rect', 'linear', 'none'].includes(shapeRaw)) {
+        throw new Error('shape must be circle, rect, linear, or none.');
+      }
+      store.mutate((draft) => {
+        for (const id of ids) {
+          const item = draft.clips.find((x) => x.id === id);
+          if (!item || item.kind === 'audio') continue;
+          if (shapeRaw === 'none') {
+            item.mask = undefined;
+          } else {
+            item.mask = {
+              shape: shapeRaw as MaskShape,
+              x: clamp(asNum(args.x) ?? item.mask?.x ?? 0.5, 0, 1),
+              y: clamp(asNum(args.y) ?? item.mask?.y ?? 0.5, 0, 1),
+              width: clamp(asNum(args.width) ?? item.mask?.width ?? 0.6, 0.05, 1.5),
+              height: clamp(asNum(args.height) ?? item.mask?.height ?? 0.6, 0.05, 1.5),
+              feather: clamp(asNum(args.feather) ?? item.mask?.feather ?? 0.05, 0, 0.5),
+              rotation: asNum(args.rotation) !== undefined ? clamp(asNum(args.rotation)!, -180, 180) : item.mask?.rotation,
+              invert: args.invert !== undefined ? Boolean(args.invert) : item.mask?.invert,
+            };
+          }
+        }
+      });
+      return jsonOut(ids.map((id) => clipToJson(store.project.clips.find((x) => x.id === id)!, store.project)));
     }
 
     case 'place_broll': {
@@ -2013,6 +2228,32 @@ async function executeMCPTool(
               color: typeof args.color === 'string' ? args.color : item.chromaKey?.color ?? '#00FF00',
               similarity: clamp(asNum(args.similarity) ?? item.chromaKey?.similarity ?? 0.18, 0.02, 0.6),
               blend: clamp(asNum(args.blend) ?? item.chromaKey?.blend ?? 0.08, 0, 0.3),
+            };
+          }
+        }
+      });
+      return jsonOut(ids.map((id) => clipToJson(store.project.clips.find((x) => x.id === id)!, store.project)));
+    }
+
+    case 'set_luma_key': {
+      const ids = Array.isArray(args.clip_ids)
+        ? args.clip_ids.map(String)
+        : typeof args.clip_id === 'string'
+        ? [args.clip_id]
+        : [];
+      if (!ids.length) throw new Error('clip_id or clip_ids required.');
+      const enabled = args.enabled !== false;
+      store.mutate((draft) => {
+        for (const id of ids) {
+          const item = draft.clips.find((x) => x.id === id);
+          if (!item || item.kind === 'audio') continue;
+          if (!enabled) {
+            item.lumaKey = undefined;
+          } else {
+            item.lumaKey = {
+              threshold: clamp(asNum(args.threshold) ?? item.lumaKey?.threshold ?? 0.08, 0, 1),
+              tolerance: clamp(asNum(args.tolerance) ?? item.lumaKey?.tolerance ?? 0.08, 0.005, 0.5),
+              softness: clamp(asNum(args.softness) ?? item.lumaKey?.softness ?? 0.05, 0, 0.5),
             };
           }
         }
@@ -2258,6 +2499,115 @@ async function executeMCPTool(
       });
     }
 
+    case 'compose_opinion_cutout': {
+      const speaker = requireClip({ clip_id: args.speaker_clip_id }, p);
+      if (speaker.kind === 'audio') throw new Error('speaker_clip_id must reference a video clip.');
+      const rawPoints = Array.isArray(args.points)
+        ? args.points.map((pt) => String(pt).trim()).filter(Boolean).slice(0, 6)
+        : [];
+      if (!rawPoints.length) throw new Error('points must contain at least one opinion string.');
+      const matteMode = String(args.matte_mode ?? 'chroma');
+      const bgHex = typeof args.bg_color === 'string' && args.bg_color.trim() ? args.bg_color.trim() : '#0E121E';
+      const bgRgba = hexToRgba(bgHex) ?? { r: 0.055, g: 0.07, b: 0.12, a: 1 };
+      const accentHex = typeof args.accent_color === 'string' && args.accent_color.trim() ? args.accent_color.trim() : '#FF4A1C';
+      const spanStart = speaker.start;
+      const spanDur = speaker.duration;
+
+      const motionSpec = parseCodeMotionSpec(
+        {
+          template: 'pill_wall',
+          width: p.width,
+          height: p.height,
+          duration: spanDur,
+          transparent: true,
+          dark: true,
+          accent_color: accentHex,
+          title: typeof args.title === 'string' ? args.title : undefined,
+          items: rawPoints.map((text, idx) => ({
+            text,
+            angle: idx % 2 === 0 ? -5 : 4,
+            x: idx % 2 === 0 ? 0.18 : 0.72,
+            y: 0.18 + (idx / Math.max(1, rawPoints.length)) * 0.56,
+            delay: idx * 0.25,
+          })),
+        },
+        p.width,
+        p.height
+      );
+      const rendered = await renderCodeMotionVideo(motionSpec);
+      const imported = await store.importFiles([rendered.filePath]);
+      const motionAsset = imported[0] ?? store.project.assets.find((a) => a.path === rendered.filePath);
+      if (!motionAsset) throw new Error('Failed to import opinion cutout graphic.');
+
+      let backdropId = '';
+      let motionClipId = '';
+      store.mutate((draft) => {
+        while (draft.videoTracks.length < 3) addTrack(draft, 'video');
+        const sp = draft.clips.find((c) => c.id === speaker.id);
+        if (!sp) return;
+        if (sp.linkID) detachAudioLinks(draft, [sp.id]);
+        // V1: Backdrop, V2: Opinion cards BEHIND speaker, V3: Keyed/masked speaker foreground
+        sp.trackID = draft.videoTracks[2].id;
+        sp.chromaKey = undefined;
+        sp.lumaKey = undefined;
+        sp.mask = undefined;
+        if (matteMode === 'luma_dark') {
+          sp.lumaKey = { threshold: 0.08, tolerance: 0.09, softness: 0.05 };
+        } else if (matteMode === 'luma_light') {
+          sp.lumaKey = { threshold: 0.94, tolerance: 0.09, softness: 0.05 };
+        } else if (matteMode === 'mask_circle' || matteMode === 'mask_rect') {
+          sp.mask = {
+            shape: matteMode === 'mask_circle' ? 'circle' : 'rect',
+            x: 0.5,
+            y: 0.45,
+            width: 0.56,
+            height: 0.72,
+            feather: 0.06,
+          };
+        } else {
+          sp.chromaKey = {
+            color: typeof args.chroma_color === 'string' ? args.chroma_color : '#00FF00',
+            similarity: 0.18,
+            blend: 0.08,
+          };
+        }
+
+        backdropId = newId();
+        draft.clips.push({
+          id: backdropId,
+          trackID: draft.videoTracks[0].id,
+          kind: 'solid',
+          start: spanStart,
+          duration: spanDur,
+          color: bgRgba,
+        });
+
+        const aTrackId = draft.audioTracks[0]?.id ?? addTrack(draft, 'audio').id;
+        const motionMade = makeClipsForAsset(
+          draft,
+          motionAsset,
+          spanStart,
+          draft.videoTracks[1].id,
+          aTrackId,
+          0,
+          spanDur
+        ).filter((c) => c.kind !== 'audio');
+        for (const mc of motionMade) {
+          delete mc.linkID;
+          motionClipId = mc.id;
+          draft.clips.push(mc);
+        }
+        resolveOverlaps(draft, new Set([backdropId, motionClipId, sp.id].filter(Boolean)));
+      });
+      touchCursor('composed opinion cutout', speaker.id, spanStart);
+      return jsonOut({
+        backdrop_clip_id: backdropId,
+        motion_clip: clipToJson(store.project.clips.find((c) => c.id === motionClipId)!, store.project),
+        speaker_clip: clipToJson(store.project.clips.find((c) => c.id === speaker.id)!, store.project),
+        matte_mode: matteMode,
+      });
+    }
+
     case 'set_sequence': {
       store.mutate((draft) => {
         if (asNum(args.width) !== undefined && asNum(args.height) !== undefined) {
@@ -2269,6 +2619,18 @@ async function executeMCPTool(
       });
       touchCursor('updating sequence');
       return jsonOut({ width: store.project.width, height: store.project.height, fps: store.project.fps });
+    }
+
+    case 'set_viewer_guides': {
+      const mode = String(args.mode ?? 'off') as ViewerGuideMode;
+      if (!['off', 'thirds', 'center', 'safeZone', 'all'].includes(mode)) {
+        throw new Error('mode must be off, thirds, center, safeZone, or all.');
+      }
+      store.mutate((draft) => {
+        draft.viewerGuides = mode;
+      });
+      touchCursor(`guides ${mode}`);
+      return jsonOut({ viewer_guides: store.project.viewerGuides });
     }
 
     case 'add_track': {

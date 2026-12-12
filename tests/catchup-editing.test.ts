@@ -945,4 +945,110 @@ describe('Catch-up Foundational & Vertical Capabilities', () => {
     const fileRes = JSON.parse(customFileBlocks[0].text ?? '{}') as { rendered: { filePath: string } };
     expect(fs.existsSync(fileRes.rendered.filePath)).toBe(true);
   }, 90000);
+
+  it('supports oral 7-rules Agent tools: apply_speech_rhythm, set_mask, set_luma_key, compose_opinion_cutout, creative skew/stretch warp, guides, and FFmpeg export', async () => {
+    const store = new ProjectStore();
+    const mcp = new MCPServer(store);
+    const call = async (name: string, args: Record<string, unknown> = {}) => {
+      const res = await mcp.handleRpc({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name, arguments: args },
+      });
+      const payload = res?.result as {
+        isError?: boolean;
+        content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
+      };
+      if (payload.isError) throw new Error(payload.content[0]?.text ?? 'MCP tool error');
+      return payload.content;
+    };
+
+    const skillInfo = JSON.parse((await call('get_skill', { id: 'oral-7-rules-playbook' }))[0].text ?? '{}') as {
+      id: string;
+      content: string;
+    };
+    expect(skillInfo.id).toBe('oral-7-rules-playbook');
+    expect(skillInfo.content).toContain('apply_speech_rhythm');
+    expect(skillInfo.content).toContain('compose_opinion_cutout');
+
+    const guideRes = JSON.parse((await call('set_viewer_guides', { mode: 'safeZone' }))[0].text ?? '{}') as {
+      viewer_guides: string;
+    };
+    expect(guideRes.viewer_guides).toBe('safeZone');
+
+    const imp = JSON.parse((await call('import_media', { paths: [clipA, clipB] }))[0].text ?? '{}') as {
+      imported: Array<{ id: string }>;
+    };
+    const [idA, idB] = imp.imported.map((x) => x.id);
+    await call('add_clip', { asset_id: idA, start: 0, duration: 2.2 });
+    await call('add_clip', { asset_id: idB, start: 2.2, duration: 1.5 });
+    const vClips = store.project.clips.filter((c) => c.kind === 'video').sort((a, b) => a.start - b.start);
+
+    store.transcripts[idA] = {
+      duration: 2.5,
+      words: [
+        { start: 0.15, end: 0.55, text: '说重点' },
+        { start: 0.65, end: 1.0, text: '直接放大' },
+        { start: 1.2, end: 1.7, text: '千万不要踩坑' },
+      ],
+    };
+
+    const rhythm = JSON.parse(
+      (await call('apply_speech_rhythm', { clip_id: vClips[0].id, creative_warp: true }))[0].text ?? '{}'
+    ) as {
+      hits_count: number;
+      emphasis_count: number;
+      negative_count: number;
+    };
+    expect(rhythm.hits_count).toBe(2);
+    expect(rhythm.emphasis_count).toBe(1);
+    expect(rhythm.negative_count).toBe(1);
+    const updatedV0 = store.project.clips.find((c) => c.id === vClips[0].id);
+    expect((updatedV0?.transform?.keyframes?.length ?? 0) >= 4).toBe(true);
+    expect(transformAt(updatedV0?.transform, 0.2).scale).toBeGreaterThan(1.1);
+    expect(transformAt(updatedV0?.transform, 1.25).scale).toBeLessThan(0.95);
+
+    await call('set_mask', {
+      clip_id: vClips[1].id,
+      shape: 'circle',
+      x: 0.5,
+      y: 0.5,
+      width: 0.65,
+      height: 0.7,
+      feather: 0.06,
+    });
+    await call('set_transform', { clip_id: vClips[1].id, warp: 'tiltLeft' });
+    expect(store.project.clips.find((c) => c.id === vClips[1].id)?.mask?.shape).toBe('circle');
+    expect(store.project.clips.find((c) => c.id === vClips[1].id)?.transform?.skewX).toBe(-10);
+
+    const cutout = JSON.parse(
+      (
+        await call('compose_opinion_cutout', {
+          speaker_clip_id: vClips[0].id,
+          matte_mode: 'luma_dark',
+          points: ['观点1 重点放大', '观点2 负面缩小', '观点3 观点抠像'],
+          title: '口播三大核心',
+        })
+      )[0].text ?? '{}'
+    ) as {
+      backdrop_clip_id: string;
+      motion_clip: { track: string };
+      speaker_clip: { track: string; luma_key?: { threshold: number } };
+    };
+    expect(cutout.motion_clip.track).toBe('V2');
+    expect(cutout.speaker_clip.track).toBe('V3');
+    expect(cutout.speaker_clip.luma_key?.threshold).toBeCloseTo(0.08, 2);
+
+    const frame = await call('get_frame', { time: 0.8 });
+    expect((frame[0].data ?? '').length).toBeGreaterThan(2000);
+
+    const expRes = JSON.parse(
+      (await call('export', { name: 'oral-7-rules-final', height: 360, quality: 'web', wait: true }))[0].text ?? '{}'
+    ) as { status: string; file: string; error?: string };
+    expect(expRes.error).toBeUndefined();
+    expect(expRes.status).toBe('done');
+    expect(fs.existsSync(expRes.file)).toBe(true);
+    expect(fs.statSync(expRes.file).size).toBeGreaterThan(2000);
+  }, 90000);
 });

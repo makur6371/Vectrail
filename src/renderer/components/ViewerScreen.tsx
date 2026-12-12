@@ -4,6 +4,7 @@ import {
   ChevronsLeft,
   ChevronsRight,
   Film,
+  Grid,
   Maximize2,
   Pause,
   Play,
@@ -13,7 +14,7 @@ import {
   SkipForward,
   X,
 } from 'lucide-react';
-import { Clip, MediaAsset, Project, ScrubStripInfo, Transcript } from '../../shared/types';
+import { Clip, MediaAsset, Project, ScrubStripInfo, Transcript, ViewerGuideMode } from '../../shared/types';
 import { clipEnd, formatTimecode, parseTimecode, projectDuration } from '../../shared/project';
 import { PreviewCompositor } from '../engine/compositor';
 import { useI18n } from '../i18n';
@@ -87,6 +88,8 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
   const [snapGuides, setSnapGuides] = useState<{ x: boolean; y: boolean }>({ x: false, y: false });
   const [viewerZoom, setViewerZoom] = useState<number | null>(null);
   const [zoomMenuOpen, setZoomMenuOpen] = useState(false);
+  const [guideMenuOpen, setGuideMenuOpen] = useState(false);
+  const guideMode: ViewerGuideMode = project.viewerGuides ?? 'off';
   const activeSource = sourcePreview ?? (!playing ? pinnedSource : null);
   const viewTime = !playing && !activeSource && skimTime !== null ? skimTime : playhead;
   const latestRef = useRef({ project, playhead: viewTime, transcripts, activeSource });
@@ -383,6 +386,49 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
                 </div>
               )}
 
+              {!sourcePreview && guideMode !== 'off' && (
+                <svg
+                  className="absolute inset-0 w-full h-full pointer-events-none"
+                  viewBox="0 0 100 100"
+                  preserveAspectRatio="none"
+                >
+                  {(guideMode === 'thirds' || guideMode === 'all') && (
+                    <g stroke="rgba(255,255,255,0.34)" strokeWidth="0.35">
+                      <line x1="33.33" y1="0" x2="33.33" y2="100" />
+                      <line x1="66.67" y1="0" x2="66.67" y2="100" />
+                      <line x1="0" y1="33.33" x2="100" y2="33.33" />
+                      <line x1="0" y1="66.67" x2="100" y2="66.67" />
+                    </g>
+                  )}
+                  {(guideMode === 'center' || guideMode === 'all') && (
+                    <g stroke="rgba(255,107,53,0.65)" strokeWidth="0.38" strokeDasharray="1.5 1.5">
+                      <line x1="50" y1="0" x2="50" y2="100" />
+                      <line x1="0" y1="50" x2="100" y2="50" />
+                    </g>
+                  )}
+                  {(guideMode === 'safeZone' || guideMode === 'all') && (
+                    <g fill="none">
+                      <rect
+                        x="7"
+                        y="8"
+                        width="86"
+                        height="84"
+                        stroke="rgba(56,189,248,0.55)"
+                        strokeWidth="0.4"
+                        strokeDasharray="2 1.2"
+                      />
+                      {project.height > project.width && (
+                        <>
+                          <rect x="0" y="76" width="100" height="24" fill="rgba(255,74,28,0.12)" />
+                          <line x1="0" y1="76" x2="100" y2="76" stroke="rgba(255,74,28,0.75)" strokeWidth="0.4" />
+                          <rect x="85" y="42" width="15" height="34" fill="rgba(255,74,28,0.10)" />
+                        </>
+                      )}
+                    </g>
+                  )}
+                </svg>
+              )}
+
               {gizmoBox && onMutate && (
                 <div className="absolute inset-0 overflow-hidden pointer-events-none">
                   {snapGuides.x && (
@@ -589,7 +635,58 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
           </div>
           <div className="relative">
             <button
-              onClick={() => setZoomMenuOpen((v) => !v)}
+              onClick={() => {
+                setGuideMenuOpen((v) => !v);
+                setZoomMenuOpen(false);
+              }}
+              className="vt-hover inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10.5px] font-medium transition-colors"
+              style={{
+                background: guideMode !== 'off' ? 'rgba(255,74,28,0.16)' : 'var(--field)',
+                color: guideMode !== 'off' ? 'var(--accent)' : 'var(--text-dim)',
+                border: `1px solid ${guideMode !== 'off' ? 'var(--accent)' : 'var(--stroke)'}`,
+              }}
+              title={L('构图辅助线与安全区', 'Composition Guides & Safe Zone')}
+            >
+              <Grid size={10} />
+              <span>{L('辅助线', 'Guides')}</span>
+            </button>
+            {guideMenuOpen && onMutate && (
+              <div
+                className="absolute right-0 bottom-7 z-40 w-28 rounded-lg py-1 shadow-2xl"
+                style={{ background: 'var(--sheet)', border: '1px solid var(--sheet-field-stroke)' }}
+              >
+                {(
+                  [
+                    { id: 'off', zh: '关闭', en: 'Off' },
+                    { id: 'thirds', zh: '九宫格', en: 'Thirds' },
+                    { id: 'center', zh: '中心线', en: 'Center' },
+                    { id: 'safeZone', zh: '安全区', en: 'Safe Zone' },
+                    { id: 'all', zh: '全部显示', en: 'All Guides' },
+                  ] as Array<{ id: ViewerGuideMode; zh: string; en: string }>
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    onClick={() => {
+                      onMutate((draft) => {
+                        draft.viewerGuides = opt.id;
+                      });
+                      setGuideMenuOpen(false);
+                    }}
+                    className="w-full text-left px-2.5 py-1 text-[11px] vt-hover"
+                    style={{ color: guideMode === opt.id ? 'var(--accent)' : 'var(--text)' }}
+                  >
+                    {L(opt.zh, opt.en)}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+          <div className="relative">
+            <button
+              onClick={() => {
+                setZoomMenuOpen((v) => !v);
+                setGuideMenuOpen(false);
+              }}
               className="vt-hover inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10.5px] font-medium transition-colors"
               style={{ background: 'var(--field)', color: 'var(--text-dim)', border: '1px solid var(--stroke)' }}
               title={L('画面缩放', 'Viewer zoom')}

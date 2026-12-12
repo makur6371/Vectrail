@@ -274,12 +274,14 @@ uniform vec2 u_canvasSize;
 uniform int u_rotation;
 uniform int u_flip;
 uniform float u_angleRad;
+uniform vec2 u_skew;
 uniform vec4 u_crop;
 out vec2 v_uv;
 out vec2 v_localUv;
 void main() {
   vec2 center = u_rect.xy + 0.5 * u_rect.zw;
   vec2 local = (a_corner - 0.5) * u_rect.zw;
+  local = vec2(local.x + local.y * u_skew.x, local.y + local.x * u_skew.y);
   float c = cos(u_angleRad);
   float s = sin(u_angleRad);
   vec2 rotated = vec2(local.x * c - local.y * s, local.x * s + local.y * c);
@@ -319,6 +321,15 @@ uniform int u_useChromaKey;
 uniform vec3 u_keyColor;
 uniform float u_keySim;
 uniform float u_keyBlend;
+uniform int u_useLumaKey;
+uniform float u_lumaThresh;
+uniform float u_lumaTol;
+uniform float u_lumaSoft;
+uniform int u_maskType;
+uniform vec4 u_maskRect;
+uniform float u_maskFeather;
+uniform float u_maskRotRad;
+uniform int u_maskInvert;
 in vec2 v_uv;
 in vec2 v_localUv;
 out vec4 outColor;
@@ -338,6 +349,12 @@ void main() {
       c.rgb = mix(vec3(luma), c.rgb, smoothstep(0.0, 0.85, keyMask));
     }
   }
+  if (u_useLumaKey == 1) {
+    float lum = dot(c.rgb, vec3(0.2126, 0.7152, 0.0722));
+    float ldist = abs(lum - u_lumaThresh);
+    float lMask = smoothstep(u_lumaTol, u_lumaTol + max(0.005, u_lumaSoft), ldist);
+    outA *= lMask;
+  }
   if (u_useLut == 1) {
     c.rgb = texture(u_lut, clamp(c.rgb, 0.0, 1.0)).rgb;
   }
@@ -349,6 +366,28 @@ void main() {
     float sdf = length(max(p, 0.0)) + min(max(p.x, p.y), 0.0) - rad;
     outA *= 1.0 - smoothstep(-1.0, 0.75, sdf);
   }
+  if (u_maskType > 0) {
+    vec2 aspect = max(vec2(2.0), u_rectSize);
+    vec2 q = (v_localUv - u_maskRect.xy) * aspect;
+    float mc = cos(-u_maskRotRad);
+    float ms = sin(-u_maskRotRad);
+    vec2 qr = vec2(q.x * mc - q.y * ms, q.x * ms + q.y * mc);
+    vec2 halfBox = max(vec2(2.0), u_maskRect.zw * aspect * 0.5);
+    float featherPx = max(1.0, u_maskFeather * min(aspect.x, aspect.y));
+    float mSdf = 0.0;
+    if (u_maskType == 1) {
+      vec2 e = qr / halfBox;
+      mSdf = (length(e) - 1.0) * min(halfBox.x, halfBox.y);
+    } else if (u_maskType == 2) {
+      vec2 d = abs(qr) - halfBox;
+      mSdf = length(max(d, 0.0)) + min(max(d.x, d.y), 0.0);
+    } else {
+      mSdf = qr.x;
+    }
+    float mAlpha = 1.0 - smoothstep(-featherPx * 0.5, featherPx * 0.5, mSdf);
+    if (u_maskInvert == 1) mAlpha = 1.0 - mAlpha;
+    outA *= clamp(mAlpha, 0.0, 1.0);
+  }
   outColor = vec4(c.rgb, outA);
 }`;
 
@@ -358,7 +397,20 @@ export interface DrawVisualExtras {
   cropRight?: number;
   cropBottom?: number;
   cornerRadius?: number;
+  skewXRad?: number;
+  skewYRad?: number;
   chromaKey?: { r: number; g: number; b: number; similarity: number; blend: number };
+  lumaKey?: { threshold: number; tolerance: number; softness: number };
+  mask?: {
+    type: 1 | 2 | 3;
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    feather: number;
+    rotationRad: number;
+    invert: boolean;
+  };
 }
 
 /** Direct GPU WebGL2 compositor rendering video/images, 3D LUTs, transitions, and cached overlays cleanly without Canvas2D readback. */
@@ -372,6 +424,7 @@ class WebGLSceneRenderer {
   private uRotationLoc: WebGLUniformLocation | null;
   private uFlipLoc: WebGLUniformLocation | null;
   private uAngleRadLoc: WebGLUniformLocation | null;
+  private uSkewLoc: WebGLUniformLocation | null;
   private uTexLoc: WebGLUniformLocation | null;
   private uLutLoc: WebGLUniformLocation | null;
   private uUseLutLoc: WebGLUniformLocation | null;
@@ -385,6 +438,15 @@ class WebGLSceneRenderer {
   private uKeyColorLoc: WebGLUniformLocation | null;
   private uKeySimLoc: WebGLUniformLocation | null;
   private uKeyBlendLoc: WebGLUniformLocation | null;
+  private uUseLumaKeyLoc: WebGLUniformLocation | null;
+  private uLumaThreshLoc: WebGLUniformLocation | null;
+  private uLumaTolLoc: WebGLUniformLocation | null;
+  private uLumaSoftLoc: WebGLUniformLocation | null;
+  private uMaskTypeLoc: WebGLUniformLocation | null;
+  private uMaskRectLoc: WebGLUniformLocation | null;
+  private uMaskFeatherLoc: WebGLUniformLocation | null;
+  private uMaskRotRadLoc: WebGLUniformLocation | null;
+  private uMaskInvertLoc: WebGLUniformLocation | null;
   private lastLutRef: Uint8Array | null = null;
   private textCache = new Map<string, { canvas: HTMLCanvasElement; tex: WebGLTexture }>();
   private captionCache: { key: string; canvas: HTMLCanvasElement; tex: WebGLTexture } | null = null;
@@ -397,6 +459,7 @@ class WebGLSceneRenderer {
     this.uRotationLoc = gl.getUniformLocation(program, 'u_rotation');
     this.uFlipLoc = gl.getUniformLocation(program, 'u_flip');
     this.uAngleRadLoc = gl.getUniformLocation(program, 'u_angleRad');
+    this.uSkewLoc = gl.getUniformLocation(program, 'u_skew');
     this.uTexLoc = gl.getUniformLocation(program, 'u_tex');
     this.uLutLoc = gl.getUniformLocation(program, 'u_lut');
     this.uUseLutLoc = gl.getUniformLocation(program, 'u_useLut');
@@ -410,6 +473,15 @@ class WebGLSceneRenderer {
     this.uKeyColorLoc = gl.getUniformLocation(program, 'u_keyColor');
     this.uKeySimLoc = gl.getUniformLocation(program, 'u_keySim');
     this.uKeyBlendLoc = gl.getUniformLocation(program, 'u_keyBlend');
+    this.uUseLumaKeyLoc = gl.getUniformLocation(program, 'u_useLumaKey');
+    this.uLumaThreshLoc = gl.getUniformLocation(program, 'u_lumaThresh');
+    this.uLumaTolLoc = gl.getUniformLocation(program, 'u_lumaTol');
+    this.uLumaSoftLoc = gl.getUniformLocation(program, 'u_lumaSoft');
+    this.uMaskTypeLoc = gl.getUniformLocation(program, 'u_maskType');
+    this.uMaskRectLoc = gl.getUniformLocation(program, 'u_maskRect');
+    this.uMaskFeatherLoc = gl.getUniformLocation(program, 'u_maskFeather');
+    this.uMaskRotRadLoc = gl.getUniformLocation(program, 'u_maskRotRad');
+    this.uMaskInvertLoc = gl.getUniformLocation(program, 'u_maskInvert');
 
     const buf = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, buf);
@@ -591,6 +663,11 @@ class WebGLSceneRenderer {
       extras?.cropBottom ?? 0
     );
     gl.uniform1f(this.uCornerRadiusLoc, extras?.cornerRadius ?? 0);
+    gl.uniform2f(
+      this.uSkewLoc,
+      Math.tan(extras?.skewXRad ?? 0),
+      Math.tan(extras?.skewYRad ?? 0)
+    );
     if (extras?.chromaKey) {
       gl.uniform1i(this.uUseChromaKeyLoc, 1);
       gl.uniform3f(this.uKeyColorLoc, extras.chromaKey.r, extras.chromaKey.g, extras.chromaKey.b);
@@ -598,6 +675,29 @@ class WebGLSceneRenderer {
       gl.uniform1f(this.uKeyBlendLoc, extras.chromaKey.blend);
     } else {
       gl.uniform1i(this.uUseChromaKeyLoc, 0);
+    }
+    if (extras?.lumaKey) {
+      gl.uniform1i(this.uUseLumaKeyLoc, 1);
+      gl.uniform1f(this.uLumaThreshLoc, extras.lumaKey.threshold);
+      gl.uniform1f(this.uLumaTolLoc, extras.lumaKey.tolerance);
+      gl.uniform1f(this.uLumaSoftLoc, extras.lumaKey.softness);
+    } else {
+      gl.uniform1i(this.uUseLumaKeyLoc, 0);
+    }
+    if (extras?.mask) {
+      gl.uniform1i(this.uMaskTypeLoc, extras.mask.type);
+      gl.uniform4f(
+        this.uMaskRectLoc,
+        extras.mask.x,
+        extras.mask.y,
+        extras.mask.width,
+        extras.mask.height
+      );
+      gl.uniform1f(this.uMaskFeatherLoc, extras.mask.feather);
+      gl.uniform1f(this.uMaskRotRadLoc, extras.mask.rotationRad);
+      gl.uniform1i(this.uMaskInvertLoc, extras.mask.invert ? 1 : 0);
+    } else {
+      gl.uniform1i(this.uMaskTypeLoc, 0);
     }
     gl.uniform1i(this.uRotationLoc, rotation);
     gl.uniform1i(this.uFlipLoc, flip ? 1 : 0);
@@ -1335,8 +1435,8 @@ export class PreviewCompositor {
               const effMw = mw * Math.max(0.1, 1 - crop.left - crop.right);
               const effMh = mh * Math.max(0.1, 1 - crop.top - crop.bottom);
               const fitScale = Math.min(W / Math.max(1, effMw), H / Math.max(1, effMh));
-              const dw = effMw * fitScale * tr.scale * transScale;
-              const dh = effMh * fitScale * tr.scale * transScale;
+              const dw = effMw * fitScale * tr.scale * tr.scaleX * transScale;
+              const dh = effMh * fitScale * tr.scale * tr.scaleY * transScale;
               const dx = (W - dw) / 2 + tr.x * W + transDx;
               const dy = (H - dh) / 2 + tr.y * H + transDy;
 
@@ -1362,13 +1462,53 @@ export class PreviewCompositor {
                 ctx.roundRect(cx, cy, dw, dh, rad);
                 ctx.clip();
               };
-              if (Math.abs(tr.rotation) > 0.05) {
+              const clipShapeMask = (cx: number, cy: number) => {
+                const m = clip.mask;
+                if (!m) return;
+                const mx = cx + m.x * dw;
+                const my = cy + m.y * dh;
+                const mwBox = Math.max(4, m.width * dw);
+                const mhBox = Math.max(4, m.height * dh);
+                ctx.save();
+                ctx.translate(mx, my);
+                if (m.rotation) ctx.rotate((m.rotation * Math.PI) / 180);
+                ctx.beginPath();
+                if (m.shape === 'circle') {
+                  ctx.ellipse(0, 0, mwBox / 2, mhBox / 2, 0, 0, Math.PI * 2);
+                } else if (m.shape === 'rect') {
+                  ctx.rect(-mwBox / 2, -mhBox / 2, mwBox, mhBox);
+                } else {
+                  ctx.rect(-dw * 2, -dh * 2, dw * 2, dh * 4);
+                }
+                if (m.invert) {
+                  ctx.rect(-dw * 2, -dh * 2, dw * 4, dh * 4);
+                  ctx.restore();
+                  ctx.clip('evenodd');
+                } else {
+                  ctx.restore();
+                  ctx.clip();
+                }
+              };
+              const hasSkew = Math.abs(tr.skewX) > 0.05 || Math.abs(tr.skewY) > 0.05;
+              if (Math.abs(tr.rotation) > 0.05 || hasSkew) {
                 ctx.translate(dx + dw / 2, dy + dh / 2);
                 ctx.rotate((tr.rotation * Math.PI) / 180);
+                if (hasSkew) {
+                  ctx.transform(
+                    1,
+                    Math.tan((tr.skewY * Math.PI) / 180),
+                    Math.tan((tr.skewX * Math.PI) / 180),
+                    1,
+                    0,
+                    0
+                  );
+                }
                 clipRoundRect(-dw / 2, -dh / 2);
+                clipShapeMask(-dw / 2, -dh / 2);
                 ctx.drawImage(srcForDraw, drawX0, drawY0, drawW0, drawH0, -dw / 2, -dh / 2, dw, dh);
               } else {
                 clipRoundRect(dx, dy);
+                clipShapeMask(dx, dy);
                 ctx.drawImage(srcForDraw, drawX0, drawY0, drawW0, drawH0, dx, dy, dw, dh);
               }
             }
@@ -1513,26 +1653,41 @@ export class PreviewCompositor {
             const effMw = mw * Math.max(0.1, 1 - crop.left - crop.right);
             const effMh = mh * Math.max(0.1, 1 - crop.top - crop.bottom);
             const fitScale = Math.min(W / Math.max(1, effMw), H / Math.max(1, effMh));
-            const dw = effMw * fitScale * tr.scale * transScale;
-            const dh = effMh * fitScale * tr.scale * transScale;
+            const dw = effMw * fitScale * tr.scale * tr.scaleX * transScale;
+            const dh = effMh * fitScale * tr.scale * tr.scaleY * transScale;
             const dx = (W - dw) / 2 + tr.x * W + transDx;
             const dy = (H - dh) / 2 + tr.y * H + transDy;
             const lut = this.luts.getPackedLut(clip.grade);
             const angleRad = (tr.rotation * Math.PI) / 180;
+            const skewXRad = (tr.skewX * Math.PI) / 180;
+            const skewYRad = (tr.skewY * Math.PI) / 180;
             const parsedKey = clip.chromaKey ? hexToRgba(clip.chromaKey.color) : undefined;
+            const maskTypeNum: 1 | 2 | 3 | undefined = clip.mask
+              ? clip.mask.shape === 'circle'
+                ? 1
+                : clip.mask.shape === 'rect'
+                ? 2
+                : 3
+              : undefined;
             const extras: DrawVisualExtras | undefined =
               crop.left > 0 ||
               crop.right > 0 ||
               crop.top > 0 ||
               crop.bottom > 0 ||
               (clip.transform?.cornerRadius ?? 0) > 0 ||
-              parsedKey
+              Math.abs(skewXRad) > 1e-4 ||
+              Math.abs(skewYRad) > 1e-4 ||
+              parsedKey ||
+              clip.lumaKey ||
+              clip.mask
                 ? {
                     cropLeft: crop.left,
                     cropRight: crop.right,
                     cropTop: crop.top,
                     cropBottom: crop.bottom,
                     cornerRadius: clip.transform?.cornerRadius ?? 0,
+                    skewXRad,
+                    skewYRad,
                     chromaKey: parsedKey
                       ? {
                           r: parsedKey.r,
@@ -1542,6 +1697,26 @@ export class PreviewCompositor {
                           blend: Math.min(0.3, Math.max(0, clip.chromaKey!.blend ?? 0.08)),
                         }
                       : undefined,
+                    lumaKey: clip.lumaKey
+                      ? {
+                          threshold: Math.min(1, Math.max(0, clip.lumaKey.threshold)),
+                          tolerance: Math.min(0.5, Math.max(0.005, clip.lumaKey.tolerance)),
+                          softness: Math.min(0.5, Math.max(0, clip.lumaKey.softness ?? 0.04)),
+                        }
+                      : undefined,
+                    mask:
+                      clip.mask && maskTypeNum
+                        ? {
+                            type: maskTypeNum,
+                            x: clip.mask.x,
+                            y: clip.mask.y,
+                            width: Math.max(0.05, clip.mask.width),
+                            height: Math.max(0.05, clip.mask.height),
+                            feather: Math.min(0.5, Math.max(0, clip.mask.feather)),
+                            rotationRad: ((clip.mask.rotation ?? 0) * Math.PI) / 180,
+                            invert: Boolean(clip.mask.invert),
+                          }
+                        : undefined,
                   }
                 : undefined;
             glRenderer.drawSource(drawable, dx, dy, dw, dh, lut, alpha, rotation, flip, texKey, angleRad, extras, slotKey);
