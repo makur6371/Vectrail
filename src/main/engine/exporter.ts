@@ -22,6 +22,24 @@ import { trackAudioActivity, WaveformEnvelopeInput } from '../../shared/audioLev
 import { detectSilenceCandidates, mapTranscriptToTimeline } from '../../shared/transcriptEdit';
 import { checkHardwareEncoders, FFMPEG_BIN, runFfmpegBuffer } from './ffmpeg';
 
+function formatFfmpegFailure(stderr: string, code: number | null): string {
+  const lines = stderr
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const diagLines = lines.filter(
+    (l) =>
+      /error|invalid|failed|no such|unable|cannot|changed without/i.test(l) &&
+      !/^conversion failed!?$/i.test(l)
+  );
+  const tail = stderr.slice(-800).trim();
+  if (diagLines.length > 0) {
+    const headline = diagLines.slice(-4).join('\n');
+    return tail && !tail.includes(headline) ? `${headline}\n${tail}` : tail || headline;
+  }
+  return tail || `FFmpeg failed with code ${code}`;
+}
+
 function buildNormalizedCropFilter(transform?: Clip['transform']): string | undefined {
   const crop = normalizeCrop(transform);
   if (crop.left <= 0.001 && crop.right <= 0.001 && crop.top <= 0.001 && crop.bottom <= 0.001) {
@@ -742,7 +760,7 @@ export class ExportManager {
             this.emit();
             resolve();
           } else {
-            reject(new Error(stderr.slice(-800) || `FFmpeg failed with code ${code}`));
+            reject(new Error(formatFfmpegFailure(stderr, code)));
           }
         });
       });
@@ -1015,7 +1033,13 @@ export class ExportManager {
       }
     };
 
-    const finalizeClipChain = (inputExpr: string, ops: string[], xExpr: string, yExpr: string) => {
+    const finalizeClipChain = (
+      inputExpr: string,
+      ops: string[],
+      xExpr: string,
+      yExpr: string,
+      dynamicScaleOp?: string
+    ) => {
       let currentInput = inputExpr;
       let localOps = ops;
       if (
@@ -1060,6 +1084,7 @@ export class ExportManager {
         }
       }
       appendFadesAndReveal(localOps);
+      const dynamicScaleSuffix = dynamicScaleOp ? `,${dynamicScaleOp}` : '';
       if (plan.reveal && plan.reveal.kind === 'wipe') {
         const rStart = Math.max(0, plan.reveal.start - layerStart);
         const rEnd = Math.min(layerDur, Math.max(rStart + 0.02, plan.reveal.end - layerStart));
@@ -1075,14 +1100,15 @@ export class ExportManager {
             `${splitA}trim=start=0:end=${rEnd.toFixed(4)},setpts=PTS-STARTPTS,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='${wipeExpr}'${preTag}`
           );
           filterSteps.push(`${splitB}trim=start=${rEnd.toFixed(4)},setpts=PTS-STARTPTS${postTag}`);
-          filterSteps.push(`${preTag}${postTag}concat=n=2:v=1:a=0,setpts=PTS+${layerStart.toFixed(4)}/TB${outTag}`);
+          filterSteps.push(`${preTag}${postTag}concat=n=2:v=1:a=0${dynamicScaleSuffix},setpts=PTS+${layerStart.toFixed(4)}/TB${outTag}`);
         } else {
           filterSteps.push(
-            `${currentInput}${localOps.join(',')},geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='${wipeExpr}',setpts=PTS+${layerStart.toFixed(4)}/TB${outTag}`
+            `${currentInput}${localOps.join(',')},geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='${wipeExpr}'${dynamicScaleSuffix},setpts=PTS+${layerStart.toFixed(4)}/TB${outTag}`
           );
         }
         return { label: outTag, xExpr: finalXExpr, yExpr: finalYExpr };
       }
+      if (dynamicScaleOp) localOps.push(dynamicScaleOp);
       localOps.push(`setpts=PTS+${layerStart.toFixed(4)}/TB`);
       filterSteps.push(`${currentInput}${localOps.join(',')}${outTag}`);
       return { label: outTag, xExpr: finalXExpr, yExpr: finalYExpr };
@@ -1180,28 +1206,30 @@ export class ExportManager {
     if (stabOp) ops.push(stabOp);
     if (cropOp) ops.push(cropOp);
     if (scaleKf.animated) {
-      ops.push(
-        `scale=${size.width}:${size.height}:force_original_aspect_ratio=decrease:flags=lanczos+accurate_rnd`,
-        `scale=w='max(2,trunc(iw*(${scaleKf.expr})/2)*2)':h=-2:eval=frame:flags=lanczos`
-      );
+      ops.push(`scale=${size.width}:${size.height}:force_original_aspect_ratio=decrease:flags=lanczos+accurate_rnd`);
     } else if (plan.reveal?.kind === 'zoomIn') {
-      const rStart = Math.max(0, plan.reveal.start - layerStart);
-      const rDur = Math.max(0.02, plan.reveal.end - plan.reveal.start);
-      const raw = `min(1,max(0,(t-${rStart.toFixed(4)})/${rDur.toFixed(4)}))`;
-      const smooth = `(${raw}*${raw}*(3-2*${raw}))`;
-      ops.push(
-        `scale=${scaledW}:${scaledH}:force_original_aspect_ratio=decrease:flags=lanczos+accurate_rnd`,
-        `scale=w='max(2,trunc(iw*(0.78+0.22*${smooth})/2)*2)':h=-2:eval=frame:flags=lanczos`
-      );
+      ops.push(`scale=${scaledW}:${scaledH}:force_original_aspect_ratio=decrease:flags=lanczos+accurate_rnd`);
     } else if ((tf?.cornerRadius ?? 0) > 0.001 && !hasKfs) {
       const exactBox = computeFittedDimensions(asset.width, asset.height, scaledW, scaledH, tf);
       ops.push(`scale=${exactBox.w}:${exactBox.h}:flags=lanczos+accurate_rnd`);
     } else {
       ops.push(`scale=${scaledW}:${scaledH}:force_original_aspect_ratio=decrease:flags=lanczos+accurate_rnd`);
     }
+    // Keep frame dimensions constant through lut3d, keying, rotate, geq, and fades; FFmpeg 9.1+
+    // rejects per-frame dimension changes in downstream filters before overlay.
     if (lut) ops.push(lut);
     ops.push('format=rgba');
     if (keyOp) ops.push(keyOp);
+    let dynamicScaleOp: string | undefined;
+    if (scaleKf.animated) {
+      dynamicScaleOp = `scale=w='max(2,trunc(iw*(${scaleKf.expr})/2)*2)':h=-2:eval=frame:flags=lanczos`;
+    } else if (plan.reveal?.kind === 'zoomIn') {
+      const rStart = Math.max(0, plan.reveal.start - layerStart);
+      const rDur = Math.max(0.02, plan.reveal.end - plan.reveal.start);
+      const raw = `min(1,max(0,(t-${rStart.toFixed(4)})/${rDur.toFixed(4)}))`;
+      const smooth = `(${raw}*${raw}*(3-2*${raw}))`;
+      dynamicScaleOp = `scale=w='max(2,trunc(iw*(0.78+0.22*${smooth})/2)*2)':h=-2:eval=frame:flags=lanczos`;
+    }
 
     if (rotKf.animated) {
       const radExpr = `((${rotKf.expr})*PI/180)`;
@@ -1224,6 +1252,6 @@ export class ExportManager {
     const overlayY = yKf.animated
       ? `(H-h)/2+(${yKf.expr})*${size.height}`
       : yExpr;
-    return finalizeClipChain(`[${inIdx}:v]`, ops, overlayX, overlayY);
+    return finalizeClipChain(`[${inIdx}:v]`, ops, overlayX, overlayY, dynamicScaleOp);
   }
 }

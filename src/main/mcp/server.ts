@@ -28,8 +28,29 @@ export function ensureRuntimeBridgeScript(): string {
   const src = findBridgeScript();
   const dest = path.join(getCacheDir('Runtime'), 'vectrail-mcp-bridge.js');
   try {
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
     if (fs.existsSync(src)) {
       fs.copyFileSync(src, dest);
+      return dest;
+    }
+    // In unbuilt test/dev runs (before `npm run build`), transpile bridge.ts into the Runtime bridge path.
+    const tsCandidates = [
+      path.resolve(__dirname, './bridge.ts'),
+      path.resolve(process.cwd(), 'src/main/mcp/bridge.ts'),
+    ];
+    const tsSrc = tsCandidates.find((p) => fs.existsSync(p));
+    if (tsSrc) {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const ts = require('typescript') as typeof import('typescript');
+      const raw = fs.readFileSync(tsSrc, 'utf8');
+      const compiled = ts.transpileModule(raw, {
+        compilerOptions: {
+          module: ts.ModuleKind.CommonJS,
+          target: ts.ScriptTarget.ES2022,
+          esModuleInterop: true,
+        },
+      });
+      fs.writeFileSync(dest, compiled.outputText, 'utf8');
       return dest;
     }
   } catch {
