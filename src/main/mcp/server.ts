@@ -234,10 +234,13 @@ export class MCPServer {
 
     if (method === 'initialize') {
       const clientInfo = (params.clientInfo as { name?: string } | undefined)?.name ?? (fallbackClient || 'Agent');
-      const normalized = clientInfo.toLowerCase().includes('claude')
+      const clientLower = clientInfo.toLowerCase();
+      const normalized = clientLower.includes('claude')
         ? 'Claude'
-        : clientInfo.toLowerCase().includes('codex') || clientInfo.toLowerCase().includes('chatgpt')
+        : clientLower.includes('codex') || clientLower.includes('chatgpt')
         ? 'Codex'
+        : clientLower.includes('gemini') || clientLower.includes('antigravity') || clientLower === 'agy'
+        ? 'Gemini'
         : clientInfo;
       this.clients.set(normalized, { id: normalized, name: normalized, lastSeen: Date.now() });
       this.onStatusChange?.();

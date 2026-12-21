@@ -349,7 +349,12 @@ export interface AgentCursorState {
 }
 
 export type MagicStage = 'looking' | 'analyzing' | 'thinking' | 'editing';
-export type MagicBackend = 'cloud' | 'local' | 'codex' | 'claude';
+export type CliMagicBackend = 'codex' | 'claude' | 'gemini';
+export type MagicBackend = 'cloud' | 'local' | CliMagicBackend;
+
+export function isCliMagicBackend(backend: MagicBackend): backend is CliMagicBackend {
+  return backend === 'codex' || backend === 'claude' || backend === 'gemini';
+}
 
 export interface MagicProcessStep {
   id: string;

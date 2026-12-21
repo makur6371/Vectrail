@@ -83,6 +83,7 @@ import {
   detectAcousticSilence,
   extractFrameJpeg,
   extractWaveform,
+  inspectExportQa,
   measureAudioLoudness,
 } from '../engine/ffmpeg';
 import { MediaImportService } from '../plugins/media-import/service';
@@ -544,6 +545,20 @@ export const MCP_TOOL_DEFINITIONS: MCPToolDefinition[] = [
   def('save_project', 'Save project', 'Saves the current project file.', { path: str('Optional .vectrail file path for first-time save.'), title: str('Optional project title.') }),
   def('export', 'Export', 'Exports the timeline to MP4 or WAV using FFmpeg.', { name: str('Output base name.'), format: { type: 'string', enum: ['video', 'audio'] }, shape: { type: 'string', enum: ['original', 'vertical', 'square', 'portrait'] }, height: { type: 'integer' }, codec: { type: 'string', enum: ['h264', 'hevc'] }, quality: { type: 'string', enum: ['high', 'web'] }, include_audio: bool('Include audio.'), loudness: num('Target LUFS (-40..-5).'), range_only: bool('In/out range only.'), reframe_x: num('0..1.'), reframe_y: num('0..1.'), wait: bool('Wait for export completion.') }),
   def('export_status', 'Export status', 'Lists active and finished export jobs.', {}, [], true),
+  def(
+    'verify_export',
+    'Verify exported file QA',
+    'Read-only QA check on an exported media file: probes streams (resolution, CFR/VFR, fps, frame count, audio sample rate) and scans for black frames via FFmpeg blackdetect. Defaults to the latest finished export.',
+    {
+      file_path: str('Optional absolute path to exported MP4/WAV. Defaults to latest finished export.'),
+      min_black_duration: num('Minimum black duration in seconds (default 0.01 to catch single 60fps frames).'),
+      pixel_threshold: num('blackdetect pix_th 0.01..0.5 (default 0.10).'),
+      expected_fps: num('Optional expected video fps.'),
+      expected_sample_rate: { type: 'integer', description: 'Optional expected audio sample rate (default 48000).' },
+    },
+    [],
+    true
+  ),
   def(
     'resolve_media_link',
     'Resolve media link',
@@ -2974,6 +2989,24 @@ async function executeMCPTool(
 
     case 'export_status':
       return jsonOut(store.exports.list());
+
+    case 'verify_export': {
+      let target = typeof args.file_path === 'string' && args.file_path.trim() ? args.file_path.trim() : '';
+      if (!target) {
+        const finished = store.exports.list().filter((j) => j.status === 'done' && j.file);
+        target = finished[finished.length - 1]?.file ?? '';
+      }
+      if (!target) {
+        throw new Error('No file_path provided and no finished export job found.');
+      }
+      const report = await inspectExportQa(target, {
+        minBlackDuration: asNum(args.min_black_duration),
+        blackPixelThreshold: asNum(args.pixel_threshold),
+        expectedFps: asNum(args.expected_fps),
+        expectedSampleRate: asNum(args.expected_sample_rate),
+      });
+      return jsonOut(report);
+    }
 
     case 'resolve_media_link': {
       const input = String(args.input ?? '').trim();

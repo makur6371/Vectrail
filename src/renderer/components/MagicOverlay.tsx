@@ -580,6 +580,7 @@ function agentColorFor(name: string): string {
   const lower = name.toLowerCase();
   if (lower.includes('claude')) return '#D97757';
   if (lower.includes('codex') || lower.includes('chatgpt')) return '#10A37F';
+  if (lower.includes('gemini') || lower.includes('antigravity') || lower === 'agy') return '#4285F4';
   if (lower.includes('cloud')) return '#FF6B35';
   if (lower.includes('local')) return '#EAECEF';
   return '#30D158';

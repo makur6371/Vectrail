@@ -121,6 +121,8 @@ export const TitleBar: React.FC<TitleBarProps> = ({
         return { label: 'Claude', dot: '#D97757' };
       case 'codex':
         return { label: 'Codex', dot: '#10A37F' };
+      case 'gemini':
+        return { label: 'Gemini', dot: '#4285F4' };
       case 'cloud':
         return { label: L('云端 AI', 'Cloud AI'), dot: '#FF6B35' };
       default:

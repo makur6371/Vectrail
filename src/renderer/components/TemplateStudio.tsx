@@ -13,7 +13,8 @@ import {
   Upload,
   Wand2,
 } from 'lucide-react';
-import type { MagicBackend } from '../../main/magic/agentConnect';
+import type { CliMagicBackend, MagicBackend } from '../../main/magic/agentConnect';
+import { isCliMagicBackend } from '../../shared/types';
 import type { EditorSnapshot } from '../../main/state';
 import {
   applyCodeMotionPresetLines,
@@ -51,7 +52,7 @@ export const TemplateStudio: React.FC<{
   project: Project;
   backend: MagicBackend;
   isRunning: boolean;
-  cliModels: Record<'claude' | 'codex', string>;
+  cliModels: Record<CliMagicBackend, string>;
   cliEffort: string;
   onApplyPrompt: (prompt: string, customizeOnly?: boolean) => void;
   onSubmitTemplate: (
@@ -508,8 +509,8 @@ export const TemplateStudio: React.FC<{
                         disabled={isRunning}
                         onClick={() =>
                           onSubmitTemplate(targetPrompt, backend, {
-                            model: backend === 'claude' || backend === 'codex' ? cliModels[backend] || undefined : undefined,
-                            effort: backend === 'claude' || backend === 'codex' ? cliEffort || undefined : undefined,
+                            model: isCliMagicBackend(backend) ? cliModels[backend] || undefined : undefined,
+                            effort: isCliMagicBackend(backend) ? cliEffort || undefined : undefined,
                           })
                         }
                         className="px-2.5 py-1 rounded-full text-[10px] font-semibold disabled:opacity-40"

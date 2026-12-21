@@ -820,7 +820,7 @@ export const App: React.FC = () => {
   const displayProject = magicPreviewProj ?? snap.project;
 
   const workerNameFor = (b: MagicBackend): string =>
-    b === 'claude' ? 'Claude' : b === 'codex' ? 'Codex' : b === 'cloud' ? 'Cloud AI' : 'Local';
+    b === 'claude' ? 'Claude' : b === 'codex' ? 'Codex' : b === 'gemini' ? 'Gemini' : b === 'cloud' ? 'Cloud AI' : 'Local';
 
   const handleStopMagic = () => {
     if (magicShow?.kind === 'replay') {
