@@ -12,7 +12,9 @@ import { planLocalMagic } from '../../shared/localMagic';
 import { buildClipLabels, buildMarkerLabels, findMentions } from '../../shared/magicMentions';
 import { clipName, cloneProject, trackLabel } from '../../shared/project';
 import {
+  CliMagicBackend,
   CloudAiConfig,
+  isCliMagicBackend,
   MagicBackend,
   MagicProcessStep,
   MagicProgressEvent,
@@ -56,7 +58,7 @@ export function getMcpStdioTarget(): McpStdioTargetInfo {
 function resolveWinCliCommand(
   cli: string,
   args: string[],
-  backend: 'codex' | 'claude'
+  backend: CliMagicBackend
 ): { bin: string; args: string[]; shell: boolean } {
   if (process.platform !== 'win32' || !/\.(cmd|bat)$/i.test(cli)) {
     return { bin: cli, args, shell: false };
@@ -84,7 +86,7 @@ function resolveWinCliCommand(
     if (nodeBin && fs.existsSync(codexJs)) {
       return { bin: nodeBin, args: [codexJs, ...args], shell: false };
     }
-  } else {
+  } else if (backend === 'claude') {
     const claudeExe = path.join(shimDir, 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe');
     if (fs.existsSync(claudeExe)) {
       return { bin: claudeExe, args, shell: false };
@@ -124,7 +126,8 @@ function findOnPath(cmd: string): string | undefined {
   return undefined;
 }
 
-export type { MagicBackend };
+export { isCliMagicBackend };
+export type { CliMagicBackend, MagicBackend };
 
 interface ActiveMagicControl {
   runId: string;
@@ -169,6 +172,8 @@ function workerDisplayName(backend: MagicBackend): string {
       return 'Claude';
     case 'codex':
       return 'Codex';
+    case 'gemini':
+      return 'Gemini';
     case 'cloud':
       return 'Cloud AI';
     default:
@@ -846,8 +851,14 @@ export async function runMagicPrompt(
         };
       }
     } else {
-      const cli = backend === 'codex' ? findOnPath('codex') : findOnPath('claude');
+      const cliCmd = backend === 'codex' ? 'codex' : backend === 'gemini' ? 'agy' : 'claude';
+      const cli = findOnPath(cliCmd);
       if (!cli) {
+        if (backend === 'gemini') {
+          throw new Error(
+            'Gemini (Antigravity CLI "agy") was not found on PATH. Install agy and connect vectrail MCP in ~/.gemini/config/mcp_config.json.'
+          );
+        }
         throw new Error(`${worker} CLI was not found on PATH. Connect ${worker} in Settings -> AI Agents.`);
       }
 
@@ -931,7 +942,7 @@ export async function runMagicPrompt(
       }
 
       outcome = await new Promise<{ ok: boolean; summary: string; steps?: string[] }>((resolve, reject) => {
-        const resolved = resolveWinCliCommand(cli, args, backend === 'codex' ? 'codex' : 'claude');
+        const resolved = resolveWinCliCommand(cli, args, backend as CliMagicBackend);
         const proc: ChildProcess = spawn(resolved.bin, resolved.args, {
           cwd: os.tmpdir(),
           windowsHide: true,

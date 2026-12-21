@@ -28,7 +28,8 @@ import {
   Transcript,
 } from '../../shared/types';
 import { AppThemeName, THEMES } from '../../shared/themes';
-import type { MagicBackend } from '../../main/magic/agentConnect';
+import type { CliMagicBackend, MagicBackend } from '../../main/magic/agentConnect';
+import { isCliMagicBackend } from '../../shared/types';
 import { MCPStatusInfo } from '../../preload';
 import { buildMcpSetupPrompt } from '../../shared/mcpPrompt';
 import { computeExportRenderSize, formatTimecode, projectDuration } from '../../shared/project';
@@ -492,7 +493,7 @@ const MAGIC_TAB_STORAGE_KEY = 'vectrail.magicTab.v1';
 export function loadSavedMagicTab(): MagicBackend {
   try {
     const v = localStorage.getItem(MAGIC_TAB_STORAGE_KEY);
-    if (v === 'claude' || v === 'codex' || v === 'cloud' || v === 'local') return v;
+    if (v === 'claude' || v === 'codex' || v === 'gemini' || v === 'cloud' || v === 'local') return v;
   } catch {
     // ignore storage errors
   }
@@ -515,7 +516,7 @@ function formatClockTime(ts: number): string {
   return `${hh}:${mm}:${ss}`;
 }
 
-const MAGIC_AGENT_MODELS: Record<'claude' | 'codex', Array<{ id: string; label: string; labelZh?: string }>> = {
+const MAGIC_AGENT_MODELS: Record<CliMagicBackend, Array<{ id: string; label: string; labelZh?: string }>> = {
   claude: [
     { id: '', label: 'CLI Default', labelZh: 'CLI 默认' },
     { id: 'claude-sonnet-4-6', label: 'Sonnet 4.6' },
@@ -527,6 +528,12 @@ const MAGIC_AGENT_MODELS: Record<'claude' | 'codex', Array<{ id: string; label: 
     { id: 'gpt-5.4', label: 'GPT-5.4' },
     { id: 'gpt-5.2', label: 'GPT-5.2' },
     { id: 'gpt-5.3-codex', label: 'GPT-5.3 Codex' },
+  ],
+  gemini: [
+    { id: '', label: 'CLI Default', labelZh: 'CLI 默认' },
+    { id: 'gemini-4-neon', label: 'Gemini 4 Neon' },
+    { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen' },
+    { id: 'gemini-4-helium', label: 'Gemini 4 Helium' },
   ],
 };
 
@@ -594,14 +601,18 @@ export const MagicPopover: React.FC<{
   const { locale, L } = useI18n();
   const [cloudReady, setCloudReady] = useState(false);
   const [cloudModel, setCloudModel] = useState('gpt-4o-mini');
-  const [cliModels, setCliModels] = useState<Record<'claude' | 'codex', string>>(() => {
+  const [cliModels, setCliModels] = useState<Record<CliMagicBackend, string>>(() => {
+    const defaults: Record<CliMagicBackend, string> = { claude: '', codex: '', gemini: '' };
     try {
       const raw = localStorage.getItem('vectrail.magicCliModels.v2');
-      if (raw) return JSON.parse(raw) as Record<'claude' | 'codex', string>;
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<Record<CliMagicBackend, string>>;
+        return { ...defaults, ...parsed };
+      }
     } catch {
       // ignore
     }
-    return { claude: '', codex: '' };
+    return defaults;
   });
   const [cliEffort, setCliEffort] = useState<string>(() => {
     try {
@@ -674,6 +685,7 @@ export const MagicPopover: React.FC<{
   const backends: Array<{ id: MagicBackend; label: string; dot: string }> = [
     { id: 'claude', label: 'Claude', dot: '#D97757' },
     { id: 'codex', label: 'Codex', dot: '#10A37F' },
+    { id: 'gemini', label: 'Gemini', dot: '#4285F4' },
     { id: 'cloud', label: L('云端 AI', 'Cloud AI'), dot: '#FF6B35' },
     { id: 'local', label: L('本地引擎', 'Local'), dot: 'var(--text)' },
   ];
@@ -704,7 +716,7 @@ export const MagicPopover: React.FC<{
 
   const submitWithOptions = () => {
     if (isRunning) return;
-    if (backend === 'claude' || backend === 'codex') {
+    if (isCliMagicBackend(backend)) {
       onSubmit(prompt, backend, { model: cliModels[backend], effort: cliEffort });
     } else {
       onSubmit(prompt, backend);
@@ -850,7 +862,7 @@ export const MagicPopover: React.FC<{
                 <span>{L('切换后自动作为下次默认', 'Remembers your pick')}</span>
               </div>
         <div
-          className="grid grid-cols-4 gap-0.5 p-0.5 rounded-lg"
+          className="grid grid-cols-5 gap-0.5 p-0.5 rounded-lg"
           style={{ background: 'var(--bg)' }}
         >
           {backends.map((b) => {
@@ -859,7 +871,7 @@ export const MagicPopover: React.FC<{
               <button
                 key={b.id}
                 onClick={() => selectTab(b.id)}
-                className="inline-flex items-center justify-center gap-1.5 h-7 rounded-md text-[11px] font-semibold transition-colors"
+                className="inline-flex items-center justify-center gap-1 h-7 px-0.5 rounded-md text-[10.5px] font-semibold whitespace-nowrap transition-colors"
                 style={{
                   background: active ? 'var(--raised)' : 'transparent',
                   color: active ? 'var(--text)' : 'var(--text-dim)',
@@ -1192,6 +1204,7 @@ export const MagicPopover: React.FC<{
                     { id: 'all', label: L('全部', 'All') },
                     { id: 'claude', label: 'Claude' },
                     { id: 'codex', label: 'Codex' },
+                    { id: 'gemini', label: 'Gemini' },
                     { id: 'cloud', label: L('云端', 'Cloud') },
                     { id: 'local', label: L('本地', 'Local') },
                     { id: 'external', label: 'MCP' },
@@ -1237,8 +1250,8 @@ export const MagicPopover: React.FC<{
                   <div>{L('暂无操作过程与记录。', 'No operation logs yet.')}</div>
                   <div className="text-[10.5px]" style={{ color: 'var(--text-faint)' }}>
                     {L(
-                      '无论使用 Claude、Codex、云端 AI、本地引擎，还是外部 MCP 客户端，所有执行步骤与历史都会记录在这里。',
-                      'Runs from Claude, Codex, Cloud AI, Local, or external MCP clients appear here with step-by-step details.'
+                      '无论使用 Claude、Codex、Gemini、云端 AI、本地引擎，还是外部 MCP 客户端，所有执行步骤与历史都会记录在这里。',
+                      'Runs from Claude, Codex, Gemini, Cloud AI, Local, or external MCP clients appear here with step-by-step details.'
                     )}
                   </div>
                 </div>
@@ -1809,8 +1822,8 @@ export const SettingsModal: React.FC<{
               </div>
               <div className="text-[10px] leading-relaxed" style={{ color: 'var(--text-faint)' }}>
                 {L(
-                  '适用于 Claude Code、Codex、WorkBuddy、Cursor、Windsurf、Cherry Studio 等任意 Agent。复制后发送给目标 Agent，由它按自身格式自动完成配置，想配给谁就配给谁。',
-                  'Works with Claude Code, Codex, WorkBuddy, Cursor, Windsurf, Cherry Studio, or any custom Agent. Paste it to your Agent so it configures Vectrail MCP itself.'
+                  '适用于 Claude Code、Codex、Antigravity (Gemini)、WorkBuddy、Cursor、Windsurf、Cherry Studio 等任意 Agent。复制后发送给目标 Agent，由它按自身格式自动完成配置，想配给谁就配给谁。',
+                  'Works with Claude Code, Codex, Antigravity (Gemini), WorkBuddy, Cursor, Windsurf, Cherry Studio, or any custom Agent. Paste it to your Agent so it configures Vectrail MCP itself.'
                 )}
               </div>
             </div>

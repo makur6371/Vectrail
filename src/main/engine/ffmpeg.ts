@@ -239,21 +239,42 @@ export async function probeMediaAsset(filePath: string): Promise<MediaAsset> {
       avg_frame_rate?: string;
       r_frame_rate?: string;
       duration?: string;
+      nb_frames?: string;
     }>;
   };
   const streams = info.streams ?? [];
   const vStream = streams.find((s) => s.codec_type === 'video');
   const aStream = streams.find((s) => s.codec_type === 'audio');
   const kind: MediaKind = vStream && !AUDIO_EXTS.has(ext) ? 'video' : 'audio';
-  let duration = Number.parseFloat(info.format?.duration ?? vStream?.duration ?? aStream?.duration ?? '0') || 0;
-  if (duration <= 0) duration = 1;
 
+  let rawFps = 0;
   let fps = 30;
   const rateStr = vStream?.avg_frame_rate || vStream?.r_frame_rate;
   if (rateStr && rateStr.includes('/')) {
     const [num, den] = rateStr.split('/').map(Number);
-    if (num > 0 && den > 0) fps = standardFPS(num / den);
+    if (num > 0 && den > 0) {
+      rawFps = num / den;
+      fps = standardFPS(rawFps);
+    }
   }
+
+  const parsePos = (raw?: string): number => {
+    const v = Number.parseFloat(raw ?? '');
+    return Number.isFinite(v) && v > 0 ? v : 0;
+  };
+  const formatDur = parsePos(info.format?.duration);
+  const vDur = parsePos(vStream?.duration);
+  const aDur = parsePos(aStream?.duration);
+  const nbFrames = Number.parseInt(vStream?.nb_frames ?? '', 10);
+  const framesDur = Number.isFinite(nbFrames) && nbFrames > 0 && rawFps > 0 ? nbFrames / rawFps : 0;
+
+  let duration = 0;
+  if (kind === 'video') {
+    duration = vDur || framesDur || formatDur || aDur;
+  } else {
+    duration = formatDur || aDur || vDur;
+  }
+  if (duration <= 0) duration = 1;
 
   return {
     id: newId(),
@@ -751,4 +772,240 @@ export async function measureAudioLoudness(filePath: string): Promise<AudioLoudn
   } catch {
     return {};
   }
+}
+
+let cachedFilterComplexFlag: '-/filter_complex' | '-filter_complex_script' | undefined;
+
+export async function getFilterComplexFileFlag(): Promise<'-/filter_complex' | '-filter_complex_script'> {
+  if (cachedFilterComplexFlag) return cachedFilterComplexFlag;
+  try {
+    const { stdout } = await execFileAsync(FFMPEG_BIN, ['-version'], { windowsHide: true, timeout: 6000 });
+    const match = stdout.match(/ffmpeg version (?:n)?(\d+)/i);
+    const major = match ? Number.parseInt(match[1], 10) : NaN;
+    cachedFilterComplexFlag = Number.isFinite(major) && major < 7 ? '-filter_complex_script' : '-/filter_complex';
+  } catch {
+    cachedFilterComplexFlag = '-/filter_complex';
+  }
+  return cachedFilterComplexFlag;
+}
+
+export const FILTER_COMPLEX_FILE_THRESHOLD = 16000;
+
+export async function pushFilterComplexArg(
+  args: string[],
+  filterGraph: string,
+  tmpDir: string,
+  options?: { threshold?: number; fileName?: string; flag?: '-/filter_complex' | '-filter_complex_script' }
+): Promise<{ usedFile: boolean; flag: string; filePath?: string }> {
+  const threshold = options?.threshold ?? FILTER_COMPLEX_FILE_THRESHOLD;
+  if (filterGraph.length <= threshold) {
+    args.push('-filter_complex', filterGraph);
+    return { usedFile: false, flag: '-filter_complex' };
+  }
+  const flag = options?.flag ?? (await getFilterComplexFileFlag());
+  const filePath = path.join(tmpDir, options?.fileName ?? 'filter_complex.txt');
+  fs.writeFileSync(filePath, filterGraph, 'utf8');
+  args.push(flag, filePath);
+  return { usedFile: true, flag, filePath };
+}
+
+export interface ExportQaBlackSegment {
+  start: number;
+  end: number;
+  duration: number;
+}
+
+export interface ExportQaReport {
+  ok: boolean;
+  filePath: string;
+  sizeBytes: number;
+  duration?: number;
+  bitRate?: number;
+  video?: {
+    codec?: string;
+    width?: number;
+    height?: number;
+    rFrameRate?: string;
+    avgFrameRate?: string;
+    fps?: number;
+    avgFps?: number;
+    nbFrames?: number;
+    isCfr?: boolean;
+  };
+  audio?: {
+    codec?: string;
+    sampleRate?: number;
+    channels?: number;
+  };
+  blackSegments: ExportQaBlackSegment[];
+  warnings: string[];
+  notes: string[];
+}
+
+function parseRationalFps(raw?: string): number | undefined {
+  if (!raw) return undefined;
+  const parts = raw.split('/');
+  if (parts.length === 2) {
+    const num = Number(parts[0]);
+    const den = Number(parts[1]);
+    if (Number.isFinite(num) && Number.isFinite(den) && den > 0) return num / den;
+    return undefined;
+  }
+  const val = Number(raw);
+  return Number.isFinite(val) && val > 0 ? val : undefined;
+}
+
+export async function inspectExportQa(
+  filePath: string,
+  options?: {
+    minBlackDuration?: number;
+    blackPixelThreshold?: number;
+    expectedFps?: number;
+    expectedWidth?: number;
+    expectedHeight?: number;
+    expectedSampleRate?: number;
+    timeoutMs?: number;
+  }
+): Promise<ExportQaReport> {
+  if (!filePath || !fs.existsSync(filePath)) {
+    throw new Error(`Export file not found: ${filePath}`);
+  }
+  const stat = fs.statSync(filePath);
+  const warnings: string[] = [];
+  const notes: string[] = [];
+  if (stat.size <= 0) {
+    warnings.push('Export file is empty (0 bytes).');
+  }
+
+  const timeoutMs = options?.timeoutMs ?? 120000;
+  const { stdout: probeOut } = await execFileAsync(
+    FFPROBE_BIN,
+    [
+      '-v', 'error',
+      '-show_entries', 'format=duration,bit_rate,size:stream=codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,sample_rate,channels,nb_frames',
+      '-of', 'json',
+      filePath,
+    ],
+    { windowsHide: true, timeout: 30000, maxBuffer: 4 * 1024 * 1024 }
+  );
+  const probe = JSON.parse(probeOut) as {
+    format?: { duration?: string; bit_rate?: string };
+    streams?: Array<{
+      codec_type?: string;
+      codec_name?: string;
+      width?: number;
+      height?: number;
+      r_frame_rate?: string;
+      avg_frame_rate?: string;
+      sample_rate?: string;
+      channels?: number;
+      nb_frames?: string;
+    }>;
+  };
+  const vStream = probe.streams?.find((s) => s.codec_type === 'video');
+  const aStream = probe.streams?.find((s) => s.codec_type === 'audio');
+
+  const durationRaw = Number(probe.format?.duration);
+  const bitRateRaw = Number(probe.format?.bit_rate);
+  const duration = Number.isFinite(durationRaw) ? Math.round(durationRaw * 1000) / 1000 : undefined;
+  const bitRate = Number.isFinite(bitRateRaw) ? Math.round(bitRateRaw) : undefined;
+
+  let video: ExportQaReport['video'];
+  if (vStream) {
+    const fps = parseRationalFps(vStream.r_frame_rate);
+    const avgFps = parseRationalFps(vStream.avg_frame_rate);
+    const nbFramesRaw = Number(vStream.nb_frames);
+    const isCfr = fps !== undefined && avgFps !== undefined ? Math.abs(fps - avgFps) <= 0.05 : undefined;
+    video = {
+      codec: vStream.codec_name,
+      width: vStream.width,
+      height: vStream.height,
+      rFrameRate: vStream.r_frame_rate,
+      avgFrameRate: vStream.avg_frame_rate,
+      fps: fps !== undefined ? Math.round(fps * 1000) / 1000 : undefined,
+      avgFps: avgFps !== undefined ? Math.round(avgFps * 1000) / 1000 : undefined,
+      nbFrames: Number.isFinite(nbFramesRaw) ? nbFramesRaw : undefined,
+      isCfr,
+    };
+    if (isCfr === false) {
+      warnings.push(`Video appears VFR (r_frame_rate=${vStream.r_frame_rate}, avg_frame_rate=${vStream.avg_frame_rate}).`);
+    }
+    if (options?.expectedFps && fps !== undefined && Math.abs(fps - options.expectedFps) > 0.1) {
+      warnings.push(`Video fps ${video.fps} differs from expected ${options.expectedFps}.`);
+    }
+    if (options?.expectedWidth && vStream.width && vStream.width !== options.expectedWidth) {
+      warnings.push(`Video width ${vStream.width} differs from expected ${options.expectedWidth}.`);
+    }
+    if (options?.expectedHeight && vStream.height && vStream.height !== options.expectedHeight) {
+      warnings.push(`Video height ${vStream.height} differs from expected ${options.expectedHeight}.`);
+    }
+  }
+
+  let audio: ExportQaReport['audio'];
+  if (aStream) {
+    const srRaw = Number(aStream.sample_rate);
+    const sampleRate = Number.isFinite(srRaw) ? srRaw : undefined;
+    audio = {
+      codec: aStream.codec_name,
+      sampleRate,
+      channels: aStream.channels,
+    };
+    const expectedSr = options?.expectedSampleRate ?? 48000;
+    if (sampleRate !== undefined && sampleRate !== expectedSr) {
+      warnings.push(`Audio sample rate is ${sampleRate} Hz (expected ${expectedSr} Hz).`);
+    }
+  }
+
+  const blackSegments: ExportQaBlackSegment[] = [];
+  if (vStream) {
+    const minBlack = Math.min(5, Math.max(0.005, options?.minBlackDuration ?? 0.01));
+    const pixTh = Math.min(0.5, Math.max(0.01, options?.blackPixelThreshold ?? 0.10));
+    const bdArgs = [
+      '-hide_banner',
+      '-nostats',
+      '-i', filePath,
+      '-vf', `blackdetect=d=${minBlack}:pix_th=${pixTh}`,
+      '-an',
+      '-f', 'null',
+      '-',
+    ];
+    let stderr = '';
+    try {
+      const res = await execFileAsync(FFMPEG_BIN, bdArgs, {
+        windowsHide: true,
+        timeout: timeoutMs,
+        maxBuffer: 8 * 1024 * 1024,
+      });
+      stderr = res.stderr ?? '';
+    } catch (err: unknown) {
+      const e = err as { stderr?: string; message?: string };
+      stderr = e?.stderr ?? '';
+      warnings.push(`blackdetect exited early: ${e?.message ?? 'unknown error'}`);
+    }
+    for (const m of stderr.matchAll(/black_start:([\d.]+)\s+black_end:([\d.]+)\s+black_duration:([\d.]+)/g)) {
+      blackSegments.push({
+        start: Math.round(Number(m[1]) * 1000) / 1000,
+        end: Math.round(Number(m[2]) * 1000) / 1000,
+        duration: Math.round(Number(m[3]) * 1000) / 1000,
+      });
+    }
+    if (blackSegments.length > 0) {
+      notes.push(
+        `Detected ${blackSegments.length} black segment(s); intentional black intros/outros or dipToBlack transitions may also appear here.`
+      );
+    }
+  }
+
+  return {
+    ok: warnings.length === 0 && blackSegments.length === 0,
+    filePath,
+    sizeBytes: stat.size,
+    duration,
+    bitRate,
+    video,
+    audio,
+    blackSegments,
+    warnings,
+    notes,
+  };
 }

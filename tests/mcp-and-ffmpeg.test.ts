@@ -8,7 +8,7 @@ import { FFMPEG_BIN, FFPROBE_BIN } from '../src/main/engine/ffmpeg';
 import { ProjectStore } from '../src/main/state';
 import { MCPServer } from '../src/main/mcp/server';
 import { MCP_TOOL_DEFINITIONS } from '../src/main/mcp/tools';
-import { ensurePlayableProxy } from '../src/main/engine/ffmpeg';
+import { ensurePlayableProxy, inspectExportQa, pushFilterComplexArg } from '../src/main/engine/ffmpeg';
 import { runMagicPrompt } from '../src/main/magic/agentConnect';
 
 const execFileAsync = promisify(execFile);
@@ -385,4 +385,118 @@ describe('MCP Server + Real FFmpeg Pipeline', () => {
 
     await store.waitForIdle();
   }, 60000);
+
+  it('normalizes Antigravity/Gemini MCP clients and invokes agy CLI for gemini backend', async () => {
+    const store = new ProjectStore();
+    const mcp = new MCPServer(store);
+
+    await mcp.handleRpc({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { clientInfo: { name: 'antigravity-cli' } },
+    });
+    expect(mcp.clients.has('Gemini')).toBe(true);
+
+    const origPath = process.env.PATH ?? '';
+    const fakeBinDir = fs.mkdtempSync(path.join(tmpDir, 'fake-agy-'));
+    try {
+      const fakeJs = path.join(fakeBinDir, 'fake-agy.js');
+      fs.writeFileSync(
+        fakeJs,
+        [
+          "let stdin = '';",
+          "process.stdin.on('data', (c) => (stdin += c));",
+          "process.stdin.on('end', () => {",
+          "  console.log(JSON.stringify({ args: process.argv.slice(2), hasPrompt: stdin.includes('Polish pacing') }));",
+          '});',
+        ].join('\n'),
+        'utf8'
+      );
+      if (process.platform === 'win32') {
+        fs.writeFileSync(path.join(fakeBinDir, 'agy.cmd'), `@echo off\r\nnode "${fakeJs}" %*\r\n`, 'utf8');
+      } else {
+        const shPath = path.join(fakeBinDir, 'agy');
+        fs.writeFileSync(shPath, `#!/bin/sh\nnode "${fakeJs}" "$@"\n`, { mode: 0o755 });
+      }
+
+      process.env.PATH = `${fakeBinDir}${path.delimiter}${origPath}`;
+      const res = await runMagicPrompt('Polish pacing', 'gemini', store, [], {
+        mcpServer: mcp,
+        model: 'gemini-4-hydrogen',
+        effort: 'high',
+      });
+      expect(res.ok).toBe(true);
+      expect(res.worker).toBe('Gemini');
+      expect(res.backend).toBe('gemini');
+      const parsed = JSON.parse(res.summary) as { args: string[]; hasPrompt: boolean };
+      expect(parsed.args).toEqual(['-p', '--model', 'gemini-4-hydrogen', '--effort', 'high']);
+      expect(parsed.hasPrompt).toBe(true);
+
+      const emptyDir = fs.mkdtempSync(path.join(tmpDir, 'no-agy-'));
+      process.env.PATH = emptyDir;
+      await expect(runMagicPrompt('Polish pacing', 'gemini', store, [])).rejects.toThrow(/agy/i);
+    } finally {
+      process.env.PATH = origPath;
+      fs.rmSync(fakeBinDir, { recursive: true, force: true });
+    }
+  });
+
+  it('uses filter_complex file above threshold and verifies exports with blackdetect QA', async () => {
+    const inlineArgs: string[] = [];
+    const inlineMeta = await pushFilterComplexArg(inlineArgs, '[0:v]null[v]', tmpDir);
+    expect(inlineMeta.usedFile).toBe(false);
+    expect(inlineArgs).toEqual(['-filter_complex', '[0:v]null[v]']);
+
+    const fileArgs: string[] = ['-y', '-i', sampleVideo];
+    const fileMeta = await pushFilterComplexArg(fileArgs, '[0:v]scale=320:180[v]', tmpDir, {
+      threshold: 5,
+      fileName: 'qa-filter.txt',
+    });
+    expect(fileMeta.usedFile).toBe(true);
+    expect(fs.existsSync(fileMeta.filePath!)).toBe(true);
+    const fileOut = path.join(tmpDir, 'filter-file-out.mp4');
+    fileArgs.push('-map', '[v]', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', fileOut);
+    await execFileAsync(FFMPEG_BIN, fileArgs, { windowsHide: true });
+    expect(fs.existsSync(fileOut)).toBe(true);
+
+    const store = new ProjectStore();
+    const mcp = new MCPServer(store);
+    const cleanQaRes = await mcp.handleRpc({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'verify_export', arguments: { file_path: sampleVideo, expected_fps: 30 } },
+    });
+    const cleanQa = JSON.parse(((cleanQaRes?.result as { content: Array<{ text: string }> }).content[0]).text) as {
+      ok: boolean;
+      blackSegments: Array<{ start: number; end: number; duration: number }>;
+      video?: { isCfr?: boolean; fps?: number };
+      audio?: { sampleRate?: number };
+    };
+    expect(cleanQa.ok).toBe(true);
+    expect(cleanQa.video?.isCfr).toBe(true);
+    expect(cleanQa.video?.fps).toBe(30);
+    expect(cleanQa.audio?.sampleRate).toBe(48000);
+    expect(cleanQa.blackSegments).toEqual([]);
+
+    const flashVideo = path.join(tmpDir, 'with-black-flash.mp4');
+    await execFileAsync(
+      FFMPEG_BIN,
+      [
+        '-y',
+        '-f', 'lavfi', '-i', 'testsrc=size=320x180:rate=30:duration=1',
+        '-f', 'lavfi', '-i', 'color=c=black:s=320x180:r=30:d=0.1',
+        '-f', 'lavfi', '-i', 'testsrc=size=320x180:rate=30:duration=1',
+        '-filter_complex', '[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]',
+        '-map', '[v]', '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+        flashVideo,
+      ],
+      { windowsHide: true }
+    );
+    const flashQa = await inspectExportQa(flashVideo, { minBlackDuration: 0.01 });
+    expect(flashQa.ok).toBe(false);
+    expect(flashQa.blackSegments.length).toBeGreaterThanOrEqual(1);
+    expect(flashQa.blackSegments[0].duration).toBeGreaterThanOrEqual(0.08);
+  }, 30000);
 });

@@ -18,7 +18,7 @@ export function buildMcpSetupPrompt(params: McpSetupPromptParams = {}): string {
   const lines = [
     'Connect to the running Vectrail Windows video editor via MCP ("vectrail"):',
     '',
-    'Option 1 — Local stdio MCP (recommended for Claude Code, Codex, WorkBuddy, Cursor, Windsurf, Cherry Studio, etc.):',
+    'Option 1 — Local stdio MCP (recommended for Claude Code, Codex, Antigravity (Gemini), WorkBuddy, Cursor, Windsurf, Cherry Studio, etc.):',
     '- name: vectrail',
     `- command: ${JSON.stringify(stdioCommand)}`,
     `- args: ${JSON.stringify(stdioArgs)}`,
