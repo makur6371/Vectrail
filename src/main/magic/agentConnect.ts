@@ -4,10 +4,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { ProjectStore } from '../state';
 import { callMCPTool, MCP_TOOL_DEFINITIONS } from '../mcp/tools';
+import { readMcpBatchFailure } from '../mcp/batchOutcome';
 import { ensureRuntimeBridgeScript, MCPServer, runtimePortFile } from '../mcp/server';
 import { getCloudAiConfig } from '../settings';
 import { analyzeMusicAsset, analyzeVisualAsset, computeClipSceneTags, getMediaNote } from '../engine/analyzer';
+import { executeTemplateBlueprint } from '../engine/templateRunner';
+import { listUserTemplates } from '../engine/templateStore';
 import { BUILT_IN_LOOKS } from '../../shared/colorGrade';
+import { findEditingTemplate } from '../../shared/editingTemplates';
 import { planLocalMagic } from '../../shared/localMagic';
 import { buildClipLabels, buildMarkerLabels, findMentions } from '../../shared/magicMentions';
 import { clipName, cloneProject, trackLabel } from '../../shared/project';
@@ -149,20 +153,6 @@ export function cancelMagicRun(runId?: string): boolean {
   return true;
 }
 
-function sleepMs(ms: number, ctrl?: ActiveMagicControl): Promise<void> {
-  return new Promise((resolve) => {
-    if (ctrl?.aborted) {
-      resolve();
-      return;
-    }
-    const timer = setTimeout(resolve, ms);
-    ctrl?.abortHandlers.push(() => {
-      clearTimeout(timer);
-      resolve();
-    });
-  });
-}
-
 function workerDisplayName(backend: MagicBackend): string {
   switch (backend) {
     case 'claude':
@@ -248,6 +238,58 @@ type EmitStepFn = (
   }
 ) => void;
 
+function buildCompactProjectContext(
+  store: ProjectStore,
+  matchedAssets: Array<{ id: string; name: string }>,
+  targetClipIds: string[],
+  usesPlayhead: boolean
+): Record<string, unknown> {
+  const p = store.project;
+  return {
+    sequence: {
+      width: p.width,
+      height: p.height,
+      fps: p.fps,
+      playhead: Number(store.playhead.toFixed(2)),
+      playRange: p.playRange ?? null,
+      tracks: {
+        video: p.videoTracks.map((t, i) => `V${i + 1}${t.hidden ? ' (hidden)' : ''}${t.locked ? ' (locked)' : ''}`),
+        audio: p.audioTracks.map((t, i) => `A${i + 1}${t.muted ? ' (muted)' : ''}${t.locked ? ' (locked)' : ''}`),
+      },
+    },
+    assets: p.assets.map((a) => ({
+      id: a.id,
+      name: a.name,
+      kind: a.kind,
+      duration: Number(a.duration.toFixed(2)),
+      hasTranscript: Boolean(store.transcripts[a.id]?.words?.length),
+      ...(store.musicAnalyses[a.id]?.bpm ? { bpm: Math.round(store.musicAnalyses[a.id].bpm) } : {}),
+      ...(getMediaNote(a.path)?.text ? { notes: getMediaNote(a.path)!.text } : {}),
+      ...(store.transcripts[a.id]?.words?.length
+        ? { transcriptPreview: store.transcripts[a.id].words.slice(0, 24).map((w) => w.text).join(' ') }
+        : {}),
+    })),
+    clips: p.clips.map((c) => ({
+      id: c.id,
+      name: clipName(p, c),
+      track: trackLabel(p, c.trackID),
+      kind: c.kind,
+      start: Number(c.start.toFixed(2)),
+      duration: Number(c.duration.toFixed(2)),
+      ...(c.grade ? { grade: c.grade } : {}),
+      ...(c.mask ? { mask: c.mask } : {}),
+      ...(c.effects ? { effects: c.effects } : {}),
+      ...(c.transitionIn ? { transitionIn: c.transitionIn } : {}),
+      ...(c.text ? { text: c.text.string } : {}),
+    })),
+    markers: (p.markers ?? []).map((m) => ({ id: m.id, time: Number(m.time.toFixed(2)), name: m.name })),
+    selectedClipIds: targetClipIds,
+    mentionedAssets: matchedAssets.map((a) => ({ id: a.id, name: a.name })),
+    usesPlayhead,
+    builtInLooks: BUILT_IN_LOOKS.map((l) => l.name),
+  };
+}
+
 async function runCloudAiMagic(
   prompt: string,
   store: ProjectStore,
@@ -272,60 +314,34 @@ async function runCloudAiMagic(
     return `- ${t.name}(${argsDoc}): ${t.description}`;
   }).join('\n');
 
-  const buildContext = () => {
-    const p = store.project;
-    return {
-      sequence: {
-        width: p.width,
-        height: p.height,
-        fps: p.fps,
-        playhead: Number(store.playhead.toFixed(2)),
-        playRange: p.playRange ?? null,
-        tracks: {
-          video: p.videoTracks.map((t, i) => `V${i + 1}${t.hidden ? ' (hidden)' : ''}${t.locked ? ' (locked)' : ''}`),
-          audio: p.audioTracks.map((t, i) => `A${i + 1}${t.muted ? ' (muted)' : ''}${t.locked ? ' (locked)' : ''}`),
-        },
-      },
-      assets: p.assets.map((a) => ({
-        id: a.id,
-        name: a.name,
-        kind: a.kind,
-        duration: Number(a.duration.toFixed(2)),
-        ...(store.musicAnalyses[a.id]?.bpm ? { bpm: Math.round(store.musicAnalyses[a.id].bpm) } : {}),
-        ...(getMediaNote(a.path)?.text ? { notes: getMediaNote(a.path)!.text } : {}),
-        ...(store.transcripts[a.id]?.words?.length
-          ? { transcriptPreview: store.transcripts[a.id].words.slice(0, 24).map((w) => w.text).join(' ') }
-          : {}),
-      })),
-      clips: p.clips.map((c) => ({
-        id: c.id,
-        name: clipName(p, c),
-        track: trackLabel(p, c.trackID),
-        kind: c.kind,
-        start: Number(c.start.toFixed(2)),
-        duration: Number(c.duration.toFixed(2)),
-        ...(c.grade ? { grade: c.grade } : {}),
-        ...(c.transitionIn ? { transitionIn: c.transitionIn } : {}),
-        ...(c.text ? { text: c.text.string } : {}),
-      })),
-      markers: (p.markers ?? []).map((m) => ({ id: m.id, time: Number(m.time.toFixed(2)), name: m.name })),
-      selectedClipIds: targetClipIds,
-      mentionedAssets: matchedAssets.map((a) => ({ id: a.id, name: a.name })),
-      usesPlayhead,
-      builtInLooks: BUILT_IN_LOOKS.map((l) => l.name),
-    };
-  };
+  const buildContext = () => buildCompactProjectContext(store, matchedAssets, targetClipIds, usesPlayhead);
 
   const sysPrompt = [
     'You are the AI editing planner inside Vectrail (Windows non-linear video editor).',
     'Track names are V1, V2, ... and A1, A2, .... Always pass clip_id/clip_ids or asset_id from Project state.',
-    'Convert the user editing request into a clean JSON sequence of MCP tool calls.',
+    'Use apply_template when executing a template blueprint, run_mcp_batch for compound multi-step actions, and audit_cuts(auto_fix=true) at the end.',
+    'Convert the user editing request into a clean JSON sequence of up to 36 MCP tool calls.',
     'Respond ONLY with valid JSON: {"summary":"short human summary","steps":[{"tool":"tool_name","args":{...}}]}',
     'Available tools:',
     toolDocs,
   ].join('\n');
 
-  const readOnlyTools = new Set(['get_project', 'list_media', 'analyze_media', 'get_transcript', 'search_media', 'list_looks']);
+  const readOnlyTools = new Set([
+    'get_project',
+    'list_media',
+    'analyze_media',
+    'get_transcript',
+    'search_media',
+    'list_looks',
+    'get_ui_state',
+    'list_skills',
+    'get_skill',
+    'list_templates',
+    'get_template',
+    'get_frame',
+    'inspect_timeline_strip',
+    'rembg_status',
+  ]);
   const baseUrl = cfg.baseUrl.replace(/\/+$/, '');
   const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
     { role: 'system', content: sysPrompt },
@@ -408,7 +424,7 @@ async function runCloudAiMagic(
 
     const toolResults: Array<{ tool: string; result: string }> = [];
     let didEdit = false;
-    const cappedSteps = steps.slice(0, 16);
+    const cappedSteps = steps.slice(0, 36);
     for (let idx = 0; idx < cappedSteps.length; idx++) {
       const step = cappedSteps[idx];
       if (ctrl?.aborted) break;
@@ -450,7 +466,8 @@ async function runCloudAiMagic(
       const txt = out.filter((c) => c.type === 'text').map((c) => c.text ?? '').join('\n');
       toolResults.push({ tool: step.tool, result: txt.slice(0, 1200) });
       if (!readOnlyTools.has(step.tool)) didEdit = true;
-      const resSummary = summarizeToolResult(txt);
+      const batchFailure = readMcpBatchFailure(step.tool, txt);
+      const resSummary = batchFailure ?? summarizeToolResult(txt);
       emitStep?.(
         {
           id: stepId,
@@ -459,14 +476,15 @@ async function runCloudAiMagic(
           title: step.tool,
           detail: [argsSummary, resSummary].filter(Boolean).join(' -> ') || undefined,
           toolName: step.tool,
-          status: 'done',
+          status: batchFailure ? 'error' : 'done',
         },
         {
           stage: 'thinking',
-          status: `Sketching ${step.tool.replace(/_/g, ' ')}`,
+          status: batchFailure ?? `Sketching ${step.tool.replace(/_/g, ' ')}`,
           draftProject: cloneProject(store.project),
         }
       );
+      if (batchFailure) return { ok: false, summary: batchFailure, steps: ranSteps };
     }
     if (didEdit || round === 3) break;
     messages.push(
@@ -603,7 +621,6 @@ export async function runMagicPrompt(
       },
       { stage: 'looking', status: 'Going through your media' }
     );
-    await sleepMs(380, ctrl);
     if (ctrl.aborted) return { ok: false, cancelled: true, summary: 'Stopped.', worker, backend, processSteps };
     emitStep({
       id: 'scan-media',
@@ -630,7 +647,6 @@ export async function runMagicPrompt(
           },
           { stage: 'analyzing', status: `Analyzing ${i + 1} of ${visualAssets.length}`, focusAssetId: visualAssets[i].id }
         );
-        await sleepMs(260, ctrl);
       }
       emitStep({
         id: 'analyze-media',
@@ -652,7 +668,6 @@ export async function runMagicPrompt(
         },
         { stage: 'analyzing', status: 'Reading timeline' }
       );
-      await sleepMs(240, ctrl);
     }
     if (ctrl.aborted) return { ok: false, cancelled: true, summary: 'Stopped.', worker, backend, processSteps };
 
@@ -791,44 +806,60 @@ export async function runMagicPrompt(
           steps: ['export'],
         };
       } else {
+        const matchedTemplate = findEditingTemplate(trimmed, listUserTemplates());
         emitStep({
           id: 'local-plan',
           timestamp: Date.now(),
           stage: 'thinking',
-          title: 'Local rule & beat planner',
+          title: matchedTemplate ? `Template blueprint (${matchedTemplate.id})` : 'Local rule & beat planner',
           detail: matchedAssets.length
             ? `Targeting ${matchedAssets.map((a) => a.name).join(', ')}`
             : `Evaluating ${draftStore.project.assets.length} asset(s)`,
           status: 'running',
         });
-        const range = draftStore.project.playRange
-          ? { start: draftStore.project.playRange.in, end: draftStore.project.playRange.out }
-          : undefined;
-        const localRes = planLocalMagic(trimmed, {
-          project: draftStore.project,
-          pointers: {
-            playhead: draftStore.playhead,
-            selected: selectedClipIds,
-            range,
-          },
-          clipAnalyses: draftStore.clipAnalyses,
-          musicAnalyses: draftStore.musicAnalyses,
-          transcripts: draftStore.transcripts,
-          waveforms: draftStore.waveforms,
-          sceneTags: draftStore.sceneTags,
-        });
-        if (localRes.nextProject) {
-          draftStore.replaceProject(localRes.nextProject, false);
+        let finalSummaryText = '';
+        let finalStepNotes: string[] = [];
+        if (matchedTemplate) {
+          const tplRes = await executeTemplateBlueprint(draftStore, {
+            templateId: matchedTemplate.id,
+            selectedClipIds,
+            renderMotion: true,
+            recordHistory: false,
+          });
+          finalSummaryText = tplRes.summary;
+          finalStepNotes = tplRes.notes;
+        } else {
+          const range = draftStore.project.playRange
+            ? { start: draftStore.project.playRange.in, end: draftStore.project.playRange.out }
+            : undefined;
+          const localRes = planLocalMagic(trimmed, {
+            project: draftStore.project,
+            pointers: {
+              playhead: draftStore.playhead,
+              selected: selectedClipIds,
+              range,
+            },
+            clipAnalyses: draftStore.clipAnalyses,
+            musicAnalyses: draftStore.musicAnalyses,
+            transcripts: draftStore.transcripts,
+            waveforms: draftStore.waveforms,
+            sceneTags: draftStore.sceneTags,
+          });
+          if (localRes.nextProject) {
+            draftStore.replaceProject(localRes.nextProject, false);
+          }
+          finalSummaryText = localRes.summary;
+          finalStepNotes = localRes.notes ?? [];
         }
         emitStep({
           id: 'local-plan',
           timestamp: Date.now(),
           stage: 'thinking',
-          title: 'Local rule & beat planner',
-          detail: localRes.summary,
+          title: matchedTemplate ? `Template blueprint (${matchedTemplate.id})` : 'Local rule & beat planner',
+          detail: finalSummaryText,
           status: 'done',
         });
-        (localRes.notes ?? []).forEach((note, idx) => {
+        finalStepNotes.forEach((note, idx) => {
           emitStep({
             id: `local-note-${idx + 1}`,
             timestamp: Date.now(),
@@ -838,11 +869,10 @@ export async function runMagicPrompt(
           });
         });
         emitStage('thinking', 'Preparing edit', undefined, cloneProject(draftStore.project));
-        await sleepMs(420, ctrl);
         outcome = {
           ok: true,
-          summary: localRes.summary,
-          steps: localRes.notes,
+          summary: finalSummaryText,
+          steps: finalStepNotes,
         };
       }
     } else {
@@ -851,6 +881,7 @@ export async function runMagicPrompt(
         throw new Error(`${worker} CLI was not found on PATH. Connect ${worker} in Settings -> AI Agents.`);
       }
 
+      const compactState = buildCompactProjectContext(draftStore, matchedAssets, targetClipIds, usesPlayhead);
       const mentionNote = matchedAssets.length
         ? `Mentioned assets: ${matchedAssets.map((a) => `${a.name} (${a.id})`).join(', ')}. `
         : '';
@@ -859,7 +890,11 @@ export async function runMagicPrompt(
         : '';
       const markerNote = markerNotes.length ? `Markers: ${markerNotes.join(', ')}. ` : '';
       const contextLine = targetClipIds.length ? `Target clip ids: ${targetClipIds.join(', ')}. ` : '';
-      const fullPrompt = `You are editing in Vectrail for Windows via the vectrail MCP server. Playhead is at ${draftStore.playhead.toFixed(2)}s. ${contextLine}User request: ${effectivePrompt}`;
+      const speedGuidance = [
+        'Live project snapshot is already provided below — do NOT spend round-trips calling get_project or list_media first.',
+        'Prefer run_mcp_batch to combine multi-step edits (supports "$prev.id"/"$steps.0.clip_id" refs) or apply_template for full blueprint replication, inspect multi-frame cuts once via inspect_timeline_strip or get_frame, and finish with audit_cuts(auto_fix=true).',
+      ].join(' ');
+      const fullPrompt = `You are editing in Vectrail for Windows via the vectrail MCP server. ${speedGuidance}\nProject snapshot: ${JSON.stringify(compactState)}\n${contextLine}User request: ${effectivePrompt}`;
       const fullPromptWithMentions = `${fullPrompt} ${mentionNote}${rangeNote}${markerNote}`.trim();
       const selectedModel = options?.model?.trim();
       const selectedEffort = options?.effort?.trim();

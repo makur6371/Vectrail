@@ -93,6 +93,7 @@ const SHORTCUT_LABELS_ZH: Record<ShortcutActionId, string> = {
   saveProject: '保存工程',
   exportVideo: '导出视频',
   magic: '打开魔法栏',
+  commandPalette: '命令面板',
 };
 
 export const ExportModal: React.FC<{
@@ -183,12 +184,21 @@ export const ExportModal: React.FC<{
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px]">
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={L('导出视频', 'Export')}
+        data-testid="export-dialog"
         className="w-[460px] rounded-xl p-4 space-y-3 shadow-2xl"
         style={{ background: 'var(--sheet)', border: '1px solid var(--sheet-field-stroke)' }}
       >
         <div className="flex items-center justify-between">
           <span className="text-[13px] font-semibold">{L('导出', 'Export')}</span>
-          <button onClick={onClose} className="vt-hover p-1 rounded" style={{ color: 'var(--text-dim)' }}>
+          <button
+            onClick={onClose}
+            aria-label={L('关闭导出窗口', 'Close Export Dialog')}
+            className="vt-hover p-1 rounded"
+            style={{ color: 'var(--text-dim)' }}
+          >
             <X size={15} />
           </button>
         </div>
@@ -731,6 +741,9 @@ export const MagicPopover: React.FC<{
   return (
     <div
       data-magic-anchor="magic-panel"
+      data-testid="magic-studio-panel"
+      role="region"
+      aria-label={L('Magic AI 工作台', 'Magic AI Studio')}
       className="flex flex-col h-full shrink-0 min-w-0 overflow-hidden relative z-[47]"
       style={{ width, background: 'var(--panel)' }}
     >
@@ -1552,27 +1565,40 @@ export const SettingsModal: React.FC<{
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px]">
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={L('设置与 MCP', 'Settings')}
+        data-testid="settings-dialog"
         className="w-[520px] max-h-[82vh] flex flex-col rounded-xl p-4 space-y-3 shadow-2xl"
         style={{ background: 'var(--sheet)', border: '1px solid var(--sheet-field-stroke)' }}
       >
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
             <span className="text-[13px] font-semibold mr-2">{L('设置', 'Settings')}</span>
-            {(['general', 'shortcuts'] as const).map((t) => (
-              <button
-                key={t}
-                onClick={() => setTab(t)}
-                className="vt-hover px-2.5 py-0.5 rounded text-[11px]"
-                style={{
-                  background: tab === t ? 'var(--raised)' : 'transparent',
-                  color: tab === t ? 'var(--text)' : 'var(--text-dim)',
-                }}
-              >
-                {t === 'general' ? L('通用', 'General') : L('快捷键', 'Shortcuts')}
-              </button>
-            ))}
+            <div role="tablist" aria-label={L('设置分类', 'Settings Tabs')} className="flex items-center gap-1">
+              {(['general', 'shortcuts'] as const).map((t) => (
+                <button
+                  key={t}
+                  role="tab"
+                  aria-selected={tab === t}
+                  onClick={() => setTab(t)}
+                  className="vt-hover px-2.5 py-0.5 rounded text-[11px]"
+                  style={{
+                    background: tab === t ? 'var(--raised)' : 'transparent',
+                    color: tab === t ? 'var(--text)' : 'var(--text-dim)',
+                  }}
+                >
+                  {t === 'general' ? L('通用', 'General') : L('快捷键', 'Shortcuts')}
+                </button>
+              ))}
+            </div>
           </div>
-          <button onClick={onClose} className="vt-hover p-1 rounded" style={{ color: 'var(--text-dim)' }}>
+          <button
+            onClick={onClose}
+            aria-label={L('关闭设置窗口', 'Close Settings Dialog')}
+            className="vt-hover p-1 rounded"
+            style={{ color: 'var(--text-dim)' }}
+          >
             <X size={15} />
           </button>
         </div>

@@ -572,8 +572,8 @@ describe('Editing skills (16 Core / 32 Full) and composable templates', () => {
     expect(afterDel[0].id).toBe(built.id);
   });
 
-  it('provides 8 renderable Code Motion presets and executes compound template prompts in localMagic', () => {
-    expect(CODE_MOTION_PRESETS).toHaveLength(8);
+  it('provides renderable Code Motion presets and executes compound template prompts in localMagic', () => {
+    expect(CODE_MOTION_PRESETS.length).toBeGreaterThanOrEqual(23);
     for (const preset of CODE_MOTION_PRESETS) {
       const formatted = formatCodeMotionPresetLines(preset, preset.defaultSpec);
       const updated = applyCodeMotionPresetLines(preset, formatted || 'Line 1\nLine 2', preset.defaultSpec);

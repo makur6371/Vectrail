@@ -25,13 +25,13 @@ import { AgentCursorState, Clip, ColorGrade, MarkerTint, Project, Track, Transit
 import { WaveformData } from '../../main/engine/ffmpeg';
 import { AppThemeName, THEMES } from '../../shared/themes';
 import { useI18n } from '../i18n';
+import { createTimelineDuplicate, finishTimelineDuplicate, timelineClipMoved, moveTimelineGroup } from './timelineDrag';
 import {
   applyStickyEdgeShift,
   clipEnd,
   clipName,
   formatTimecode,
   linkedIds,
-  newId,
   projectDuration,
   resolveOverlaps,
   snapFrame,
@@ -56,6 +56,7 @@ interface TimelinePanelProps {
   livePlayheadRef?: React.MutableRefObject<number>;
   playing?: boolean;
   selectedIds: string[];
+  reveal?: { clipId: string };
   theme?: AppThemeName;
   tool: 'select' | 'cut';
   snapping: boolean;
@@ -120,6 +121,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   livePlayheadRef,
   playing = false,
   selectedIds,
+  reveal,
   theme = 'dark',
   tool,
   snapping,
@@ -188,6 +190,21 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     return () => ro.disconnect();
   }, []);
 
+  useEffect(() => {
+    if (!reveal || !scrollerRef.current) return;
+    const scroller = scrollerRef.current;
+    const clip = scroller.querySelector<HTMLElement>(`[data-clip-id="${CSS.escape(reveal.clipId)}"]`);
+    if (!clip) return;
+    // Scroll this viewport only; do not seek or move the app's outer layout.
+    const x = clip.offsetLeft, y = clip.offsetTop;
+    if (x < scroller.scrollLeft + 12 || x >= scroller.scrollLeft + scroller.clientWidth - 24) {
+      scroller.scrollLeft = Math.max(0, x - 24);
+    }
+    if (y < scroller.scrollTop || y + clip.offsetHeight > scroller.scrollTop + scroller.clientHeight) {
+      scroller.scrollTop = Math.max(0, y - 12);
+    }
+  }, [reveal]);
+
   const dragRef = useRef<{
     mode: 'scrub' | 'move' | 'trimL' | 'trimR' | 'trans' | 'fadeIn' | 'fadeOut' | 'gain' | 'marker' | 'rangeIn' | 'rangeOut' | 'marquee';
     clipID?: string;
@@ -207,6 +224,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     rowY?: number;
     rowH?: number;
     snapshot: Project;
+    duplicateBefore?: Project;
   } | null>(null);
 
   const videoRows = [...project.videoTracks].reverse();
@@ -731,10 +749,9 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           if (snappedAt !== null) nextStart = sTail - drag.origDuration;
         }
       }
-      const delta = snapFrame(nextStart, p.fps) - drag.origStart;
-      for (const c of p.clips) {
-        if (group.has(c.id)) c.start = Math.max(0, snapFrame(c.start + delta, p.fps));
-      }
+      const requestedDelta = snapFrame(nextStart, p.fps) - drag.origStart;
+      const appliedDelta = moveTimelineGroup(p, group, requestedDelta);
+      if (Math.abs(appliedDelta - requestedDelta) > 1e-6) snappedAt = null;
     } else if (drag.mode === 'trimL') {
       const [lo, hi] = trimLimits(p, primary, true, group);
       let d = Math.min(hi, Math.max(lo, dt));
@@ -827,7 +844,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
         selectFn([...new Set([...baseSel, ...hits])]);
         return;
       }
-      if (!drag.clipID) return;
+      if (!drag.clipID || (drag.duplicateBefore && !drag.moved)) return;
       let snappedAt: number | null = null;
       let trimPreviewTime: number | null = null;
       mutateFn((p) => {
@@ -865,6 +882,20 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
         setEditingMarkerId(drag.markerID);
         return;
       }
+      if (drag.duplicateBefore) {
+        if (!drag.moved) return;
+        const placed = JSON.parse(JSON.stringify(drag.snapshot)) as Project;
+        computeDragResult(placed, drag, drag.lastX, drag.lastY, useSnap, useSticky, pxPerSec, false);
+        const placement = timelineClipMoved(drag.snapshot, placed, drag.clipID)
+          ? (p: Project) => {
+              resolveOverlaps(placed, linkedIds(placed, drag.dragIds ?? []));
+              Object.assign(p, placed);
+            }
+          : undefined;
+        const applied = finishTimelineDuplicate(drag.duplicateBefore, true, mutateFn, placement);
+        if (applied && drag.dragIds) selectFn(drag.dragIds);
+        return;
+      }
       if (drag.mode !== 'scrub' && (drag.clipID || drag.markerID || drag.mode === 'rangeIn' || drag.mode === 'rangeOut') && drag.moved) {
         mutateFn((p) => {
           Object.assign(p, JSON.parse(JSON.stringify(drag.snapshot)) as Project);
@@ -875,9 +906,22 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       }
     };
 
+    const onWinBlur = () => {
+      const drag = dragRef.current;
+      if (!drag?.duplicateBefore) return;
+      dragRef.current = null;
+      const { onMutate: mutateFn, onSkimTime: skimFn } = latestDragHandlersRef.current;
+      finishTimelineDuplicate(drag.duplicateBefore, drag.moved, mutateFn);
+      skimFn?.(null);
+      setSnapGuide(null);
+      setHoverCursor('default');
+    };
+
+    window.addEventListener('blur', onWinBlur);
     window.addEventListener('mousemove', onWinMove);
     window.addEventListener('mouseup', onWinUp);
     return () => {
+      window.removeEventListener('blur', onWinBlur);
       window.removeEventListener('mousemove', onWinMove);
       window.removeEventListener('mouseup', onWinUp);
     };
@@ -1011,28 +1055,12 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     } else {
       onSelectClips(nextSelected);
     }
-    const snapProj = JSON.parse(JSON.stringify(project)) as Project;
-    let activeClipId = hit.clip.id;
-    let activeDragIds = hit.edge === 'body' ? nextSelected : [hit.clip.id];
-    if (hit.edge === 'body' && e.altKey) {
-      const dupGroup = linkedIds(snapProj, nextSelected);
-      const linkRemap = new Map<string, string>();
-      const newIds: string[] = [];
-      for (const orig of [...snapProj.clips]) {
-        if (!dupGroup.has(orig.id)) continue;
-        const copy = JSON.parse(JSON.stringify(orig)) as Clip;
-        copy.id = newId();
-        if (copy.linkID) {
-          if (!linkRemap.has(copy.linkID)) linkRemap.set(copy.linkID, newId());
-          copy.linkID = linkRemap.get(copy.linkID);
-        }
-        snapProj.clips.push(copy);
-        newIds.push(copy.id);
-        if (orig.id === hit.clip.id) activeClipId = copy.id;
-      }
-      activeDragIds = newIds;
-      onSelectClips(newIds);
-    }
+    const duplicate = hit.edge === 'body' && e.altKey
+      ? createTimelineDuplicate(project, nextSelected, hit.clip.id)
+      : undefined;
+    const snapProj = duplicate?.draft ?? (JSON.parse(JSON.stringify(project)) as Project);
+    const activeClipId = duplicate?.copyId ?? hit.clip.id;
+    const activeDragIds = duplicate?.ids ?? (hit.edge === 'body' ? nextSelected : [hit.clip.id]);
 
     dragRef.current = {
       mode:
@@ -1063,6 +1091,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       rowY: hit.rowY,
       rowH: hit.rowH,
       snapshot: snapProj,
+      duplicateBefore: duplicate?.before,
     };
     setHoverCursor(
       hit.edge === 'gain'
@@ -1139,12 +1168,30 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   const activeMarker = editingMarkerId
     ? (project.markers ?? []).find((m) => m.id === editingMarkerId)
     : undefined;
+  const timelineDur = Math.max(1, projectDuration(project));
 
   return (
-    <div
+    <section
+      aria-label={L('时间线编辑器', 'Timeline')}
+      data-testid="timeline-panel"
       className="flex flex-col shrink-0 relative"
       style={{ height, background: 'var(--panel)' }}
     >
+      <input
+        type="range"
+        className="sr-only"
+        aria-label={L('时间线播放头', 'Timeline Playhead')}
+        aria-valuemin={0}
+        aria-valuemax={timelineDur}
+        aria-valuenow={Number(playhead.toFixed(2))}
+        aria-valuetext={formatTimecode(playhead, project.fps)}
+        data-testid="timeline-playhead-slider"
+        min={0}
+        max={timelineDur}
+        step={1 / Math.max(1, project.fps)}
+        value={Math.min(timelineDur, Math.max(0, playhead))}
+        onChange={(e) => onSeek(Number(e.target.value))}
+      />
       <div
         className="flex items-center justify-between px-3 h-9 shrink-0"
         style={{ borderBottom: '1px solid var(--stroke)' }}
@@ -1152,6 +1199,9 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
         <div className="flex items-center gap-1">
           <button
             onClick={() => onSetTool('select')}
+            aria-label={L('选择工具 (V)', 'Select Tool (V)')}
+            aria-pressed={tool === 'select'}
+            data-testid="tl-tool-select"
             className="vt-hover inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] transition-colors"
             style={{
               background: tool === 'select' ? 'var(--raised)' : 'transparent',
@@ -1163,6 +1213,9 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           </button>
           <button
             onClick={() => onSetTool('cut')}
+            aria-label={L('剃刀分割工具 (C)', 'Blade Cut Tool (C)')}
+            aria-pressed={tool === 'cut'}
+            data-testid="tl-tool-cut"
             className="vt-hover inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] transition-colors"
             style={{
               background: tool === 'cut' ? 'var(--raised)' : 'transparent',
@@ -1175,6 +1228,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           <div className="h-3.5 w-px mx-1" style={{ background: 'var(--stroke)' }} />
           <button
             onClick={onSplitAtPlayhead}
+            aria-label={L('在播放头位置分割片段 (S)', 'Split Clip at Playhead (S)')}
+            data-testid="tl-btn-split"
             className="vt-hover px-2 py-1 rounded text-[11px] transition-colors"
             style={{ color: 'var(--text-dim)' }}
             title={L('在播放头分割 (Ctrl+K)', 'Split at Playhead (Ctrl+K)')}
@@ -1183,6 +1238,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           </button>
           <button
             onClick={() => onDeleteSelected(false)}
+            aria-label={L('删除选中片段 (Delete)', 'Delete Selected Clips (Delete)')}
+            data-testid="tl-btn-delete"
             className="vt-hover p-1.5 rounded transition-colors"
             style={{ color: selectedIds.length ? 'var(--text)' : 'var(--text-faint)' }}
             title={L('删除选中 (Del)', 'Delete (Del)')}
@@ -1191,6 +1248,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           </button>
           <button
             onClick={onAddText}
+            aria-label={L('添加文字片段 (Ctrl+T)', 'Add Title Clip (Ctrl+T)')}
+            data-testid="tl-btn-add-text"
             className="vt-hover inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] transition-colors"
             style={{ color: 'var(--text-dim)' }}
             title={L('添加文字 (Ctrl+T)', 'Add Title (Ctrl+T)')}
@@ -1199,6 +1258,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           </button>
           <button
             onClick={onAddMarker}
+            aria-label={L('添加时间线标记 (M)', 'Add Timeline Marker (M)')}
+            data-testid="tl-btn-add-marker"
             className="vt-hover p-1.5 rounded transition-colors"
             style={{ color: 'var(--text-dim)' }}
             title={L('添加标记 (M)', 'Add Marker (M)')}
@@ -1207,6 +1268,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           </button>
           <button
             onClick={onAutoEdit}
+            aria-label={L('智能一键剪辑', 'Auto Edit Montage')}
+            data-testid="tl-btn-auto-edit"
             className="vt-hover inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] transition-colors"
             style={{ color: 'var(--text-dim)' }}
             title={L('智能一键剪辑', 'Auto Edit Montage')}
@@ -1261,6 +1324,9 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           )}
           <button
             onClick={onToggleStrip}
+            aria-label={L('显示或隐藏胶片缩略图 (Shift+T)', 'Toggle Filmstrip Thumbnails (Shift+T)')}
+            aria-pressed={showStrip}
+            data-testid="tl-toggle-strip"
             className="vt-hover inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] transition-colors"
             style={{
               background: showStrip ? 'var(--raised)' : 'transparent',
@@ -1272,6 +1338,9 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           </button>
           <button
             onClick={onToggleSnap}
+            aria-label={L('磁性吸附开关 (N)', 'Toggle Snapping (N)')}
+            aria-pressed={snapping}
+            data-testid="tl-toggle-snap"
             className="vt-hover inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] transition-colors"
             style={{
               background: snapping ? 'var(--raised)' : 'transparent',
@@ -1283,6 +1352,9 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           </button>
           <button
             onClick={onToggleSticky}
+            aria-label={L('波纹跟随开关 (R)', 'Toggle Sticky Edges (R)')}
+            aria-pressed={sticky}
+            data-testid="tl-toggle-sticky"
             className="vt-hover inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] transition-colors"
             style={{
               background: sticky ? 'var(--raised)' : 'transparent',
@@ -1294,6 +1366,9 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           </button>
           <button
             onClick={onToggleSkim}
+            aria-label={L('悬停掠览开关 (Y)', 'Toggle Skimming (Y)')}
+            aria-pressed={skim}
+            data-testid="tl-toggle-skim"
             className="vt-hover inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] transition-colors"
             style={{
               background: skim ? 'var(--raised)' : 'transparent',
@@ -1306,6 +1381,9 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           {onToggleAudioScrub && (
             <button
               onClick={onToggleAudioScrub}
+              aria-label={L('音频擦洗开关 (Shift+S)', 'Toggle Audio Scrubbing (Shift+S)')}
+              aria-pressed={audioScrub}
+              data-testid="tl-toggle-audio-scrub"
               className="vt-hover inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] transition-colors"
               style={{
                 background: audioScrub ? 'var(--raised)' : 'transparent',
@@ -1318,6 +1396,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           )}
           <button
             onClick={() => onSetZoom(Math.max(12, zoomPx * 0.8))}
+            aria-label={L('缩小时间线 (-)', 'Zoom Timeline Out (-)')}
+            data-testid="tl-zoom-out"
             className="vt-hover p-1 rounded transition-colors"
             style={{ color: 'var(--text-dim)' }}
             title={L('缩小时间线 (-)', 'Zoom Out (-)')}
@@ -1326,6 +1406,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           </button>
           <button
             onClick={() => onSetZoom(Math.min(240, zoomPx * 1.25))}
+            aria-label={L('放大时间线 (=)', 'Zoom Timeline In (=)')}
+            data-testid="tl-zoom-in"
             className="vt-hover p-1 rounded transition-colors"
             style={{ color: 'var(--text-dim)' }}
             title={L('放大时间线 (+)', 'Zoom In (+)')}
@@ -1334,6 +1416,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           </button>
           <button
             onClick={onZoomToFit}
+            aria-label={L('适应时间线全长 (Shift+Z)', 'Zoom Timeline to Fit (Shift+Z)')}
+            data-testid="tl-zoom-fit"
             className="vt-hover p-1 rounded transition-colors"
             style={{ color: 'var(--text-dim)' }}
             title={L('适应全长 (Shift+Z)', 'Zoom to Fit (Shift+Z)')}
@@ -1359,6 +1443,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                   p.videoTracks.push({ id: crypto.randomUUID(), kind: 'video' });
                 })
               }
+              aria-label={L('新增视频轨道', 'Add Video Track')}
+              data-testid="tl-add-video-track"
               title={L('新增视频轨', 'Add Video Track')}
             >
               <Plus size={11} />
@@ -1367,6 +1453,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           {allRows.map((row) => (
             <div
               key={row.track.id}
+              aria-label={`${row.label} ${row.track.kind === 'video' ? L('视频轨', 'Video Track') : L('音频轨', 'Audio Track')}`}
+              data-testid={`tl-track-${row.label}`}
               className="flex items-center justify-between px-2"
               style={{ height: row.h + LANE_GAP }}
             >
@@ -1377,6 +1465,9 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                 {row.track.kind === 'video' ? (
                   <button
                     onClick={() => toggleTrackProp(row.track.id, 'hidden')}
+                    aria-label={L(`${row.label} 隐藏轨道`, `${row.label} Toggle Visibility`)}
+                    aria-pressed={Boolean(row.track.hidden)}
+                    data-testid={`tl-track-${row.label}-hide`}
                     style={{ color: row.track.hidden ? 'var(--accent)' : 'var(--text-faint)' }}
                   >
                     {row.track.hidden ? <EyeOff size={11} /> : <Eye size={11} />}
@@ -1385,6 +1476,9 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                   <>
                     <button
                       onClick={() => toggleTrackProp(row.track.id, 'muted')}
+                      aria-label={L(`${row.label} 静音`, `${row.label} Mute`)}
+                      aria-pressed={Boolean(row.track.muted)}
+                      data-testid={`tl-track-${row.label}-mute`}
                       className="text-[10px] font-semibold px-1 rounded"
                       style={{
                         background: row.track.muted ? 'var(--accent)' : 'transparent',
@@ -1395,6 +1489,9 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                     </button>
                     <button
                       onClick={() => toggleTrackProp(row.track.id, 'solo')}
+                      aria-label={L(`${row.label} 独奏`, `${row.label} Solo`)}
+                      aria-pressed={Boolean(row.track.solo)}
+                      data-testid={`tl-track-${row.label}-solo`}
                       className="text-[10px] font-semibold px-1 rounded"
                       style={{
                         background: row.track.solo ? 'var(--text)' : 'transparent',
@@ -1407,6 +1504,9 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                 )}
                 <button
                   onClick={() => toggleTrackProp(row.track.id, 'locked')}
+                  aria-label={L(`${row.label} 锁定轨道`, `${row.label} Lock Track`)}
+                  aria-pressed={Boolean(row.track.locked)}
+                  data-testid={`tl-track-${row.label}-lock`}
                   style={{ color: row.track.locked ? 'var(--accent)' : 'var(--text-faint)' }}
                 >
                   {row.track.locked ? <Lock size={10} /> : <Unlock size={10} />}
@@ -1455,6 +1555,70 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                 onSkimTime?.(null);
               }}
             />
+            <div
+              data-testid="timeline-a11y-overlay"
+              role="listbox"
+              aria-label={L('时间线片段与标记', 'Timeline Clips and Markers')}
+              aria-multiselectable="true"
+              className="pointer-events-none absolute inset-0"
+              style={{ zIndex: 4 }}
+            >
+              {(reveal && project.clips.findIndex(c => c.id === reveal.clipId) >= 250
+                ? [...project.clips.slice(0, 250), project.clips.find(c => c.id === reveal.clipId)!]
+                : project.clips.slice(0, 250)).map((c) => {
+                const row = allRows.find((r) => r.track.id === c.trackID);
+                if (!row) return null;
+                const selected = selectedIds.includes(c.id);
+                const label = `${row.label} ${clipName(project, c)} ${c.start.toFixed(2)}s-${clipEnd(c).toFixed(2)}s`;
+                return (
+                  <div
+                    key={c.id}
+                    role="option"
+                    tabIndex={0}
+                    aria-selected={selected}
+                    aria-label={label}
+                    data-testid={`timeline-clip-${c.id}`}
+                    data-clip-id={c.id}
+                    data-track={row.label}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        onSelectClips(e.shiftKey ? [...new Set([...selectedIds, c.id])] : [c.id]);
+                      }
+                    }}
+                    className="pointer-events-none absolute rounded-sm"
+                    style={{
+                      left: c.start * zoomPx,
+                      top: row.y + 3,
+                      width: Math.max(10, c.duration * zoomPx),
+                      height: row.h - 6,
+                    }}
+                  />
+                );
+              })}
+              {(project.markers ?? []).slice(0, 80).map((m) => (
+                <div
+                  key={m.id}
+                  role="button"
+                  tabIndex={0}
+                  aria-label={L(`标记 ${m.name} (${m.time.toFixed(2)}s)`, `Marker ${m.name} (${m.time.toFixed(2)}s)`)}
+                  data-testid={`timeline-marker-${m.id}`}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      onSeek(m.time);
+                    }
+                  }}
+                  className="pointer-events-none absolute rounded-sm"
+                  style={{
+                    left: Math.max(0, m.time * zoomPx - 6),
+                    top: 2,
+                    width: 12,
+                    height: 22,
+                  }}
+                />
+              ))}
+            </div>
             {playing && (
               <div
                 ref={liveNeedleRef}
@@ -1632,6 +1796,10 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                       { kind: 'slideLeft', label: L('左推入转场 (0.5s)', 'Slide Left (0.5s)') },
                       { kind: 'slideUp', label: L('上推入转场 (0.5s)', 'Slide Up (0.5s)') },
                       { kind: 'zoomIn', label: L('缩放切入 (0.5s)', 'Zoom In (0.5s)') },
+                      { kind: 'zoomOut', label: L('缩放拉远 (0.5s)', 'Zoom Out (0.5s)') },
+                      { kind: 'whipPan', label: L('快速摇镜 (0.4s)', 'Whip Pan (0.4s)') },
+                      { kind: 'flashWhite', label: L('白闪冲击 (0.35s)', 'Flash White (0.35s)') },
+                      { kind: 'circleIris', label: L('圆形虹膜 (0.5s)', 'Circle Iris (0.5s)') },
                     ] as Array<{ kind: TransitionKind; label: string }>
                   ).map((tr) => ({
                     label: tr.label,
@@ -1695,6 +1863,6 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           ))}
         </div>
       )}
-    </div>
+    </section>
   );
 };

@@ -16,3 +16,7 @@ __pycache__/
 *.pyc
 plugins/media-import/dtk/**/__pycache__/
 .tmp_promo_*/
+
+# Local test packages and generated motion runtime
+release-local/
+resources/motion/three.iife.js

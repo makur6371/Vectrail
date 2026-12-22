@@ -14,6 +14,7 @@ export type MarketplaceActionType =
   | 'open_templates'
   | 'open_highlights'
   | 'open_dubbing'
+  | 'open_rembg'
   | 'roadmap';
 
 export interface MarketplaceCategoryTab {
@@ -243,6 +244,34 @@ export const PLUGIN_MARKETPLACE_CATALOG: MarketplacePluginEntry[] = [
     ],
     tags: ['TTS', '双语字幕', '多语种', 'Cloud'],
     actionType: 'open_dubbing',
+  },
+  {
+    id: 'rembg-matting',
+    runtimePluginId: 'rembg-matting',
+    category: 'workflow',
+    status: 'installed',
+    version: '1.0.0',
+    author: 'Vectrail · rembg',
+    name: 'AI Portrait & Subject Cutout (rembg)',
+    nameZh: 'AI 智能人像抠图去背 (rembg)',
+    tagline: 'Zero-green-screen subject matting, white sticker borders & text-behind-speaker',
+    taglineZh: '无需绿幕一键抠人像去背，支持不规则白色贴纸描边与人像前置字效',
+    description:
+      'Integrates open-source danielgatis/rembg (u2net_human_seg, birefnet-portrait, bria-rmbg, isnet-general-use) to output transparent PNGs or VP9 alpha WebM clips with optional anti-aliased sticker contour outlines.',
+    descriptionZh:
+      '内置开源 rembg 引擎（支持 u2net_human_seg、birefnet-portrait、bria-rmbg 等），普通室内背景无需绿幕即可精准抠出人物与主体，导出透明通道视频/PNG 并支持不规则白色贴纸轮廓描边。',
+    capabilities: [
+      '7 local ONNX models: u2net_human_seg, birefnet-portrait, bria-rmbg, etc.',
+      'Irregular subject white-border sticker contour + soft outer shadow',
+      'One-click Explainer Board backdrop + Text-Behind-Speaker layering',
+    ],
+    capabilitiesZh: [
+      '内置 u2net_human_seg / birefnet-portrait / bria-rmbg 等 7 种本地模型',
+      '支持沿人物真实轮廓生成抗锯齿白边贴纸描边与投影',
+      '一键联动宣纸/黑板讲解背景与文字穿插人后遮挡排版',
+    ],
+    tags: ['rembg', '智能抠像', '白边贴纸', 'AI去背'],
+    actionType: 'open_rembg',
   },
   {
     id: 'podcast-batch-pipeline',

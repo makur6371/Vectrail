@@ -144,7 +144,9 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   }, [assets, parsedQuery, activeFolder, sceneTags, transcripts]);
 
   return (
-    <div
+    <aside
+      aria-label={L('媒体库面板', 'Media Library')}
+      data-testid="library-panel"
       data-magic-anchor="library"
       className="flex flex-col h-full shrink-0 min-w-0 overflow-hidden"
       style={{ width, background: 'var(--panel)' }}
@@ -165,6 +167,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           {onAddText && (
             <button
               onClick={onAddText}
+              aria-label={L('在播放头插入文字', 'Add Text at Playhead')}
+              data-testid="btn-lib-add-text"
               className="p-1 rounded vt-hover transition-colors"
               style={{ color: 'var(--text-dim)' }}
               title={L('在播放头插入文字', 'Add Text at Playhead')}
@@ -175,6 +179,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           {onAddSolid && (
             <button
               onClick={onAddSolid}
+              aria-label={L('在播放头插入纯色', 'Add Solid Color at Playhead')}
+              data-testid="btn-lib-add-solid"
               className="p-1 rounded vt-hover transition-colors"
               style={{ color: 'var(--text-dim)' }}
               title={L('在播放头插入纯色', 'Add Solid Color at Playhead')}
@@ -185,6 +191,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           {assets.length > 0 && (
             <button
               onClick={onAutoEdit}
+              aria-label={L('智能一键剪辑', 'Auto Edit Montage')}
+              data-testid="btn-lib-auto-edit"
               className="vt-btn inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] transition-colors"
               style={{ background: 'var(--button)', color: 'var(--text)' }}
               title={L('智能一键剪辑', 'Auto Edit Montage')}
@@ -195,6 +203,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           {onImportFolder && (
             <button
               onClick={onImportFolder}
+              aria-label={L('导入文件夹', 'Import Folder')}
+              data-testid="btn-lib-import-folder"
               className="p-1 rounded vt-hover transition-colors"
               style={{ color: 'var(--text-dim)' }}
               title={L('导入文件夹', 'Import Folder')}
@@ -224,6 +234,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           )}
           <button
             onClick={onImport}
+            aria-label={L('导入媒体 (Ctrl+I)', 'Import Media (Ctrl+I)')}
+            data-testid="btn-lib-import"
             className="p-1 rounded vt-hover transition-colors"
             style={{ color: 'var(--text-dim)' }}
             title={L('导入媒体 (Ctrl+I)', 'Import Media (Ctrl+I)')}
@@ -232,6 +244,9 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           </button>
           <button
             onClick={() => toggleViewMode(viewMode === 'grid' ? 'list' : 'grid')}
+            aria-label={viewMode === 'grid' ? L('切换为列表视图', 'Switch to List View') : L('切换为网格视图', 'Switch to Grid View')}
+            aria-pressed={viewMode === 'list'}
+            data-testid="btn-lib-view-mode"
             className="p-1 rounded vt-hover transition-colors"
             style={{ color: 'var(--text-dim)' }}
             title={viewMode === 'grid' ? L('切换为列表视图', 'Switch to List view') : L('切换为网格视图', 'Switch to Grid view')}
@@ -250,6 +265,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
+            aria-label={L('搜索媒体素材', 'Search Media Library')}
+            data-testid="library-search-input"
             placeholder={L('搜索素材、画面标签或台词...', 'Search media...')}
             className="w-full bg-transparent outline-none text-[11px]"
             style={{ color: 'var(--text)' }}
@@ -295,7 +312,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         )}
       </div>
 
-      <div className="flex-1 overflow-y-auto px-2.5 pb-3 space-y-2">
+      <div
+        role="listbox"
+        aria-label={L('素材列表', 'Media Assets')}
+        className="flex-1 overflow-y-auto px-2.5 pb-3 space-y-2"
+      >
         {filtered.length === 0 ? (
           <div
             className="flex flex-col items-center justify-center text-center py-10 px-3 rounded-lg"
@@ -336,6 +357,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 <div
                   key={asset.id}
                   data-magic-asset={asset.id}
+                  role="option"
+                  tabIndex={0}
+                  aria-selected={isSourceSelected}
+                  aria-label={`${asset.name} (${asset.kind}, ${formatTimecode(asset.duration, fps, true)})`}
+                  data-testid={`media-item-${asset.id}`}
                   draggable
                   onDragStart={(e) => {
                     e.dataTransfer.setData('application/x-vectrail-asset', asset.id);
@@ -358,6 +384,15 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     setContextMenu({ x: e.clientX, y: e.clientY, asset });
                   }}
                   onDoubleClick={() => onAddAsset(asset)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      onAddAsset(asset);
+                    } else if (e.key === ' ') {
+                      e.preventDefault();
+                      if (asset.kind === 'video' || asset.kind === 'image') onSelectSource?.(asset);
+                    }
+                  }}
                 >
                   <div
                     className="w-16 h-10 rounded overflow-hidden shrink-0 flex items-center justify-center relative"
@@ -406,6 +441,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               <div
                 key={asset.id}
                 data-magic-asset={asset.id}
+                role="option"
+                tabIndex={0}
+                aria-selected={isSourceSelected}
+                aria-label={`${asset.name} (${asset.kind}, ${formatTimecode(asset.duration, fps, true)})`}
+                data-testid={`media-item-${asset.id}`}
                 draggable
                 onDragStart={(e) => {
                   e.dataTransfer.setData('application/x-vectrail-asset', asset.id);
@@ -425,6 +465,15 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   setContextMenu({ x: e.clientX, y: e.clientY, asset });
                 }}
                 onDoubleClick={() => onAddAsset(asset)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    onAddAsset(asset);
+                  } else if (e.key === ' ') {
+                    e.preventDefault();
+                    if (asset.kind === 'video' || asset.kind === 'image') onSelectSource?.(asset);
+                  }
+                }}
                 onMouseMove={(e) => {
                   if (asset.kind !== 'video') {
                     if (asset.kind === 'image') onHoverPreview?.({ asset, time: 0 });
@@ -555,6 +604,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
 
       {panelMenu && (
         <div
+          role="menu"
           className="fixed z-50 w-44 rounded-lg py-1 shadow-2xl text-[11px]"
           style={{
             left: Math.min(window.innerWidth - 190, panelMenu.x),
@@ -632,6 +682,6 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           ))}
         </div>
       )}
-    </div>
+    </aside>
   );
 };

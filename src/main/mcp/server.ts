@@ -7,6 +7,7 @@ import { getCacheDir } from '../engine/ffmpeg';
 import { getVectrailVersion } from '../version';
 import { ExternalMcpActivityEvent } from '../../shared/types';
 import { callMCPTool, MCP_INSTRUCTIONS, MCP_TOOL_DEFINITIONS } from './tools';
+import { readMcpBatchFailure } from './batchOutcome';
 
 export const MCP_DEFAULT_PORT = 47920;
 
@@ -280,19 +281,21 @@ export class MCPServer {
           .join(' ')
           .replace(/\s+/g, ' ')
           .trim();
+        const batchFailure = readMcpBatchFailure(name, resultText);
+        const isError = batchFailure !== null;
         if (this.magicDraft) {
-          this.magicDraft.onTool?.(name, args, activeStore, resultText, false);
+          this.magicDraft.onTool?.(name, args, activeStore, batchFailure ?? resultText, isError);
         } else {
           this.onExternalTool?.({
             id: `ext-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
             timestamp: Date.now(),
             clientName,
             toolName: name,
-            detail: resultText.slice(0, 140) || undefined,
-            status: 'done',
+            detail: (batchFailure ?? resultText).slice(0, 140) || undefined,
+            status: isError ? 'error' : 'done',
           });
         }
-        return { jsonrpc: '2.0', id, result: { content, isError: false } };
+        return { jsonrpc: '2.0', id, result: { content, isError } };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (this.magicDraft) {

@@ -7,7 +7,41 @@ export type CodeMotionTemplateId =
   | 'before_after_grade'
   | 'callout_focus'
   | 'bilibili_captions'
+  | 'cyber_holo'
+  | 'holo_3d'
+  | 'morph_cards'
+  | 'macro_3d'
+  | 'depth_cards_3d'
+  | 'google_aura'
+  | 'reality_callout'
+  | 'data_progress_ring'
+  | 'heatmap_grid'
+  | 'talk_pack_frame'
+  | 'anime_scene'
+  | 'trend_curve'
+  | 'bar_compare'
+  | 'headline_underline'
+  | 'launch_3d'
   | 'custom_html';
+
+export {
+  buildThreeDepthCardsScene,
+  buildThreeHoloScene,
+  buildThreeLaunchScene,
+  buildThreeMacroScene,
+} from './threeMotionScenes';
+import {
+  buildThreeDepthCardsScene,
+  buildThreeHoloScene,
+  buildThreeLaunchScene,
+  buildThreeMacroScene,
+} from './threeMotionScenes';
+import {
+  buildBarCompareScene,
+  buildHeadlineUnderlineScene,
+  type MotionBarSpec,
+  type MotionTierSpec,
+} from './motionComponents';
 
 export interface FlowchartStepSpec {
   label: string;
@@ -82,6 +116,16 @@ export interface CodeMotionSpec {
   beforeLabel?: string;
   afterLabel?: string;
   emphasisWords?: string[];
+  imageUrl?: string;
+  imagePath?: string;
+  /** Bar-compare component: two series rendered as animated columns with counting-up numbers. */
+  bars?: MotionBarSpec[];
+  /** Delta badge rendered between the two bars of `bar_compare`. */
+  deltaLabel?: string;
+  /** Launch-3D component: the rocket tiers rendered above the Earth horizon. */
+  tiers?: MotionTierSpec[];
+  /** Launch-3D component: altitude markers along the left edge. */
+  altitudes?: string[];
   html?: string;
   htmlPath?: string;
 }
@@ -239,6 +283,98 @@ export function buildCodeMotionHtml(spec: CodeMotionSpec): string {
       height,
       transparent,
       runtimeJs,
+    });
+  }
+
+  // ---- real 3D scenes (Three.js runtime, injected by the renderer) ----
+  if (spec.template === 'holo_3d' || spec.template === 'depth_cards_3d') {
+    const lines = (
+      spec.lines?.length ? spec.lines.map((l) => l.text) : (spec.steps ?? []).map((s) => s.label)
+    ).slice(0, 6);
+    const threeOptions = {
+      width,
+      height,
+      transparent,
+      accent,
+      dark,
+      lines,
+      tag: spec.highlightTag,
+      title: spec.title,
+      subtitle: spec.subtitle,
+    };
+    if (spec.template === 'depth_cards_3d') return buildThreeDepthCardsScene(threeOptions);
+    if (spec.template === 'holo_3d') return buildThreeHoloScene(threeOptions);
+    return buildThreeMacroScene(threeOptions);
+  }
+
+  // `macro_3d` now renders real 3D geometry instead of a CSS perspective fake.
+  if (spec.template === 'macro_3d') {
+    const lines = (
+      spec.lines?.length ? spec.lines.map((l) => l.text) : (spec.steps ?? []).map((s) => s.label)
+    ).slice(0, 5);
+    return buildThreeMacroScene({
+      width,
+      height,
+      transparent,
+      accent,
+      dark: dark ?? false,
+      lines,
+      tag: spec.highlightTag,
+      title: spec.title,
+      subtitle: spec.subtitle,
+    });
+  }
+
+  // ---- motion components modelled on the "小Lin说" breakdown ----
+  if (spec.template === 'bar_compare') {
+    return buildBarCompareScene(
+      {
+        width,
+        height,
+        transparent,
+        dark,
+        accent,
+        title: spec.title,
+        subtitle: spec.subtitle,
+        tag: spec.highlightTag,
+        runtimeJs,
+      },
+      spec.bars ?? [],
+      spec.deltaLabel
+    );
+  }
+
+  if (spec.template === 'headline_underline') {
+    return buildHeadlineUnderlineScene(
+      {
+        width,
+        height,
+        transparent,
+        dark,
+        accent,
+        title: spec.title,
+        subtitle: spec.subtitle,
+        tag: spec.highlightTag,
+        runtimeJs,
+      },
+      (spec.items ?? []).map((it) => ({ text: it.text }))
+    );
+  }
+
+  if (spec.template === 'launch_3d') {
+    return buildThreeLaunchScene({
+      width,
+      height,
+      transparent,
+      dark,
+      accent,
+      lines: (spec.tiers ?? []).map((t) => t.label),
+      tag: spec.highlightTag,
+      title: spec.title,
+      subtitle: spec.subtitle,
+      hudPosition: 'top',
+      tiers: spec.tiers ?? [],
+      altitudes: spec.altitudes ?? ['80 km', '100 km', '400 km'],
     });
   }
 
@@ -724,6 +860,419 @@ export function buildCodeMotionHtml(spec: CodeMotionSpec): string {
       extraCss: css,
     });
   }
+  if (spec.template === 'cyber_holo') {
+    const cyAccent = spec.accentColor || '#22D3EE';
+    const head = spec.title || 'CYBER HOLOGRAM';
+    const sub = spec.subtitle || 'SYSTEM ONLINE · AI WORKFLOW';
+    const tag = spec.highlightTag || 'NODE // 01';
+    const tokens = ['0xA9', '60FPS', 'SYNC', '48KHZ', 'MCP', 'LUT3D', '0xFF', 'BEAT', 'KEY', '1080P'];
+    const particlesHtml = tokens
+      .map(
+        (tok, idx) =>
+          `<div class="ch-p" data-idx="${idx}" style="left:${8 + ((idx * 19) % 84)}%">${escHtml(tok)}</div>`
+      )
+      .join('');
+    const body = `<div class="ch-stage"><div class="ch-scan"></div>${particlesHtml}<div class="ch-frame" id="chFrame"><svg class="ch-svg" viewBox="0 0 600 220" preserveAspectRatio="none"><polygon points="28,2 598,2 598,192 572,218 2,218 2,28" fill="rgba(6,16,28,0.82)" stroke="${cyAccent}" stroke-width="2.5" stroke-linejoin="miter"/></svg><div class="ch-inner"><div class="ch-tag">${escHtml(tag)}</div><div class="ch-title" id="chTitle">${escHtml(head)}</div><div class="ch-sub">${escHtml(sub)}</div></div></div></div>`;
+    const css = [
+      '.ch-stage { position:relative; width:100%; height:100%; display:flex; align-items:center; justify-content:center; overflow:hidden; }',
+      `.ch-scan { position:absolute; inset:0; background:repeating-linear-gradient(to bottom, rgba(34,211,238,0.06) 0px, rgba(34,211,238,0.06) 1px, transparent 1px, transparent 5px); pointer-events:none; }`,
+      `.ch-p { position:absolute; font-family:Consolas,monospace; font-size:${Math.max(11, Math.round(14 * sf))}px; color:${cyAccent}; opacity:0.32; pointer-events:none; }`,
+      `.ch-frame { position:relative; padding:${Math.round(38 * sf)}px ${Math.round(58 * sf)}px; max-width:84%; text-align:center; filter:drop-shadow(0 0 18px ${cyAccent}55); }`,
+      '.ch-svg { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; }',
+      '.ch-inner { position:relative; z-index:1; }',
+      `.ch-tag { font-family:Consolas,monospace; font-size:${Math.max(11, Math.round(14 * sf))}px; letter-spacing:0.18em; color:${cyAccent}; margin-bottom:10px; }`,
+      `.ch-title { font-size:${Math.max(28, Math.round(54 * sf))}px; font-weight:900; color:#F8FAFC; text-shadow:0 0 20px ${cyAccent}AA; letter-spacing:0.04em; }`,
+      `.ch-sub { margin-top:10px; font-size:${Math.max(13, Math.round(18 * sf))}px; color:#A5F3FC; opacity:0.85; font-weight:600; }`,
+    ].join('\n');
+    const script = [
+      'const mot = window.__vectrailMotion;',
+      'const frame = document.getElementById("chFrame");',
+      'const titleEl = document.getElementById("chTitle");',
+      'const parts = Array.from(document.querySelectorAll(".ch-p"));',
+      'window.__vectrailSeek = (t) => {',
+      '  const enter = mot.easeOutCubic(t / 0.35);',
+      '  const glitchPhase = t % 2.0;',
+      '  const isGlitch = glitchPhase > 1.88 && glitchPhase < 1.98;',
+      '  const gx = isGlitch ? (Math.sin(t * 140) * 6) : 0;',
+      '  frame.style.opacity = String(isGlitch ? 0.84 : enter);',
+      '  frame.style.transform = `translateX(${gx.toFixed(1)}px) scale(${(0.92 + 0.08 * enter).toFixed(3)})`;',
+      '  titleEl.style.textShadow = isGlitch ? "-3px 0 #F43F5E, 3px 0 #22D3EE" : "";',
+      '  parts.forEach((p, idx) => {',
+      '    const prog = ((t * (0.14 + (idx % 3) * 0.04) + idx * 0.13) % 1);',
+      '    p.style.top = `${(95 - prog * 95).toFixed(1)}%`;',
+      '    p.style.opacity = String((Math.sin(prog * Math.PI) * 0.45).toFixed(2));',
+      '  });',
+      '};',
+    ].join('\n');
+    return wrapWithRuntime(body, script, {
+      width,
+      height,
+      transparent,
+      bgStyle: '#050912',
+      extraCss: css,
+    });
+  }
+  if (spec.template === 'morph_cards') {
+    const phrases = (
+      spec.lines?.length ? spec.lines.map((l) => l.text) : (spec.steps ?? []).map((s) => s.label)
+    ).slice(0, 3);
+    while (phrases.length < 3) phrases.push(`要点 ${phrases.length + 1}`);
+    const segSec = Number(Math.max(0.95, Math.min(2.0, (spec.duration ?? 4.5) / 3)).toFixed(3));
+    const body = `<div class="mc-stage"><div class="mc-box" id="mcBox"><div class="mc-track" id="mcTrack">${phrases
+      .map((txt) => `<div class="mc-item">${escHtml(txt)}</div>`)
+      .join('')}</div></div></div>`;
+    const css = [
+      '.mc-stage { width:100%; height:100%; display:flex; align-items:center; justify-content:center; }',
+      '.mc-box { display:flex; align-items:center; justify-content:center; overflow:hidden; box-shadow:0 24px 60px rgba(0,0,0,0.45); }',
+      '.mc-track { width:100%; height:100%; position:relative; }',
+      `.mc-item { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; text-align:center; padding:0 ${Math.round(30 * sf)}px; font-size:${Math.max(20, Math.round(34 * sf))}px; font-weight:800; line-height:1.25; }`,
+    ].join('\n');
+    const script = [
+      'const mot = window.__vectrailMotion;',
+      'const box = document.getElementById("mcBox");',
+      'const items = Array.from(document.querySelectorAll(".mc-item"));',
+      'const states = [',
+      `  { w: ${Math.round(width * 0.54)}, h: ${Math.round(height * 0.36)}, r: 22, bg: [243,244,246], fg: [17,24,39] },`,
+      `  { w: ${Math.round(width * 0.72)}, h: ${Math.round(height * 0.14)}, r: 999, bg: [31,41,55], fg: [248,250,252] },`,
+      `  { w: ${Math.round(width * 0.62)}, h: ${Math.round(height * 0.24)}, r: 44, bg: [249,115,22], fg: [255,255,255] },`,
+      '];',
+      'const lerpColor = (a, b, p) => `rgb(${Math.round(mot.lerp(a[0],b[0],p))},${Math.round(mot.lerp(a[1],b[1],p))},${Math.round(mot.lerp(a[2],b[2],p))})`;',
+      'window.__vectrailSeek = (t) => {',
+      `  const seg = ${segSec}; const morph = Math.min(0.4, seg * 0.34);`,
+      '  const rawIdx = Math.min(2, Math.floor(t / seg));',
+      '  const local = t - rawIdx * seg;',
+      '  let idx = rawIdx; let nextIdx = rawIdx; let p = 0;',
+      '  if (rawIdx > 0 && local < morph) { idx = rawIdx - 1; nextIdx = rawIdx; p = mot.easeInOutCubic(local / morph); }',
+      '  const a = states[idx]; const b = states[nextIdx];',
+      '  box.style.width = `${mot.lerp(a.w, b.w, p).toFixed(1)}px`;',
+      '  box.style.height = `${mot.lerp(a.h, b.h, p).toFixed(1)}px`;',
+      '  box.style.borderRadius = `${mot.lerp(a.r, b.r, p).toFixed(1)}px`;',
+      '  box.style.background = lerpColor(a.bg, b.bg, p);',
+      '  box.style.color = lerpColor(a.fg, b.fg, p);',
+      '  items.forEach((el, i) => {',
+      '    if (idx === nextIdx) { el.style.transform = i === idx ? "translateY(0%)" : "translateY(120%)"; el.style.opacity = i === idx ? "1" : "0"; }',
+      '    else if (i === idx) { el.style.transform = `translateY(${(-p * 105).toFixed(1)}%)`; el.style.opacity = "1"; }',
+      '    else if (i === nextIdx) { el.style.transform = `translateY(${((1 - p) * 105).toFixed(1)}%)`; el.style.opacity = "1"; }',
+      '    else { el.style.opacity = "0"; }',
+      '  });',
+      '};',
+    ].join('\n');
+    return wrapWithRuntime(body, script, {
+      width,
+      height,
+      transparent,
+      bgStyle: '#14161A',
+      extraCss: css,
+    });
+  }
+  if (spec.template === 'google_aura') {
+    const points = (
+      spec.lines?.length ? spec.lines.map((l) => l.text) : (spec.steps ?? []).map((s) => s.label)
+    ).slice(0, 5);
+    const body = `<div class="ga-stage"><div class="ga-blob b1" id="gaB1"></div><div class="ga-blob b2" id="gaB2"></div><div class="ga-blob b3" id="gaB3"></div><div class="ga-wrap">${points
+      .map((pt, idx) => `<div class="ga-pt" data-idx="${idx}">${escHtml(pt)}</div>`)
+      .join('')}</div></div>`;
+    const css = [
+      '.ga-stage { position:relative; width:100%; height:100%; display:flex; align-items:center; justify-content:center; overflow:hidden; }',
+      '.ga-blob { position:absolute; width:46%; height:46%; border-radius:999px; filter:blur(70px); opacity:0.24; pointer-events:none; }',
+      '.b1 { background:#60A5FA; } .b2 { background:#FB923C; } .b3 { background:#C084FC; }',
+      '.ga-wrap { position:relative; width:82%; height:40%; display:flex; align-items:center; justify-content:center; }',
+      `.ga-pt { position:absolute; width:100%; text-align:center; font-size:${Math.max(28, Math.round(52 * sf))}px; font-weight:900; color:#111827; letter-spacing:-0.02em; }`,
+    ].join('\n');
+    const script = [
+      'const mot = window.__vectrailMotion;',
+      'const b1 = document.getElementById("gaB1"); const b2 = document.getElementById("gaB2"); const b3 = document.getElementById("gaB3");',
+      'const pts = Array.from(document.querySelectorAll(".ga-pt"));',
+      'const n = Math.max(1, pts.length);',
+      'window.__vectrailSeek = (t) => {',
+      '  b1.style.transform = `translate(${(Math.sin(t * 0.8) * 140).toFixed(1)}px, ${(Math.cos(t * 0.6) * 90).toFixed(1)}px)`;',
+      '  b2.style.transform = `translate(${(Math.cos(t * 0.7) * 160).toFixed(1)}px, ${(Math.sin(t * 0.9) * 110).toFixed(1)}px)`;',
+      '  b3.style.transform = `translate(${(Math.sin(t * 0.5 + 2) * 120).toFixed(1)}px, ${(Math.cos(t * 0.7 + 1) * 100).toFixed(1)}px)`;',
+      '  const hold = 1.4; const whip = 0.3;',
+      '  const cur = Math.min(n - 1, Math.floor(t / hold));',
+      '  const local = t - cur * hold;',
+      '  pts.forEach((el, idx) => {',
+      '    if (idx === cur) {',
+      '      const p = cur > 0 ? mot.easeOutCubic(local / whip) : mot.easeOutCubic(t / 0.25);',
+      '      const dx = (1 - p) * 260;',
+      '      el.style.opacity = String(mot.clamp(p * 1.4, 0, 1));',
+      '      el.style.transform = `translateX(${dx.toFixed(1)}px) scaleX(${(1 + (1 - p) * 0.14).toFixed(3)})`;',
+      '    } else if (idx === cur - 1 && local < whip) {',
+      '      const p = mot.easeOutCubic(local / whip);',
+      '      el.style.opacity = String(mot.clamp(1 - p * 1.3, 0, 1));',
+      '      el.style.transform = `translateX(${(-p * 260).toFixed(1)}px) scaleX(${(1 + p * 0.14).toFixed(3)})`;',
+      '    } else { el.style.opacity = "0"; }',
+      '  });',
+      '};',
+    ].join('\n');
+    return wrapWithRuntime(body, script, {
+      width,
+      height,
+      transparent,
+      bgStyle: '#FFFFFF',
+      extraCss: css,
+    });
+  }
+  if (spec.template === 'reality_callout') {
+    const zones = (spec.lines?.length ? spec.lines.map((l) => l.text) : ['核心数据面板 · 实时监控', '一键应用智能参数']).slice(0, 3);
+    const capTitle = spec.title || 'AI 接现实 · 局部聚焦标注';
+    const imgSrc = spec.imageUrl || '';
+    const innerContent = imgSrc
+      ? `<img class="rc-img" src="${escHtml(imgSrc)}" alt="screenshot" />`
+      : `<div class="rc-mock"><div class="rc-bar"><span></span><span></span><span></span><em>${escHtml(spec.subtitle || 'Vectrail Studio')}</em></div><div class="rc-grid"><div class="rc-card c0">AI 语音转写<br/><b>99.2%</b></div><div class="rc-card c1">自动切分气口<br/><b>-18 处</b></div><div class="rc-card c2">响度均衡<br/><b>-14 LUFS</b></div></div></div>`;
+    const body = `<div class="rc-stage"><div class="rc-win" id="rcWin">${innerContent}<div class="rc-hl" id="rcHl"></div></div><div class="rc-cap" id="rcCap">${escHtml(capTitle)}</div></div>`;
+    const css = [
+      '.rc-stage { width:100%; height:100%; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:24px; }',
+      `.rc-win { position:relative; width:76%; height:58%; border-radius:20px; background:#1F2430; border:1px solid rgba(255,255,255,0.18); box-shadow:0 30px 70px rgba(0,0,0,0.55); overflow:hidden; }`,
+      '.rc-img { width:100%; height:100%; object-fit:cover; display:block; }',
+      '.rc-mock { width:100%; height:100%; padding:18px 22px; display:flex; flex-direction:column; gap:18px; color:#E5E7EB; }',
+      '.rc-bar { display:flex; align-items:center; gap:8px; font-size:13px; color:#94A3B8; } .rc-bar span { width:10px; height:10px; border-radius:999px; background:#475569; } .rc-bar em { margin-left:8px; font-style:normal; }',
+      '.rc-grid { flex:1; display:grid; grid-template-columns:repeat(3,1fr); gap:14px; }',
+      '.rc-card { border-radius:14px; background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.08); padding:18px; display:flex; flex-direction:column; justify-content:center; gap:8px; font-size:16px; } .rc-card b { font-size:26px; color:#FFFFFF; }',
+      `.rc-hl { position:absolute; border:3.5px solid #FF6B1A; border-radius:14px; background:transparent; box-shadow:0 0 0 9999px rgba(0,0,0,0.72), 0 0 28px rgba(255,107,26,0.55); pointer-events:none; }`,
+      `.rc-cap { font-size:${Math.max(20, Math.round(34 * sf))}px; font-weight:800; color:#F8FAFC; }`,
+    ].join('\n');
+    const rcSeg = Number(Math.max(0.9, Math.min(1.6, (spec.duration ?? 4.8) / Math.max(1, zones.length))).toFixed(3));
+    const script = [
+      'const mot = window.__vectrailMotion;',
+      `const zones = ${JSON.stringify(zones)};`,
+      'const hl = document.getElementById("rcHl"); const cap = document.getElementById("rcCap"); const win = document.getElementById("rcWin");',
+      `const customX = ${typeof spec.targetX === 'number' ? spec.targetX : 'null'}; const customY = ${typeof spec.targetY === 'number' ? spec.targetY : 'null'};`,
+      'const targets = customX !== null && customY !== null ? [{ l: Math.max(2, customX * 100 - 15), t: Math.max(5, customY * 100 - 18), w: 30, h: 36 }, { l: 35.2, t: 22, w: 29.5, h: 68 }, { l: 67.2, t: 22, w: 29.5, h: 68 }] : [{ l: 3.2, t: 22, w: 29.5, h: 68 }, { l: 35.2, t: 22, w: 29.5, h: 68 }, { l: 67.2, t: 22, w: 29.5, h: 68 }];',
+      'window.__vectrailSeek = (t) => {',
+      `  const seg = ${rcSeg}; const idx = Math.min(targets.length - 1, Math.floor(t / seg));`,
+      '  const prevIdx = Math.max(0, idx - 1); const local = t - idx * seg;',
+      '  const p = idx > 0 ? mot.easeInOutCubic(local / 0.35) : 1;',
+      '  const a = targets[prevIdx]; const b = targets[idx];',
+      '  hl.style.left = `${mot.lerp(a.l, b.l, p).toFixed(2)}%`;',
+      '  hl.style.top = `${mot.lerp(a.t, b.t, p).toFixed(2)}%`;',
+      '  hl.style.width = `${mot.lerp(a.w, b.w, p).toFixed(2)}%`;',
+      '  hl.style.height = `${mot.lerp(a.h, b.h, p).toFixed(2)}%`;',
+      '  win.style.transform = `scale(${(1.0 + 0.02 * Math.sin(p * Math.PI)).toFixed(3)})`;',
+      '  cap.textContent = zones[idx % zones.length] || cap.textContent;',
+      '};',
+    ].join('\n');
+    return wrapWithRuntime(body, script, {
+      width,
+      height,
+      transparent,
+      bgStyle: '#16181D',
+      extraCss: css,
+    });
+  }
+  if (spec.template === 'data_progress_ring') {
+    const firstMetric = metrics[0] ?? { label: '完播率提升', value: '82%' };
+    const numMatch = firstMetric.value.match(/(\d+(?:\.\d+)?)/);
+    const targetPct = Math.min(100, Math.max(5, numMatch ? Number(numMatch[1]) : 82));
+    const unitSuffix = firstMetric.value.replace(/^[\d.\s]+/, '') || '%';
+    const beforeTxt = spec.beforeLabel || 'BEFORE 50%';
+    const deltaTxt = spec.badge || '+32% 涨的是这块';
+    const r = 110;
+    const circ = Number((2 * Math.PI * r).toFixed(2));
+    const body = `<div class="dr-stage"><div class="dr-card" id="drCard"><div class="dr-head"><span class="dr-chip">${escHtml(spec.subtitle || 'PROGRESS · BEAT SYNC')}</span><div class="dr-ttl">${escHtml(title)}</div></div><div class="dr-mid"><div class="dr-ring-wrap"><svg viewBox="0 0 260 260" width="${Math.round(240 * sf)}" height="${Math.round(240 * sf)}"><circle cx="130" cy="130" r="${r}" stroke="rgba(255,255,255,0.12)" stroke-width="22" fill="none"/><circle id="drArc" cx="130" cy="130" r="${r}" stroke="${accent}" stroke-width="22" stroke-linecap="round" fill="none" stroke-dasharray="${circ}" stroke-dashoffset="${circ}" transform="rotate(-90 130 130)"/></svg><div class="dr-val" id="drVal">0${escHtml(unitSuffix)}</div></div><div class="dr-pill" id="drPill">${escHtml(deltaTxt)}</div></div><div class="dr-foot"><span>${escHtml(beforeTxt)}</span><span>${escHtml(firstMetric.label)} · ${escHtml(firstMetric.value)}</span></div></div></div>`;
+    const css = [
+      '.dr-stage { width:100%; height:100%; display:flex; align-items:center; justify-content:center; padding:24px; }',
+      `.dr-card { width:84%; max-width:760px; padding:${Math.round(28 * sf)}px ${Math.round(34 * sf)}px; border-radius:24px; background:rgba(12,17,30,0.9); border:1.5px solid rgba(255,255,255,0.12); color:#F8FAFC; display:flex; flex-direction:column; gap:18px; box-shadow:0 24px 60px rgba(0,0,0,0.45); }`,
+      `.dr-chip { font-size:${Math.max(11, Math.round(13 * sf))}px; color:${accent}; font-weight:800; letter-spacing:0.12em; }`,
+      `.dr-ttl { font-size:${Math.max(20, Math.round(32 * sf))}px; font-weight:800; margin-top:4px; }`,
+      '.dr-mid { display:flex; align-items:center; justify-content:center; gap:30px; flex-wrap:wrap; }',
+      '.dr-ring-wrap { position:relative; display:flex; align-items:center; justify-content:center; }',
+      `.dr-val { position:absolute; font-size:${Math.max(28, Math.round(52 * sf))}px; font-weight:900; font-family:Consolas,sans-serif; color:#FFFFFF; }`,
+      `.dr-pill { padding:8px 18px; border-radius:999px; background:rgba(244,63,94,0.2); border:1px solid #F43F5E; color:#FDA4AF; font-size:${Math.max(13, Math.round(17 * sf))}px; font-weight:800; }`,
+      `.dr-foot { display:flex; justify-content:space-between; font-size:${Math.max(12, Math.round(15 * sf))}px; color:#94A3B8; border-top:1px solid rgba(255,255,255,0.08); padding-top:12px; }`,
+    ].join('\n');
+    const script = [
+      'const mot = window.__vectrailMotion; const aud = window.__vectrailAudio;',
+      `const target = ${targetPct}; const circ = ${circ}; const suf = ${JSON.stringify(unitSuffix)};`,
+      'const arc = document.getElementById("drArc"); const val = document.getElementById("drVal"); const card = document.getElementById("drCard"); const pill = document.getElementById("drPill");',
+      'window.__vectrailSeek = (t) => {',
+      '  const p = mot.easeOutCubic(t / 1.1); const cur = target * p;',
+      '  arc.setAttribute("stroke-dashoffset", (circ * (1 - cur / 100)).toFixed(2));',
+      '  val.textContent = `${Math.round(cur)}${suf}`;',
+      '  const pulse = aud ? aud.beatPulse(t, 0.25) : 0;',
+      '  card.style.transform = `scale(${(0.96 + 0.04 * mot.easeOutCubic(t / 0.3) + pulse * 0.025).toFixed(3)})`;',
+      '  pill.style.opacity = String(mot.easeOutCubic((t - 0.5) / 0.3));',
+      '};',
+    ].join('\n');
+    return wrapWithRuntime(body, script, {
+      width,
+      height,
+      transparent,
+      bgStyle: '#0A0F1D',
+      extraCss: css,
+    });
+  }
+  if (spec.template === 'heatmap_grid') {
+    const cols = 16;
+    const rows = 5;
+    const cells = Array.from({ length: cols * rows }, (_, i) => `<div class="hm-cell" data-i="${i}"></div>`).join('');
+    const body = `<div class="hm-stage"><div class="hm-card"><div class="hm-top"><div><div class="hm-sub">${escHtml(spec.subtitle || 'CONSISTENCY · HEATMAP')}</div><div class="hm-ttl">${escHtml(title)}</div></div><div class="hm-badge">${escHtml(spec.badge || '365 DAYS')}</div></div><div class="hm-grid">${cells}</div><div class="hm-foot">${escHtml(spec.steps?.[0]?.label || '持续输出 · 节奏稳步拉满')}</div></div></div>`;
+    const css = [
+      '.hm-stage { width:100%; height:100%; display:flex; align-items:center; justify-content:center; padding:24px; }',
+      `.hm-card { width:88%; max-width:860px; padding:${Math.round(26 * sf)}px; border-radius:22px; background:rgba(12,17,30,0.92); border:1.5px solid rgba(255,255,255,0.12); color:#F8FAFC; display:flex; flex-direction:column; gap:18px; }`,
+      '.hm-top { display:flex; justify-content:space-between; align-items:center; gap:12px; }',
+      `.hm-sub { font-size:${Math.max(11, Math.round(13 * sf))}px; color:${accent}; font-weight:800; letter-spacing:0.1em; }`,
+      `.hm-ttl { font-size:${Math.max(20, Math.round(30 * sf))}px; font-weight:800; margin-top:4px; }`,
+      `.hm-badge { padding:6px 14px; border-radius:999px; background:${accent}; color:#FFFFFF; font-size:${Math.max(12, Math.round(15 * sf))}px; font-weight:800; }`,
+      `.hm-grid { display:grid; grid-template-columns:repeat(${cols}, 1fr); gap:6px; }`,
+      '.hm-cell { aspect-ratio:1; border-radius:5px; background:rgba(255,255,255,0.08); }',
+      `.hm-foot { font-size:${Math.max(12, Math.round(16 * sf))}px; color:#94A3B8; font-weight:600; }`,
+    ].join('\n');
+    const script = [
+      'const mot = window.__vectrailMotion; const aud = window.__vectrailAudio;',
+      `const accent = ${JSON.stringify(accent)};`,
+      'const cells = Array.from(document.querySelectorAll(".hm-cell"));',
+      'window.__vectrailSeek = (t) => {',
+      '  const pulse = aud ? aud.beatPulse(t, 0.25) : 0;',
+      '  cells.forEach((c, i) => {',
+      '    const col = i % 16; const p = mot.clamp((t - col * 0.08) / 0.25, 0, 1);',
+      '    const lv = ((i * 7 + 3) % 5) / 4;',
+      '    const op = p * (0.22 + 0.72 * lv + pulse * 0.12);',
+      '    c.style.background = accent;',
+      '    c.style.opacity = String(mot.clamp(op, 0.08, 1).toFixed(2));',
+      '    c.style.transform = `scale(${(0.85 + 0.15 * p).toFixed(3)})`;',
+      '  });',
+      '};',
+    ].join('\n');
+    return wrapWithRuntime(body, script, {
+      width,
+      height,
+      transparent,
+      bgStyle: '#0A0F1D',
+      extraCss: css,
+    });
+  }
+  if (spec.template === 'talk_pack_frame') {
+    const tags = ((spec.steps?.length ? spec.steps.map((s) => s.label) : null) ?? ['3 episodes / week', '高能口播干货']).slice(0, 2);
+    const isWide = width > height * 1.15;
+    const cutMaskSvg = transparent
+      ? ''
+      : `<svg class="tp-waves" viewBox="0 0 800 1000" preserveAspectRatio="none"><path d="M0,180 Q240,120 480,210 T800,170" fill="none" stroke="rgba(167,139,250,0.22)" stroke-width="2"/><path d="M0,340 Q280,270 520,360 T800,310" fill="none" stroke="rgba(167,139,250,0.18)" stroke-width="2"/><path d="M0,780 Q260,710 540,800 T800,740" fill="none" stroke="rgba(167,139,250,0.2)" stroke-width="2"/></svg>`;
+    const holeMatte = transparent
+      ? 'box-shadow:0 0 0 9999px rgba(17,9,36,0.92), inset 0 0 28px rgba(139,92,246,0.28); background:transparent;'
+      : 'box-shadow:inset 0 0 28px rgba(139,92,246,0.25); background:rgba(15,23,42,0.24);';
+    const body = isWide
+      ? `<div class="tp-stage">${cutMaskSvg}<div class="tp-panel tp-wide" id="tpPanel"><div class="tp-window tp-window-wide"></div><div class="tp-side"><div class="tp-dot" id="tpDot"></div><div class="tp-head" id="tpHead"><div class="tp-title">${escHtml(spec.title || '高级感')}</div><div class="tp-sub">${escHtml(spec.subtitle || 'Premium Talking Head')}</div></div><div class="tp-tags">${tags
+          .map((tg) => `<span class="tp-tag">${escHtml(tg)}</span>`)
+          .join('')}</div></div></div></div>`
+      : `<div class="tp-stage">${cutMaskSvg}<div class="tp-panel" id="tpPanel"><div class="tp-dot" id="tpDot"></div><div class="tp-head" id="tpHead"><div class="tp-title">${escHtml(spec.title || '高级感')}</div><div class="tp-sub">${escHtml(spec.subtitle || 'Premium Talking Head')}</div></div><div class="tp-window"></div><div class="tp-tags">${tags
+      .map((tg) => `<span class="tp-tag">${escHtml(tg)}</span>`)
+      .join('')}</div></div></div>`;
+    const css = [
+      '.tp-stage { position:relative; width:100%; height:100%; display:flex; align-items:center; justify-content:center; overflow:hidden; }',
+      '.tp-waves { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; }',
+      `.tp-panel { position:relative; width:84%; height:82%; border-radius:28px; overflow:hidden; ${transparent ? 'background:transparent;' : 'background:linear-gradient(180deg, rgba(88,28,135,0.46) 0%, rgba(15,23,42,0.72) 100%);'} border:1.5px solid rgba(196,181,253,0.42); box-shadow:0 30px 70px rgba(0,0,0,0.45); padding:${Math.round(24 * sf)}px; display:flex; flex-direction:column; align-items:center; justify-content:space-between; }`,
+      '.tp-panel.tp-wide { flex-direction:row; gap:24px; align-items:stretch; }',
+      '.tp-side { position:relative; z-index:2; flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:14px; }',
+      `.tp-dot { position:relative; z-index:2; height:6px; border-radius:999px; background:${accent}; box-shadow:0 0 18px ${accent}; }`,
+      '.tp-head { position:relative; z-index:2; text-align:center; }',
+      `.tp-title { font-family:"Microsoft YaHei",sans-serif; font-size:${Math.max(30, Math.round(56 * sf))}px; font-weight:900; color:#F8FAFC; letter-spacing:0.08em; }`,
+      `.tp-sub { font-size:${Math.max(13, Math.round(18 * sf))}px; font-style:italic; color:#DDD6FE; margin-top:4px; }`,
+      `.tp-window { position:relative; z-index:1; width:74%; flex:1; margin:14px 0; border-radius:24px; border:2px solid rgba(221,214,254,0.45); ${holeMatte} }`,
+      `.tp-window-wide { flex:none; width:46%; margin:0; height:100%; }`,
+      '.tp-tags { position:relative; z-index:2; display:flex; gap:10px; flex-wrap:wrap; justify-content:center; }',
+      `.tp-tag { padding:6px 14px; border-radius:999px; background:rgba(15,23,42,0.88); border:1px solid rgba(196,181,253,0.45); color:#F3E8FF; font-size:${Math.max(11, Math.round(14 * sf))}px; font-weight:700; }`,
+    ].join('\n');
+    const script = [
+      'const mot = window.__vectrailMotion;',
+      'const dot = document.getElementById("tpDot"); const panel = document.getElementById("tpPanel"); const head = document.getElementById("tpHead");',
+      'window.__vectrailSeek = (t) => {',
+      '  const p = mot.easeOutCubic(t / 0.45);',
+      '  panel.style.opacity = String(p); panel.style.transform = `scale(${(0.94 + 0.06 * p).toFixed(3)})`;',
+      '  dot.style.width = `${mot.lerp(10, 120, mot.easeOutCubic(t / 0.5)).toFixed(1)}px`;',
+      '  const hp = mot.easeOutCubic((t - 0.15) / 0.4);',
+      '  head.style.opacity = String(hp); head.style.transform = `translateY(${((1 - hp) * 14).toFixed(1)}px)`;',
+      '};',
+    ].join('\n');
+    return wrapWithRuntime(body, script, {
+      width,
+      height,
+      transparent,
+      bgStyle: '#110924',
+      extraCss: css,
+    });
+  }
+  if (spec.template === 'anime_scene') {
+    const imgSrc = spec.imageUrl || '';
+    const bokehCount = 14;
+    const orbs = Array.from({ length: bokehCount }, (_, i) => {
+      const sz = 10 + (i % 4) * 8;
+      const left = 6 + ((i * 17) % 88);
+      return `<div class="an-orb" data-i="${i}" style="width:${sz}px;height:${sz}px;left:${left}%"></div>`;
+    }).join('');
+    const bgLayer = imgSrc
+      ? `<img class="an-bg" id="anBg" src="${escHtml(imgSrc)}" alt="anime-bg" />`
+      : `<div class="an-bg an-sky" id="anBg"></div>`;
+    const body = `<div class="an-stage">${bgLayer}${orbs}<div class="an-grad"></div><div class="an-title" id="anTitle">${escHtml(spec.title || '那一刻，所有努力都有了回响')}</div></div>`;
+    const css = [
+      '.an-stage { position:relative; width:100%; height:100%; overflow:hidden; display:flex; align-items:flex-end; justify-content:center; }',
+      '.an-bg { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; transform-origin:center center; }',
+      '.an-sky { background:linear-gradient(180deg, #1E3A8A 0%, #7C3AED 45%, #FB923C 82%, #FDE68A 100%); }',
+      '.an-orb { position:absolute; border-radius:999px; background:radial-gradient(circle, rgba(254,240,138,0.85) 0%, rgba(251,146,60,0.08) 70%, transparent 100%); filter:blur(1px); pointer-events:none; }',
+      '.an-grad { position:absolute; inset:0; background:linear-gradient(180deg, transparent 52%, rgba(9,11,18,0.62) 100%); pointer-events:none; }',
+      `.an-title { position:relative; z-index:2; margin-bottom:14%; padding:0 8%; text-align:center; font-size:${Math.max(26, Math.round(46 * sf))}px; font-weight:800; color:#FFFFFF; -webkit-text-stroke:1.5px rgba(15,23,42,0.85); paint-order:stroke fill; text-shadow:0 4px 18px rgba(0,0,0,0.65); }`,
+    ].join('\n');
+    const durSec = Math.max(1, spec.duration ?? 6);
+    const script = [
+      'const mot = window.__vectrailMotion;',
+      'const bg = document.getElementById("anBg"); const titleEl = document.getElementById("anTitle");',
+      'const orbs = Array.from(document.querySelectorAll(".an-orb"));',
+      `const dur = ${durSec};`,
+      'window.__vectrailSeek = (t) => {',
+      '  const zoom = 1 + 0.05 * mot.clamp(t / dur, 0, 1);',
+      '  bg.style.transform = `scale(${zoom.toFixed(4)})`;',
+      '  const tp = mot.easeOutCubic(t / 0.6);',
+      '  titleEl.style.opacity = String(tp); titleEl.style.transform = `translateY(${((1 - tp) * 14).toFixed(1)}px)`;',
+      '  orbs.forEach((o, i) => {',
+      '    const prog = ((t * (0.08 + (i % 3) * 0.025) + i * 0.17) % 1);',
+      '    o.style.top = `${(92 - prog * 88).toFixed(1)}%`;',
+      '    o.style.opacity = String((Math.sin(prog * Math.PI) * 0.72).toFixed(2));',
+      '  });',
+      '};',
+    ].join('\n');
+    return wrapWithRuntime(body, script, {
+      width,
+      height,
+      transparent: spec.transparent ?? false,
+      bgStyle: '#1E293B',
+      extraCss: css,
+    });
+  }
+  if (spec.template === 'trend_curve') {
+    const firstMetric = metrics[0] ?? { label: '核心增长', value: '5,004' };
+    const cyAccent = spec.accentColor || '#22D3EE';
+    const body = `<div class="tc-stage"><div class="tc-card" id="tcCard"><div class="tc-head"><span class="tc-chip">${escHtml(spec.subtitle || 'TREND · 96-CARD')}</span><div class="tc-ttl">${escHtml(title)}</div></div><div class="tc-chart"><svg viewBox="0 0 640 240" width="100%" height="100%"><line x1="20" y1="60" x2="620" y2="60" stroke="rgba(255,255,255,0.08)" stroke-dasharray="4 6"/><line x1="20" y1="130" x2="620" y2="130" stroke="rgba(255,255,255,0.08)" stroke-dasharray="4 6"/><line x1="20" y1="200" x2="620" y2="200" stroke="rgba(255,255,255,0.14)"/><path id="tcLine" d="M 30 195 C 140 190, 220 155, 310 138 C 400 120, 470 72, 560 36" fill="none" stroke="${cyAccent}" stroke-width="5" stroke-linecap="round" stroke-dasharray="650" stroke-dashoffset="650"/><circle id="tcDot" cx="30" cy="195" r="9" fill="#FFFFFF" stroke="${cyAccent}" stroke-width="4"/></svg><div class="tc-val" id="tcVal">${escHtml(firstMetric.value)}</div></div><div class="tc-foot">${escHtml(firstMetric.label)}</div></div></div>`;
+    const css = [
+      '.tc-stage { width:100%; height:100%; display:flex; align-items:center; justify-content:center; padding:24px; }',
+      `.tc-card { width:86%; max-width:820px; padding:${Math.round(24 * sf)}px ${Math.round(30 * sf)}px; border-radius:22px; background:rgba(12,17,30,0.92); border:1.5px solid rgba(255,255,255,0.12); color:#F8FAFC; display:flex; flex-direction:column; gap:12px; }`,
+      `.tc-chip { font-size:${Math.max(11, Math.round(13 * sf))}px; color:${cyAccent}; font-weight:800; letter-spacing:0.12em; }`,
+      `.tc-ttl { font-size:${Math.max(20, Math.round(30 * sf))}px; font-weight:800; margin-top:4px; }`,
+      '.tc-chart { position:relative; width:100%; height:220px; }',
+      `.tc-val { position:absolute; right:16%; top:8%; padding:6px 14px; border-radius:999px; background:rgba(15,23,42,0.86); border:1.5px solid ${cyAccent}; font-size:${Math.max(20, Math.round(30 * sf))}px; font-weight:900; font-family:Consolas,sans-serif; color:#FFFFFF; }`,
+      `.tc-foot { font-size:${Math.max(12, Math.round(15 * sf))}px; color:#94A3B8; font-weight:600; }`,
+    ].join('\n');
+    const script = [
+      'const mot = window.__vectrailMotion; const aud = window.__vectrailAudio;',
+      'const line = document.getElementById("tcLine"); const dot = document.getElementById("tcDot"); const val = document.getElementById("tcVal"); const card = document.getElementById("tcCard");',
+      'const len = line.getTotalLength ? line.getTotalLength() : 650;',
+      'line.setAttribute("stroke-dasharray", String(len.toFixed(1)));',
+      'window.__vectrailSeek = (t) => {',
+      '  const p = mot.easeOutCubic(t / 1.35);',
+      '  line.setAttribute("stroke-dashoffset", (len * (1 - p)).toFixed(2));',
+      '  if (line.getPointAtLength) { const pt = line.getPointAtLength(len * p); dot.setAttribute("cx", pt.x.toFixed(1)); dot.setAttribute("cy", pt.y.toFixed(1)); }',
+      '  val.style.opacity = String(mot.easeOutCubic((t - 0.65) / 0.35));',
+      '  const pulse = aud ? aud.beatPulse(t, 0.25) : 0;',
+      '  card.style.transform = `scale(${(1 + pulse * 0.02).toFixed(3)})`;',
+      '};',
+    ].join('\n');
+    return wrapWithRuntime(body, script, {
+      width,
+      height,
+      transparent,
+      bgStyle: '#0A0F1D',
+      extraCss: css,
+    });
+  }
   const cardsHtml = metrics
     .map(
       (m, idx) =>
@@ -768,7 +1317,9 @@ export type CodeMotionPresetFieldKind =
   | 'items'
   | 'before_after'
   | 'callout'
-  | 'lyrics';
+  | 'lyrics'
+  | 'bars'
+  | 'tiers';
 
 export interface CodeMotionPresetMeta {
   id: Exclude<CodeMotionTemplateId, 'custom_html'>;
@@ -975,6 +1526,354 @@ export const CODE_MOTION_PRESETS: CodeMotionPresetMeta[] = [
         { start: 0.2, end: 2.1, text: '三步一键做出 60fps 爆款剪辑' },
         { start: 2.2, end: 4.0, text: '零卡顿实时合成即刻导出' },
       ],
+    },
+  },
+  {
+    id: 'holo_3d',
+    name: 'Holo 3D Core',
+    nameZh: '真三维全息核心',
+    badge: '3D · WebGL',
+    badgeZh: '真三维 · 粒子壳层',
+    description: 'Real Three.js scene: faceted core, wireframe shell, torus knot and particle cloud.',
+    descriptionZh: '真 Three.js 渲染：多面体核心 + 线框壳层 + 环面纽结 + 粒子云，随鼓点脉动。',
+    fieldKind: 'callout',
+    defaultSpec: {
+      template: 'holo_3d',
+      title: 'AI 赋能工作流',
+      subtitle: 'REAL THREE.JS · WEBGL CORE',
+      highlightTag: 'SYS // 2027',
+      duration: 4.0,
+      fps: 24,
+      transparent: false,
+      dark: true,
+      accentColor: '#22D3EE',
+    },
+  },
+  {
+    id: 'depth_cards_3d',
+    name: 'Depth Cards 3D',
+    nameZh: '真三维递进卡片',
+    badge: '3D · Perspective',
+    badgeZh: '真三维 · 透视推进',
+    description: 'Real Three.js perspective cards receding into depth, focused card catching the key light.',
+    descriptionZh: '真 Three.js 透视卡片逐层后退，焦点卡片前推并被主光照亮。',
+    fieldKind: 'lines',
+    defaultSpec: {
+      template: 'depth_cards_3d',
+      duration: 4.2,
+      fps: 24,
+      transparent: false,
+      dark: true,
+      accentColor: '#38BDF8',
+      lines: [
+        { text: '探针：看清每段素材' },
+        { text: '结构：拆出叙事层' },
+        { text: '生成：一次渲染成型' },
+        { text: '质检：导出即可交付' },
+      ],
+    },
+  },
+  {
+    id: 'cyber_holo',
+    name: 'Cyber Hologram',
+    nameZh: '赛博全息切角框',
+    badge: 'Sci-Fi · Glitch',
+    badgeZh: '赛博风格 · 故障扫描',
+    description: '45° chamfered glowing cyan HUD frame with scanlines and periodic glitch flicker.',
+    descriptionZh: '源自 6 种高级动效风格：深色底 45° 切角发光青色线框 + 扫描线 + 每 2 秒故障闪烁。',
+    fieldKind: 'callout',
+    defaultSpec: {
+      template: 'cyber_holo',
+      title: 'AI 赋能工作流',
+      subtitle: 'CYBER HOLOGRAM · 45° CHAMFER',
+      highlightTag: 'SYS // 2027',
+      duration: 4.0,
+      fps: 24,
+      transparent: true,
+      dark: true,
+      accentColor: '#22D3EE',
+    },
+  },
+  {
+    id: 'morph_cards',
+    name: 'One-Take Morph Cards',
+    nameZh: '一镜到底三态变形',
+    badge: 'Morph · 3-State',
+    badgeZh: '容器变形 · 无淡入切换',
+    description: 'Single center container morphing from light square -> dark pill -> warm orange bubble.',
+    descriptionZh: '源自 6 种高级动效风格：同一容器在浅白方卡、深色胶囊、暖橙气泡间连续变形，文字上下滑切。',
+    fieldKind: 'lines',
+    defaultSpec: {
+      template: 'morph_cards',
+      duration: 5.7,
+      fps: 24,
+      transparent: false,
+      dark: true,
+      accentColor: '#F97316',
+      lines: [
+        { text: '先抓核心卖点' },
+        { text: '再用结构化动画拆解' },
+        { text: '一镜到底直接出片' },
+      ],
+    },
+  },
+  {
+    id: 'macro_3d',
+    name: '3D Macro Depth Focus',
+    nameZh: '3D 微距景深聚焦',
+    badge: '3D · DoF',
+    badgeZh: '微距景深 · 逐行对焦',
+    description: 'Tilted warm-paper 3D typography plane shifting sharp focus line by line.',
+    descriptionZh: '源自 6 种高级动效风格：暖白纸感底 + 倾斜 3D 平面 + 仅当前行清晰、其余虚化推移。',
+    fieldKind: 'lines',
+    defaultSpec: {
+      template: 'macro_3d',
+      duration: 4.8,
+      fps: 24,
+      transparent: false,
+      dark: false,
+      accentColor: '#18181B',
+      lines: [
+        { text: '先分清结构层与叙事层' },
+        { text: '再把每句台词映射为事件' },
+        { text: '只突出当前这一个焦点' },
+        { text: '一轮生成即可直接复用' },
+      ],
+    },
+  },
+  {
+    id: 'google_aura',
+    name: 'Google Aura Whip Text',
+    nameZh: '谷歌柔光横向甩字',
+    badge: 'Clean · Aura',
+    badgeZh: '白底柔光 · 0.3s 甩切',
+    description: 'Clean white backdrop with drifting soft multi-color aura blobs and 0.3s whip-slide points.',
+    descriptionZh: '源自 6 种高级动效风格：纯白底彩色柔光团漂浮 + 高对比大字 0.3s 带拖影横向甩入甩出。',
+    fieldKind: 'lines',
+    defaultSpec: {
+      template: 'google_aura',
+      duration: 4.5,
+      fps: 24,
+      transparent: false,
+      dark: false,
+      accentColor: '#2563EB',
+      lines: [
+        { text: '观点鲜明，开场直接定调' },
+        { text: '节奏紧贴鼓点 0.3 秒甩切' },
+        { text: '纯净留白把注意力还给正文' },
+      ],
+    },
+  },
+  {
+    id: 'reality_callout',
+    name: 'Reality Screenshot Focus',
+    nameZh: 'AI 接现实高亮框',
+    badge: 'UI · Spotlight',
+    badgeZh: '悬浮截图 · 局部高亮',
+    description: 'Floating UI card with 70% outer dim and gliding orange spotlight highlight box.',
+    descriptionZh: '源自 6 种高级动效风格：悬浮圆角窗 + 其余区域压暗 70% + 橙色高亮框平滑移动切换焦点。',
+    fieldKind: 'lines',
+    defaultSpec: {
+      template: 'reality_callout',
+      title: '重点参数高亮说明',
+      subtitle: 'Vectrail AI Inspector',
+      duration: 4.8,
+      fps: 24,
+      transparent: false,
+      dark: true,
+      accentColor: '#FF6B1A',
+      lines: [
+        { text: '第一步：Whisper 逐词识别精准到毫秒' },
+        { text: '第二步：一键裁剪气口与废片停顿' },
+        { text: '第三步：自动对齐 -14 LUFS 广播响度' },
+      ],
+    },
+  },
+  {
+    id: 'data_progress_ring',
+    name: 'Beat Progress Ring',
+    nameZh: '圆环进度 · 鼓点律动',
+    badge: '96-Card · 3-12',
+    badgeZh: '数字图表 · 鼓点脉冲',
+    description: 'Beat-synced glowing circular progress gauge with rolling KPI counter.',
+    descriptionZh: '源自 96 张动效卡（3-12 圆环进度 + 3-01 数字滚动）：数字滚涨 + 圆环进度跟随音乐鼓点脉冲。',
+    fieldKind: 'metrics',
+    defaultSpec: {
+      template: 'data_progress_ring',
+      title: '完播率与核心转化',
+      subtitle: 'PROGRESS 3-12 · BEAT SYNC',
+      beforeLabel: 'BEFORE 50%',
+      badge: '+32% 涨的是这块',
+      duration: 4.0,
+      fps: 24,
+      transparent: true,
+      dark: true,
+      accentColor: '#22D3EE',
+      metrics: [{ label: '完播率', value: '82%', accent: '#22D3EE' }],
+    },
+  },
+  {
+    id: 'heatmap_grid',
+    name: 'Heatmap Matrix Card',
+    nameZh: '热力格子 · 趋势卡',
+    badge: '96-Card · 3-18',
+    badgeZh: '持续累积 · 热力矩阵',
+    description: 'Contribution heatmap grid lighting up sequentially on BPM beats.',
+    descriptionZh: '源自 96 张动效卡（3-18 热力格子）：按列点亮的打卡热力矩阵，直观呈现长期积累与增长趋势。',
+    fieldKind: 'steps',
+    defaultSpec: {
+      template: 'heatmap_grid',
+      title: '一年 365 天高频产出',
+      subtitle: 'HEATMAP 3-18 · 节奏点亮',
+      badge: '365 / 365',
+      duration: 4.0,
+      fps: 24,
+      transparent: true,
+      dark: true,
+      accentColor: '#38BDF8',
+      steps: [{ label: '这段时间最拼 · 持续稳步交付' }],
+    },
+  },
+  {
+    id: 'talk_pack_frame',
+    name: 'Premium Talking-Head Pack',
+    nameZh: '高级感口播分层包装',
+    badge: '9:16 · Overlay',
+    badgeZh: '口播包装 · 衬底框体',
+    description: 'Topographic waves + gradient portrait frame + editorial serif title + twin tags.',
+    descriptionZh: '源自「高级感口播包装系列」：波纹暗底 + 渐变圆角框 + 衬线大标题与双胶囊标签（支持透明叠层）。',
+    fieldKind: 'steps',
+    defaultSpec: {
+      template: 'talk_pack_frame',
+      title: '高级感',
+      subtitle: 'Premium Talking Head',
+      duration: 4.5,
+      fps: 24,
+      transparent: true,
+      dark: true,
+      accentColor: '#A78BFA',
+      steps: [{ label: '3 episodes / week' }, { label: '口播视觉升级' }],
+    },
+  },
+  {
+    id: 'anime_scene',
+    name: 'Anime Atmospheric Frame',
+    nameZh: '日系动漫柔光推镜',
+    badge: '6-Style · Bokeh',
+    badgeZh: '暖色光斑 · 5% 缓推',
+    description: 'Slow 5% push-in on custom scene image with floating warm bokeh orbs and lower-third title.',
+    descriptionZh: '源自 6 种高级动效风格：支持选本地场景图，6 秒缓推 5% + 飘浮暖色柔光斑 + 下三分之一描边白字。',
+    fieldKind: 'callout',
+    defaultSpec: {
+      template: 'anime_scene',
+      title: '那一刻，所有努力都有了回响',
+      duration: 6.0,
+      fps: 24,
+      transparent: false,
+      dark: true,
+      accentColor: '#FDE68A',
+    },
+  },
+  {
+    id: 'trend_curve',
+    name: 'Rocket Trend Curve',
+    nameZh: '趋势折线 · 96卡数据',
+    badge: '96-Card · Chart',
+    badgeZh: '曲线拉升 · 节拍共振',
+    description: 'Animated ascending curve with glowing endpoint dot and beat-reactive peak readout.',
+    descriptionZh: '源自 96 张动效卡：霓虹趋势折线逐帧绘制拉升，到位弹出峰值数据卡并随音乐鼓点微脉冲。',
+    fieldKind: 'metrics',
+    defaultSpec: {
+      template: 'trend_curve',
+      title: '互动与完播率持续拉升',
+      subtitle: 'TREND CURVE · BEAT SYNC',
+      duration: 4.0,
+      fps: 24,
+      transparent: true,
+      dark: true,
+      accentColor: '#22D3EE',
+      metrics: [{ label: '近 30 天新增曝光', value: '5,004' }],
+    },
+  },
+  {
+    id: 'bar_compare',
+    name: 'Split Bar Compare',
+    nameZh: '双色柱状对比卡',
+    badge: 'A/B · Animated Bars',
+    badgeZh: '双色分屏 · 数字滚动',
+    description:
+      'Two-tone split screen with growing bar columns, counting-up numbers and a delta badge between them.',
+    descriptionZh:
+      '复刻小Lin说柱状对比：屏幕左右双色分割，两侧柱状条依次生长、数字滚动计数，中间虚线连接并弹出差值徽章。',
+    fieldKind: 'bars',
+    defaultSpec: {
+      template: 'bar_compare',
+      title: '两套方案的实际差距',
+      subtitle: '还是不同数据之间的对比',
+      highlightTag: 'A/B 对比',
+      duration: 4.2,
+      fps: 24,
+      transparent: false,
+      dark: true,
+      accentColor: '#FFB020',
+      bars: [
+        { label: '商业航天', value: 462, unit: '秒', caption: 'Space Travel', color: '#3C4BC7' },
+        { label: '免死', value: 378, unit: '秒', caption: 'Daily Free', color: '#1F7A5C' },
+      ],
+      deltaLabel: '相差 84 秒',
+    },
+  },
+  {
+    id: 'headline_underline',
+    name: 'Editorial Headline',
+    nameZh: '浅底标题卡 · 红线',
+    badge: 'Title · Red Rule',
+    badgeZh: '浅色纸感 · 红线划入',
+    description:
+      'Light editorial title card: source tag, heavy two-line headline and a red rule that draws itself in.',
+    descriptionZh:
+      '复刻小Lin说标题卡：浅灰纸感背景、来源标签、双行粗体大标题，红色下划线自左向右划入，两侧参考卡片倾斜浮起。',
+    fieldKind: 'items',
+    defaultSpec: {
+      template: 'headline_underline',
+      title: '跟 Jack 学剪辑  用 Codex 做动画',
+      subtitle: '把方法论拆成可以照着做的组件',
+      highlightTag: '小Lin说《赛伟达》',
+      duration: 3.6,
+      fps: 24,
+      transparent: false,
+      dark: false,
+      accentColor: '#E23B2E',
+      items: [{ text: '数据' }, { text: '关系' }],
+    },
+  },
+  {
+    id: 'launch_3d',
+    name: 'Orbital Launch 3D',
+    nameZh: '轨道发射三维对比',
+    badge: 'Three.js · Planet',
+    badgeZh: '真三维 · 地球弧面',
+    description:
+      'Real 3D rockets of different tiers above a curved Earth horizon, with altitude markers and lit exhausts.',
+    descriptionZh:
+      '复刻小Lin说太空发射段：真三维地球弧面打底，多枚不同体量的火箭并列升空、尾焰随鼓点跳动，左侧标注 80/100/400 km 高度线。',
+    fieldKind: 'tiers',
+    defaultSpec: {
+      template: 'launch_3d',
+      title: '三种方案就能放在一起比',
+      subtitle: '从温控舱到 Axiom Space',
+      highlightTag: '小Lin说《赛伟达》 00:05–05:40',
+      duration: 5.0,
+      fps: 24,
+      transparent: false,
+      dark: true,
+      accentColor: '#FF6B35',
+      tiers: [
+        { label: '基础版', badge: '温控舱', size: 0.6, color: '#E7ECF5' },
+        { label: 'Pro 版', badge: '星包能源', size: 0.9, color: '#F3F6FB' },
+        { label: 'Pro Max 版', badge: 'Axiom Space', size: 1.25, color: '#FFFFFF' },
+      ],
+      altitudes: ['80 km', '100 km', '400 km'],
     },
   },
 ];

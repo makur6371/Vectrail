@@ -62,6 +62,10 @@ Vectrail is a native Windows video studio (MIT open source) built around **4 cor
 - **Extension marketplace** for managing ready and planned integrations, including iPhone import, digital human, voice cloning, and watch folders.
 - **FFmpeg export engine** with hardware probing, audio-only WAV, aspect presets, `.cube` LUT baking, and caption burn-in.
 
+### Editing resource library
+
+Open **Editing Resources** beside the media library to browse sound effects, backgrounds, captions, transitions, picture-in-picture layouts, keyframe effects, and motion components. Previewing a resource does not edit the timeline; apply only after choosing the target. Code Motion includes Three.js scenes and editable data-explainer templates. Some cards provide illustrative previews rather than full rendered results. This section describes the current source build, not the existing downloadable release.
+
 ## Download
 
 Download the latest Windows build from the [Release page](https://github.com/makur6371/Vectrail/releases/latest):

@@ -3,6 +3,8 @@ import type {
   ActionHistoryEntry,
   AppUpdateInfo,
   CloudAiConfig,
+  EditorUiCommand,
+  EditorUiState,
   ExportSettings,
   ExternalMcpActivityEvent,
   MagicProgressEvent,
@@ -23,11 +25,22 @@ import type { EditorSnapshot } from '../main/state';
 import type { WhisperStatus } from '../main/engine/analyzer';
 import type { ReplayCaptureResult } from '../main/engine/replayRecorder';
 import type { PreviewCodeMotionResult, RenderedCodeMotionResult } from '../main/engine/codeMotion';
+import type { ReferencePointerOptions, ReferenceTitleOptions } from '../shared/referenceLaunchEffects';
+import type { ReferenceTutorialFullInput } from '../main/engine/referenceTutorialFull';
+import type { ReferenceSound, ReferenceToolInput } from '../shared/referenceTools';
+import type { ZhouReferenceOptions } from '../shared/referenceZhou';
+import type { ReferenceGrid } from '../shared/referenceGrid';
 import type { CodeMotionSpec } from '../shared/codeMotionTemplates';
 import type { EditingTemplateRecipe } from '../shared/editingTemplates';
 import type { FfmpegStatus } from '../main/engine/ffmpeg';
 import type { MagicBackend } from '../main/magic/agentConnect';
 import type { HighlightClipSuggestion } from '../main/plugins/highlight-clipper/service';
+import type {
+  RembgCutoutRequest,
+  RembgCutoutResult,
+  RembgProgressEvent,
+  RembgRuntimeStatus,
+} from '../main/plugins/rembg-matting/service';
 import type {
   CaptionTranslationRequest,
   CaptionTranslationResult,
@@ -67,6 +80,9 @@ export interface VectrailBridgeAPI {
   onReplayRequest: (cb: (req: ReplayRequest) => void) => () => void;
   setPlayhead: (t: number) => Promise<void>;
   setPlaying: (playing: boolean) => Promise<void>;
+  reportUiState: (patch: Partial<EditorUiState>) => Promise<EditorUiState>;
+  getUiState: () => Promise<EditorUiState>;
+  onUiCommand: (cb: (cmd: EditorUiCommand) => void) => () => void;
   importFilesDialog: () => Promise<EditorSnapshot>;
   importFolderDialog: () => Promise<EditorSnapshot>;
   importPaths: (paths: string[]) => Promise<EditorSnapshot>;
@@ -102,6 +118,10 @@ export interface VectrailBridgeAPI {
   }) => Promise<SpeechCleanupDetectionResult>;
   generateVoiceover: (req: VoiceoverRequest) => Promise<VoiceoverResult>;
   translateCaptions: (req: CaptionTranslationRequest) => Promise<CaptionTranslationResult>;
+  rembgStatus: () => Promise<RembgRuntimeStatus>;
+  rembgInstall: () => Promise<RembgRuntimeStatus>;
+  rembgCutout: (req: RembgCutoutRequest) => Promise<RembgCutoutResult>;
+  onRembgProgress: (cb: (ev: RembgProgressEvent) => void) => () => void;
   getMcpStatus: () => Promise<MCPStatusInfo>;
   setMcpEnabled: (enabled: boolean) => Promise<MCPStatusInfo>;
   runMagic: (
@@ -176,6 +196,15 @@ export interface VectrailBridgeAPI {
   deleteUserTemplate: (id: string) => Promise<EditingTemplateRecipe[]>;
   exportUserTemplatesDialog: () => Promise<{ canceled: boolean; filePath?: string }>;
   importUserTemplatesDialog: () => Promise<{ canceled: boolean; importedCount: number; templates: EditingTemplateRecipe[] }>;
+  applyReferenceTutorialFull: (options: ReferenceTutorialFullInput) => Promise<{ snapshot: EditorSnapshot; clipId: string }>;
+  applyReferenceTool: (options: ReferenceToolInput) => Promise<{ snapshot: EditorSnapshot; clipId: string }>;
+  previewReferenceSound: (sound: ReferenceSound) => Promise<string>;
+  applyZhouReference: (options: ZhouReferenceOptions) => Promise<{ snapshot: EditorSnapshot; clipId: string }>;
+  previewZhouBackdrop: (options: ZhouReferenceOptions) => Promise<string>;
+  applyReferencePointer: (options: ReferencePointerOptions) => Promise<{ snapshot: EditorSnapshot; clipId: string }>;
+  applyReferenceTitle: (options: ReferenceTitleOptions) => Promise<{ snapshot: EditorSnapshot; clipId: string }>;
+  previewReferenceGrid: (grid: ReferenceGrid, time?: number) => Promise<string>;
+  placeReferenceGrid: (grid: ReferenceGrid, duration: number, name: string, updateClipId?: string) => Promise<{ snapshot: EditorSnapshot; clipId: string }>;
   previewCodeMotion: (spec: CodeMotionSpec) => Promise<PreviewCodeMotionResult>;
   renderCodeMotion: (
     spec: CodeMotionSpec,
@@ -210,6 +239,13 @@ const api: VectrailBridgeAPI = {
   },
   setPlayhead: (t) => ipcRenderer.invoke('vectrail:set-playhead', t),
   setPlaying: (playing) => ipcRenderer.invoke('vectrail:set-playing', playing),
+  reportUiState: (patch) => ipcRenderer.invoke('vectrail:report-ui-state', patch),
+  getUiState: () => ipcRenderer.invoke('vectrail:get-ui-state'),
+  onUiCommand: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, cmd: EditorUiCommand) => cb(cmd);
+    ipcRenderer.on('vectrail:ui-command', listener);
+    return () => ipcRenderer.removeListener('vectrail:ui-command', listener);
+  },
   importFilesDialog: () => ipcRenderer.invoke('vectrail:import-dialog'),
   importFolderDialog: () => ipcRenderer.invoke('vectrail:import-folder-dialog'),
   importPaths: (paths) => ipcRenderer.invoke('vectrail:import-paths', paths),
@@ -234,6 +270,14 @@ const api: VectrailBridgeAPI = {
   detectSpeechCuts: (options) => ipcRenderer.invoke('vectrail:detect-speech-cuts', options),
   generateVoiceover: (req) => ipcRenderer.invoke('vectrail:generate-voiceover', req),
   translateCaptions: (req) => ipcRenderer.invoke('vectrail:translate-captions', req),
+  rembgStatus: () => ipcRenderer.invoke('vectrail:rembg-status'),
+  rembgInstall: () => ipcRenderer.invoke('vectrail:rembg-install'),
+  rembgCutout: (req) => ipcRenderer.invoke('vectrail:rembg-cutout', req),
+  onRembgProgress: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, ev: RembgProgressEvent) => cb(ev);
+    ipcRenderer.on('vectrail:rembg-progress', listener);
+    return () => ipcRenderer.removeListener('vectrail:rembg-progress', listener);
+  },
   getMcpStatus: () => ipcRenderer.invoke('vectrail:mcp-status'),
   setMcpEnabled: (enabled) => ipcRenderer.invoke('vectrail:mcp-enabled', enabled),
   runMagic: (prompt, backend, selectedClipIds, runId, options) =>
@@ -324,6 +368,15 @@ const api: VectrailBridgeAPI = {
   deleteUserTemplate: (id) => ipcRenderer.invoke('vectrail:delete-user-template', id),
   exportUserTemplatesDialog: () => ipcRenderer.invoke('vectrail:export-user-templates-dialog'),
   importUserTemplatesDialog: () => ipcRenderer.invoke('vectrail:import-user-templates-dialog'),
+  applyReferenceTutorialFull: (options) => ipcRenderer.invoke('vectrail:apply-reference-tutorial-full', options),
+  applyReferenceTool: (options) => ipcRenderer.invoke('vectrail:apply-reference-tool', options),
+  previewReferenceSound: (sound) => ipcRenderer.invoke('vectrail:preview-reference-sound', sound),
+  applyZhouReference: (options) => ipcRenderer.invoke('vectrail:apply-zhou-reference', options),
+  previewZhouBackdrop: (options) => ipcRenderer.invoke('vectrail:preview-zhou-backdrop', options),
+  applyReferencePointer: (options) => ipcRenderer.invoke('vectrail:apply-reference-pointer', options),
+  applyReferenceTitle: (options) => ipcRenderer.invoke('vectrail:apply-reference-title', options),
+  previewReferenceGrid: (grid, time) => ipcRenderer.invoke('vectrail:preview-reference-grid', grid, time),
+  placeReferenceGrid: (grid, duration, name, updateClipId) => ipcRenderer.invoke('vectrail:place-reference-grid', grid, duration, name, updateClipId),
   previewCodeMotion: (spec) => ipcRenderer.invoke('vectrail:preview-code-motion', spec),
   renderCodeMotion: (spec, options) => ipcRenderer.invoke('vectrail:render-code-motion', spec, options),
   minimizeWindow: () => ipcRenderer.send('vectrail:win-minimize'),

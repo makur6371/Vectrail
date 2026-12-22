@@ -18,7 +18,8 @@
     "dev": "vite",
     "build:renderer": "vite build",
     "build:main": "tsc -p tsconfig.main.json",
-    "build": "npm run build:renderer && npm run build:main",
+    "build:three": "node scripts/build-three-runtime.mjs",
+    "build": "npm run build:three && npm run build:renderer && npm run build:main",
     "start": "npm run build && electron .",
     "test": "vitest run",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.main.json --noEmit",
@@ -31,7 +32,8 @@
     "lucide-react": "^0.460.0",
     "mediabunny": "^1.66.5",
     "react": "^18.3.1",
-    "react-dom": "^18.3.1"
+    "react-dom": "^18.3.1",
+    "three": "^0.187.0"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
@@ -41,6 +43,7 @@
     "autoprefixer": "^10.7.0",
     "electron": "^33.2.1",
     "electron-builder": "^25.1.8",
+    "esbuild": "^0.21.5",
     "postcss": "^8.5.33",
     "tailwindcss": "^3.4.19",
     "typescript": "^5.7.2",

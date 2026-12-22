@@ -1,6 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   BookmarkPlus,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  CircleDashed,
   Download,
   Eye,
   Film,
@@ -24,6 +28,7 @@ import {
 } from '../../shared/codeMotionTemplates';
 import {
   buildTemplateFromProject,
+  compileTemplateExecutionPrompt,
   EDITING_SKILLS_32,
   EDITING_TEMPLATE_CATEGORIES,
   EDITING_TEMPLATES,
@@ -33,7 +38,16 @@ import {
 import { Project } from '../../shared/types';
 import { useI18n } from '../i18n';
 
-type StudioSubTab = 'recipes' | 'motion' | 'skills';
+import { ReferenceGridPanel } from './ReferenceGridPanel';
+import { ReferenceTutorialPanel } from './ReferenceTutorialPanel';
+import { ReferenceWealthPanel } from './ReferenceWealthPanel';
+import { ReferenceTalkPanel } from './ReferenceTalkPanel';
+import { ReferenceLaunchEffectsPanel } from './ReferenceLaunchEffectsPanel';
+import { ReferenceZhouPanel } from './ReferenceZhouPanel';
+import { ReferenceToolsPanel } from './ReferenceToolsPanel';
+import { ReferenceSuperDouPanel } from './ReferenceSuperDouPanel';
+
+type StudioSubTab = 'recipes' | 'motion' | 'tutorial' | 'grid' | 'skills';
 
 const SKILL_CATEGORY_LABELS: Array<{ id: 'all' | EditingSkillCategory; en: string; zh: string }> = [
   { id: 'all', en: 'All', zh: '全部' },
@@ -74,11 +88,13 @@ export const TemplateStudio: React.FC<{
 }) => {
   const { locale, L } = useI18n();
   const [subTab, setSubTab] = useState<StudioSubTab>('recipes');
+  const [referenceType, setReferenceType] = useState<'tutorial' | 'wealth' | 'talk' | 'launch' | 'zhou' | 'tools' | 'superdou'>('tutorial');
 
   // Recipes + custom user templates
   const [userTemplates, setUserTemplates] = useState<EditingTemplateRecipe[]>([]);
   const [catFilter, setCatFilter] = useState<'all' | EditingTemplateRecipe['category']>('all');
   const [query, setQuery] = useState('');
+  const [expandedTplId, setExpandedTplId] = useState<string | null>(null);
   const [saveOpen, setSaveOpen] = useState(false);
   const [saveName, setSaveName] = useState('');
   const [savePrompt, setSavePrompt] = useState('');
@@ -277,8 +293,8 @@ export const TemplateStudio: React.FC<{
     <div className="flex flex-col min-h-0 flex-1 space-y-2">
       {/* Sub-navigation bar */}
       <div
-        className="grid grid-cols-3 gap-1 p-0.5 rounded-lg shrink-0"
-        style={{ background: 'var(--bg)', border: '1px solid var(--stroke)' }}
+        className="grid gap-1 p-0.5 rounded-lg shrink-0"
+        style={{ background: 'var(--bg)', border: '1px solid var(--stroke)', gridTemplateColumns: 'repeat(5, minmax(0, 1fr))' }}
       >
         <button
           onClick={() => setSubTab('recipes')}
@@ -303,6 +319,20 @@ export const TemplateStudio: React.FC<{
           <span>{L(`动效 (${CODE_MOTION_PRESETS.length})`, `Motion (${CODE_MOTION_PRESETS.length})`)}</span>
         </button>
         <button
+          onClick={() => setSubTab('tutorial')}
+          className="inline-flex items-center justify-center gap-1 py-1 rounded-md text-[10px] font-semibold transition-colors"
+          style={{ background: subTab === 'tutorial' ? 'var(--raised)' : 'transparent', color: subTab === 'tutorial' ? 'var(--text)' : 'var(--text-dim)' }}
+        >
+          <span>{L('参考剪法', 'References')}</span>
+        </button>
+        <button
+          onClick={() => setSubTab('grid')}
+          className="inline-flex items-center justify-center gap-1 py-1 rounded-md text-[10px] font-semibold transition-colors"
+          style={{ background: subTab === 'grid' ? 'var(--raised)' : 'transparent', color: subTab === 'grid' ? 'var(--text)' : 'var(--text-dim)' }}
+        >
+          <span>{L('网格背景', 'Grids')}</span>
+        </button>
+        <button
           onClick={() => setSubTab('skills')}
           className="inline-flex items-center justify-center gap-1 py-1 rounded-md text-[10px] font-semibold transition-colors"
           style={{
@@ -315,7 +345,34 @@ export const TemplateStudio: React.FC<{
         </button>
       </div>
 
-      {subTab === 'recipes' ? (
+      {subTab === 'tutorial' ? (
+        <div className="overflow-y-auto min-h-0">
+          <div className="flex flex-wrap gap-1">
+            <button className="vt-btn p-1 text-xs" aria-pressed={referenceType === 'tutorial'} onClick={() => setReferenceType('tutorial')}>{L('教程讲解', 'Tutorial')}</button>
+            <button className="vt-btn p-1 text-xs" aria-pressed={referenceType === 'wealth'} onClick={() => setReferenceType('wealth')}>{L('数据讲解', 'Data explainer')}</button>
+            <button className="vt-btn p-1 text-xs" aria-pressed={referenceType === 'talk'} onClick={() => setReferenceType('talk')}>{L('口播对比', 'Speech A/B')}</button>
+            <button className="vt-btn p-1 text-xs" aria-pressed={referenceType === 'launch'} onClick={() => setReferenceType('launch')}>{L('发布动效', 'Launch effects')}</button>
+            <button className="vt-btn p-1 text-xs" aria-pressed={referenceType === 'zhou'} onClick={() => setReferenceType('zhou')}>{L('教程资源', 'Tutorial assets')}</button>
+            <button className="vt-btn p-1 text-xs" aria-pressed={referenceType === 'superdou'} onClick={() => setReferenceType('superdou')}>{L('口播动效', 'Speech motion')}</button>
+            <button className="vt-btn p-1 text-xs" aria-pressed={referenceType === 'tools'} onClick={() => setReferenceType('tools')}>{L('剪辑组件', 'Edit components')}</button>
+          </div>
+          {referenceType === 'superdou'
+            ? <ReferenceSuperDouPanel project={project} zh={locale === 'zh'} onSnapshotApplied={onSnapshotApplied} onNotify={onNotify} />
+            : referenceType === 'tutorial'
+            ? <ReferenceTutorialPanel project={project} zh={locale === 'zh'} onSnapshotApplied={onSnapshotApplied} onNotify={onNotify} />
+            : referenceType === 'wealth'
+              ? <ReferenceWealthPanel project={project} zh={locale === 'zh'} onSnapshotApplied={onSnapshotApplied} onNotify={onNotify} />
+              : referenceType === 'talk'
+                ? <ReferenceTalkPanel project={project} zh={locale === 'zh'} onSnapshotApplied={onSnapshotApplied} onNotify={onNotify} />
+                : referenceType === 'launch'
+                  ? <ReferenceLaunchEffectsPanel project={project} zh={locale === 'zh'} onSnapshotApplied={onSnapshotApplied} onNotify={onNotify} />
+                  : referenceType === 'zhou'
+                    ? <ReferenceZhouPanel project={project} zh={locale === 'zh'} onSnapshotApplied={onSnapshotApplied} onNotify={onNotify} />
+                    : <ReferenceToolsPanel project={project} zh={locale === 'zh'} onSnapshotApplied={onSnapshotApplied} onNotify={onNotify} />}
+        </div>
+      ) : subTab === 'grid' ? (
+        <ReferenceGridPanel project={project} zh={locale === 'zh'} onSnapshotApplied={onSnapshotApplied} onNotify={onNotify} />
+      ) : subTab === 'recipes' ? (
         <>
           {/* Toolbar: save current + import/export + search */}
           <div className="flex items-center gap-1.5 shrink-0">
@@ -444,10 +501,13 @@ export const TemplateStudio: React.FC<{
               </div>
             ) : (
               filteredRecipes.map((tpl) => {
-                const targetPrompt = locale === 'zh' ? tpl.promptZh : tpl.prompt;
+                const targetPrompt = compileTemplateExecutionPrompt(tpl, locale === 'zh' ? 'zh' : 'en');
+                const bp = tpl.blueprint;
+                const isExpanded = expandedTplId === tpl.id;
                 return (
                   <div
                     key={tpl.id}
+                    data-testid={`template-card-${tpl.id}`}
                     className="p-2.5 rounded-lg space-y-1.5"
                     style={{ background: 'var(--bg)', border: '1px solid var(--stroke)' }}
                   >
@@ -480,6 +540,46 @@ export const TemplateStudio: React.FC<{
                     <div className="text-[10px] leading-relaxed" style={{ color: 'var(--text-dim)' }}>
                       {locale === 'zh' ? tpl.descriptionZh : tpl.description}
                     </div>
+                    {bp && (
+                      <div className="flex flex-wrap items-center gap-1 text-[9px]" style={{ color: 'var(--text-dim)' }}>
+                        <span
+                          className="px-1.5 py-0.2 rounded"
+                          style={{ background: 'var(--raised)', border: '1px solid var(--stroke)' }}
+                        >
+                          {bp.tracks.length} {L('轨', 'Tracks')}
+                        </span>
+                        <span
+                          className="px-1.5 py-0.2 rounded"
+                          style={{ background: 'var(--raised)', border: '1px solid var(--stroke)' }}
+                        >
+                          {bp.look}
+                        </span>
+                        {bp.boardStyle && (
+                          <span
+                            className="px-1.5 py-0.2 rounded"
+                            style={{ background: 'var(--raised)', border: '1px solid var(--stroke)' }}
+                          >
+                            {L('板底', 'Board')}: {bp.boardStyle}
+                          </span>
+                        )}
+                        {bp.captionPreset && bp.captionPreset !== 'off' && (
+                          <span
+                            className="px-1.5 py-0.2 rounded"
+                            style={{ background: 'var(--raised)', border: '1px solid var(--stroke)' }}
+                          >
+                            {L('字幕', 'Sub')}: {bp.captionPreset}
+                          </span>
+                        )}
+                        {bp.sfxCues && bp.sfxCues.length > 0 && (
+                          <span
+                            className="px-1.5 py-0.2 rounded"
+                            style={{ background: 'var(--raised)', border: '1px solid var(--stroke)' }}
+                          >
+                            SFX: {bp.sfxCues.join('/')}
+                          </span>
+                        )}
+                      </div>
+                    )}
                     <div className="flex flex-wrap gap-1 pt-0.5">
                       {tpl.skillIds.slice(0, 4).map((sid) => (
                         <span
@@ -496,27 +596,127 @@ export const TemplateStudio: React.FC<{
                         </span>
                       )}
                     </div>
-                    <div className="flex items-center justify-end gap-1.5 pt-1">
-                      <button
-                        onClick={() => onApplyPrompt(targetPrompt, true)}
-                        className="vt-btn px-2.5 py-1 rounded-full text-[10px]"
-                        style={{ background: 'var(--button)', color: 'var(--text)' }}
+                    {bp && isExpanded && (
+                      <div
+                        className="mt-1 p-2 rounded-md space-y-2 text-[9.5px]"
+                        style={{ background: 'var(--panel)', border: '1px solid var(--stroke)' }}
                       >
-                        {L('编辑指令', 'Customize')}
-                      </button>
-                      <button
-                        disabled={isRunning}
-                        onClick={() =>
-                          onSubmitTemplate(targetPrompt, backend, {
-                            model: backend === 'claude' || backend === 'codex' ? cliModels[backend] || undefined : undefined,
-                            effort: backend === 'claude' || backend === 'codex' ? cliEffort || undefined : undefined,
-                          })
-                        }
-                        className="px-2.5 py-1 rounded-full text-[10px] font-semibold disabled:opacity-40"
-                        style={{ background: 'var(--accent)', color: '#FFF' }}
-                      >
-                        {L('一键套用', 'Apply Now')}
-                      </button>
+                        <div className="leading-relaxed" style={{ color: 'var(--text-dim)' }}>
+                          <span className="font-semibold" style={{ color: 'var(--text)' }}>
+                            {L('复刻思路：', 'Methodology: ')}
+                          </span>
+                          {locale === 'zh' ? bp.stylePhilosophyZh : bp.stylePhilosophy}
+                        </div>
+                        <div className="space-y-1">
+                          <div className="font-semibold" style={{ color: 'var(--text)' }}>
+                            {L('多轨结构', 'Track Architecture')}
+                          </div>
+                          {bp.tracks.map((tr) => (
+                            <div key={tr.track} className="flex items-start gap-1.5">
+                              <span
+                                className="px-1 py-0.2 rounded font-mono text-[8.5px] shrink-0"
+                                style={{ background: 'var(--raised)', color: 'var(--accent)' }}
+                              >
+                                {tr.track}
+                              </span>
+                              <span style={{ color: 'var(--text-dim)' }}>
+                                {locale === 'zh' ? tr.roleZh : tr.role}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                        <div className="space-y-1">
+                          <div className="font-semibold" style={{ color: 'var(--text)' }}>
+                            {L('素材清单自检', 'Required Media Check')}
+                          </div>
+                          {bp.requiredAssets.map((req, idx) => {
+                            const ready = project.assets.some((a) =>
+                              req.kind === 'video' ? a.kind === 'video' || a.kind === 'image' : a.kind === req.kind
+                            );
+                            return (
+                              <div key={idx} className="flex items-center gap-1.5">
+                                {ready ? (
+                                  <CheckCircle2 size={10} className="shrink-0" style={{ color: '#30D158' }} />
+                                ) : (
+                                  <CircleDashed
+                                    size={10}
+                                    className="shrink-0"
+                                    style={{ color: req.optional ? 'var(--text-faint)' : '#F59E0B' }}
+                                  />
+                                )}
+                                <span style={{ color: ready ? 'var(--text)' : 'var(--text-dim)' }}>
+                                  {locale === 'zh' ? req.slotZh : req.slot}
+                                  {req.optional ? L(' (可选)', ' (optional)') : ''}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                        <div className="space-y-1">
+                          <div className="font-semibold" style={{ color: 'var(--text)' }}>
+                            {L('精确执行步骤与参数', 'Exact Steps & Parameters')}
+                          </div>
+                          {bp.steps.map((st, idx) => (
+                            <div key={idx} className="space-y-0.5 pl-1.5 border-l" style={{ borderColor: 'var(--stroke)' }}>
+                              <div className="font-medium" style={{ color: 'var(--text)' }}>
+                                {locale === 'zh' ? st.phaseZh : st.phase}{' '}
+                                <span className="font-mono text-[8.5px]" style={{ color: 'var(--accent)' }}>
+                                  [{st.tool}]
+                                </span>
+                              </div>
+                              <div className="font-mono text-[8.5px]" style={{ color: 'var(--text-faint)' }}>
+                                {st.params}
+                              </div>
+                              <div style={{ color: 'var(--text-dim)' }}>
+                                {locale === 'zh' ? st.detailZh : st.detail}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                    <div className="flex items-center justify-between gap-1.5 pt-1">
+                      {bp ? (
+                        <button
+                          type="button"
+                          aria-expanded={isExpanded}
+                          data-testid={`template-blueprint-${tpl.id}`}
+                          onClick={() => setExpandedTplId(isExpanded ? null : tpl.id)}
+                          className="vt-btn inline-flex items-center gap-0.5 px-2 py-1 rounded-full text-[9.5px]"
+                          style={{ background: 'var(--panel)', color: 'var(--text-dim)', border: '1px solid var(--stroke)' }}
+                        >
+                          {isExpanded ? <ChevronUp size={10} /> : <ChevronDown size={10} />}
+                          <span>{L('配方拆解', 'Blueprint')}</span>
+                        </button>
+                      ) : (
+                        <span />
+                      )}
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          data-testid={`template-customize-${tpl.id}`}
+                          onClick={() => onApplyPrompt(targetPrompt, true)}
+                          className="vt-btn px-2.5 py-1 rounded-full text-[10px]"
+                          style={{ background: 'var(--button)', color: 'var(--text)' }}
+                        >
+                          {L('编辑指令', 'Customize')}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isRunning}
+                          data-testid={`template-apply-${tpl.id}`}
+                          onClick={() =>
+                            onSubmitTemplate(targetPrompt, backend, {
+                              model: backend === 'claude' || backend === 'codex' ? cliModels[backend] || undefined : undefined,
+                              effort: backend === 'claude' || backend === 'codex' ? cliEffort || undefined : undefined,
+                            })
+                          }
+                          className="px-2.5 py-1 rounded-full text-[10px] font-semibold disabled:opacity-40"
+                          style={{ background: 'var(--accent)', color: '#FFF' }}
+                        >
+                          {L('一键套用', 'Apply Now')}
+                        </button>
+                      </div>
                     </div>
                   </div>
                 );
@@ -673,6 +873,33 @@ export const TemplateStudio: React.FC<{
             )}
 
             {/* Options bar: duration, accent color, transparent/dark */}
+            {(selectedPresetId === 'reality_callout' || selectedPresetId === 'anime_scene') && (
+              <div>
+                <label className="block text-[9.5px] mb-0.5" style={{ color: 'var(--text-faint)' }}>
+                  {L('背景/截图素材（可选，不选则用内置样例）', 'Scene / Screenshot Image (optional)')}
+                </label>
+                <select
+                  value={motionSpec.imagePath ?? ''}
+                  onChange={(e) =>
+                    setMotionSpec((s) => ({
+                      ...s,
+                      imagePath: e.target.value || undefined,
+                    }))
+                  }
+                  className="w-full px-2 py-1 rounded text-[10.5px] outline-none"
+                  style={{ background: 'var(--panel)', border: '1px solid var(--stroke)', color: 'var(--text)' }}
+                >
+                  <option value="">{L('使用内置默认画面', 'Built-in Default Scene')}</option>
+                  {project.assets
+                    .filter((a) => a.kind === 'image')
+                    .map((a) => (
+                      <option key={a.id} value={a.path}>
+                        {a.name}
+                      </option>
+                    ))}
+                </select>
+              </div>
+            )}
             <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
               <div className="flex items-center gap-1.5 text-[10px]">
                 <span style={{ color: 'var(--text-faint)' }}>{L('时长', 'Dur')}</span>

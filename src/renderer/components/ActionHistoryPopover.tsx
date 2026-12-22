@@ -80,6 +80,9 @@ export const ActionHistoryPopover: React.FC<ActionHistoryPopoverProps> = ({
   return (
     <div
       ref={rootRef}
+      role="dialog"
+      aria-label={L('操作日志与回放录制', 'Action Log and Replay')}
+      data-testid="action-history-popover"
       className="absolute left-0 top-9 z-[60] w-[440px] rounded-xl overflow-hidden shadow-2xl text-[11px]"
       style={{ background: 'var(--panel)', border: '1px solid var(--stroke)' }}
     >
@@ -111,6 +114,7 @@ export const ActionHistoryPopover: React.FC<ActionHistoryPopoverProps> = ({
           )}
           <button
             onClick={onClose}
+            aria-label={L('关闭操作日志', 'Close Action Log')}
             className="p-1 rounded vt-hover"
             style={{ color: 'var(--text-dim)' }}
             title={L('关闭', 'Close')}

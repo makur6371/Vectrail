@@ -44,6 +44,58 @@ export function isCaptionWordEmphasized(text: string, emphasisWords?: string[]):
   });
 }
 
+export interface ReferenceKeywordCue { text: string; start: number; end: number }
+
+const cleanReferenceKeyword = (text: string) =>
+  text.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').trim().replace(/\s+/g, ' ');
+const LATIN_WORD_EDGE = /[\p{Script=Latin}\p{N}]/u;
+
+/** Locate editable phrases against the caption timeline, not by distributing time over characters. */
+export function buildReferenceKeywordCues(words: CaptionWord[], keywords: string[] = []): ReferenceKeywordCue[] {
+  const terms = [...new Map(keywords.map((label) => [cleanReferenceKeyword(label), label.trim()] as const))].filter(([term]) => term);
+  if (!terms.length) return [];
+  let line = '';
+  const offsets: CaptionWord[] = [];
+  for (const word of words) {
+    const token = cleanReferenceKeyword(word.text.split(/\r?\n/, 1)[0]);
+    if (!token) continue;
+    if (needsCaptionSpace(line, token)) { line += ' '; offsets.push(word); }
+    line += token;
+    for (let i = 0; i < token.length; i++) offsets.push(word);
+  }
+  const candidates: ReferenceKeywordCue[] = [];
+  for (const [term, label] of terms) {
+    let from = 0;
+    for (;;) {
+      const at = line.indexOf(term, from);
+      if (at < 0) break;
+      const after = at + term.length;
+      from = at + 1;
+      if (LATIN_WORD_EDGE.test(term[0]) && LATIN_WORD_EDGE.test(line[at - 1] ?? '')) continue;
+      if (LATIN_WORD_EDGE.test(term[term.length - 1]) && LATIN_WORD_EDGE.test(line[after] ?? '')) continue;
+      const start = offsets[at].start;
+      const end = offsets[after - 1].end;
+      if (Number.isFinite(start) && Number.isFinite(end) && end > start) candidates.push({ text: label, start, end });
+    }
+  }
+  candidates.sort((a, b) => a.start - b.start || b.end - a.end || b.text.length - a.text.length);
+  const selected: ReferenceKeywordCue[] = [];
+  for (const cue of candidates) {
+    if (!selected.length || selected[selected.length - 1].end <= cue.start) selected.push(cue);
+  }
+  return selected;
+}
+export function referenceKeywordGeometry(style: CaptionStyle, width: number, height: number, text: string) {
+  const length = Array.from(text).reduce((n, ch) => n + (/[\u0000-\u007f]/.test(ch) ? .65 : 1.1), 0);
+  const font = Math.round(Math.max(10, Math.min(style.size * height / 1080 * 1.65, width * .82 / Math.max(1, length))));
+  return { x: Math.round(width / 2), y: Math.round(Math.max(font * .7, style.position * height - font * .91)), font };
+}
+export const REFERENCE_KEYWORD_STROKE = '#ffe52a';
+export const REFERENCE_KEYWORD_FILL = '#17130a';
+export function referenceKeywordPopProgress(cue: ReferenceKeywordCue, time: number): number {
+  return Math.min(1, Math.max(0, (time - cue.start) / Math.min(.14, (cue.end - cue.start) / 2)));
+}
+
 function splitPhrases(run: CaptionWord[], maxWeight: number): CaptionWord[][] {
   if (run.length <= 1) return [run];
   const first = run[0];
@@ -214,13 +266,18 @@ export function defaultCaptionStyle(): CaptionStyle {
   return { size: 64, position: 0.78, highlight: true, hidden: false, preset: 'classic', maxCharsPerLine: 28 };
 }
 
+/** Real word intervals are start-inclusive and end-exclusive in preview and export. */
+export function activeCaptionWordIndex(words: readonly CaptionWord[], time: number): number {
+  return words.findIndex(({ start, end }) => time >= start && time < end);
+}
+
 function formatAssTime(sec: number): string {
-  const safe = Math.max(0, sec);
-  const h = Math.floor(safe / 3600);
-  const m = Math.floor((safe % 3600) / 60);
-  const s = Math.floor(safe % 60);
-  const cs = Math.min(99, Math.floor((safe - Math.floor(safe)) * 100));
-  return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(cs).padStart(2, '0')}`;
+  // Round before splitting to avoid floating-point artefacts and carry cleanly across minutes.
+  const cs = Math.round(Math.max(0, sec) * 100);
+  const h = Math.floor(cs / 360000);
+  const m = Math.floor(cs / 6000) % 60;
+  const s = Math.floor(cs / 100) % 60;
+  return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(cs % 100).padStart(2, '0')}`;
 }
 
 function escapeAssText(text: string): string {
@@ -234,11 +291,20 @@ function formatAssLineContent(
   fontSize: number
 ): string {
   const preset = style.preset ?? 'classic';
-  const baseColor = '&H00FFFFFF';
+  const baseColor = preset === 'editorialMix' ? '&H00EAECEF' : '&H00FFFFFF';
   const activeColor =
-    preset === 'viralPill' ? '&H002BE8FF' : preset === 'neonGlow' ? '&H00FFD54F' : '&H001C4AFF';
+    preset === 'viralPill' || preset === 'varietyYellow'
+      ? '&H0029E5FF'
+      : preset === 'neonGlow'
+      ? '&H00FFD54F'
+      : preset === 'editorialMix'
+      ? '&H00356BFF'
+      : preset === 'layeredSerif'
+      ? '&H004FD5FF'
+      : '&H001C4AFF';
   const emphColor = '&H002BE8FF';
   const secondaryFs = Math.max(14, Math.round(fontSize * 0.74));
+  const focusFs = preset === 'editorialMix' ? Math.round(fontSize * 1.2) : fontSize;
 
   let out = '';
   for (let i = 0; i < words.length; i++) {
@@ -259,8 +325,16 @@ function formatAssLineContent(
     const isEmph = isCaptionWordEmphasized(w.text, style.emphasisWords);
     if (isActive || isEmph) {
       const col = isActive ? activeColor : emphColor;
-      const pop = preset === 'classic' ? '' : '\\fscx108\\fscy108';
-      out += `{\\1c${col}${pop}}${escaped}{\\1c${baseColor}\\fscx100\\fscy100}`;
+      const pop =
+        preset === 'classic'
+          ? ''
+          : preset === 'editorialMix'
+          ? `\\fs${focusFs}\\b1`
+          : preset === 'varietyYellow'
+          ? '\\fscx110\\fscy110'
+          : '\\fscx108\\fscy108';
+      const resetTag = preset === 'editorialMix' ? `\\fs${fontSize}\\b0` : '\\fscx100\\fscy100';
+      out += `{\\1c${col}${pop}}${escaped}{\\1c${baseColor}${resetTag}}`;
     } else {
       out += escaped;
     }
@@ -270,8 +344,8 @@ function formatAssLineContent(
 
 /**
  * Generates an ASS subtitle document matching Vectrail's preview caption presets
- * (`classic`, `viralPill`, `neonGlow`) including active-word highlighting,
- * keyword emphasis, bilingual two-line formatting, and smart CJK spacing.
+ * (`classic`, `viralPill`, `neonGlow`, `editorialMix`, `varietyYellow`, `layeredSerif`)
+ * including active-word highlighting, keyword emphasis, bilingual formatting, and smart CJK spacing.
  */
 export function buildAssCaptionsDocument(
   project: Project,
@@ -287,15 +361,27 @@ export function buildAssCaptionsDocument(
   const marginV = Math.max(16, Math.round((1 - style.position) * playH - fontSize * 0.5));
 
   // ASS colors use &HAABBGGRR&
-  const baseColor = '&H00FFFFFF';
+  const baseColor = preset === 'editorialMix' ? '&H00EAECEF' : '&H00FFFFFF';
   const activeColor =
-    preset === 'viralPill' ? '&H002BE8FF' : preset === 'neonGlow' ? '&H00FFD54F' : '&H001C4AFF';
+    preset === 'viralPill' || preset === 'varietyYellow'
+      ? '&H0029E5FF'
+      : preset === 'neonGlow'
+      ? '&H00FFD54F'
+      : preset === 'editorialMix'
+      ? '&H00356BFF'
+      : preset === 'layeredSerif'
+      ? '&H004FD5FF'
+      : '&H001C4AFF';
   const outlineColor = preset === 'neonGlow' ? '&H00381010' : '&H00000000';
   const backColor = preset === 'viralPill' ? '&H38000000' : '&H80000000';
   const borderStyle = preset === 'viralPill' ? 3 : 1;
   const outlinePx =
-    preset === 'viralPill' ? Math.max(4, Math.round(fontSize * 0.16)) : Math.max(2, Math.round(fontSize * 0.08));
-  const shadowPx = preset === 'neonGlow' ? 2 : 0;
+    preset === 'viralPill' || preset === 'varietyYellow'
+      ? Math.max(4, Math.round(fontSize * 0.15))
+      : Math.max(2, Math.round(fontSize * 0.08));
+  const shadowPx = preset === 'neonGlow' || preset === 'layeredSerif' ? 2 : 0;
+  const fontName = preset === 'layeredSerif' ? 'SimSun' : 'Microsoft YaHei';
+  const boldFlag = preset === 'editorialMix' ? 0 : -1;
 
   const header = [
     '[Script Info]',
@@ -306,7 +392,12 @@ export function buildAssCaptionsDocument(
     '',
     '[V4+ Styles]',
     'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
-    `Style: Default,Microsoft YaHei,${fontSize},${baseColor},${activeColor},${outlineColor},${backColor},-1,0,0,0,100,100,0,0,${borderStyle},${outlinePx},${shadowPx},2,32,32,${marginV},1`,
+    `Style: Default,${fontName},${fontSize},${baseColor},${activeColor},${outlineColor},${backColor},${boldFlag},0,0,0,100,100,0,0,${borderStyle},${outlinePx},${shadowPx},2,32,32,${marginV},1`,
+    ...(preset === 'layeredSerif'
+      ? [
+          `Style: Echo,${fontName},${Math.round(fontSize * 1.45)},&HC8FFFFFF,&HC8FFFFFF,&HFF000000,&HFF000000,-1,0,0,0,104,104,2,0,1,0,0,2,16,16,${Math.max(8, marginV - Math.round(fontSize * 0.18))},1`,
+        ]
+      : []),
     '',
     '[Events]',
     'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
@@ -317,38 +408,64 @@ export function buildAssCaptionsDocument(
 
   for (const blk of blocks) {
     if (!blk.words.length) continue;
-    if (singleFrameAt !== undefined) {
-      if (singleFrameAt < blk.start || singleFrameAt > blk.end) continue;
-      const activeIdx = style.highlight
-        ? blk.words.findIndex((w) => singleFrameAt >= w.start && singleFrameAt <= w.end)
-        : -1;
-      const content = formatAssLineContent(blk.words, activeIdx, style, fontSize);
-      events.push(`Dialogue: 0,0:00:00.00,0:00:00.50,Default,,0,0,0,,${content}`);
+    if (preset === 'referenceKeywordOutline') {
+      const plainStyle = { ...style, highlight: false, emphasisWords: [] };
+      const plain = formatAssLineContent(blk.words, -1, plainStyle, fontSize);
+      if (singleFrameAt === undefined || (singleFrameAt >= blk.start && singleFrameAt < blk.end)) {
+        const start = singleFrameAt === undefined ? formatAssTime(blk.start) : '0:00:00.00';
+        const end = singleFrameAt === undefined ? formatAssTime(blk.end) : '0:00:00.50';
+        events.push(`Dialogue: 1,${start},${end},Default,,0,0,0,,${plain}`);
+      }
+      if (!style.highlight) continue;
+      for (const cue of buildReferenceKeywordCues(blk.words, style.emphasisWords)) {
+        if (singleFrameAt !== undefined && (singleFrameAt < cue.start || singleFrameAt >= cue.end)) continue;
+        const { x, y, font } = referenceKeywordGeometry(style, playW, playH, cue.text);
+        const ms = Math.round(Math.min(.14, (cue.end - cue.start) / 2) * 1000);
+        const scale = singleFrameAt === undefined ? 90 : Math.round(90 + 10 * referenceKeywordPopProgress(cue, singleFrameAt));
+        const transform = singleFrameAt === undefined ? `\\t(0,${ms},\\fscx100\\fscy100)` : '';
+        const start = singleFrameAt === undefined ? formatAssTime(cue.start) : '0:00:00.00';
+        const end = singleFrameAt === undefined ? formatAssTime(cue.end) : '0:00:00.50';
+        if (start === end) continue;
+        events.push(`Dialogue: 2,${start},${end},Default,,0,0,0,,{\\an5\\pos(${x},${y})\\fs${font}\\1c&H0A1317&\\3c&H2AE5FF&\\bord${Math.max(1, Math.round(font * .045))}\\fscx${scale}\\fscy${scale}${transform}}${escapeAssText(cue.text)}`);
+      }
       continue;
     }
-    if (!style.highlight || blk.words.length === 1) {
-      const onlyIdx = style.highlight && blk.words.length === 1 ? 0 : -1;
-      const line = formatAssLineContent(blk.words, onlyIdx, style, fontSize);
-      events.push(`Dialogue: 0,${formatAssTime(blk.start)},${formatAssTime(blk.end)},Default,,0,0,0,,${line}`);
+    if (singleFrameAt !== undefined) {
+      if (singleFrameAt < blk.start || singleFrameAt >= blk.end) continue;
+      const activeIdx = style.highlight
+        ? activeCaptionWordIndex(blk.words, singleFrameAt)
+        : -1;
+      const content = formatAssLineContent(blk.words, activeIdx, style, fontSize);
+      if (preset === 'layeredSerif') {
+        const plainEcho = escapeAssText(joinCaptionWords(blk.words));
+        events.push(`Dialogue: 0,0:00:00.00,0:00:00.50,Echo,,0,0,0,,${plainEcho}`);
+      }
+      events.push(`Dialogue: 1,0:00:00.00,0:00:00.50,Default,,0,0,0,,${content}`);
+      continue;
+    }
+    if (preset === 'layeredSerif') {
+      const plainEcho = escapeAssText(joinCaptionWords(blk.words));
+      events.push(`Dialogue: 0,${formatAssTime(blk.start)},${formatAssTime(blk.end)},Echo,,0,0,0,,${plainEcho}`);
+    }
+    const writeLine = (start: number, end: number, activeIdx: number) => {
+      const from = formatAssTime(start);
+      const to = formatAssTime(end);
+      if (from === to) return;
+      const line = formatAssLineContent(blk.words, activeIdx, style, fontSize);
+      events.push(`Dialogue: 1,${from},${to},Default,,0,0,0,,${line}`);
+    };
+    if (!style.highlight) {
+      writeLine(blk.start, blk.end, -1);
       continue;
     }
 
-    let cursor = blk.start;
-    for (let wi = 0; wi < blk.words.length; wi++) {
-      const w = blk.words[wi];
-      if (w.start > cursor + 0.01) {
-        const plain = formatAssLineContent(blk.words, -1, style, fontSize);
-        events.push(`Dialogue: 0,${formatAssTime(cursor)},${formatAssTime(w.start)},Default,,0,0,0,,${plain}`);
-      }
-      const spanEnd =
-        wi + 1 < blk.words.length ? Math.min(blk.end, Math.max(w.end, blk.words[wi + 1].start)) : blk.end;
-      if (spanEnd > Math.max(cursor, w.start) + 0.005) {
-        const formatted = formatAssLineContent(blk.words, wi, style, fontSize);
-        events.push(
-          `Dialogue: 0,${formatAssTime(Math.max(cursor, w.start))},${formatAssTime(spanEnd)},Default,,0,0,0,,${formatted}`
-        );
-      }
-      cursor = Math.max(cursor, spanEnd);
+    // Keep the caption visible through pauses without freezing an active word.
+    // Segment at all word boundaries, including overlapping transcript tokens.
+    const boundaries = Array.from(new Set([blk.start, blk.end, ...blk.words.flatMap(({ start, end }) =>
+      [start, end].filter((time) => time > blk.start && time < blk.end))])).sort((a, b) => a - b);
+    for (let i = 0; i + 1 < boundaries.length; i++) {
+      const start = boundaries[i];
+      writeLine(start, boundaries[i + 1], activeCaptionWordIndex(blk.words, start));
     }
   }
 

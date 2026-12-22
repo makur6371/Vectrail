@@ -1,5 +1,6 @@
 import { ALL_FORMATS, Input, InputVideoTrack, UrlSource, VideoSample, VideoSampleSink } from 'mediabunny';
 import type { MediaAsset } from '../../shared/types';
+import { playbackSourcePath } from '../../shared/mediaSource';
 
 export interface DecodedVideoFrameEntry {
   frame: VideoFrame;
@@ -119,14 +120,14 @@ export class WebCodecsVideoProvider {
 
   isAssetReady(asset: MediaAsset): boolean {
     if (asset.kind !== 'video') return false;
-    const srcPath = asset.playablePath ?? asset.path;
+    const srcPath = playbackSourcePath(asset);
     return this.states.get(srcPath)?.status === 'ready';
   }
 
   isAssetUnsupported(asset: MediaAsset): boolean {
     if (!isWebCodecsAvailable()) return true;
     if (asset.kind !== 'video') return false;
-    const srcPath = asset.playablePath ?? asset.path;
+    const srcPath = playbackSourcePath(asset);
     return this.states.get(srcPath)?.status === 'unsupported';
   }
 
@@ -197,9 +198,9 @@ export class WebCodecsVideoProvider {
 
   private getOrInitState(asset: MediaAsset): VideoAssetDecoderState | null {
     if (!isWebCodecsAvailable() || asset.kind !== 'video') return null;
-    const srcPath = asset.playablePath ?? asset.path;
+    const srcPath = playbackSourcePath(asset);
     // WebM VP9 alpha transparency requires HTMLVideoElement fallback; WebCodecs strips alpha side-data.
-    if (srcPath.toLowerCase().endsWith('.webm')) return null;
+    if (asset.hasAlpha || srcPath.toLowerCase().endsWith('.webm')) return null;
     const existing = this.states.get(srcPath);
     if (existing) {
       existing.lastUsedMs = performance.now();
@@ -371,7 +372,7 @@ export class WebCodecsVideoProvider {
     targetTime: number,
     playing: boolean,
     reversed: boolean,
-    slotKey: string = asset.playablePath ?? asset.path
+    slotKey: string = playbackSourcePath(asset)
   ): void {
     const state = this.getOrInitState(asset);
     if (!state) return;
@@ -397,7 +398,7 @@ export class WebCodecsVideoProvider {
     asset: MediaAsset,
     targetTime: number,
     reversed: boolean,
-    slotKey: string = asset.playablePath ?? asset.path
+    slotKey: string = playbackSourcePath(asset)
   ): void {
     if (reversed) return;
     const state = this.getOrInitState(asset);
@@ -435,7 +436,7 @@ export class WebCodecsVideoProvider {
     asset: MediaAsset,
     targetTime: number,
     playing: boolean,
-    slotKey: string = asset.playablePath ?? asset.path
+    slotKey: string = playbackSourcePath(asset)
   ): DecodedVideoFrameEntry | null {
     const state = this.getOrInitState(asset);
     if (!state || state.status !== 'ready') return null;

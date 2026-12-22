@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   ChevronDown,
   Clock,
+  Command,
   Download,
   FolderOpen,
   History,
@@ -56,6 +57,7 @@ interface TitleBarProps {
   onOpenExport: () => void;
   onOpenSettings: () => void;
   onOpenMarketplace?: () => void;
+  onOpenCommandPalette?: () => void;
   onToggleLightDark?: () => void;
   onCancelExport: (id: string) => void;
   onShowExportInExplorer?: (file: string) => void;
@@ -91,6 +93,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   onOpenExport,
   onOpenSettings,
   onOpenMarketplace,
+  onOpenCommandPalette,
   onToggleLightDark,
   onCancelExport,
   onShowExportInExplorer,
@@ -131,7 +134,10 @@ export const TitleBar: React.FC<TitleBarProps> = ({
     'titlebar-nodrag vt-hover inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] transition-colors';
 
   return (
-    <div
+    <header
+      role="banner"
+      aria-label={L('顶部工具栏', 'Vectrail Title Bar')}
+      data-testid="titlebar"
       className="titlebar-drag grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2 px-3 h-10 shrink-0"
       style={{
         background: 'var(--panel)',
@@ -167,6 +173,8 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           className={btnClass}
           style={{ background: 'transparent', color: 'var(--text-dim)' }}
           onClick={onNew}
+          aria-label={L('新建项目', 'New Project')}
+          data-testid="btn-new-project"
           title={L('新建项目', 'New Project')}
         >
           {L('新建', 'New')}
@@ -176,6 +184,8 @@ export const TitleBar: React.FC<TitleBarProps> = ({
             className={btnClass}
             style={{ background: 'transparent', color: 'var(--text-dim)' }}
             onClick={onOpen}
+            aria-label={L('打开项目', 'Open Project')}
+            data-testid="btn-open-project"
             title={L('打开项目', 'Open Project')}
           >
             <FolderOpen size={13} strokeWidth={1.5} /> {L('打开', 'Open')}
@@ -185,6 +195,9 @@ export const TitleBar: React.FC<TitleBarProps> = ({
               className="p-1 rounded vt-hover"
               style={{ color: 'var(--text-faint)' }}
               onClick={() => setRecentsOpen((v) => !v)}
+              aria-label={L('最近项目菜单', 'Recent Projects Menu')}
+              aria-expanded={recentsOpen}
+              aria-haspopup="menu"
               title={L('最近项目', 'Recent Projects')}
             >
               <ChevronDown size={11} />
@@ -192,6 +205,8 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           )}
           {recentsOpen && recentProjects.length > 0 && (
             <div
+              role="menu"
+              aria-label={L('最近打开的项目', 'Recent Projects')}
               className="absolute left-0 top-8 z-50 w-60 rounded-lg py-1 shadow-2xl text-[11px]"
               style={{ background: 'var(--sheet)', border: '1px solid var(--sheet-field-stroke)' }}
               onMouseLeave={() => setRecentsOpen(false)}
@@ -235,6 +250,8 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           className={btnClass}
           style={{ background: 'transparent', color: 'var(--text-dim)' }}
           onClick={onSave}
+          aria-label={L('保存项目 (Ctrl+S)', 'Save Project (Ctrl+S)')}
+          data-testid="btn-save-project"
           title={L('保存项目 (Ctrl+S)', 'Save Project (Ctrl+S)')}
         >
           <Save size={13} strokeWidth={1.5} /> {L('保存', 'Save')}
@@ -243,6 +260,8 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           className="titlebar-nodrag vt-btn inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] transition-colors"
           style={{ background: 'var(--button)', color: 'var(--text)' }}
           onClick={onImport}
+          aria-label={L('导入媒体 (Ctrl+I)', 'Import Media (Ctrl+I)')}
+          data-testid="btn-import-media"
           title={L('导入媒体 (Ctrl+I)', 'Import Media (Ctrl+I)')}
         >
           <Plus size={13} strokeWidth={1.6} /> {L('导入', 'Import')}
@@ -253,6 +272,8 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           style={{ color: canUndo ? 'var(--text)' : 'var(--text-faint)' }}
           disabled={!canUndo}
           onClick={onUndo}
+          aria-label={L('撤销 (Ctrl+Z)', 'Undo (Ctrl+Z)')}
+          data-testid="btn-undo"
           title={L('撤销 (Ctrl+Z)', 'Undo (Ctrl+Z)')}
         >
           <Undo2 size={13} strokeWidth={1.5} />
@@ -262,6 +283,8 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           style={{ color: canRedo ? 'var(--text)' : 'var(--text-faint)' }}
           disabled={!canRedo}
           onClick={onRedo}
+          aria-label={L('重做 (Ctrl+Shift+Z)', 'Redo (Ctrl+Shift+Z)')}
+          data-testid="btn-redo"
           title={L('重做 (Ctrl+Shift+Z)', 'Redo (Ctrl+Shift+Z)')}
         >
           <Redo2 size={13} strokeWidth={1.5} />
@@ -275,6 +298,9 @@ export const TitleBar: React.FC<TitleBarProps> = ({
             }}
             onClick={() => setHistoryOpen((v) => !v)}
             onMouseDown={(event) => event.stopPropagation()}
+            aria-label={L('操作日志与回放录制', 'Action Log and Replay')}
+            aria-expanded={historyOpen}
+            data-testid="btn-action-history"
             title={L('操作日志 / 批量撤回 / 回放录制', 'Action log, batch undo & replay recording')}
           >
             <History size={13} strokeWidth={1.5} />
@@ -314,12 +340,19 @@ export const TitleBar: React.FC<TitleBarProps> = ({
         </div>
       </div>
 
-      <div className="flex items-center justify-center gap-1.5 text-[12px] font-medium justify-self-center min-w-0 max-w-[260px]" style={{ color: 'var(--text-dim)' }}>
+      <div
+        role="status"
+        aria-label={L('当前项目名称', 'Current Project Title')}
+        data-testid="project-title"
+        className="flex items-center justify-center gap-1.5 text-[12px] font-medium justify-self-center min-w-0 max-w-[260px]"
+        style={{ color: 'var(--text-dim)' }}
+      >
         <span className="truncate">{title}</span>
         {isDirty && (
           <span
             className="inline-block w-1.5 h-1.5 rounded-full shrink-0"
             style={{ background: 'var(--text-faint)' }}
+            aria-label={L('未保存更改', 'Unsaved changes')}
           />
         )}
       </div>
@@ -329,6 +362,8 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           <div className="relative titlebar-nodrag">
             <button
               onClick={() => setExportsOpen((v) => !v)}
+              aria-label={L('导出任务列表', 'Export Tasks')}
+              aria-expanded={exportsOpen}
               className="flex items-center gap-2 px-2.5 py-1 rounded-full text-[11px] transition-colors"
               style={{ background: 'var(--field)', border: '1px solid var(--stroke)', color: 'var(--text)' }}
               title={L('导出任务', 'Exports')}
@@ -393,6 +428,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
                       {(item.status === 'running' || item.status === 'waiting') && (
                         <button
                           onClick={() => onCancelExport(item.id)}
+                          aria-label={L('取消导出', 'Cancel Export')}
                           className="p-1 rounded hover:opacity-80"
                           style={{ color: 'var(--text-dim)' }}
                           title={L('取消', 'Cancel')}
@@ -403,6 +439,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
                       {item.status === 'done' && onShowExportInExplorer && (
                         <button
                           onClick={() => onShowExportInExplorer(item.file)}
+                          aria-label={L('在资源管理器中显示', 'Show in Explorer')}
                           className="p-1 rounded hover:opacity-80"
                           style={{ color: 'var(--text-dim)' }}
                           title={L('在资源管理器中显示', 'Show in Explorer')}
@@ -462,6 +499,9 @@ export const TitleBar: React.FC<TitleBarProps> = ({
 
         <button
           data-magic-anchor="magicButton"
+          data-testid="btn-magic"
+          aria-label={magicOpen ? L('收起 Magic 侧边面板 (Ctrl+K)', 'Collapse Magic Panel (Ctrl+K)') : L('打开 Magic 侧边面板 (Ctrl+K)', 'Open Magic Panel (Ctrl+K)')}
+          aria-pressed={magicOpen}
           className="titlebar-nodrag inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold transition-colors"
           style={{
             background: magicOpen
@@ -506,16 +546,33 @@ export const TitleBar: React.FC<TitleBarProps> = ({
             color: 'var(--on-text)',
           }}
           onClick={onOpenExport}
+          aria-label={L('导出视频 (Ctrl+E)', 'Export Video (Ctrl+E)')}
+          data-testid="btn-export"
           title={L('导出视频 (Ctrl+E)', 'Export (Ctrl+E)')}
         >
           <Download size={12} strokeWidth={1.8} />
           {L('导出', 'Export')}
         </button>
 
+        {onOpenCommandPalette && (
+          <button
+            className={btnClass}
+            style={{ color: 'var(--text-dim)' }}
+            onClick={onOpenCommandPalette}
+            aria-label={L('命令面板 (Ctrl+Shift+P)', 'Command Palette (Ctrl+Shift+P)')}
+            data-testid="btn-command-palette"
+            title={L('命令面板 (Ctrl+Shift+P)', 'Command Palette (Ctrl+Shift+P)')}
+          >
+            <Command size={13} strokeWidth={1.6} />
+          </button>
+        )}
+
         <button
           className="titlebar-nodrag vt-hover inline-flex items-center gap-1 px-2 py-1 rounded-full text-[10.5px] font-medium transition-colors"
           style={{ background: 'var(--field)', color: 'var(--text-dim)', border: '1px solid var(--stroke)' }}
           onClick={toggleLocale}
+          aria-label={L('切换界面语言 (当前中文)', 'Switch Language (Current EN)')}
+          data-testid="btn-locale"
           title={L('Switch to English', '切换为中文')}
         >
           <Languages size={12} strokeWidth={1.6} />
@@ -527,6 +584,8 @@ export const TitleBar: React.FC<TitleBarProps> = ({
             className={btnClass}
             style={{ color: 'var(--text-dim)' }}
             onClick={onToggleLightDark}
+            aria-label={isLightTheme ? L('切换深色主题', 'Switch to Dark Theme') : L('切换浅色主题', 'Switch to Light Theme')}
+            data-testid="btn-theme"
             title={isLightTheme ? L('切换深色主题', 'Switch to Dark Theme') : L('切换浅色主题', 'Switch to Light Theme')}
           >
             {isLightTheme ? <Moon size={13} strokeWidth={1.6} /> : <Sun size={13} strokeWidth={1.6} />}
@@ -538,6 +597,8 @@ export const TitleBar: React.FC<TitleBarProps> = ({
             className={btnClass}
             style={{ color: 'var(--text-dim)' }}
             onClick={onOpenMarketplace}
+            aria-label={L('插件市场', 'Plugin Marketplace')}
+            data-testid="btn-marketplace"
             title={L('插件市场（DJI / iPhone / 模板 / 数字人）', 'Plugin Marketplace (DJI / iPhone / Templates / Avatar)')}
           >
             <Blocks size={13} strokeWidth={1.6} />
@@ -548,6 +609,8 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           className={btnClass}
           style={{ color: mcpRunning ? 'var(--text)' : 'var(--text-dim)' }}
           onClick={onOpenSettings}
+          aria-label={L('设置与 MCP', 'Settings & MCP')}
+          data-testid="btn-settings"
           title={L('设置与 MCP', 'Settings & MCP')}
         >
           <Settings size={14} strokeWidth={1.5} />
@@ -561,6 +624,8 @@ export const TitleBar: React.FC<TitleBarProps> = ({
             className="p-1.5 rounded vt-hover transition-colors"
             style={{ color: 'var(--text-dim)' }}
             onClick={() => window.vectrail.minimizeWindow()}
+            aria-label={L('最小化窗口', 'Minimize Window')}
+            data-testid="btn-win-minimize"
             title={L('最小化', 'Minimize')}
           >
             <Minus size={13} />
@@ -569,6 +634,8 @@ export const TitleBar: React.FC<TitleBarProps> = ({
             className="p-1.5 rounded vt-hover transition-colors"
             style={{ color: 'var(--text-dim)' }}
             onClick={() => window.vectrail.maximizeWindow()}
+            aria-label={L('最大化或还原窗口', 'Maximize Window')}
+            data-testid="btn-win-maximize"
             title={L('最大化', 'Maximize')}
           >
             <Square size={11} />
@@ -577,13 +644,15 @@ export const TitleBar: React.FC<TitleBarProps> = ({
             className="p-1.5 rounded vt-win-close transition-colors"
             style={{ color: 'var(--text-dim)' }}
             onClick={() => window.vectrail.closeWindow()}
+            aria-label={L('关闭窗口', 'Close Window')}
+            data-testid="btn-win-close"
             title={L('关闭', 'Close')}
           >
             <X size={13} />
           </button>
         </div>
       </div>
-    </div>
+    </header>
   );
 };
 

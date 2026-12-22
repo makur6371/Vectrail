@@ -123,6 +123,10 @@ export const DjiImportModal: React.FC<DjiImportModalProps> = ({ state, onClose }
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px]">
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={L('DJI 相机无线素材导入', 'DJI Wireless Camera Import')}
+        data-testid="dji-dialog"
         className="w-[820px] max-w-[calc(100vw-32px)] h-[82vh] max-h-[720px] flex flex-col rounded-xl shadow-2xl overflow-hidden"
         style={{ background: 'var(--sheet)', border: '1px solid var(--sheet-field-stroke)' }}
       >
@@ -154,6 +158,7 @@ export const DjiImportModal: React.FC<DjiImportModalProps> = ({ state, onClose }
             </button>
             <button
               onClick={onClose}
+              aria-label={L('关闭 DJI 导入窗口', 'Close DJI Import Dialog')}
               className="vt-hover p-1 rounded"
               style={{ color: 'var(--text-dim)' }}
               title={L('关闭窗口（后台传输继续进行）', 'Close (background transfers keep running)')}

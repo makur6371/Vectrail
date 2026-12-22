@@ -2,6 +2,7 @@ import { computeLevelEqualizationGains, WaveformEnvelopeInput } from './audioLev
 import { autoPlanEdit, AutoPlanRecipe, createSampleScorer, EditDecision, findBestMoments, percentile } from './autoPlanner';
 import { buildCaptionBlocks, defaultCaptionStyle } from './captions';
 import { BUILT_IN_LOOKS } from './colorGrade';
+import { findEditingTemplate } from './editingTemplates';
 import {
   buildClipLabels,
   buildMarkerLabels,
@@ -36,8 +37,10 @@ import {
   trimClipTail,
 } from './project';
 import { clipSourceLength, retimeClip } from './speedRamp';
+import { classifySpeechScript, planSpeechRhythmKeyframes } from './speechRhythm';
 import { starterZoomMove } from './zoomMove';
 import {
+  CaptionPreset,
   Clip,
   ClipAnalysis,
   MediaAsset,
@@ -47,6 +50,7 @@ import {
 } from './types';
 
 export interface LocalRecipe {
+  templateId?: string;
   seconds?: number;
   pace: 'unchanged' | 'calm' | 'fast';
   look?: string;
@@ -65,8 +69,19 @@ export interface LocalRecipe {
   title?: string;
   titleAtEnd: boolean;
   zoom?: 'in' | 'out' | 'inOut' | 'none';
-  transition?: 'dissolve' | 'wipe' | 'dipToBlack' | 'slideLeft' | 'slideUp' | 'zoomIn' | 'none';
-  captions?: 'viralPill' | 'clean' | 'off';
+  transition?:
+    | 'dissolve'
+    | 'wipe'
+    | 'dipToBlack'
+    | 'slideLeft'
+    | 'slideUp'
+    | 'zoomIn'
+    | 'zoomOut'
+    | 'whipPan'
+    | 'flashWhite'
+    | 'circleIris'
+    | 'none';
+  captions?: CaptionPreset | 'clean' | 'off';
   speechCleanup: boolean;
   splitScreen: boolean;
   broll: boolean;
@@ -193,17 +208,22 @@ function findNamedMedia(request: string, media: MediaAsset[]): MediaAsset[] {
 export function parseLocalRecipe(request: string, ctx: LocalMagicContext): LocalRecipe {
   const p = ctx.project;
   const lower = request.toLowerCase();
+  const matchedTemplate = findEditingTemplate(request);
+  const templateId = matchedTemplate?.id;
+  const bp = matchedTemplate?.blueprint;
   const mentions = findMentions(request, p.assets, buildClipLabels(p), buildMarkerLabels(p));
   const pointedAssets = mentions
     .filter((m) => m.mention.kind === 'media')
     .map((m) => p.assets.find((a) => a.id === (m.mention as { kind: 'media'; id: string }).id))
     .filter((a): a is MediaAsset => Boolean(a));
-  const namedAssets = [...new Set([...pointedAssets, ...findNamedMedia(request, p.assets)])];
+  const namedAssets = [
+    ...new Set([...pointedAssets, ...(templateId ? [] : findNamedMedia(request, p.assets))]),
+  ];
 
   const keepOnly = new Set<string>();
   const takeOut = new Set<string>();
   const mediaNames: string[] = [];
-  if (namedAssets.length > 0) {
+  if (namedAssets.length > 0 && !templateId) {
     const removeIntent = saysAny(lower, [
       'without ',
       'remove ',
@@ -226,9 +246,14 @@ export function parseLocalRecipe(request: string, ctx: LocalMagicContext): Local
   }
 
   let seconds: number | undefined;
-  const times = extractMagicTimes(request, p.fps);
-  const span = extractMagicSpan(markersAsTimes(request, p), p.fps);
-  if (!span) {
+  if (templateId && matchedTemplate) {
+    if (matchedTemplate.category !== 'talking_head' && matchedTemplate.category !== 'podcast') {
+      seconds = matchedTemplate.targetSeconds;
+    }
+  } else {
+    const times = extractMagicTimes(request, p.fps);
+    const span = extractMagicSpan(markersAsTimes(request, p), p.fps);
+    if (!span) {
     const durMatch = lower.match(/(\d+(?:\.\d+)?)\s*(?:s|sec|secs|second|seconds|秒)\b/);
     const minMatch = lower.match(/(\d+(?:\.\d+)?)\s*(?:m|min|mins|minute|minutes|分钟?)\b/);
     if (durMatch) {
@@ -238,17 +263,25 @@ export function parseLocalRecipe(request: string, ctx: LocalMagicContext): Local
     } else if (times.length === 1 && !times[0].unitOnly && saysAny(lower, ['long', 'length', 'duration', '时长'])) {
       seconds = Math.min(900, Math.max(2, times[0].seconds));
     }
+    }
   }
 
-  const pace: LocalRecipe['pace'] = saysAny(lower, ['fast', 'quick', 'punchy', 'snappy', 'energetic', '快切', '紧凑', '高燃'])
-    ? 'fast'
-    : saysAny(lower, ['calm', 'slow', 'gentle', 'relaxed', '舒缓', '慢节奏', '平静'])
-    ? 'calm'
-    : 'unchanged';
+  const pace: LocalRecipe['pace'] =
+    templateId === 'viral-vertical-hook' || templateId === 'vibe-motion-showcase'
+      ? 'fast'
+      : templateId === 'cinematic-calm-story'
+      ? 'calm'
+      : saysAny(lower, ['fast', 'quick', 'punchy', 'snappy', 'energetic', '快切', '紧凑', '高燃'])
+      ? 'fast'
+      : saysAny(lower, ['calm', 'slow', 'gentle', 'relaxed', '舒缓', '慢节奏', '平静'])
+      ? 'calm'
+      : 'unchanged';
 
-  const look = parseLookFromRequest(lower);
+  const look = parseLookFromRequest(lower) ?? bp?.look;
 
-  const music: LocalRecipe['music'] = saysAny(lower, [
+  const music: LocalRecipe['music'] = templateId
+    ? 'unchanged'
+    : saysAny(lower, [
     'no music',
     'without music',
     'remove music',
@@ -272,14 +305,24 @@ export function parseLocalRecipe(request: string, ctx: LocalMagicContext): Local
     ? 'portrait'
     : saysAny(lower, ['horizontal', '16:9', 'landscape', 'widescreen', 'youtube', '横屏'])
     ? 'horizontal'
+    : matchedTemplate?.aspect === '9:16'
+    ? 'vertical'
+    : matchedTemplate?.aspect === '16:9'
+    ? 'horizontal'
+    : matchedTemplate?.aspect === '1:1'
+    ? 'square'
+    : matchedTemplate?.aspect === '4:5'
+    ? 'portrait'
     : 'unchanged';
 
-  const shots = parseShotCount(lower);
+  const shots = templateId ? undefined : parseShotCount(lower);
   const every =
-    /\b(?:all|every|each)\s+(?:of\s+)?(?:the\s+|my\s+)?(?:clips|videos|shots|files|media)\b/.test(lower) ||
-    saysAny(lower, ['所有素材', '每个素材', '全部片段']);
+    !templateId &&
+    (/\b(?:all|every|each)\s+(?:of\s+)?(?:the\s+|my\s+)?(?:clips|videos|shots|files|media)\b/.test(lower) ||
+      saysAny(lower, ['所有素材', '每个素材', '全部片段']));
   const wholeLibrary =
-    every ||
+    !templateId &&
+    (every ||
     saysAny(lower, [
       'from scratch',
       'start over',
@@ -296,10 +339,12 @@ export function parseLocalRecipe(request: string, ctx: LocalMagicContext): Local
       '踩点',
       '高光剪辑',
       '重剪',
-    ]);
+    ]));
 
-  const speed = parseSpeedRequested(lower);
-  const titleAsked = saysAny(lower, ['title', 'heading', '标题', '片名'])
+  const speed = templateId ? undefined : parseSpeedRequested(lower);
+  const titleAsked = templateId
+    ? undefined
+    : saysAny(lower, ['title', 'heading', '标题', '片名'])
     ? parseQuotedWords(request) ?? ''
     : undefined;
   const titleAtEnd = saysAny(lower, ['at the end', 'end title', '结尾']);
@@ -312,6 +357,8 @@ export function parseLocalRecipe(request: string, ctx: LocalMagicContext): Local
         : lower.includes('out')
         ? 'out'
         : 'in')
+    : templateId === 'dji-travel-vlog' || templateId === 'viral-vertical-hook' || templateId === 'podcast-golden-clip'
+    ? 'in'
     : undefined;
 
   const transition: LocalRecipe['transition'] = saysAny(lower, ['no transition', 'remove transition', '去掉转场'])
@@ -322,6 +369,9 @@ export function parseLocalRecipe(request: string, ctx: LocalMagicContext): Local
         'dip to black',
         'diptoblack',
         'slide',
+        'whip',
+        'flash',
+        'iris',
         'zoom transition',
         'transition',
         'transitions',
@@ -329,8 +379,19 @@ export function parseLocalRecipe(request: string, ctx: LocalMagicContext): Local
         '叠化',
         '擦除',
         '推入',
+        '摇镜',
+        '白闪',
+        '虹膜',
       ])
-    ? (lower.includes('slide up') || lower.includes('上推')
+    ? (lower.includes('whip') || lower.includes('摇镜')
+        ? 'whipPan'
+        : lower.includes('flash') || lower.includes('白闪')
+        ? 'flashWhite'
+        : lower.includes('iris') || lower.includes('虹膜') || lower.includes('圆形转场')
+        ? 'circleIris'
+        : lower.includes('zoom out') || lower.includes('拉远')
+        ? 'zoomOut'
+        : lower.includes('slide up') || lower.includes('上推')
         ? 'slideUp'
         : lower.includes('slide') || lower.includes('左推') || lower.includes('推入')
         ? 'slideLeft'
@@ -341,9 +402,11 @@ export function parseLocalRecipe(request: string, ctx: LocalMagicContext): Local
         : lower.includes('dip')
         ? 'dipToBlack'
         : 'dissolve')
-    : undefined;
+    : bp?.transition;
 
-  const levelAudio = saysAny(lower, [
+  const levelAudio =
+    Boolean(templateId && (bp?.speechCleanup || templateId === 'product-review-unboxing')) ||
+    saysAny(lower, [
     'equalize',
     'even out',
     'same volume',
@@ -366,7 +429,9 @@ export function parseLocalRecipe(request: string, ctx: LocalMagicContext): Local
     }
   }
 
-  const speechCleanup = saysAny(lower, [
+  const speechCleanup =
+    Boolean(bp?.speechCleanup) ||
+    saysAny(lower, [
     'remove pause',
     'remove pauses',
     'cut silence',
@@ -389,20 +454,35 @@ export function parseLocalRecipe(request: string, ctx: LocalMagicContext): Local
     '删除字幕',
   ])
     ? 'off'
+    : saysAny(lower, ['editorialmix', '高级字幕', '混排字幕', '对比字幕'])
+    ? 'editorialMix'
+    : saysAny(lower, ['varietyyellow', '综艺字幕', '亮黄字幕', '黄字字幕'])
+    ? 'varietyYellow'
+    : saysAny(lower, ['layeredserif', '叠字字幕', '水印字幕'])
+    ? 'layeredSerif'
     : saysAny(lower, ['viralpill', '高亮字幕', '爆款字幕'])
     ? 'viralPill'
     : saysAny(lower, ['caption', 'captions', 'subtitle', 'subtitles', '字幕'])
     ? 'clean'
+    : bp?.captionPreset && bp.captionPreset !== 'off'
+    ? bp.captionPreset
     : undefined;
-  const splitScreen = saysAny(lower, [
+  const splitScreen =
+    templateId === 'tech-creator-explainer' ||
+    saysAny(lower, [
     'compose_tech_split',
     'split-screen',
     'split screen',
     '分屏',
     '左侧圆角',
   ]);
-  const broll = saysAny(lower, ['b-roll', 'broll', 'cutaway', '穿插']);
+  const broll =
+    templateId === 'oral-talking-head' ||
+    templateId === 'oral-seven-mnemonics' ||
+    templateId === 'product-review-unboxing' ||
+    saysAny(lower, ['b-roll', 'broll', 'cutaway', '穿插']);
   const intentCount =
+    (templateId ? 3 : 0) +
     Number(frame !== 'unchanged') +
     Number(look !== undefined) +
     Number(pace !== 'unchanged') +
@@ -431,6 +511,7 @@ export function parseLocalRecipe(request: string, ctx: LocalMagicContext): Local
       takeOut.size > 0);
 
   return {
+    templateId,
     seconds,
     pace,
     look,
@@ -861,7 +942,7 @@ function tryLocalSpeechCut(request: string, recipe: LocalRecipe, ctx: LocalMagic
 function applyCaptionsInPlace(
   p: Project,
   ctx: LocalMagicContext,
-  mode: 'viralPill' | 'clean' | 'off'
+  mode: CaptionPreset | 'clean' | 'off'
 ): { changed: boolean; note?: string } {
   if (mode === 'off') {
     if (!p.captions) return { changed: false };
@@ -881,8 +962,8 @@ function applyCaptionsInPlace(
   for (const c of audioTargets) c.captioned = true;
   const baseStyle = p.captions ?? defaultCaptionStyle();
   p.captions =
-    mode === 'viralPill'
-      ? { ...baseStyle, hidden: false, preset: 'viralPill', highlight: true }
+    mode !== 'clean'
+      ? { ...baseStyle, hidden: false, preset: mode, highlight: true }
       : { ...baseStyle, hidden: false };
   const blocks = buildCaptionBlocks(p, ctx.transcripts);
   return {
@@ -981,11 +1062,232 @@ function applyTemplatePostSteps(
           x: -0.27,
           y: 0,
           cornerRadius: 0.14,
+          borderWidth: 4,
+          borderColor: '#38BDF8',
         };
       }
       const backdrop = createSolidClip(next, '#0F111A', spanStart, spanDur, v1.id);
       next.clips.push(backdrop);
       summaryParts.push('set rounded left speaker split-screen');
+    }
+  }
+
+  const tplId = recipe.templateId;
+  const v1 = next.videoTracks[0];
+  const mainShots = next.clips
+    .filter((c) => (c.kind === 'video' || c.kind === 'image') && (v1 ? c.trackID === v1.id : true))
+    .sort((a, b) => a.start - b.start);
+
+  if (tplId === 'explainer-board-4stage' && mainShots.length > 0 && v1 && !isTrackLocked(next, v1.id)) {
+    const alreadyBoarded = next.clips.some((c) => Boolean(c.mask?.borderWidth));
+    if (!alreadyBoarded) {
+      while (next.videoTracks.length < 3) addTrack(next, 'video');
+      const v2 = next.videoTracks[1];
+      const v3 = next.videoTracks[2];
+      const spanStart = mainShots[0].start;
+      const spanEnd = Math.max(...mainShots.map((c) => clipEnd(c)));
+      const spanDur = Math.max(0.5, spanEnd - spanStart);
+      for (const sc of mainShots) {
+        if (sc.linkID) detachAudioLinks(next, [sc.id]);
+        sc.trackID = v2.id;
+        sc.mask = {
+          shape: 'circle',
+          x: 0.5,
+          y: 0.43,
+          width: next.width < next.height ? 0.62 : 0.46,
+          height: next.width < next.height ? 0.62 : 0.46,
+          feather: 0.015,
+          borderWidth: 6,
+          borderColor: '#FFFFFF',
+        };
+        sc.effects = { ...(sc.effects ?? {}), vignette: 0.28, grain: 0.14 };
+      }
+      const boardBg = createSolidClip(next, '#F4EFE4', spanStart, spanDur, v1.id);
+      boardBg.effects = { vignette: 0.35, grain: 0.18 };
+      next.clips.push(boardBg);
+      const hookDur = Math.min(3.2, Math.max(1.2, spanDur * 0.45));
+      next.clips.push({
+        id: newId(),
+        trackID: v3.id,
+        kind: 'text',
+        start: spanStart,
+        duration: hookDur,
+        fadeIn: 0.15,
+        fadeOut: 0.25,
+        text: {
+          string: '核心要点拆解',
+          fontName: '',
+          bold: true,
+          size: next.width < next.height ? 72 : 84,
+          color: { r: 0.1, g: 0.11, b: 0.15, a: 1 },
+          bgColor: { r: 1, g: 0.88, b: 0.45, a: 0.94 },
+          bgPadding: 18,
+          entrance: 'typewriter',
+          x: 0.5,
+          y: 0.16,
+        },
+      });
+      summaryParts.push('4-stage explainer board + white-bordered circle mask + typewriter title');
+    }
+  }
+
+  if (tplId === 'oral-seven-mnemonics') {
+    next.viewerGuides = 'safeZone';
+    let kfApplied = 0;
+    for (let i = 0; i < mainShots.length; i++) {
+      const sc = mainShots[i];
+      if (sc.kind === 'video' && sc.assetID && ctx.transcripts[sc.assetID]?.words?.length) {
+        const plan = planSpeechRhythmKeyframes(sc, ctx.transcripts[sc.assetID], {
+          emphasisScale: 1.18,
+          negativeScale: 0.9,
+          creativeWarp: true,
+        });
+        if (plan.keyframes.length > 0) {
+          sc.transform = { ...(sc.transform ?? { scale: 1, x: 0, y: 0 }), keyframes: plan.keyframes };
+          kfApplied++;
+        }
+      } else if (i % 2 === 1) {
+        sc.transform = { ...(sc.transform ?? { scale: 1, x: 0, y: 0 }), scale: 1.15 };
+      }
+    }
+    if (mainShots[0]) {
+      mainShots[0].mask = mainShots[0].mask ?? {
+        shape: 'rect',
+        x: 0.5,
+        y: 0.5,
+        width: 0.9,
+        height: 0.9,
+        feather: 0.02,
+        borderWidth: 5,
+        borderColor: '#FFFFFF',
+      };
+    }
+    summaryParts.push(`safeZone guides + ${kfApplied > 0 ? `${kfApplied} speech-rhythm keyframe track(s)` : 'alternating jump-cut scales'}`);
+  }
+
+  if (tplId === 'oral-talking-head' && mainShots.length > 1) {
+    for (let i = 0; i < mainShots.length; i++) {
+      if (i % 2 === 1 && !mainShots[i].transform?.scale) {
+        mainShots[i].transform = { ...(mainShots[i].transform ?? { scale: 1, x: 0, y: 0 }), scale: 1.15 };
+      }
+    }
+    summaryParts.push('alternating 1.15x punch-in cuts');
+  }
+
+  if (tplId === 'premium-oral-packaging') {
+    const baseStyle = next.captions ?? defaultCaptionStyle();
+    const mergedEmphasis = new Set<string>(baseStyle.emphasisWords ?? []);
+    for (const sc of mainShots) {
+      if (!sc.assetID || !ctx.transcripts[sc.assetID]?.words?.length) continue;
+      const fivePart = classifySpeechScript(sc, ctx.transcripts[sc.assetID]);
+      for (const ew of fivePart.emphasisWords) mergedEmphasis.add(ew);
+    }
+    next.captions = {
+      ...baseStyle,
+      hidden: false,
+      preset: 'editorialMix',
+      highlight: true,
+      ...(mergedEmphasis.size > 0 ? { emphasisWords: Array.from(mergedEmphasis).slice(0, 24) } : {}),
+    };
+    for (const sc of mainShots) {
+      sc.grade = { ...(sc.grade ?? {}), look: 'Coaxial cinema', lookIntensity: 1 };
+      sc.transform = {
+        ...(sc.transform ?? { scale: 1, x: 0, y: 0 }),
+        cornerRadius: 0.04,
+        borderWidth: 3,
+        borderColor: '#E2E8F0',
+      };
+    }
+    summaryParts.push('5-part packaging + Coaxial cinema + editorialMix');
+  }
+
+  if (tplId === 'vibe-motion-showcase' && mainShots.length > 1) {
+    const palette: Array<'whipPan' | 'flashWhite' | 'circleIris' | 'zoomOut'> = [
+      'whipPan',
+      'flashWhite',
+      'circleIris',
+      'zoomOut',
+    ];
+    for (let i = 1; i < mainShots.length; i++) {
+      mainShots[i].transitionIn = { kind: palette[(i - 1) % palette.length], duration: 0.35 };
+    }
+    if (mainShots[0]) {
+      mainShots[0].transform = {
+        ...(mainShots[0].transform ?? { scale: 1.15, x: 0, y: 0 }),
+        zoom: starterZoomMove('in', mainShots[0].duration),
+      };
+    }
+    summaryParts.push('creative whipPan/flashWhite/circleIris rhythm');
+  }
+
+  if (tplId === 'viral-vertical-hook' && mainShots.length > 0) {
+    const first = mainShots[0];
+    first.transform = {
+      ...(first.transform ?? { scale: 1.24, x: 0, y: 0 }),
+      scale: Math.max(1.2, first.transform?.scale ?? 1.24),
+      zoom: starterZoomMove('in', first.duration),
+    };
+    const vTop = next.videoTracks[1] ?? addTrack(next, 'video');
+    const hasHookTitle = next.clips.some((c) => c.kind === 'text' && c.start < 1.5);
+    if (!hasHookTitle) {
+      next.clips.push({
+        id: newId(),
+        trackID: vTop.id,
+        kind: 'text',
+        start: 0,
+        duration: Math.min(2.4, Math.max(1.0, first.duration)),
+        fadeIn: 0.1,
+        fadeOut: 0.2,
+        text: {
+          string: '重点先看这 3 秒',
+          fontName: '',
+          bold: true,
+          size: 86,
+          color: { r: 1, g: 0.92, b: 0.25, a: 1 },
+          strokeColor: { r: 0, g: 0, b: 0, a: 1 },
+          strokeWidth: 4,
+          entrance: 'pop',
+          x: 0.5,
+          y: 0.22,
+        },
+      });
+    }
+    summaryParts.push('first-2s hook punch + top pop title');
+  }
+
+  if (tplId === 'cinematic-calm-story') {
+    for (const sc of mainShots) {
+      sc.effects = { ...(sc.effects ?? {}), vignette: 0.25, grain: 0.14 };
+    }
+    for (let i = 1; i < mainShots.length; i++) {
+      mainShots[i].transitionIn = { kind: 'dissolve', duration: 0.65 };
+    }
+    summaryParts.push('film grain + subtle vignette + 0.65s dissolves');
+  }
+
+  if ((tplId === 'dji-travel-vlog' || tplId === 'product-review-unboxing') && mainShots.length > 0) {
+    const hasTitle = next.clips.some((c) => c.kind === 'text');
+    if (!hasTitle) {
+      const vTop = next.videoTracks[1] ?? addTrack(next, 'video');
+      next.clips.push({
+        id: newId(),
+        trackID: vTop.id,
+        kind: 'text',
+        start: 0,
+        duration: Math.min(2.8, Math.max(1.2, projectDuration(next) * 0.4)),
+        fadeIn: 0.2,
+        fadeOut: 0.35,
+        text: {
+          string: tplId === 'dji-travel-vlog' ? 'JOURNEY HIGHLIGHTS' : 'CORE HIGHLIGHTS',
+          fontName: '',
+          bold: true,
+          size: 92,
+          color: { r: 1, g: 1, b: 1, a: 1 },
+          entrance: tplId === 'dji-travel-vlog' ? 'slideUp' : 'slideRight',
+          x: 0.5,
+          y: tplId === 'dji-travel-vlog' ? 0.5 : 0.78,
+        },
+      });
     }
   }
 
@@ -995,7 +1297,8 @@ function applyTemplatePostSteps(
   }
 }
 
-function tryLocalTitle(request: string, ctx: LocalMagicContext): LocalMagicOutcome | undefined {
+function tryLocalTitle(request: string, recipe: LocalRecipe, ctx: LocalMagicContext): LocalMagicOutcome | undefined {
+  if (recipe.templateId || recipe.isCompound) return undefined;
   const lower = request.toLowerCase();
   if (!saysAny(lower, ['add title', 'add a title', 'put a title', 'title saying', '加标题', '添加标题'])) {
     return undefined;
@@ -1042,6 +1345,10 @@ function tryLocalZoomOrTransition(request: string, recipe: LocalRecipe, ctx: Loc
     recipe.speed !== undefined ||
     recipe.title !== undefined ||
     recipe.levelAudio ||
+    recipe.captions !== undefined ||
+    recipe.speechCleanup ||
+    recipe.splitScreen ||
+    recipe.broll ||
     recipe.frame !== 'unchanged' ||
     recipe.pace !== 'unchanged' ||
     recipe.music !== 'unchanged'
@@ -1457,13 +1764,60 @@ export function planLocalMagic(request: string, ctx: LocalMagicContext): LocalMa
   const zt = tryLocalZoomOrTransition(trimmed, recipe, ctx);
   if (zt) return zt;
 
-  const title = tryLocalTitle(trimmed, ctx);
+  const title = tryLocalTitle(trimmed, recipe, ctx);
   if (title) return title;
 
   const hasExistingEdit = p.clips.some((c) => c.kind === 'video' || c.kind === 'image');
   if (hasExistingEdit && !recipe.wholeLibrary) {
     const improved = improveExistingEdit(recipe, ctx);
     if (improved) return improved;
+  }
+
+  const talkingTemplateIds = new Set([
+    'oral-talking-head',
+    'tech-creator-explainer',
+    'oral-seven-mnemonics',
+    'premium-oral-packaging',
+    'explainer-board-4stage',
+    'podcast-golden-clip',
+  ]);
+  if (recipe.templateId && talkingTemplateIds.has(recipe.templateId)) {
+    const candidates = p.assets.filter(
+      (a) =>
+        a.kind === 'video' &&
+        (recipe.keepOnly.size === 0 || recipe.keepOnly.has(a.id)) &&
+        !recipe.takeOut.has(a.id)
+    );
+    const primary =
+      candidates.find((a) => Boolean(ctx.transcripts[a.id]?.words?.length)) ??
+      candidates.sort((a, b) => b.duration - a.duration)[0];
+    if (primary) {
+      const next = cloneProject(p);
+      next.clips = [];
+      next.markers = [];
+      next.playRange = undefined;
+      if (recipe.frame !== 'unchanged') applyFrameChoice(next, recipe.frame);
+      const v1 = next.videoTracks[0] ?? addTrack(next, 'video');
+      const a1 = next.audioTracks[0] ?? addTrack(next, 'audio');
+      const dur = snapFrame(Math.min(primary.duration, recipe.seconds ?? primary.duration), next.fps);
+      const created = makeClipsForAsset(next, primary, 0, v1.id, a1.id, 0, Math.max(0.2, dur));
+      for (const c of created) {
+        if (c.kind !== 'audio' && recipe.look && recipe.look !== 'none') {
+          c.grade = { look: recipe.look, lookIntensity: 1 };
+        }
+      }
+      next.clips.push(...created);
+      const extraParts: string[] = [];
+      applyTemplatePostSteps(next, recipe, ctx, extraParts);
+      sanitizeProject(next);
+      const outDur = projectDuration(next);
+      const suffix = extraParts.length ? ` · ${extraParts.join(' · ')}` : '';
+      return {
+        changed: true,
+        summary: `Assembled talking-head edit (${outDur.toFixed(1)}s)${recipe.look ? ` · ${recipe.look}` : ''}${suffix}.`,
+        nextProject: next,
+      };
+    }
   }
 
   const visualAssets = p.assets.filter((a) => {

@@ -242,6 +242,16 @@ export const LookMath = {
     c = softContrast(c, 0.08);
     return softSaturate(c, 1.14);
   },
+  coaxialCinema(rgb: RGB): RGB {
+    // Coaxial commercial lighting contrast: deep anchored shadows, tight midtones, luminous clean highlights
+    let c = eachRGB(rgb, (v) => {
+      const x = clamp01(v);
+      return clamp01(Math.pow(x, 1.08));
+    });
+    c = softContrast(c, 0.24);
+    c = splitTone(c, [-0.018, -0.008, 0.014], [0.024, 0.014, -0.01]);
+    return softSaturate(c, 0.96);
+  },
 };
 
 export const BUILT_IN_LOOKS: Array<{ name: string; recipe: GradeRecipe }> = [
@@ -255,6 +265,7 @@ export const BUILT_IN_LOOKS: Array<{ name: string; recipe: GradeRecipe }> = [
   { name: 'Cool night', recipe: { exposure: -0.25, contrast: 6, saturation: -15, temperature: -22 } },
   { name: 'DJI D-Log M', recipe: { custom: LookMath.djiDLogM } },
   { name: 'HLG to Rec.709', recipe: { custom: LookMath.hlgTo709 } },
+  { name: 'Coaxial cinema', recipe: { custom: LookMath.coaxialCinema } },
 ];
 
 const RETIRED_LOOKS: Array<{ name: string; recipe: GradeRecipe }> = [

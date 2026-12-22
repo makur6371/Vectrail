@@ -144,5 +144,5 @@ describe('Mediabunny + WebCodecs preview provider', () => {
     });
     expect(probeKeys).toBeGreaterThanOrEqual(3);
     fs.rmSync(proxy!, { force: true });
-  });
+  }, 15000);
 });

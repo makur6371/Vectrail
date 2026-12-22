@@ -3,8 +3,18 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { CloudAiConfig, ExportSettings, Project, ReplayRequest } from '../shared/types';
+import type { EditorUiCommand, EditorUiState } from '../shared/types';
 import type { DjiPluginSettings } from '../shared/djiTypes';
 import type { MediaImportPluginSettings, VideoImportMedia } from '../shared/mediaImportTypes';
+import type { ReferencePointerOptions, ReferenceTitleOptions } from '../shared/referenceLaunchEffects';
+import { applyReferencePointer, applyReferenceTitle } from './engine/referenceLaunchEffects';
+import { applyReferenceTutorialFull, type ReferenceTutorialFullInput } from './engine/referenceTutorialFull';
+import type { ReferenceSound, ReferenceToolInput } from '../shared/referenceTools';
+import { applyReferenceTool, previewReferenceSound } from './engine/referenceTools';
+import type { ZhouReferenceOptions } from '../shared/referenceZhou';
+import { applyZhouReference, previewZhouBackdrop } from './engine/referenceZhou';
+import type { ReferenceGrid } from '../shared/referenceGrid';
+import { placeReferenceGrid, referenceGridPng } from './engine/referenceGrid';
 import type { CodeMotionSpec } from '../shared/codeMotionTemplates';
 import { addTrack, computeExportRenderSize, makeClipsForAsset, resolveOverlaps, snapFrame } from '../shared/project';
 import { previewCodeMotionFrames, renderCodeMotionVideo } from './engine/codeMotion';
@@ -39,6 +49,7 @@ import {
   registerMediaImportServiceForMcp,
   registerReplayDispatcherForMcp,
   registerVoiceDubbingForMcp,
+  registerRembgMattingForMcp,
 } from './mcp/tools';
 import { ReplayCaptureController, ReplayCaptureResult } from './engine/replayRecorder';
 import {
@@ -53,6 +64,7 @@ import { DjiWirelessImportService } from './plugins/dji-wireless-import/service'
 import { MediaImportService } from './plugins/media-import/service';
 import { HighlightClipperService } from './plugins/highlight-clipper/service';
 import { VoiceDubbingService } from './plugins/voice-dubbing/service';
+import { RembgCutoutRequest, RembgMattingService } from './plugins/rembg-matting/service';
 
 if (process.argv.includes('--mcp')) {
   const port = Number.parseInt(process.env.VECTRAIL_MCP_PORT || process.env.EDITROOM_MCP_PORT || '', 10) || MCP_DEFAULT_PORT;
@@ -62,6 +74,13 @@ if (process.argv.includes('--mcp')) {
     app.commandLine.appendSwitch('no-sandbox');
     app.commandLine.appendSwitch('disable-gpu-sandbox');
     app.commandLine.appendSwitch('disable-features', 'RendererCodeIntegrity');
+  }
+  if (process.env.VECTRAIL_DISABLE_A11Y !== '1') {
+    app.commandLine.appendSwitch('force-renderer-accessibility');
+  }
+  const cdpPort = process.env.VECTRAIL_CDP_PORT?.trim();
+  if (cdpPort && /^\d+$/.test(cdpPort)) {
+    app.commandLine.appendSwitch('remote-debugging-port', cdpPort);
   }
   protocol.registerSchemesAsPrivileged([
     {
@@ -92,6 +111,14 @@ if (process.argv.includes('--mcp')) {
   const voiceDubbingPlugin = new VoiceDubbingService(store);
   pluginManager.register(voiceDubbingPlugin);
   registerVoiceDubbingForMcp(voiceDubbingPlugin);
+  const rembgPlugin = new RembgMattingService(store);
+  pluginManager.register(rembgPlugin);
+  registerRembgMattingForMcp(rembgPlugin);
+  rembgPlugin.setProgressListener((ev) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('vectrail:rembg-progress', ev);
+    }
+  });
   let mainWindow: BrowserWindow | null = null;
 
   const gotSingleInstanceLock = app.requestSingleInstanceLock();
@@ -118,11 +145,18 @@ if (process.argv.includes('--mcp')) {
 
   const broadcastSnapshot = () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('vectrail:snapshot', store.snapshot());
+      const snap = store.snapshot();
+      mainWindow.setTitle(`Vectrail — ${snap.title}${snap.isDirty ? ' *' : ''}`);
+      mainWindow.webContents.send('vectrail:snapshot', snap);
     }
   };
 
   store.onChange(broadcastSnapshot);
+  store.onUiCommand((cmd: EditorUiCommand) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('vectrail:ui-command', cmd);
+    }
+  });
   djiPlugin.onStateChange((djiSnap) => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('vectrail:dji-state', djiSnap);
@@ -195,6 +229,7 @@ if (process.argv.includes('--mcp')) {
       height: 920,
       minWidth: 1080,
       minHeight: 680,
+      title: 'Vectrail',
       backgroundColor: '#0A0A0A',
       titleBarStyle: 'hidden',
       frame: false,
@@ -218,6 +253,7 @@ if (process.argv.includes('--mcp')) {
     mainWindow.once('ready-to-show', () => {
       clearTimeout(showTimer);
       if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.setTitle(`Vectrail — ${store.title}${store.isDirty ? ' *' : ''}`);
         if (mainWindow.isMinimized()) mainWindow.restore();
         mainWindow.show();
         mainWindow.focus();
@@ -416,6 +452,9 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
 
     mcpServer.start(MCP_DEFAULT_PORT);
     void pluginManager.initAll();
+    if (process.env.VECTRAIL_DISABLE_A11Y !== '1') {
+      app.setAccessibilitySupportEnabled(true);
+    }
     createWindow();
 
     const openArg = process.argv.find(
@@ -488,6 +527,12 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   });
   ipcMain.handle('vectrail:set-playing', (_e, playing: boolean) => {
     store.setPlaying(playing);
+  });
+  ipcMain.handle('vectrail:report-ui-state', (_e, patch: Partial<EditorUiState>) => {
+    return store.updateUiState(patch);
+  });
+  ipcMain.handle('vectrail:get-ui-state', () => {
+    return store.uiState;
   });
   ipcMain.handle('vectrail:import-dialog', async () => {
     if (!mainWindow) return store.snapshot();
@@ -714,6 +759,19 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
       return highlightClipperPlugin.insertHighlightsToTimeline(assetID, segments, options);
     }
   );
+  ipcMain.handle('vectrail:rembg-status', () => rembgPlugin.getStatus());
+  ipcMain.handle('vectrail:rembg-install', () => {
+    if (!pluginManager.isEnabled(rembgPlugin.id)) {
+      throw new Error('AI Cutout (rembg) plugin is disabled.');
+    }
+    return rembgPlugin.installRuntime();
+  });
+  ipcMain.handle('vectrail:rembg-cutout', (_e, req: RembgCutoutRequest) => {
+    if (!pluginManager.isEnabled(rembgPlugin.id)) {
+      throw new Error('AI Cutout (rembg) plugin is disabled.');
+    }
+    return rembgPlugin.removeBackground(req);
+  });
   ipcMain.handle('vectrail:mcp-status', () => getMcpStatus());
   ipcMain.handle('vectrail:mcp-enabled', (_e, enabled: boolean) => {
     mcpServer.setEnabled(enabled);
@@ -898,6 +956,25 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     const out = importUserTemplates(parsed);
     return { canceled: false, ...out };
   });
+  ipcMain.handle('vectrail:apply-reference-tutorial-full', (_e, options: ReferenceTutorialFullInput) => applyReferenceTutorialFull(store, options));
+  ipcMain.handle('vectrail:apply-reference-tool', (_e, options: ReferenceToolInput) => applyReferenceTool(store, options));
+  ipcMain.handle('vectrail:preview-reference-sound', (_e, sound: ReferenceSound) => previewReferenceSound(sound));
+  ipcMain.handle('vectrail:apply-zhou-reference', (_e, options: ZhouReferenceOptions) => applyZhouReference(store, options));
+  ipcMain.handle('vectrail:preview-zhou-backdrop', (_e, options: ZhouReferenceOptions) => {
+    const { width, height } = store.project;
+    const k = Math.min(1, 480 / Math.max(width, height));
+    return previewZhouBackdrop(Math.max(2, Math.round(width * k)), Math.max(2, Math.round(height * k)), options).toString('base64');
+  });
+  ipcMain.handle('vectrail:apply-reference-pointer', (_e, options: ReferencePointerOptions) => applyReferencePointer(store, options));
+  ipcMain.handle('vectrail:apply-reference-title', (_e, options: ReferenceTitleOptions) => applyReferenceTitle(store, options));
+  ipcMain.handle('vectrail:preview-reference-grid', (_e, grid: ReferenceGrid, time?: number) => {
+    const { width, height } = store.project;
+    const k = Math.min(1, 480 / Math.max(width, height));
+    return referenceGridPng(Math.max(2, Math.round(width * k)), Math.max(2, Math.round(height * k)), grid, Number.isFinite(time) ? time : 0).toString('base64');
+  });
+  ipcMain.handle('vectrail:place-reference-grid', (_e, grid: ReferenceGrid, duration: number, name: string, updateClipId?: string) =>
+    placeReferenceGrid(store, grid, duration, typeof name === 'string' ? name : 'Grid',
+      typeof updateClipId === 'string' ? updateClipId : undefined));
   ipcMain.handle('vectrail:preview-code-motion', async (_e, spec: CodeMotionSpec) => {
     const p = store.project;
     return previewCodeMotionFrames({

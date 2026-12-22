@@ -89,6 +89,10 @@ export const VoiceDubbingModal: React.FC<VoiceDubbingModalProps> = ({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={L('AI 云端配音与多语种译制', 'Cloud AI Voiceover & Dubbing')}
+        data-testid="dubbing-dialog"
         className="w-[540px] max-h-[82vh] rounded-xl flex flex-col overflow-hidden shadow-2xl"
         style={{ background: 'var(--sheet)', border: '1px solid var(--sheet-border)', color: 'var(--text)' }}
       >
@@ -102,7 +106,7 @@ export const VoiceDubbingModal: React.FC<VoiceDubbingModalProps> = ({
               {L('AI 云端配音与多语种译制', 'Cloud AI Voiceover & Dubbing')}
             </span>
           </div>
-          <button onClick={onClose} className="p-1 rounded hover:bg-white/10">
+          <button onClick={onClose} aria-label={L('关闭配音窗口', 'Close Voice Dubbing Dialog')} className="p-1 rounded hover:bg-white/10">
             <X className="w-4 h-4" />
           </button>
         </div>

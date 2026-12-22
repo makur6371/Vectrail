@@ -41,7 +41,8 @@ export type ShortcutActionId =
   | 'importMedia'
   | 'saveProject'
   | 'exportVideo'
-  | 'magic';
+  | 'magic'
+  | 'commandPalette';
 
 export interface ShortcutBinding {
   id: ShortcutActionId;
@@ -93,6 +94,7 @@ export const DEFAULT_SHORTCUTS: ShortcutBinding[] = [
   { id: 'saveProject', label: 'Save Project', combo: 'Ctrl+S' },
   { id: 'exportVideo', label: 'Export Video', combo: 'Ctrl+E' },
   { id: 'magic', label: 'Open Magic Bar', combo: 'Ctrl+K' },
+  { id: 'commandPalette', label: 'Command Palette', combo: 'Ctrl+Shift+P' },
 ];
 
 export function formatEventCombo(e: {

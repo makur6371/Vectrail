@@ -6,6 +6,7 @@ import {
   Clip,
   ColorGrade,
   FadeCurve,
+  InspectorTabKind,
   Project,
   StabilizeMode,
   Transcript,
@@ -35,6 +36,8 @@ interface InspectorViewProps {
   playhead?: number;
   copiedGrade?: ColorGrade;
   width?: number;
+  tab?: InspectorTabKind;
+  onTabChange?: (tab: InspectorTabKind) => void;
   onUpdateClip: (clipID: string, fn: (c: Clip) => void) => void;
   onUpdateSequence: (fn: (p: Project) => void) => void;
   onSeek?: (t: number) => void;
@@ -43,6 +46,7 @@ interface InspectorViewProps {
   onReverseClip: (clipID: string) => void;
   onDetachAudio: (clipID: string) => void;
   onTranscribeAll?: () => void;
+  onOpenRembg?: () => void;
 }
 
 const ColorWheel: React.FC<{
@@ -79,6 +83,10 @@ const ColorWheel: React.FC<{
     <div className="flex flex-col items-center gap-1">
       <div
         ref={ref}
+        role="slider"
+        tabIndex={0}
+        aria-label={label}
+        aria-valuetext={`${point.x.toFixed(2)}, ${point.y.toFixed(2)}`}
         className="relative w-16 h-16 rounded-full cursor-crosshair"
         style={{
           background:
@@ -88,6 +96,25 @@ const ColorWheel: React.FC<{
         onMouseDown={(e) => {
           setDragging(true);
           updateFromEvent(e.clientX, e.clientY);
+        }}
+        onKeyDown={(e) => {
+          const step = e.shiftKey ? 0.15 : 0.05;
+          if (e.key === 'ArrowLeft') {
+            e.preventDefault();
+            onChange({ x: Math.max(-1, point.x - step), y: point.y });
+          } else if (e.key === 'ArrowRight') {
+            e.preventDefault();
+            onChange({ x: Math.min(1, point.x + step), y: point.y });
+          } else if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            onChange({ x: point.x, y: Math.max(-1, point.y - step) });
+          } else if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            onChange({ x: point.x, y: Math.min(1, point.y + step) });
+          } else if (e.key === '0' || e.key === 'Backspace') {
+            e.preventDefault();
+            onChange({ x: 0, y: 0 });
+          }
         }}
         onDoubleClick={() => onChange({ x: 0, y: 0 })}
         title={`${label} (double-click to reset)`}
@@ -136,7 +163,9 @@ const Section: React.FC<{ title: string; right?: React.ReactNode; defaultCollaps
     <div className="py-2.5 px-3" style={{ borderBottom: '1px solid var(--stroke)' }}>
       <div className="flex items-center justify-between" style={{ marginBottom: collapsed ? 0 : 8 }}>
         <button
+          type="button"
           onClick={() => setCollapsed((c) => !c)}
+          aria-expanded={!collapsed}
           className="inline-flex items-center gap-1 text-[10px] font-semibold tracking-[0.08em]"
           style={{ color: 'var(--text-dim)' }}
         >
@@ -165,6 +194,11 @@ const SliderRow: React.FC<{
     </span>
     <input
       type="range"
+      aria-label={label}
+      aria-valuemin={min}
+      aria-valuemax={max}
+      aria-valuenow={value}
+      aria-valuetext={display}
       min={min}
       max={max}
       step={step}
@@ -185,6 +219,8 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
   playhead = 0,
   copiedGrade,
   width = 296,
+  tab: controlledTab,
+  onTabChange,
   onUpdateClip,
   onUpdateSequence,
   onSeek,
@@ -193,14 +229,23 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
   onReverseClip,
   onDetachAudio,
   onTranscribeAll,
+  onOpenRembg,
 }) => {
   const { L } = useI18n();
-  const [tab, setTab] = useState<'clip' | 'sequence' | 'transcript'>('clip');
+  const [localTab, setLocalTab] = useState<InspectorTabKind>('clip');
+  const [emphasisDraft, setEmphasisDraft] = useState<string | null>(null);
+  const tab = controlledTab ?? localTab;
+  const setTab = (next: InspectorTabKind) => {
+    setLocalTab(next);
+    onTabChange?.(next);
+  };
 
   const activeTab = tab === 'transcript' ? 'transcript' : selectedClip ? tab : 'sequence';
 
   return (
-    <div
+    <aside
+      aria-label={L('检查器面板', 'Inspector')}
+      data-testid="inspector-panel"
       data-magic-anchor="inspector"
       className="flex flex-col h-full shrink-0 min-w-0 overflow-y-auto overflow-x-hidden"
       style={{ width, background: 'var(--panel)' }}
@@ -209,8 +254,12 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
         className="flex items-center justify-between px-3 h-9 shrink-0"
         style={{ borderBottom: '1px solid var(--stroke)' }}
       >
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1" role="tablist" aria-label={L('检查器标签', 'Inspector Tabs')}>
           <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'clip'}
+            data-testid="inspector-tab-clip"
             onClick={() => setTab('clip')}
             disabled={!selectedClip}
             className="px-2 py-0.5 rounded text-[10px] font-semibold tracking-[0.06em]"
@@ -222,6 +271,10 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
             {L('片段', 'CLIP')}
           </button>
           <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'sequence'}
+            data-testid="inspector-tab-sequence"
             onClick={() => setTab('sequence')}
             className="px-2 py-0.5 rounded text-[10px] font-semibold tracking-[0.06em]"
             style={{
@@ -232,6 +285,10 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
             {L('序列', 'SEQUENCE')}
           </button>
           <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'transcript'}
+            data-testid="inspector-tab-transcript"
             onClick={() => setTab('transcript')}
             className="px-2 py-0.5 rounded text-[10px] font-semibold tracking-[0.06em]"
             style={{
@@ -300,6 +357,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                 {L('帧率', 'Frame Rate')}
               </span>
               <select
+                aria-label={L('帧率', 'Frame Rate')}
                 value={project.fps}
                 onChange={(e) => {
                   const fps = Number(e.target.value);
@@ -421,6 +479,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                     {L('字幕样式预设', 'Caption Style')}
                   </span>
                   <select
+                    aria-label={L('字幕样式预设', 'Caption Style')}
                     value={project.captions.preset ?? 'classic'}
                     onChange={(e) => {
                       const val = e.target.value as CaptionPreset;
@@ -434,6 +493,10 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                     <option value="classic">{L('经典描边', 'Classic')}</option>
                     <option value="viralPill">{L('爆款胶囊 (Submagic)', 'Viral Pill')}</option>
                     <option value="neonGlow">{L('霓虹高亮', 'Karaoke Neon')}</option>
+                    <option value="editorialMix">{L('高级感混排对比', 'Editorial Mix')}</option>
+                    <option value="varietyYellow">{L('综艺口播亮黄', 'Variety Yellow')}</option>
+                    <option value="referenceKeywordOutline">{L('\u8bcd\u7ea7\u52a8\u6548\u00b7\u9ec4\u63cf\u8fb9', 'Word Cue: Yellow Outline')}</option>
+                    <option value="layeredSerif">{L('层次叠字水印', 'Layered Serif')}</option>
                   </select>
                 </div>
                 <SliderRow
@@ -455,9 +518,12 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                   </span>
                   <input
                     type="text"
-                    value={(project.captions.emphasisWords ?? []).join(', ')}
+                    aria-label={L('强调关键词', 'Emphasis Keywords')}
+                    value={emphasisDraft ?? (project.captions.emphasisWords ?? []).join(', ')}
+                    onBlur={() => setEmphasisDraft(null)}
                     placeholder={L('例：免费, 核心, 爆款', 'e.g. free, core, hook')}
                     onChange={(e) => {
+                      setEmphasisDraft(e.target.value);
                       const list = e.target.value
                         .split(/[,，]/)
                         .map((s) => s.trim())
@@ -499,6 +565,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                       {L(`A${idx + 2} 避让人声轨`, `A${idx + 2} Duck Under`)}
                     </span>
                     <select
+                      aria-label={L(`A${idx + 2} 避让人声轨`, `A${idx + 2} Duck Under`)}
                       value={tr.duckUnder ?? ''}
                       onChange={(e) => {
                         const val = e.target.value || undefined;
@@ -762,6 +829,41 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                     })
                   }
                 />
+                <SliderRow
+                  label={L('描边边框', 'Border')}
+                  value={selectedClip.mask?.borderWidth ?? selectedClip.transform?.borderWidth ?? 0}
+                  min={0}
+                  max={24}
+                  step={1}
+                  display={`${Math.round(selectedClip.mask?.borderWidth ?? selectedClip.transform?.borderWidth ?? 0)}px`}
+                  onChange={(val) =>
+                    onUpdateClip(selectedClip.id, (c) => {
+                      if (c.mask) {
+                        c.mask = { ...c.mask, borderWidth: val };
+                      } else {
+                        c.transform = { ...(c.transform ?? { scale: 1, x: 0, y: 0 }), borderWidth: val };
+                      }
+                    })
+                  }
+                />
+                {(selectedClip.mask?.borderWidth ?? selectedClip.transform?.borderWidth ?? 0) > 0 && (
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px]" style={{ color: 'var(--text-dim)' }}>
+                      {L('描边颜色', 'Border Color')}
+                    </span>
+                    <input
+                      type="color"
+                      aria-label={L('描边颜色', 'Border Color')}
+                      value={selectedClip.mask?.borderColor ?? selectedClip.transform?.borderColor ?? '#FFFFFF'}
+                      onChange={(e) =>
+                        onUpdateClip(selectedClip.id, (c) => {
+                          if (c.mask) c.mask = { ...c.mask, borderColor: e.target.value };
+                          else c.transform = { ...(c.transform ?? { scale: 1, x: 0, y: 0 }), borderColor: e.target.value };
+                        })
+                      }
+                    />
+                  </div>
+                )}
                 <div className="pt-1 space-y-1">
                   <div className="flex items-center justify-between">
                     <span className="text-[11px]" style={{ color: 'var(--text-dim)' }}>
@@ -896,6 +998,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
               >
                 <div className="flex items-center gap-2">
                   <select
+                    aria-label={L('调色预设 LUT', 'Color Look Preset')}
                     value={selectedClip.grade?.look ?? ''}
                     onChange={(e) => {
                       const val = e.target.value || undefined;
@@ -1050,6 +1153,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                     {selectedClip.chromaKey && (
                       <input
                         type="color"
+                        aria-label={L('抠像颜色', 'Chroma Key Color')}
                         value={selectedClip.chromaKey.color}
                         onChange={(e) =>
                           onUpdateClip(selectedClip.id, (c) => {
@@ -1132,6 +1236,77 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                     </div>
                   </div>
                 )}
+                {onOpenRembg && (selectedClip.kind === 'video' || selectedClip.kind === 'image') && (
+                  <div className="flex items-center justify-between pt-1">
+                    <span className="text-[11px]" style={{ color: 'var(--text-dim)' }}>
+                      {L('无绿幕去背', 'AI Cutout')}
+                    </span>
+                    <button
+                      onClick={onOpenRembg}
+                      className="px-2 py-0.5 rounded text-[10px] font-semibold"
+                      style={{ background: 'rgba(255,74,28,0.16)', color: 'var(--accent)', border: '1px solid rgba(255,74,28,0.35)' }}
+                    >
+                      {L('AI 抠人像/白边 (rembg)', 'rembg Cutout')}
+                    </button>
+                  </div>
+                )}
+              </Section>
+              <Section
+                title={L('画面特效与质感', 'VISUAL FX')}
+                defaultCollapsed={!selectedClip.effects}
+              >
+                <SliderRow
+                  label={L('暗角', 'Vignette')}
+                  value={selectedClip.effects?.vignette ?? 0}
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  display={`${Math.round((selectedClip.effects?.vignette ?? 0) * 100)}%`}
+                  onChange={(val) =>
+                    onUpdateClip(selectedClip.id, (c) => {
+                      c.effects = val > 0.01 ? { ...(c.effects ?? {}), vignette: val } : c.effects ? { ...c.effects, vignette: undefined } : undefined;
+                    })
+                  }
+                />
+                <SliderRow
+                  label={L('胶片颗粒', 'Grain')}
+                  value={selectedClip.effects?.grain ?? 0}
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  display={`${Math.round((selectedClip.effects?.grain ?? 0) * 100)}%`}
+                  onChange={(val) =>
+                    onUpdateClip(selectedClip.id, (c) => {
+                      c.effects = val > 0.01 ? { ...(c.effects ?? {}), grain: val } : c.effects ? { ...c.effects, grain: undefined } : undefined;
+                    })
+                  }
+                />
+                <SliderRow
+                  label={L('背景模糊', 'Blur')}
+                  value={selectedClip.effects?.blur ?? 0}
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  display={`${Math.round((selectedClip.effects?.blur ?? 0) * 100)}%`}
+                  onChange={(val) =>
+                    onUpdateClip(selectedClip.id, (c) => {
+                      c.effects = val > 0.01 ? { ...(c.effects ?? {}), blur: val } : c.effects ? { ...c.effects, blur: undefined } : undefined;
+                    })
+                  }
+                />
+                <SliderRow
+                  label={L('扫描线', 'Scanlines')}
+                  value={selectedClip.effects?.scanlines ?? 0}
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  display={`${Math.round((selectedClip.effects?.scanlines ?? 0) * 100)}%`}
+                  onChange={(val) =>
+                    onUpdateClip(selectedClip.id, (c) => {
+                      c.effects = val > 0.01 ? { ...(c.effects ?? {}), scanlines: val } : c.effects ? { ...c.effects, scanlines: undefined } : undefined;
+                    })
+                  }
+                />
               </Section>
             </>
           )}
@@ -1144,6 +1319,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                 </span>
                 <input
                   type="color"
+                  aria-label={L('纯色片段颜色', 'Solid Color')}
                   value={rgbaToHex(selectedClip.color ?? { r: 0.07, g: 0.07, b: 0.09, a: 1 })}
                   onChange={(e) => {
                     const col = hexToRgba(e.target.value);
@@ -1161,6 +1337,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
           {selectedClip.kind === 'text' && selectedClip.text && (
             <Section title={L('标题文字', 'TITLE')}>
               <input
+                aria-label={L('标题文本内容', 'Title Text')}
                 value={selectedClip.text.string}
                 onChange={(e) =>
                   onUpdateClip(selectedClip.id, (c) => {
@@ -1172,6 +1349,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
               />
               <div className="flex items-center gap-1.5">
                 <select
+                  aria-label={L('标题字体', 'Title Font')}
                   value={selectedClip.text.fontName ?? ''}
                   onChange={(e) =>
                     onUpdateClip(selectedClip.id, (c) => {
@@ -1233,22 +1411,34 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                 <span className="text-[11px]" style={{ color: 'var(--text-dim)' }}>
                   {L('入场动效', 'Entrance')}
                 </span>
-                <div className="flex gap-1">
-                  {(['none', 'pop', 'slideUp', 'fade'] as const).map((ent) => (
+                <div className="flex flex-wrap gap-1 justify-end max-w-[190px]">
+                  {(
+                    [
+                      { id: 'none', label: L('无', 'None') },
+                      { id: 'pop', label: L('弹跳', 'Pop') },
+                      { id: 'slideUp', label: L('上滑', 'Up') },
+                      { id: 'slideLeft', label: L('左滑', 'Left') },
+                      { id: 'slideRight', label: L('右滑', 'Right') },
+                      { id: 'flipX', label: L('翻转', 'Flip') },
+                      { id: 'typewriter', label: L('打字机', 'Type') },
+                      { id: 'glitch', label: L('故障', 'Glitch') },
+                      { id: 'fade', label: L('淡入', 'Fade') },
+                    ] as const
+                  ).map((ent) => (
                     <button
-                      key={ent}
+                      key={ent.id}
                       onClick={() =>
                         onUpdateClip(selectedClip.id, (c) => {
-                          if (c.text) c.text.entrance = ent === 'none' ? undefined : ent;
+                          if (c.text) c.text.entrance = ent.id === 'none' ? undefined : ent.id;
                         })
                       }
                       className="px-1.5 py-0.5 rounded text-[10px]"
                       style={{
-                        background: (selectedClip.text?.entrance ?? 'none') === ent ? 'var(--accent)' : 'var(--button)',
-                        color: (selectedClip.text?.entrance ?? 'none') === ent ? '#FFF' : 'var(--chip)',
+                        background: (selectedClip.text?.entrance ?? 'none') === ent.id ? 'var(--accent)' : 'var(--button)',
+                        color: (selectedClip.text?.entrance ?? 'none') === ent.id ? '#FFF' : 'var(--chip)',
                       }}
                     >
-                      {ent === 'none' ? L('无', 'None') : ent === 'pop' ? L('弹跳', 'Pop') : ent === 'slideUp' ? L('上滑', 'Slide') : L('淡入', 'Fade')}
+                      {ent.label}
                     </button>
                   ))}
                 </div>
@@ -1259,6 +1449,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                 </span>
                 <input
                   type="color"
+                  aria-label={L('文字颜色', 'Title Text Color')}
                   value={rgbaToHex(selectedClip.text.color)}
                   onChange={(e) => {
                     const col = hexToRgba(e.target.value);
@@ -1293,6 +1484,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                   </span>
                   <input
                     type="color"
+                    aria-label={L('文字描边颜色', 'Title Stroke Color')}
                     value={rgbaToHex(selectedClip.text.strokeColor ?? { r: 0, g: 0, b: 0, a: 1 })}
                     onChange={(e) => {
                       const col = hexToRgba(e.target.value);
@@ -1313,6 +1505,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                   {selectedClip.text.bgColor && (selectedClip.text.bgColor.a ?? 1) > 0 && (
                     <input
                       type="color"
+                      aria-label={L('底框颜色', 'Background Pill Color')}
                       value={rgbaToHex(selectedClip.text.bgColor)}
                       onChange={(e) => {
                         const col = hexToRgba(e.target.value);
@@ -1510,6 +1703,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                   {L('人声降噪 / 增强', 'Voice Enhance')}
                 </span>
                 <select
+                  aria-label={L('人声降噪或增强模式', 'Voice Enhance Mode')}
                   value={selectedClip.audioEnhance ?? 'off'}
                   onChange={(e) => {
                     const val = e.target.value as AudioEnhanceMode;
@@ -1559,6 +1753,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                   {L('淡变曲线', 'Fade Curve')}
                 </span>
                 <select
+                  aria-label={L('淡变曲线', 'Fade Curve')}
                   value={selectedClip.fadeInCurve ?? 'smooth'}
                   onChange={(e) => {
                     const val = e.target.value as FadeCurve;
@@ -1584,6 +1779,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                     {L('入场转场', 'Transition In')}
                   </span>
                   <select
+                    aria-label={L('入场转场效果', 'Transition In')}
                     value={selectedClip.transitionIn?.kind ?? 'none'}
                     onChange={(e) => {
                       const val = e.target.value;
@@ -1604,6 +1800,10 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                     <option value="slideLeft">{L('左推入 (Slide Left)', 'Slide Left')}</option>
                     <option value="slideUp">{L('上推入 (Slide Up)', 'Slide Up')}</option>
                     <option value="zoomIn">{L('缩放切入 (Zoom In)', 'Zoom In')}</option>
+                    <option value="zoomOut">{L('缩放拉远 (Zoom Out)', 'Zoom Out')}</option>
+                    <option value="whipPan">{L('快速摇镜 (Whip Pan)', 'Whip Pan')}</option>
+                    <option value="flashWhite">{L('白闪冲击 (Flash White)', 'Flash White')}</option>
+                    <option value="circleIris">{L('圆形虹膜 (Circle Iris)', 'Circle Iris')}</option>
                   </select>
                 </div>
                 {selectedClip.transitionIn && (
@@ -1626,6 +1826,6 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
           </Section>
         </>
       )}
-    </div>
+    </aside>
   );
 };

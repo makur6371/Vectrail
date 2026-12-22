@@ -6,6 +6,8 @@ import {
   ActionRole,
   AgentCursorState,
   ClipAnalysis,
+  EditorUiCommand,
+  EditorUiState,
   ExportJobInfo,
   MediaAsset,
   MusicAnalysis,
@@ -20,6 +22,7 @@ import {
   ensurePlayableProxy,
   extractThumbnailStrip,
   extractWaveform,
+  probeHasAlpha,
   getCacheDir,
   probeMediaAsset,
   WaveformData,
@@ -47,12 +50,31 @@ export interface EditorSnapshot {
   agentCursor?: AgentCursorState;
   actionHistory: ActionHistoryEntry[];
   replayCapture: ReplayCaptureStatus;
+  uiState: EditorUiState;
   waveforms: Record<string, WaveformData>;
   thumbs: Record<string, string[]>;
   scrubStrips: Record<string, ScrubStripInfo>;
   transcripts: Record<string, Transcript>;
   sceneTags: Record<string, string[]>;
   exports: ExportJobInfo[];
+}
+
+export function createDefaultUiState(): EditorUiState {
+  return {
+    selectedIds: [],
+    activeModal: null,
+    magicOpen: false,
+    magicTab: 'agent',
+    commandPaletteOpen: false,
+    inspectorTab: 'clip',
+    tool: 'select',
+    snapping: true,
+    sticky: false,
+    showStrip: true,
+    skim: false,
+    audioScrub: true,
+    zoomPx: 48,
+  };
 }
 
 const actionMetaStorage = new AsyncLocalStorage<Partial<ActionHistoryEntry>>();
@@ -147,10 +169,12 @@ export class ProjectStore {
   undoEntries: ActionHistoryEntry[] = [];
   redoEntries: ActionHistoryEntry[] = [];
   replayCapture: ReplayCaptureStatus = { active: false, frames: 0 };
+  uiState: EditorUiState = createDefaultUiState();
   private actionSeq = 0;
   readonly exports: ExportManager;
   readonly scrubCache: ScrubCacheManager;
   private listeners = new Set<(snap: EditorSnapshot) => void>();
+  private uiCommandListeners = new Set<(cmd: EditorUiCommand) => void>();
   private agentClearTimer?: NodeJS.Timeout;
   private autoSaveTimer?: NodeJS.Timeout;
   private pendingWarmups = new Set<Promise<void>>();
@@ -187,6 +211,7 @@ export class ProjectStore {
       agentCursor: this.agentCursor,
       actionHistory: this.undoEntries.map((e, i) => ({ ...e, index: i })),
       replayCapture: { ...this.replayCapture },
+      uiState: { ...this.uiState, selectedIds: [...this.uiState.selectedIds] },
       waveforms: this.waveforms,
       thumbs: this.thumbs,
       scrubStrips: this.scrubStrips,
@@ -194,6 +219,65 @@ export class ProjectStore {
       sceneTags: this.sceneTags,
       exports: this.exports.list(),
     };
+  }
+
+  onUiCommand(fn: (cmd: EditorUiCommand) => void): () => void {
+    this.uiCommandListeners.add(fn);
+    return () => this.uiCommandListeners.delete(fn);
+  }
+
+  updateUiState(patch: Partial<EditorUiState>): EditorUiState {
+    this.uiState = {
+      ...this.uiState,
+      ...patch,
+      selectedIds: patch.selectedIds ? [...patch.selectedIds] : [...this.uiState.selectedIds],
+    };
+    return this.uiState;
+  }
+
+  dispatchUiCommand(cmd: EditorUiCommand): EditorUiState {
+    switch (cmd.type) {
+      case 'select_clips':
+        this.updateUiState({ selectedIds: cmd.clipIds });
+        break;
+      case 'set_inspector_tab':
+        this.updateUiState({ inspectorTab: cmd.tab });
+        break;
+      case 'open_modal':
+        this.updateUiState({ activeModal: cmd.modal });
+        break;
+      case 'toggle_magic':
+        this.updateUiState({
+          magicOpen: cmd.open ?? !this.uiState.magicOpen,
+          ...(cmd.tab ? { magicTab: cmd.tab } : {}),
+        });
+        break;
+      case 'toggle_command_palette':
+        this.updateUiState({
+          commandPaletteOpen: cmd.open ?? !this.uiState.commandPaletteOpen,
+        });
+        break;
+      case 'set_tool':
+        this.updateUiState({ tool: cmd.tool });
+        break;
+      case 'set_timeline_flags':
+        this.updateUiState({
+          ...(cmd.snapping !== undefined ? { snapping: cmd.snapping } : {}),
+          ...(cmd.sticky !== undefined ? { sticky: cmd.sticky } : {}),
+          ...(cmd.showStrip !== undefined ? { showStrip: cmd.showStrip } : {}),
+          ...(cmd.skim !== undefined ? { skim: cmd.skim } : {}),
+          ...(cmd.audioScrub !== undefined ? { audioScrub: cmd.audioScrub } : {}),
+          ...(cmd.zoomPx !== undefined ? { zoomPx: Math.min(240, Math.max(12, cmd.zoomPx)) } : {}),
+        });
+        break;
+      case 'focus_time':
+        this.setPlayhead(cmd.time);
+        break;
+      case 'zoom_to_fit':
+        break;
+    }
+    for (const fn of this.uiCommandListeners) fn(cmd);
+    return this.uiState;
   }
 
   emit(): void {
@@ -546,6 +630,19 @@ export class ProjectStore {
   private async runWarmAsset(asset: MediaAsset): Promise<void> {
     try {
       if (asset.kind !== 'audio') {
+        if (asset.kind === 'video' && asset.hasAlpha === undefined) {
+          // Alpha-bearing sources (rembg cutouts, transparent Code Motion overlays) must not be
+          // proxied to H.264 mp4 — that drops the alpha channel and turns the overlay opaque.
+          const hasAlpha = await probeHasAlpha(asset.path);
+          const target = this.project.assets.find((a) => a.id === asset.id);
+          if (target) target.hasAlpha = hasAlpha || undefined;
+          asset.hasAlpha = hasAlpha || undefined;
+          if (hasAlpha && asset.playablePath) {
+            delete asset.playablePath;
+            if (target) delete target.playablePath;
+            this.emit();
+          }
+        }
         if (asset.kind === 'video' && !asset.playablePath) {
           const proxy = await ensurePlayableProxy(asset);
           if (proxy) {

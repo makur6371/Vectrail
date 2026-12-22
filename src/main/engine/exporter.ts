@@ -2,7 +2,7 @@ import { spawn, ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Clip, ExportJobInfo, ExportSettings, LumaKeyConfig, MaskConfig, Project, TextStyle, Transcript } from '../../shared/types';
+import { Clip, ExportJobInfo, ExportSettings, LumaKeyConfig, MaskConfig, MediaAsset, Project, TextStyle, Transcript } from '../../shared/types';
 import {
   clipEnd,
   computeExportRenderSize,
@@ -20,7 +20,8 @@ import { buildAssCaptionsDocument, buildCaptionBlocks } from '../../shared/capti
 import { normalizeCrop, sortedKeyframes, transformAt, zoomedOffset } from '../../shared/zoomMove';
 import { trackAudioActivity, WaveformEnvelopeInput } from '../../shared/audioLevels';
 import { detectSilenceCandidates, mapTranscriptToTimeline } from '../../shared/transcriptEdit';
-import { checkHardwareEncoders, FFMPEG_BIN, runFfmpegBuffer } from './ffmpeg';
+import { checkHardwareEncoders, FFMPEG_BIN, resolveDrawtextFontOption, runFfmpegBuffer } from './ffmpeg';
+import { encodeRgbaPng } from './boardGenerator';
 
 function formatFfmpegFailure(stderr: string, code: number | null): string {
   const lines = stderr
@@ -48,6 +49,17 @@ function buildNormalizedCropFilter(transform?: Clip['transform']): string | unde
   const keepW = Math.max(0.1, 1 - crop.left - crop.right).toFixed(4);
   const keepH = Math.max(0.1, 1 - crop.top - crop.bottom).toFixed(4);
   return `crop=w='max(2,trunc(iw*${keepW}/2)*2)':h='max(2,trunc(ih*${keepH}/2)*2)':x='trunc(iw*${crop.left.toFixed(4)})':y='trunc(ih*${crop.top.toFixed(4)})'`;
+}
+
+/**
+ * Pixel format used when a clip is converted for compositing.
+ *
+ * VP9 yuva420p WebM (rembg cutouts, transparent Code Motion overlays) must be decoded with the
+ * `libvpx-vp9` wrapper: FFmpeg's native vp9 decoder silently drops the alpha block and renders the overlay
+ * fully opaque. The wrapper exposes the straight alpha that `overlay` expects.
+ */
+function alphaSafeFormatOp(_asset: MediaAsset | undefined): string {
+  return 'format=rgba';
 }
 
 function buildChromaKeyFilter(chromaKey?: Clip['chromaKey']): string | undefined {
@@ -88,6 +100,81 @@ function computeFittedDimensions(
     w: Math.max(2, Math.round((effW * s) / 2) * 2),
     h: Math.max(2, Math.round((effH * s) / 2) * 2),
   };
+}
+
+/**
+ * Resolves the pixel size a visual clip has when it reaches the alpha-mask stage.
+ *
+ * The rounded-corner mask and the sticker border are rasterised at exactly this size, and the
+ * scale operation that produces the layer has to agree with it. When the two are computed from
+ * different formulas FFmpeg's `alphamerge` rejects the pair ("Input frame sizes do not match")
+ * and the whole layer degrades into horizontal bands — so both call sites go through this
+ * function and the result is passed along explicitly.
+ */
+export function resolveLayerBox(input: {
+  assetWidth: number;
+  assetHeight: number;
+  canvasWidth: number;
+  canvasHeight: number;
+  scaledWidth: number;
+  scaledHeight: number;
+  hasDynamicScale: boolean;
+  transform?: Clip['transform'];
+}): { w: number; h: number } {
+  return computeFittedDimensions(
+    input.assetWidth,
+    input.assetHeight,
+    input.hasDynamicScale ? input.canvasWidth : input.scaledWidth,
+    input.hasDynamicScale ? input.canvasHeight : input.scaledHeight,
+    input.transform
+  );
+}
+
+/**
+ * Builds an animated zoom that keeps the frame size constant.
+ *
+ * A per-frame `scale` with a varying output size breaks every downstream filter that needs fixed
+ * dimensions (`alphamerge` for rounded masks, `overlay` for compositing) and shows up as horizontal
+ * banding in the exported video. Instead the layer is blown up to a fixed canvas, a time-varying
+ * window is cropped out of it and the result is scaled back to the original size — the zoom stays
+ * visible while the frame dimensions never change.
+ */
+export function buildConstantZoomOps(opts: {
+  baseW: number;
+  baseH: number;
+  /** Time expression yielding the relative zoom factor (1 = 100%). */
+  zoomExpr: string;
+  zoomMin: number;
+  zoomMax: number;
+  /** Optional independent vertical zoom expression. */
+  zoomYExpr?: string;
+  zoomYMin?: number;
+  zoomYMax?: number;
+  /** Timeline frame rate, used to translate the timestamp variable into the frame counter. */
+  fps: number;
+}): string[] {
+  const even = (v: number) => Math.max(2, Math.round(v / 2) * 2);
+  const zoomMin = Math.max(0.0001, opts.zoomMin);
+  const zoomMax = Math.max(zoomMin, opts.zoomMax);
+  const yMin = Math.max(0.0001, opts.zoomYMin ?? zoomMin);
+  const yMax = Math.max(yMin, opts.zoomYMax ?? zoomMax);
+  const k = Math.max(1.0005, zoomMax / zoomMin);
+  const ky = Math.max(1.0005, yMax / yMin);
+  const canvasW = even(opts.baseW * k);
+  const canvasH = even(opts.baseH * ky);
+  // `crop` does not expose the timestamp variable in every FFmpeg build, but it always knows the frame
+  // counter `n`, so the time-based zoom expression is rewritten to use it.
+  const tReplacement = `(n/${Math.max(1, Math.round(opts.fps))})`;
+  const toFrameExpr = (expr: string) => expr.replace(/\bt\b/g, tReplacement);
+  const zoomExpr = toFrameExpr(opts.zoomExpr);
+  const zoomYExpr = toFrameExpr(opts.zoomYExpr ?? opts.zoomExpr);
+  const winW = `max(2,trunc(${opts.baseW}*${zoomMax.toFixed(5)}/(${zoomExpr})/2)*2)`;
+  const winH = `max(2,trunc(${opts.baseH}*${yMax.toFixed(5)}/(${zoomYExpr})/2)*2)`;
+  return [
+    `scale=${canvasW}:${canvasH}:flags=lanczos+accurate_rnd`,
+    `crop=w='${winW}':h='${winH}':x='trunc((${canvasW}-${winW})/2)':y='trunc((${canvasH}-${winH})/2)'`,
+    `scale=${even(opts.baseW)}:${even(opts.baseH)}:flags=lanczos+accurate_rnd`,
+  ];
 }
 
 function buildPerspectiveSkewOps(
@@ -164,6 +251,9 @@ function writeClipMaskPgm(
   const mhw = Math.max(2, (mask?.width ?? 0.6) * w * 0.5);
   const mhh = Math.max(2, (mask?.height ?? 0.6) * h * 0.5);
   const mMinHalf = Math.min(mhw, mhh);
+  const isTrueCircle = mask?.shape === 'circle' && Math.abs((mask.width ?? 0.6) - (mask.height ?? 0.6)) < 1e-3;
+  const cRx = isTrueCircle ? mMinHalf : mhw;
+  const cRy = isTrueCircle ? mMinHalf : mhh;
   const mRot = -((mask?.rotation ?? 0) * Math.PI) / 180;
   const mCos = Math.cos(mRot);
   const mSin = Math.sin(mRot);
@@ -194,7 +284,7 @@ function writeClipMaskPgm(
         const ry = dx * mSin + dy * mCos;
         let mSdf = 0;
         if (mask.shape === 'circle') {
-          mSdf = (Math.hypot(rx / mhw, ry / mhh) - 1) * mMinHalf;
+          mSdf = (Math.hypot(rx / cRx, ry / cRy) - 1) * Math.min(cRx, cRy);
         } else if (mask.shape === 'rect') {
           const bx = Math.abs(rx) - mhw;
           const by = Math.abs(ry) - mhh;
@@ -213,6 +303,205 @@ function writeClipMaskPgm(
   return maskPath;
 }
 
+function writeClipBorderPng(
+  dir: string,
+  seed: number,
+  w: number,
+  h: number,
+  cornerRadius: number,
+  mask: MaskConfig | undefined,
+  borderPx: number,
+  borderColorHex: string
+): string {
+  const borderPath = path.join(dir, `border-${seed}.png`);
+  const rgba = new Uint8Array(w * h * 4);
+  const col = hexToRgba(borderColorHex) ?? { r: 1, g: 1, b: 1, a: 1 };
+  const cr = Math.round(Math.min(1, Math.max(0, col.r)) * 255);
+  const cg = Math.round(Math.min(1, Math.max(0, col.g)) * 255);
+  const cb = Math.round(Math.min(1, Math.max(0, col.b)) * 255);
+  const halfW = w * 0.5;
+  const halfH = h * 0.5;
+  const rad = cornerRadius > 0.001 ? Math.min(0.5, Math.max(0, cornerRadius)) * Math.min(w, h) : 0;
+  const innerW = halfW - rad;
+  const innerH = halfH - rad;
+  const mcx = (mask?.x ?? 0.5) * w;
+  const mcy = (mask?.y ?? 0.5) * h;
+  const mhw = Math.max(2, (mask?.width ?? 0.6) * w * 0.5);
+  const mhh = Math.max(2, (mask?.height ?? 0.6) * h * 0.5);
+  const mMinHalf = Math.min(mhw, mhh);
+  const isTrueCircle = mask?.shape === 'circle' && Math.abs((mask.width ?? 0.6) - (mask.height ?? 0.6)) < 1e-3;
+  const cRx = isTrueCircle ? mMinHalf : mhw;
+  const cRy = isTrueCircle ? mMinHalf : mhh;
+  const mRot = -((mask?.rotation ?? 0) * Math.PI) / 180;
+  const mCos = Math.cos(mRot);
+  const mSin = Math.sin(mRot);
+  const halfB = Math.max(0.5, borderPx * 0.5);
+  const smoothstep01 = (edge0: number, edge1: number, x: number): number => {
+    const t = Math.min(1, Math.max(0, (x - edge0) / Math.max(1e-5, edge1 - edge0)));
+    return t * t * (3 - 2 * t);
+  };
+
+  for (let y = 0; y < h; y++) {
+    const yc = y + 0.5;
+    const py = Math.abs(yc - halfH) - innerH;
+    const qy = py > 0 ? py : 0;
+    const rowOff = y * w;
+    for (let x = 0; x < w; x++) {
+      const xc = x + 0.5;
+      let alpha = 0;
+      let isShadow = false;
+      let shadowAlpha = 0;
+      if (mask) {
+        const dx = xc - mcx;
+        const dy = yc - mcy;
+        const rx = dx * mCos - dy * mSin;
+        const ry = dx * mSin + dy * mCos;
+        let mSdf = 0;
+        if (mask.shape === 'circle') {
+          mSdf = (Math.hypot(rx / cRx, ry / cRy) - 1) * Math.min(cRx, cRy);
+        } else if (mask.shape === 'rect') {
+          const bx = Math.abs(rx) - mhw;
+          const by = Math.abs(ry) - mhh;
+          mSdf = Math.hypot(Math.max(0, bx), Math.max(0, by)) + Math.min(Math.max(bx, by), 0);
+        } else {
+          mSdf = rx;
+        }
+        alpha = 1 - smoothstep01(halfB - 0.85, halfB + 0.85, Math.abs(mSdf));
+        const outerDist = (mask.invert ? -mSdf : mSdf) - halfB;
+        if (outerDist > -0.5 && outerDist < 8.5) {
+          shadowAlpha = smoothstep01(-0.5, 1.0, outerDist) * (1 - smoothstep01(1.0, 8.5, outerDist)) * 0.28;
+          isShadow = shadowAlpha > 0.004 && alpha < 0.99;
+        }
+      } else {
+        const px = Math.abs(xc - halfW) - innerW;
+        const qx = px > 0 ? px : 0;
+        const sdf = Math.hypot(qx, qy) + Math.min(Math.max(px, py), 0) - rad;
+        alpha = smoothstep01(-borderPx - 0.9, -borderPx + 0.6, sdf) * (1 - smoothstep01(-0.5, 0.9, sdf));
+        if (sdf > -0.5 && sdf < 8.5) {
+          shadowAlpha = smoothstep01(-0.5, 1.0, sdf) * (1 - smoothstep01(1.0, 8.5, sdf)) * 0.28;
+          isShadow = shadowAlpha > 0.004 && alpha < 0.99;
+        }
+      }
+      if (alpha > 0.004 || isShadow) {
+        const idx = (rowOff + x) * 4;
+        const outA = Math.min(1, alpha + shadowAlpha * (1 - alpha));
+        const wBorder = outA > 1e-4 ? alpha / outA : 1;
+        rgba[idx] = Math.round(cr * wBorder);
+        rgba[idx + 1] = Math.round(cg * wBorder);
+        rgba[idx + 2] = Math.round(cb * wBorder);
+        rgba[idx + 3] = Math.max(0, Math.min(255, Math.round(outA * 255)));
+      }
+    }
+  }
+  fs.writeFileSync(borderPath, encodeRgbaPng(w, h, rgba));
+  return borderPath;
+}
+
+function estimateTextWidthPx(txt: string, fontSize: number): number {
+  let units = 0;
+  for (const ch of Array.from(txt || ' ')) {
+    if (ch.charCodeAt(0) > 0x2e80) units += 1.02;
+    else if (/[A-ZMW@%#]/.test(ch)) units += 0.68;
+    else if (/[ijlI1.,:'!|()[\] ]/.test(ch)) units += 0.34;
+    else units += 0.56;
+  }
+  return Math.max(fontSize * 0.8, units * fontSize);
+}
+
+function writeTextPillPng(
+  dir: string,
+  seed: number,
+  tStyle: TextStyle | undefined,
+  size: { width: number; height: number },
+  centerCanvas: boolean,
+  overrideText?: string
+): string | undefined {
+  if (!tStyle?.bgColor || (tStyle.bgColor.a ?? 1) <= 0.01) return undefined;
+  const txt = overrideText ?? tStyle.string ?? 'Text';
+  const w = size.width;
+  const h = size.height;
+  const fontSize = Math.round(((tStyle.size ?? 110) / 1080) * h);
+  const pad = Math.max(4, Math.round(((tStyle.bgPadding ?? 16) / 1080) * h));
+  const boxW = Math.min(w - 8, Math.round(estimateTextWidthPx(txt, fontSize) + pad * 2.2));
+  const boxH = Math.min(h - 8, Math.round(fontSize * 1.18 + pad * 1.25));
+  const rad = Math.min(boxH * 0.48, pad * 0.85 + 6);
+  const cx = centerCanvas ? Math.round(w * 0.5) : Math.round((tStyle.x ?? 0.5) * w);
+  const cy = centerCanvas ? Math.round(h * 0.5) : Math.round((tStyle.y ?? 0.5) * h);
+  const halfW = boxW * 0.5;
+  const halfH = boxH * 0.5;
+  const innerW = Math.max(0, halfW - rad);
+  const innerH = Math.max(0, halfH - rad);
+  const shOffset = Math.max(2, Math.round(pad * 0.22));
+  const shBlur = Math.max(4, Math.round(pad * 0.55));
+  const fillA = Math.min(1, Math.max(0, tStyle.bgColor.a ?? 0.88));
+  const r = Math.round(Math.min(1, Math.max(0, tStyle.bgColor.r)) * 255);
+  const g = Math.round(Math.min(1, Math.max(0, tStyle.bgColor.g)) * 255);
+  const b = Math.round(Math.min(1, Math.max(0, tStyle.bgColor.b)) * 255);
+  const rgba = new Uint8Array(w * h * 4);
+  const smoothstep01 = (edge0: number, edge1: number, x: number): number => {
+    const t = Math.min(1, Math.max(0, (x - edge0) / Math.max(1e-5, edge1 - edge0)));
+    return t * t * (3 - 2 * t);
+  };
+  const y0 = Math.max(0, Math.floor(cy - halfH - shBlur - 2));
+  const y1 = Math.min(h - 1, Math.ceil(cy + halfH + shOffset + shBlur + 2));
+  const x0 = Math.max(0, Math.floor(cx - halfW - shBlur - 2));
+  const x1 = Math.min(w - 1, Math.ceil(cx + halfW + shBlur + 2));
+
+  for (let y = y0; y <= y1; y++) {
+    const dy = y + 0.5 - cy;
+    const py = Math.abs(dy) - innerH;
+    const qy = py > 0 ? py : 0;
+    const sy = Math.abs(dy - shOffset) - innerH;
+    const sqy = sy > 0 ? sy : 0;
+    const rowOff = y * w;
+    for (let x = x0; x <= x1; x++) {
+      const dx = x + 0.5 - cx;
+      const px = Math.abs(dx) - innerW;
+      const qx = px > 0 ? px : 0;
+      const sdf = Math.hypot(qx, qy) + Math.min(Math.max(px, py), 0) - rad;
+      const cov = (1 - smoothstep01(-0.75, 0.75, sdf)) * fillA;
+      const sx = Math.abs(dx) - innerW;
+      const sqx = sx > 0 ? sx : 0;
+      const shSdf = Math.hypot(sqx, sqy) + Math.min(Math.max(sx, sy), 0) - rad;
+      const shA = (1 - smoothstep01(-1.0, shBlur, shSdf)) * 0.28 * fillA;
+      const rim = sdf > -1.4 && sdf < 0.1 && dy < -halfH + 4 ? 0.16 * (1 - Math.abs(sdf + 0.6)) : 0;
+      const outA = Math.min(1, cov + shA * (1 - cov));
+      if (outA > 0.004) {
+        const idx = (rowOff + x) * 4;
+        const wb = cov / outA;
+        rgba[idx] = Math.min(255, Math.round((r + (255 - r) * rim) * wb));
+        rgba[idx + 1] = Math.min(255, Math.round((g + (255 - g) * rim) * wb));
+        rgba[idx + 2] = Math.min(255, Math.round((b + (255 - b) * rim) * wb));
+        rgba[idx + 3] = Math.max(0, Math.min(255, Math.round(outA * 255)));
+      }
+    }
+  }
+  const pillPath = path.join(dir, `pill-${seed}.png`);
+  fs.writeFileSync(pillPath, encodeRgbaPng(w, h, rgba));
+  return pillPath;
+}
+
+function buildClipEffectsOps(effects: Clip['effects']): string[] {
+  if (!effects) return [];
+  const out: string[] = [];
+  if ((effects.blur ?? 0) > 0.005) {
+    out.push(`gblur=sigma=${(Math.min(1, effects.blur!) * 12).toFixed(2)}`);
+  }
+  if ((effects.grain ?? 0) > 0.005) {
+    const str = Math.round(Math.min(45, Math.max(2, effects.grain! * 32)));
+    out.push(`noise=alls=${str}:allf=t+u`);
+  }
+  if ((effects.vignette ?? 0) > 0.005) {
+    const angle = (0.18 + Math.min(1, effects.vignette!) * 0.5).toFixed(3);
+    out.push(`vignette=angle=${angle}`);
+  }
+  if ((effects.scanlines ?? 0) > 0.005) {
+    const alpha = Math.min(0.6, effects.scanlines! * 0.45).toFixed(2);
+    out.push(`drawgrid=w=0:h=4:t=1:c=black@${alpha}`);
+  }
+  return out;
+}
+
 function buildGradeLutFilter(clip: Clip, tmpDir: string, idxSeed: number): string | undefined {
   if (!clip.grade) return undefined;
   let externalCube;
@@ -224,6 +513,23 @@ function buildGradeLutFilter(clip: Clip, tmpDir: string, idxSeed: number): strin
   const rawPath = path.join(tmpDir, `grade-${idxSeed}.cube`);
   fs.writeFileSync(rawPath, cubeText, 'utf8');
   return `lut3d=file='${rawPath.replace(/\\/g, '/').replace(':', '\\:')}'`;
+}
+
+function nativeSolidRounding(clip: Clip): string | undefined {
+  const radius = Math.min(.5, Math.max(0, clip.transform?.cornerRadius ?? 0));
+  if (radius < .001) return undefined;
+  const r = `max(1,${radius.toFixed(5)}*min(W,H))`;
+  const d = `hypot(max(0,${r}-min(X,W-1-X)),max(0,${r}-min(Y,H-1-Y)))`;
+  return `geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*max(0,min(1,${r}+0.5-${d}))'`;
+}
+
+function nativeSolidBox(clip: Clip, width: number, height: number, localTime: number) {
+  const t = transformAt(clip.transform, localTime);
+  const even = (n: number) => Math.max(2, 2 * Math.round(n / 2));
+  const w = even(width * t.scale * t.scaleX);
+  const h = even(height * t.scale * t.scaleY);
+  return { w, h, x: Math.round((width - w) / 2 + t.x * width),
+    y: Math.round((height - h) / 2 + t.y * height), opacity: t.opacity };
 }
 
 function buildScaledOffset(clip: Clip, size: { width: number; height: number }, atLocalTime = 0): {
@@ -365,9 +671,12 @@ function chainAtempo(spd: number): string[] {
 function buildTextDrawtextFilter(
   tStyle: TextStyle | undefined,
   size: { width: number; height: number },
-  centerCanvas = false
+  centerCanvas = false,
+  overrideText?: string,
+  enableExpr?: string,
+  skipBox = false
 ): string {
-  const txt = tStyle?.string ?? 'Text';
+  const txt = overrideText ?? tStyle?.string ?? 'Text';
   const hex = rgbaToHex(tStyle?.color).replace('#', '0x');
   const fontSize = Math.round(((tStyle?.size ?? 110) / 1080) * size.height);
   const tx = centerCanvas ? Math.round(size.width * 0.5) : Math.round((tStyle?.x ?? 0.5) * size.width);
@@ -375,6 +684,7 @@ function buildTextDrawtextFilter(
   const fontOpt = resolveDrawtextFontOption(txt, tStyle?.fontName, tStyle?.bold);
   const parts = [
     `drawtext=text='${escapeDrawtext(txt)}'${fontOpt}`,
+    'expansion=none',
     `fontsize=${fontSize}`,
     `fontcolor=${hex}`,
     `x=${tx}-text_w/2`,
@@ -384,23 +694,58 @@ function buildTextDrawtextFilter(
   if (strokePx > 0) {
     const strokeHex = rgbaToHex(tStyle?.strokeColor ?? { r: 0, g: 0, b: 0, a: 1 }).replace('#', '0x');
     parts.push(`borderw=${strokePx}`, `bordercolor=${strokeHex}`);
+  } else {
+    const col = tStyle?.color ?? { r: 1, g: 1, b: 1, a: 1 };
+    const luma = 0.2126 * col.r + 0.7152 * col.g + 0.0722 * col.b;
+    const shAlpha = luma < 0.45 ? '0.10' : '0.26';
+    parts.push(`shadowcolor=black@${shAlpha}`, 'shadowx=2', 'shadowy=3');
   }
-  if (tStyle?.bgColor && (tStyle.bgColor.a ?? 1) > 0) {
+  if (!skipBox && tStyle?.bgColor && (tStyle.bgColor.a ?? 1) > 0) {
     const bgHex = rgbaToHex(tStyle.bgColor).replace('#', '0x');
     const bgAlpha = Math.min(1, Math.max(0, tStyle.bgColor.a ?? 0.75)).toFixed(2);
     const padPx = Math.max(2, Math.round(((tStyle.bgPadding ?? 16) / 1080) * size.height));
     parts.push('box=1', `boxcolor=${bgHex}@${bgAlpha}`, `boxborderw=${padPx}`);
+  }
+  if (enableExpr) {
+    parts.push(`enable='${enableExpr}'`);
   }
   return parts.join(':');
 }
 
 function buildTextClipFilterParts(
   tStyle: TextStyle | undefined,
-  size: { width: number; height: number }
+  size: { width: number; height: number },
+  typewriterLeadIn?: number,
+  previewLocalT?: number,
+  skipBox = false
 ): { ops: string[]; xExpr: string; yExpr: string } {
   const rotDeg = tStyle?.rotation ?? 0;
   const hasRot = Math.abs(rotDeg) > 0.05;
-  const ops = [buildTextDrawtextFilter(tStyle, size, hasRot)];
+  let ops: string[];
+  if (tStyle?.entrance === 'typewriter') {
+    const chars = Array.from(tStyle.string || 'Text');
+    if (previewLocalT !== undefined) {
+      const ratio = Math.min(1, Math.max(0.02, previewLocalT / 0.55));
+      const count = Math.max(1, Math.min(chars.length, Math.ceil(chars.length * ratio)));
+      ops = [buildTextDrawtextFilter(tStyle, size, hasRot, chars.slice(0, count).join(''), undefined, skipBox)];
+    } else if (typewriterLeadIn !== undefined && chars.length > 1) {
+      const steps = Math.min(chars.length, 10);
+      const dur = 0.55;
+      ops = [];
+      for (let i = 0; i < steps; i++) {
+        const sT = typewriterLeadIn + (i / steps) * dur;
+        const eT = typewriterLeadIn + ((i + 1) / steps) * dur;
+        const charCount = i === steps - 1 ? chars.length : Math.max(1, Math.ceil(((i + 1) / steps) * chars.length));
+        const sub = chars.slice(0, charCount).join('');
+        const en = i === steps - 1 ? `gte(t,${sT.toFixed(4)})` : `between(t,${sT.toFixed(4)},${eT.toFixed(4)})`;
+        ops.push(buildTextDrawtextFilter(tStyle, size, hasRot, sub, en, skipBox));
+      }
+    } else {
+      ops = [buildTextDrawtextFilter(tStyle, size, hasRot, undefined, undefined, skipBox)];
+    }
+  } else {
+    ops = [buildTextDrawtextFilter(tStyle, size, hasRot, undefined, undefined, skipBox)];
+  }
   if (hasRot) {
     const rad = ((rotDeg * Math.PI) / 180).toFixed(6);
     ops.push(`rotate=${rad}:ow=iw:oh=ih:c=black@0`);
@@ -449,14 +794,30 @@ export async function renderTimelineFrameJpeg(
       const nextTag = `[fcomp${layer}]`;
       if (clip.kind === 'solid') {
         const hex = rgbaToHex(clip.color).replace('#', '0x');
-        filterSteps.push(`color=c=${hex}:s=${w}x${h}:r=${fps}:d=0.2,setpts=PTS-STARTPTS,format=rgba${tag}`);
-        filterSteps.push(`${currentV}${tag}overlay=0:0:eof_action=repeat${nextTag}`);
+        const box = nativeSolidBox(clip, w, h, time - clip.start);
+        const opacity = box.opacity < 1 ? `,colorchannelmixer=aa=${box.opacity.toFixed(5)}` : '';
+        const round = nativeSolidRounding(clip);
+        filterSteps.push(`color=c=${hex}:s=${box.w}x${box.h}:r=${fps}:d=0.2,setpts=PTS-STARTPTS,format=rgba${round ? ',' + round : ''}${opacity}${tag}`);
+        filterSteps.push(`${currentV}${tag}overlay=${box.x}:${box.y}:eof_action=repeat${nextTag}`);
         currentV = nextTag;
       } else if (clip.kind === 'text') {
-        const tp = buildTextClipFilterParts(clip.text, size);
-        filterSteps.push(
-          `color=c=black@0.0:s=${w}x${h}:r=${fps}:d=0.2,setpts=PTS-STARTPTS,format=rgba,${tp.ops.join(',')}${tag}`
-        );
+        const localT = Math.max(0, time - clip.start);
+        const hasRot = Math.abs(clip.text?.rotation ?? 0) > 0.05;
+        const pillPath =
+          clip.text?.entrance !== 'typewriter'
+            ? writeTextPillPng(tmpDir, layer, clip.text, size, hasRot)
+            : undefined;
+        const tp = buildTextClipFilterParts(clip.text, size, undefined, localT, Boolean(pillPath));
+        if (pillPath) {
+          const pIdx = inputs.length;
+          inputs.push(pillPath);
+          args.push('-i', pillPath);
+          filterSteps.push(`[${pIdx}:v]setpts=PTS-STARTPTS,format=rgba,${tp.ops.join(',')}${tag}`);
+        } else {
+          filterSteps.push(
+            `color=c=black@0.0:s=${w}x${h}:r=${fps}:d=0.2,setpts=PTS-STARTPTS,format=rgba,${tp.ops.join(',')}${tag}`
+          );
+        }
         filterSteps.push(`${currentV}${tag}overlay=x='${tp.xExpr}':y='${tp.yExpr}':eof_action=repeat${nextTag}`);
         currentV = nextTag;
       } else if (clip.assetID) {
@@ -464,11 +825,12 @@ export async function renderTimelineFrameJpeg(
         if (!asset || !fs.existsSync(asset.path)) continue;
         const inIdx = inputs.length;
         inputs.push(asset.path);
-        const isWebm = asset.path.toLowerCase().endsWith('.webm');
         if (clip.kind === 'video') {
           const rawSrc = clipSourceTimeAt(clip, time);
           const srcTime = Math.max(0, Math.min(asset.duration - 0.02, clip.reversed ? asset.duration - rawSrc : rawSrc));
-          if (isWebm) args.push('-c:v', 'libvpx-vp9');
+          // VP9 alpha WebM needs the libvpx decoder: FFmpeg's native vp9 decoder drops the alpha
+          // plane entirely, which would render rembg cutouts and transparent overlays as solid black.
+          if (asset.path.toLowerCase().endsWith('.webm')) args.push('-c:v', 'libvpx-vp9');
           args.push('-ss', srcTime.toFixed(4), '-t', '0.1', '-i', asset.path);
         } else {
           args.push('-i', asset.path);
@@ -482,10 +844,13 @@ export async function renderTimelineFrameJpeg(
         const cornerRadius = clip.transform?.cornerRadius ?? 0;
         const trAtTime = transformAt(clip.transform, time - clip.start);
         const hasMask = cornerRadius > 0.001 || Boolean(clip.mask);
+        const borderRaw = Math.max(0, clip.mask?.borderWidth ?? clip.transform?.borderWidth ?? 0);
+        const borderPx = borderRaw > 0 ? Math.max(1, (borderRaw / 1080) * Math.min(size.width, size.height)) : 0;
+        const borderColorHex = clip.mask?.borderColor ?? clip.transform?.borderColor ?? '#FFFFFF';
         const hasStretch = Math.abs(trAtTime.scaleX - 1) > 0.01 || Math.abs(trAtTime.scaleY - 1) > 0.01;
         const hasSkew = Math.abs(trAtTime.skewX) > 0.05 || Math.abs(trAtTime.skewY) > 0.05;
         const fitted = computeFittedDimensions(asset.width, asset.height, scaledW, scaledH, clip.transform);
-        const exactBox = hasMask || hasStretch || hasSkew
+        const exactBox = hasMask || hasStretch || hasSkew || borderPx > 0
           ? {
               w: Math.max(2, Math.round((fitted.w * trAtTime.scaleX) / 2) * 2),
               h: Math.max(2, Math.round((fitted.h * trAtTime.scaleY) / 2) * 2),
@@ -498,19 +863,35 @@ export async function renderTimelineFrameJpeg(
         );
         const lut = buildGradeLutFilter(clip, tmpDir, layer);
         if (lut) ops.push(lut);
-        ops.push('format=rgba');
+        ops.push(alphaSafeFormatOp(asset));
+        ops.push(...buildClipEffectsOps(clip.effects));
         const keyOp = buildChromaKeyFilter(clip.chromaKey);
         const lumaOp = buildLumaKeyFilter(clip.lumaKey);
         const skewOps = exactBox && hasSkew
           ? buildPerspectiveSkewOps(exactBox.w, exactBox.h, String(trAtTime.skewX), String(trAtTime.skewY), Math.abs(trAtTime.skewX), Math.abs(trAtTime.skewY), false)
           : [];
-        if (hasMask && exactBox) {
-          const maskPath = writeClipMaskPgm(tmpDir, layer, exactBox.w, exactBox.h, cornerRadius, clip.mask);
-          const maskIdx = inputs.length;
-          inputs.push(maskPath);
-          args.push('-i', maskPath);
+        if ((hasMask || borderPx > 0) && exactBox) {
           const preTag = `[fpre${layer}]`;
           filterSteps.push(`[${inIdx}:v]${ops.join(',')}${preTag}`);
+          let curMaskedInput = preTag;
+          if (hasMask) {
+            const maskPath = writeClipMaskPgm(tmpDir, layer, exactBox.w, exactBox.h, cornerRadius, clip.mask);
+            const maskIdx = inputs.length;
+            inputs.push(maskPath);
+            args.push('-i', maskPath);
+            const mOutTag = `[fmout${layer}]`;
+            filterSteps.push(`${curMaskedInput}[${maskIdx}:v]alphamerge=shortest=1${mOutTag}`);
+            curMaskedInput = mOutTag;
+          }
+          if (borderPx > 0) {
+            const borderPath = writeClipBorderPng(tmpDir, layer, exactBox.w, exactBox.h, cornerRadius, clip.mask, borderPx, borderColorHex);
+            const borderIdx = inputs.length;
+            inputs.push(borderPath);
+            args.push('-i', borderPath);
+            const bOutTag = `[fbout${layer}]`;
+            filterSteps.push(`${curMaskedInput}[${borderIdx}:v]overlay=0:0:eof_action=repeat:format=rgb${bOutTag}`);
+            curMaskedInput = bOutTag;
+          }
           const postMaskOps: string[] = [];
           if (keyOp) postMaskOps.push(keyOp);
           if (lumaOp) postMaskOps.push(lumaOp);
@@ -522,9 +903,7 @@ export async function renderTimelineFrameJpeg(
           if (trAtTime.opacity < 0.999) {
             postMaskOps.push(`colorchannelmixer=aa=${Math.max(0, trAtTime.opacity).toFixed(4)}`);
           }
-          filterSteps.push(
-            `${preTag}[${maskIdx}:v]alphamerge=shortest=1${postMaskOps.length ? `,${postMaskOps.join(',')}` : ''}${tag}`
-          );
+          filterSteps.push(`${curMaskedInput}${postMaskOps.length ? postMaskOps.join(',') : 'null'}${tag}`);
         } else {
           if (keyOp) ops.push(keyOp);
           if (lumaOp) ops.push(lumaOp);
@@ -690,56 +1069,7 @@ function escapeDrawtext(s: string): string {
   return s
     .replace(/\\/g, '\\\\')
     .replace(/:/g, '\\:')
-    .replace(/'/g, "\\'")
-    .replace(/%/g, '\\%');
-}
-
-const WIN_FONT_MAP: Record<string, string[]> = {
-  'microsoft yahei': ['msyhbd.ttc', 'msyh.ttc'],
-  simhei: ['simhei.ttf'],
-  'segoe ui': ['segoeuib.ttf', 'segoeui.ttf'],
-  arial: ['arialbd.ttf', 'arial.ttf'],
-  georgia: ['georgiab.ttf', 'georgia.ttf'],
-  consolas: ['consolab.ttf', 'consola.ttf'],
-  impact: ['impact.ttf'],
-  'times new roman': ['timesbd.ttf', 'times.ttf'],
-};
-
-function resolveDrawtextFontOption(text: string, fontName?: string, bold = false): string {
-  const hasNonAscii = /[^\x00-\x7F]/.test(text);
-  const winPreferred: string[] = [];
-  if (process.platform === 'win32' && fontName) {
-    const mapped = WIN_FONT_MAP[fontName.trim().toLowerCase()];
-    if (mapped) {
-      const ordered = bold ? mapped : [...mapped].reverse();
-      ordered.forEach((f) => winPreferred.push(path.join('C:\\Windows\\Fonts', f)));
-    }
-  }
-  const candidates =
-    process.platform === 'win32'
-      ? hasNonAscii
-        ? [
-            ...winPreferred,
-            'C:\\Windows\\Fonts\\msyh.ttc',
-            'C:\\Windows\\Fonts\\simhei.ttf',
-            'C:\\Windows\\Fonts\\segoeui.ttf',
-            'C:\\Windows\\Fonts\\arial.ttf',
-          ]
-        : [
-            ...winPreferred,
-            'C:\\Windows\\Fonts\\segoeui.ttf',
-            'C:\\Windows\\Fonts\\arial.ttf',
-            'C:\\Windows\\Fonts\\msyh.ttc',
-          ]
-      : ['/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf', '/System/Library/Fonts/Helvetica.ttc'];
-
-  for (const fontPath of candidates) {
-    if (fs.existsSync(fontPath)) {
-      const escaped = fontPath.replace(/\\/g, '/').replace(':', '\\:');
-      return `:fontfile='${escaped}'`;
-    }
-  }
-  return '';
+    .replace(/'/g, "\\'");
 }
 
 function ffmpegFadeCurve(curve?: string): string {
@@ -857,6 +1187,13 @@ export class ExportManager {
         proc.stderr.on('data', (chunk: Buffer) => {
           const text = chunk.toString('utf8');
           stderr += text;
+          if (process.env.VECTRAIL_DUMP_FILTER) {
+            try {
+              fs.appendFileSync(`${process.env.VECTRAIL_DUMP_FILTER}.stderr.log`, text, 'utf8');
+            } catch {
+              // debug dump is best-effort
+            }
+          }
           const match = text.match(/time=(\d+):(\d+):(\d+\.\d+)/);
           if (match) {
             const sec = Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]);
@@ -892,7 +1229,7 @@ export class ExportManager {
         this.emit();
       }
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      if (process.env.VECTRAIL_KEEP_TMP !== '1') fs.rmSync(tmpDir, { recursive: true, force: true });
     }
     return { ...info };
   }
@@ -1091,7 +1428,21 @@ export class ExportManager {
     }
 
     if (filterSteps.length > 0) {
-      args.push('-filter_complex', filterSteps.join(';'));
+      // Windows caps the total command line at ~32k characters. Long timelines easily exceed that
+      // with inline filter graphs, so the graph is written to a script file and read via
+      // `-/filter_complex <file>` (FFmpeg's file-backed option syntax).
+      const filterScriptPath = path.join(tmpDir, 'filter_complex.txt');
+      fs.writeFileSync(filterScriptPath, filterSteps.join(';'), 'utf8');
+      if (process.env.VECTRAIL_DUMP_FILTER) {
+        try {
+          fs.writeFileSync(process.env.VECTRAIL_DUMP_FILTER, filterSteps.join(';\n'), 'utf8');
+          const argsDumpPath = `${process.env.VECTRAIL_DUMP_FILTER}.args.json`;
+          fs.writeFileSync(argsDumpPath, JSON.stringify({ args, inputs }, null, 2), 'utf8');
+        } catch {
+          // debug dump is best-effort
+        }
+      }
+      args.push('-/filter_complex', filterScriptPath);
     }
 
     if (isAudioOnly) {
@@ -1141,11 +1492,22 @@ export class ExportManager {
         ops.push(`fade=t=out:st=${st.toFixed(4)}:d=${(clip.fadeOut ?? 0).toFixed(4)}:alpha=1`);
       }
       const revealUsesFade =
-        plan.reveal && (plan.reveal.kind === 'dissolve' || plan.reveal.kind === 'dipToBlack' || plan.reveal.kind === 'zoomIn');
+        plan.reveal &&
+        (plan.reveal.kind === 'dissolve' ||
+          plan.reveal.kind === 'dipToBlack' ||
+          plan.reveal.kind === 'zoomIn' ||
+          plan.reveal.kind === 'zoomOut' ||
+          plan.reveal.kind === 'whipPan');
       if (plan.reveal && revealUsesFade) {
         const st = Math.max(0, plan.reveal.start - layerStart);
-        const d = Math.max(0.02, plan.reveal.end - plan.reveal.start);
+        const rawDur = Math.max(0.02, plan.reveal.end - plan.reveal.start);
+        const d = plan.reveal.kind === 'whipPan' ? Math.min(rawDur, 0.22) : rawDur;
         ops.push(`fade=t=in:st=${st.toFixed(4)}:d=${d.toFixed(4)}:alpha=1`);
+      }
+      if (plan.reveal?.kind === 'flashWhite') {
+        const st = Math.max(0, plan.reveal.start - layerStart);
+        const d = Math.max(0.04, (plan.reveal.end - plan.reveal.start) * 0.65);
+        ops.push(`fade=t=in:st=${st.toFixed(4)}:d=${d.toFixed(4)}:color=white`);
       }
       if (plan.conceal) {
         const st = Math.max(0, plan.conceal.start - layerStart);
@@ -1159,33 +1521,45 @@ export class ExportManager {
       ops: string[],
       xExpr: string,
       yExpr: string,
-      dynamicScaleOp?: string
+      dynamicScaleOps?: string[],
+      /** Pixel size of the layer when it reaches the mask step — the alpha mask must use the same size. */
+      layerBox?: { w: number; h: number }
     ) => {
       let currentInput = inputExpr;
       let localOps = ops;
-      const needsClipMask = (clip.transform?.cornerRadius ?? 0) > 0.001 || Boolean(clip.mask);
+      const cornerRad = clip.transform?.cornerRadius ?? 0;
+      const hasShapeMask = cornerRad > 0.001 || Boolean(clip.mask);
+      const borderRaw = Math.max(0, clip.mask?.borderWidth ?? clip.transform?.borderWidth ?? 0);
+      const borderPx = borderRaw > 0 ? Math.max(1, (borderRaw / 1080) * Math.min(size.width, size.height)) : 0;
+      const borderColorHex = clip.mask?.borderColor ?? clip.transform?.borderColor ?? '#FFFFFF';
+      const needsClipMask = hasShapeMask || borderPx > 0;
       if (
         clip.kind !== 'solid' &&
         clip.kind !== 'text' &&
         needsClipMask &&
         plan.reveal?.kind !== 'zoomIn' &&
+        plan.reveal?.kind !== 'zoomOut' &&
         clip.assetID
       ) {
         const clipAsset = project.assets.find((a) => a.id === clip.assetID);
         if (clipAsset) {
           const baseScaled = buildScaledOffset(clip, size);
-          const hasAnimScale = Boolean(clip.transform?.keyframes?.some((k) => k.scale !== undefined || k.scaleX !== undefined || k.scaleY !== undefined));
-          const exactBox = computeFittedDimensions(
-            clipAsset.width,
-            clipAsset.height,
-            hasAnimScale ? size.width : baseScaled.scaledW,
-            hasAnimScale ? size.height : baseScaled.scaledH,
-            clip.transform
-          );
-          const maskPath = writeClipMaskPgm(tmpDir, idxSeed, exactBox.w, exactBox.h, clip.transform?.cornerRadius ?? 0, clip.mask);
-          const maskIdx = addInput(maskPath, ['-loop', '1', '-framerate', String(Math.max(1, project.fps)), '-t', layerDur.toFixed(4)]);
+          const exactBox = resolveLayerBox({
+            assetWidth: clipAsset.width,
+            assetHeight: clipAsset.height,
+            canvasWidth: size.width,
+            canvasHeight: size.height,
+            scaledWidth: baseScaled.scaledW,
+            scaledHeight: baseScaled.scaledH,
+            hasDynamicScale: false,
+            transform: clip.transform,
+          });
           const preMaskTag = `[vmpre${idxSeed}]`;
-          const maskedTag = `[vmmask${idxSeed}]`;
+          // The alpha mask / border overlay must match the pixel size of the layer that reaches
+          // this stage. `layerBox` is the size the layer actually has after the constant-size
+          // zoom chain, so it wins over the legacy `exactBox` estimate.
+          const maskW = layerBox?.w ?? exactBox.w;
+          const maskH = layerBox?.h ?? exactBox.h;
           // Apply alpha mask right after chroma/luma/LUT RGBA conversion (before skew/rotation/opacity/fades)
           const rotIdx = localOps.findIndex(
             (o) =>
@@ -1200,32 +1574,53 @@ export class ExportManager {
           const headOps = rotIdx >= 0 ? localOps.slice(0, rotIdx) : localOps;
           const tailOps = rotIdx >= 0 ? localOps.slice(rotIdx) : [];
           filterSteps.push(`${currentInput}${headOps.join(',')}${preMaskTag}`);
-          filterSteps.push(`${preMaskTag}[${maskIdx}:v]alphamerge=shortest=1${maskedTag}`);
-          currentInput = maskedTag;
+          currentInput = preMaskTag;
+          if (hasShapeMask) {
+            const maskPath = writeClipMaskPgm(tmpDir, idxSeed, maskW, maskH, cornerRad, clip.mask);
+            const maskIdx = addInput(maskPath, ['-loop', '1', '-framerate', String(Math.max(1, project.fps)), '-t', layerDur.toFixed(4)]);
+            const maskedTag = `[vmmask${idxSeed}]`;
+            filterSteps.push(`${currentInput}[${maskIdx}:v]alphamerge=shortest=1${maskedTag}`);
+            currentInput = maskedTag;
+          }
+          if (borderPx > 0) {
+            const borderPath = writeClipBorderPng(tmpDir, idxSeed, maskW, maskH, cornerRad, clip.mask, borderPx, borderColorHex);
+            const borderIdx = addInput(borderPath, ['-loop', '1', '-framerate', String(Math.max(1, project.fps)), '-t', layerDur.toFixed(4)]);
+            const borderedTag = `[vmbord${idxSeed}]`;
+            filterSteps.push(`${currentInput}[${borderIdx}:v]overlay=0:0:eof_action=repeat:format=rgb${borderedTag}`);
+            currentInput = borderedTag;
+          }
           localOps = tailOps;
         }
       }
       let finalXExpr = xExpr;
       let finalYExpr = yExpr;
-      if (plan.reveal && (plan.reveal.kind === 'slideLeft' || plan.reveal.kind === 'slideUp')) {
+      if (plan.reveal && (plan.reveal.kind === 'slideLeft' || plan.reveal.kind === 'slideUp' || plan.reveal.kind === 'whipPan')) {
         const rStart = plan.reveal.start;
         const rDur = Math.max(0.02, plan.reveal.end - plan.reveal.start);
         const raw = `min(1,max(0,(t-${rStart.toFixed(4)})/${rDur.toFixed(4)}))`;
         const smooth = `(${raw}*${raw}*(3-2*${raw}))`;
-        if (plan.reveal.kind === 'slideLeft') {
+        if (plan.reveal.kind === 'whipPan') {
+          const whipEase = `(1-pow(1-${raw},3))`;
+          finalXExpr = `(${xExpr})+if(lt(t,${plan.reveal.end.toFixed(4)}),${size.width}*(1-${whipEase}),0)`;
+        } else if (plan.reveal.kind === 'slideLeft') {
           finalXExpr = `(${xExpr})+if(lt(t,${plan.reveal.end.toFixed(4)}),${size.width}*(1-${smooth}),0)`;
         } else {
           finalYExpr = `(${yExpr})+if(lt(t,${plan.reveal.end.toFixed(4)}),${size.height}*(1-${smooth}),0)`;
         }
       }
       appendFadesAndReveal(localOps);
-      const dynamicScaleSuffix = dynamicScaleOp ? `,${dynamicScaleOp}` : '';
-      if (plan.reveal && plan.reveal.kind === 'wipe') {
+      const dynamicScaleSuffix = dynamicScaleOps?.length ? `,${dynamicScaleOps.join(',')}` : '';
+      if (plan.reveal && (plan.reveal.kind === 'wipe' || plan.reveal.kind === 'circleIris')) {
         const rStart = Math.max(0, plan.reveal.start - layerStart);
         const rEnd = Math.min(layerDur, Math.max(rStart + 0.02, plan.reveal.end - layerStart));
         const rDur = Math.max(0.02, rEnd - rStart);
         const preTag = `[vwpre${idxSeed}]`;
-        const wipeExpr = `if(lt(T,${rStart.toFixed(4)}),0,if(lte(X,W*(3*pow(min(1,(T-${rStart.toFixed(4)})/${rDur.toFixed(4)}),2)-2*pow(min(1,(T-${rStart.toFixed(4)})/${rDur.toFixed(4)}),3))),alpha(X,Y),0))`;
+        const progressExpr = `(3*pow(min(1,(T-${rStart.toFixed(4)})/${rDur.toFixed(4)}),2)-2*pow(min(1,(T-${rStart.toFixed(4)})/${rDur.toFixed(4)}),3))`;
+        const alphaCond =
+          plan.reveal.kind === 'circleIris'
+            ? `lte(hypot(X-W/2,Y-H/2),hypot(W/2,H/2)*${progressExpr})`
+            : `lte(X,W*${progressExpr})`;
+        const wipeExpr = `if(lt(T,${rStart.toFixed(4)}),0,if(${alphaCond},alpha(X,Y),0))`;
         if (layerDur > rEnd + 0.04) {
           const splitA = `[vwsa${idxSeed}]`;
           const splitB = `[vwsb${idxSeed}]`;
@@ -1243,7 +1638,7 @@ export class ExportManager {
         }
         return { label: outTag, xExpr: finalXExpr, yExpr: finalYExpr };
       }
-      if (dynamicScaleOp) localOps.push(dynamicScaleOp);
+      if (dynamicScaleOps?.length) localOps.push(...dynamicScaleOps);
       localOps.push(`setpts=PTS+${layerStart.toFixed(4)}/TB`);
       filterSteps.push(`${currentInput}${localOps.join(',')}${outTag}`);
       return { label: outTag, xExpr: finalXExpr, yExpr: finalYExpr };
@@ -1251,37 +1646,85 @@ export class ExportManager {
 
     if (clip.kind === 'solid') {
       const hex = rgbaToHex(clip.color).replace('#', '0x');
+      const box = nativeSolidBox(clip, size.width, size.height, layerStart - clip.start);
       const ops = [
-        `color=c=${hex}:s=${size.width}x${size.height}:r=${project.fps}:d=${layerDur.toFixed(4)}`,
+        `color=c=${hex}:s=${box.w}x${box.h}:r=${project.fps}:d=${layerDur.toFixed(4)}`,
         'format=rgba',
       ];
-      return finalizeClipChain('', ops, '0', '0');
+      const round = nativeSolidRounding(clip);
+      if (round) ops.push(round);
+      if (box.opacity < 1) ops.push(`colorchannelmixer=aa=${box.opacity.toFixed(5)}`);
+      const localT = `(t-${clip.start.toFixed(4)})`;
+      const x = buildKeyframeTimeExpr(clip.transform?.keyframes, k => k.x, clip.transform?.x ?? 0, localT);
+      const y = buildKeyframeTimeExpr(clip.transform?.keyframes, k => k.y, clip.transform?.y ?? 0, localT);
+      return finalizeClipChain('', ops,
+        x.animated ? `(main_w-overlay_w)/2+${x.expr}*main_w` : String(box.x),
+        y.animated ? `(main_h-overlay_h)/2+${y.expr}*main_h` : String(box.y));
     }
 
     if (clip.kind === 'text') {
-      const tp = buildTextClipFilterParts(clip.text, size);
-      const ops = [
-        `color=c=black@0.0:s=${size.width}x${size.height}:r=${project.fps}:d=${layerDur.toFixed(4)}`,
-        'format=rgba',
-        ...tp.ops,
-      ];
-      if (clip.text?.entrance && clip.text.entrance !== 'none' && (clip.fadeIn ?? 0) <= 0.01) {
-        ops.push(`fade=t=in:st=${leadIn.toFixed(4)}:d=0.24:alpha=1`);
+      const hasRot = Math.abs(clip.text?.rotation ?? 0) > 0.05;
+      const pillPath =
+        clip.text?.entrance !== 'typewriter'
+          ? writeTextPillPng(tmpDir, idxSeed, clip.text, size, hasRot)
+          : undefined;
+      const tp = buildTextClipFilterParts(clip.text, size, leadIn, undefined, Boolean(pillPath));
+      let textInExpr = '';
+      const ops: string[] = [];
+      if (pillPath) {
+        const pIdx = addInput(pillPath, ['-loop', '1', '-framerate', String(Math.max(1, project.fps)), '-t', layerDur.toFixed(4)]);
+        textInExpr = `[${pIdx}:v]`;
+        ops.push('setpts=PTS-STARTPTS', 'format=rgba', ...tp.ops);
+      } else {
+        ops.push(
+          `color=c=black@0.0:s=${size.width}x${size.height}:r=${project.fps}:d=${layerDur.toFixed(4)}`,
+          'format=rgba',
+          ...tp.ops
+        );
       }
-      return finalizeClipChain('', ops, tp.xExpr, tp.yExpr);
+      let textX = tp.xExpr;
+      let textY = tp.yExpr;
+      let textScaleOp: string | undefined;
+      const ent = clip.text?.entrance;
+      const dur = 0.28;
+      const st = leadIn.toFixed(4);
+      const endT = (leadIn + dur).toFixed(4);
+      const p = `min(1,max(0,(t-${st})/${dur}))`;
+      const sm = `(${p}*${p}*(3-2*${p}))`;
+      if (ent === 'slideLeft') {
+        textX = `(${tp.xExpr})+if(lt(t,${endT}),${Math.round(size.width * 0.08)}*(1-${sm}),0)`;
+      } else if (ent === 'slideRight') {
+        textX = `(${tp.xExpr})-if(lt(t,${endT}),${Math.round(size.width * 0.08)}*(1-${sm}),0)`;
+      } else if (ent === 'slideUp') {
+        textY = `(${tp.yExpr})+if(lt(t,${endT}),${Math.round(size.height * 0.04)}*(1-${sm}),0)`;
+      } else if (ent === 'glitch') {
+        const jit = Math.max(2, Math.round((12 * size.width) / 1920));
+        textX = `(${tp.xExpr})+if(lt(t,${endT}),round(sin((t-${st})*110)*(1-${p})*${jit}),0)`;
+      } else if (ent === 'flipX') {
+        const sc = `max(0.05,if(lt(t,${endT}),sin(${sm}*PI/2),1))`;
+        textScaleOp = `scale=w='max(2,trunc(iw*${sc}/2)*2)':h=ih:eval=frame:flags=lanczos`;
+        const oxFrac = (clip.text?.x ?? 0.5).toFixed(4);
+        textX = `(${tp.xExpr})+${oxFrac}*(${size.width}-w)`;
+      }
+      if (ent && ent !== 'none' && ent !== 'typewriter' && ent !== 'glitch' && (clip.fadeIn ?? 0) <= 0.01) {
+        ops.push(`fade=t=in:st=${st}:d=0.24:alpha=1`);
+      }
+      return finalizeClipChain(textInExpr, ops, textX, textY, textScaleOp ? [textScaleOp] : undefined);
     }
 
     const asset = project.assets.find((a) => a.id === clip.assetID);
     if (!asset || !fs.existsSync(asset.path)) return undefined;
 
-    const isWebm = clip.kind === 'video' && asset.path.toLowerCase().endsWith('.webm');
+    // Transparent Code Motion scenes ship a straight-alpha RGB companion plus an alpha matte.
+    // Rebuilding straight alpha with `alphamerge` avoids the VP9 premultiplied-alpha double multiply.
     const extra =
       clip.kind === 'image'
         ? ['-loop', '1', '-t', layerDur.toFixed(4)]
-        : isWebm
+        : clip.kind === 'video' && asset.path.toLowerCase().endsWith('.webm')
         ? ['-c:v', 'libvpx-vp9']
         : [];
     const inIdx = addInput(asset.path, extra);
+    const sourceExpr = `[${inIdx}:v]`;
     const s0 = clip.sourceStart ?? 0;
     const ops: string[] = [];
 
@@ -1316,6 +1759,8 @@ export class ExportManager {
     const stabOp = clip.kind === 'video' ? buildStabilizeFilter(clip.stabilize) : undefined;
     const keyOp = buildChromaKeyFilter(clip.chromaKey);
     const lumaOp = buildLumaKeyFilter(clip.lumaKey);
+    const fxOps = buildClipEffectsOps(clip.effects);
+    const hasBorder = (clip.mask?.borderWidth ?? tf?.borderWidth ?? 0) > 0;
     const hasDeformBase =
       Math.abs(baseTr.scaleX - 1) > 0.01 ||
       Math.abs(baseTr.scaleY - 1) > 0.01 ||
@@ -1328,6 +1773,8 @@ export class ExportManager {
       !keyOp &&
       !lumaOp &&
       !clip.mask &&
+      !hasBorder &&
+      fxOps.length === 0 &&
       !hasDeformBase &&
       !stabOp &&
       !(tf?.cornerRadius && tf.cornerRadius > 0.001) &&
@@ -1336,15 +1783,16 @@ export class ExportManager {
       Math.abs(baseTr.rotation) < 0.05 &&
       baseTr.opacity >= 0.999
     ) {
+      const fmtOp = alphaSafeFormatOp(asset);
       ops.push(
-        'format=rgba',
+        fmtOp,
         `scale=${size.width}:${size.height}:force_original_aspect_ratio=decrease:flags=lanczos+accurate_rnd`,
         `pad=${size.width}:${size.height}:(ow-iw)/2:(oh-ih)/2:color=black@0`,
         buildFfmpegZoomExpr(clip, size, project.fps, leadIn)
       );
       if (lut) ops.push(lut);
-      ops.push('format=rgba');
-      return finalizeClipChain(`[${inIdx}:v]`, ops, '0', '0');
+      ops.push(fmtOp);
+      return finalizeClipChain(sourceExpr, ops, '0', '0');
     }
 
     const layerLocalT = `(t-${leadIn.toFixed(4)})`;
@@ -1365,38 +1813,92 @@ export class ExportManager {
     const { scaledW, scaledH, xExpr, yExpr } = buildScaledOffset(clip, size);
     if (stabOp) ops.push(stabOp);
     if (cropOp) ops.push(cropOp);
-    const hasClipMask = (tf?.cornerRadius ?? 0) > 0.001 || Boolean(clip.mask);
+    const hasClipMask = (tf?.cornerRadius ?? 0) > 0.001 || Boolean(clip.mask) || hasBorder;
     const hasAnyDynamicScale = scaleKf.animated || scaleXKf.animated || scaleYKf.animated;
     const hasStaticMaskedStretch =
       !hasAnyDynamicScale &&
       hasClipMask &&
       (Math.abs(baseTr.scaleX - 1) > 0.01 || Math.abs(baseTr.scaleY - 1) > 0.01);
-    const baseBox = computeFittedDimensions(
-      asset.width,
-      asset.height,
-      hasAnyDynamicScale ? size.width : scaledW,
-      hasAnyDynamicScale ? size.height : scaledH,
-      tf
-    );
+    const baseBox = resolveLayerBox({
+      assetWidth: asset.width,
+      assetHeight: asset.height,
+      canvasWidth: size.width,
+      canvasHeight: size.height,
+      scaledWidth: scaledW,
+      scaledHeight: scaledH,
+      hasDynamicScale: hasAnyDynamicScale,
+      transform: tf,
+    });
+    // Pixel size the layer actually has when it reaches the alpha-mask stage. Filled in by the
+    // scale branch below; the mask and the sticker border are rasterised at exactly this size.
+    let layerBox: { w: number; h: number } = baseBox;
+    // Animated zoom is expressed as a constant-size crop (see buildConstantZoomOps) so that masks
+    // and overlays always receive frames with identical dimensions.
+    let dynamicScaleOps: string[] | undefined;
+    if (hasAnyDynamicScale || hasStaticMaskedStretch) {
+      const kfScales = (tf?.keyframes ?? [])
+        .map((k) => k.scale)
+        .filter((v): v is number => typeof v === 'number');
+      const kfScaleY = (tf?.keyframes ?? [])
+        .map((k) => k.scaleY)
+        .filter((v): v is number => typeof v === 'number');
+      const zoomMin = Math.min(baseTr.scale, ...kfScales, 1);
+      const zoomMax = Math.max(baseTr.scale, ...kfScales, 1);
+      const zoomYMin = Math.min(baseTr.scaleY, ...kfScaleY, 1);
+      const zoomYMax = Math.max(baseTr.scaleY, ...kfScaleY, 1);
+      dynamicScaleOps = buildConstantZoomOps({
+        baseW: baseBox.w,
+        baseH: baseBox.h,
+        zoomExpr: scaleKf.expr,
+        zoomMin,
+        zoomMax,
+        zoomYExpr: scaleYKf.animated ? scaleYKf.expr : undefined,
+        zoomYMin: scaleYKf.animated ? zoomYMin : undefined,
+        zoomYMax: scaleYKf.animated ? zoomYMax : undefined,
+        fps: project.fps,
+      });
+    } else if (plan.reveal?.kind === 'zoomIn' || plan.reveal?.kind === 'zoomOut') {
+      const rStart = Math.max(0, plan.reveal.start - layerStart);
+      const rDur = Math.max(0.02, plan.reveal.end - plan.reveal.start);
+      const raw = `min(1,max(0,(t-${rStart.toFixed(4)})/${rDur.toFixed(4)}))`;
+      const smooth = `(${raw}*${raw}*(3-2*${raw}))`;
+      const zoomFactor =
+        plan.reveal.kind === 'zoomOut' ? `(1.24-0.24*${smooth})` : `(0.78+0.22*${smooth})`;
+      dynamicScaleOps = buildConstantZoomOps({
+        baseW: baseBox.w,
+        baseH: baseBox.h,
+        zoomExpr: zoomFactor,
+        zoomMin: plan.reveal.kind === 'zoomOut' ? 1 : 0.78,
+        zoomMax: plan.reveal.kind === 'zoomOut' ? 1.24 : 1,
+        fps: project.fps,
+      });
+    }
+
     if (hasAnyDynamicScale) {
-      ops.push(
-        hasClipMask
-          ? `scale=${baseBox.w}:${baseBox.h}:flags=lanczos+accurate_rnd`
-          : `scale=${size.width}:${size.height}:force_original_aspect_ratio=decrease:flags=lanczos+accurate_rnd`
-      );
-    } else if (plan.reveal?.kind === 'zoomIn') {
+      layerBox = baseBox;
+      ops.push(`scale=${layerBox.w}:${layerBox.h}:flags=lanczos+accurate_rnd`);
+    } else if (plan.reveal?.kind === 'zoomIn' || plan.reveal?.kind === 'zoomOut') {
+      // `force_original_aspect_ratio=decrease` renders at the *fitted* size, which is baseBox.
+      layerBox = baseBox;
       ops.push(`scale=${scaledW}:${scaledH}:force_original_aspect_ratio=decrease:flags=lanczos+accurate_rnd`);
     } else if (hasClipMask || Math.abs(baseTr.scaleX - 1) > 0.01 || Math.abs(baseTr.scaleY - 1) > 0.01) {
       const stretchW = Math.max(2, Math.round((baseBox.w * (hasClipMask ? 1 : baseTr.scaleX)) / 2) * 2);
       const stretchH = Math.max(2, Math.round((baseBox.h * (hasClipMask ? 1 : baseTr.scaleY)) / 2) * 2);
-      ops.push(`scale=${stretchW}:${stretchH}:flags=lanczos+accurate_rnd`);
+      // This branch scales to an exact pixel size (no aspect preservation), so the layer is
+      // literally stretchW x stretchH — the mask must be rasterised at that size.
+      layerBox = { w: stretchW, h: stretchH };
+      ops.push(`scale=${layerBox.w}:${layerBox.h}:flags=lanczos+accurate_rnd`);
     } else {
+      layerBox = baseBox;
       ops.push(`scale=${scaledW}:${scaledH}:force_original_aspect_ratio=decrease:flags=lanczos+accurate_rnd`);
     }
+    // The zoom is applied before the mask so rounded corners and borders stay crisp.
+    if (dynamicScaleOps) ops.push(...dynamicScaleOps);
     // Keep frame dimensions constant through lut3d, keying, rotate, geq, and fades; FFmpeg 9.1+
     // rejects per-frame dimension changes in downstream filters before overlay.
     if (lut) ops.push(lut);
-    ops.push('format=rgba');
+    ops.push(alphaSafeFormatOp(asset));
+    ops.push(...fxOps);
     if (keyOp) ops.push(keyOp);
     if (lumaOp) ops.push(lumaOp);
     const maxAbsSkewX = Math.max(
@@ -1421,22 +1923,6 @@ export class ExportManager {
         )
       );
     }
-    let dynamicScaleOp: string | undefined;
-    if (hasAnyDynamicScale || hasStaticMaskedStretch) {
-      const wMul = scaleXKf.animated || Math.abs(baseTr.scaleX - 1) > 0.01 ? `*(${scaleXKf.expr})` : '';
-      const hMul = scaleYKf.animated || Math.abs(baseTr.scaleY - 1) > 0.01 ? `*(${scaleYKf.expr})` : '';
-      const hExpr = hMul
-        ? `max(2,trunc(ih*(${scaleKf.expr})${hMul}/2)*2)`
-        : '-2';
-      dynamicScaleOp = `scale=w='max(2,trunc(iw*(${scaleKf.expr})${wMul}/2)*2)':h='${hExpr}':eval=frame:flags=lanczos`;
-    } else if (plan.reveal?.kind === 'zoomIn') {
-      const rStart = Math.max(0, plan.reveal.start - layerStart);
-      const rDur = Math.max(0.02, plan.reveal.end - plan.reveal.start);
-      const raw = `min(1,max(0,(t-${rStart.toFixed(4)})/${rDur.toFixed(4)}))`;
-      const smooth = `(${raw}*${raw}*(3-2*${raw}))`;
-      dynamicScaleOp = `scale=w='max(2,trunc(iw*(0.78+0.22*${smooth})/2)*2)':h=-2:eval=frame:flags=lanczos`;
-    }
-
     if (rotKf.animated) {
       const radExpr = `((${rotKf.expr})*PI/180)`;
       ops.push(`rotate='${radExpr}':ow='hypot(iw,ih)':oh='hypot(iw,ih)':c=black@0`);
@@ -1458,6 +1944,6 @@ export class ExportManager {
     const overlayY = yKf.animated
       ? `(H-h)/2+(${yKf.expr})*${size.height}`
       : yExpr;
-    return finalizeClipChain(`[${inIdx}:v]`, ops, overlayX, overlayY, dynamicScaleOp);
+    return finalizeClipChain(sourceExpr, ops, overlayX, overlayY, undefined, layerBox);
   }
 }

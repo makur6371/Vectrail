@@ -239,11 +239,17 @@ export async function probeMediaAsset(filePath: string): Promise<MediaAsset> {
       avg_frame_rate?: string;
       r_frame_rate?: string;
       duration?: string;
+      pix_fmt?: string;
+      tags?: Record<string, string>;
     }>;
   };
   const streams = info.streams ?? [];
   const vStream = streams.find((s) => s.codec_type === 'video');
   const aStream = streams.find((s) => s.codec_type === 'audio');
+  const vPixFmt = (vStream?.pix_fmt ?? '').toLowerCase();
+  const alphaTag = (vStream?.tags?.alpha_mode ?? vStream?.tags?.ALPHA_MODE ?? '').trim().toLowerCase();
+  const hasAlpha =
+    vPixFmt.startsWith('yuva') || vPixFmt === 'rgba' || vPixFmt === 'bgra' || alphaTag === '1' || alphaTag === 'true';
   const kind: MediaKind = vStream && !AUDIO_EXTS.has(ext) ? 'video' : 'audio';
   let duration = Number.parseFloat(info.format?.duration ?? vStream?.duration ?? aStream?.duration ?? '0') || 0;
   if (duration <= 0) duration = 1;
@@ -265,6 +271,7 @@ export async function probeMediaAsset(filePath: string): Promise<MediaAsset> {
     height: vStream?.height ?? 0,
     fps,
     hasAudio: Boolean(aStream),
+    ...(hasAlpha ? { hasAlpha: true } : {}),
   };
 }
 
@@ -391,6 +398,57 @@ export async function extractThumbnailStrip(
   return files;
 }
 
+const WIN_FONT_MAP: Record<string, string[]> = {
+  'microsoft yahei': ['msyhbd.ttc', 'msyh.ttc'],
+  simhei: ['simhei.ttf'],
+  'segoe ui': ['segoeuib.ttf', 'segoeui.ttf'],
+  arial: ['arialbd.ttf', 'arial.ttf'],
+  georgia: ['georgiab.ttf', 'georgia.ttf'],
+  consolas: ['consolab.ttf', 'consola.ttf'],
+  impact: ['impact.ttf'],
+  'times new roman': ['timesbd.ttf', 'times.ttf'],
+};
+
+/**
+ * Resolves an explicit fontfile option for FFmpeg `drawtext` so Windows builds never rely on Fontconfig.
+ */
+export function resolveDrawtextFontOption(text: string, fontName?: string, bold = false): string {
+  const hasNonAscii = /[^\x00-\x7F]/.test(text);
+  const winPreferred: string[] = [];
+  if (process.platform === 'win32' && fontName) {
+    const mapped = WIN_FONT_MAP[fontName.trim().toLowerCase()];
+    if (mapped) {
+      const ordered = bold ? mapped : [...mapped].reverse();
+      ordered.forEach((f) => winPreferred.push(path.join('C:\\Windows\\Fonts', f)));
+    }
+  }
+  const candidates =
+    process.platform === 'win32'
+      ? hasNonAscii
+        ? [
+            ...winPreferred,
+            'C:\\Windows\\Fonts\\msyh.ttc',
+            'C:\\Windows\\Fonts\\simhei.ttf',
+            'C:\\Windows\\Fonts\\segoeui.ttf',
+            'C:\\Windows\\Fonts\\arial.ttf',
+          ]
+        : [
+            ...winPreferred,
+            'C:\\Windows\\Fonts\\segoeui.ttf',
+            'C:\\Windows\\Fonts\\arial.ttf',
+            'C:\\Windows\\Fonts\\msyh.ttc',
+          ]
+      : ['/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf', '/System/Library/Fonts/Helvetica.ttc'];
+
+  for (const fontPath of candidates) {
+    if (fs.existsSync(fontPath)) {
+      const escaped = fontPath.replace(/\\/g, '/').replace(':', '\\:');
+      return `:fontfile='${escaped}'`;
+    }
+  }
+  return '';
+}
+
 export async function buildContactSheet(
   asset: MediaAsset,
   frames = 6,
@@ -422,9 +480,22 @@ export async function buildContactSheet(
     const rows = Math.ceil(inputs.length / cols);
     const args: string[] = ['-v', 'error'];
     for (const p of inputs) args.push('-i', p);
-    const filter = `${inputs.map((_, idx) => `[${idx}:v]scale=320:180:force_original_aspect_ratio=decrease,pad=320:180:(ow-iw)/2:(oh-ih)/2:color=#111111[v${idx}]`).join(';')};${inputs.map((_, idx) => `[v${idx}]`).join('')}xstack=inputs=${inputs.length}:layout=${Array.from({ length: inputs.length }, (_, idx) => `${(idx % cols) * 320}_${Math.floor(idx / cols) * 180}`).join('|')}[out]`;
+    const tileChains = inputs.map((_, idx) => {
+      const label = `#${idx + 1} ${times[idx].toFixed(1)}s`.replace(/:/g, '\\:');
+      const fontOpt = resolveDrawtextFontOption(label, undefined, true);
+      return `[${idx}:v]scale=320:180:force_original_aspect_ratio=decrease,pad=320:180:(ow-iw)/2:(oh-ih)/2:color=#111111,drawtext=text='${label}'${fontOpt}:x=8:y=8:fontsize=15:fontcolor=white:box=1:boxcolor=black@0.68:boxborderw=4[v${idx}]`;
+    });
+    const stackInputs = inputs.map((_, idx) => `[v${idx}]`).join('');
+    const stackLayout = Array.from(
+      { length: inputs.length },
+      (_, idx) => `${(idx % cols) * 320}_${Math.floor(idx / cols) * 180}`
+    ).join('|');
+    const filter =
+      inputs.length === 1
+        ? `${tileChains[0].replace('[v0]', '[out]')}`
+        : `${tileChains.join(';')};${stackInputs}xstack=inputs=${inputs.length}:layout=${stackLayout}[out]`;
     args.push('-filter_complex', filter, '-map', '[out]', '-frames:v', '1', '-f', 'image2', '-vcodec', 'mjpeg', 'pipe:1');
-    const buf = inputs.length === 1 ? fs.readFileSync(inputs[0]) : await runFfmpegBuffer(args);
+    const buf = await runFfmpegBuffer(args);
     const base64 = buf.toString('base64');
     void rows;
     return { dataUrl: `data:image/jpeg;base64,${base64}`, base64, times };
@@ -495,6 +566,33 @@ const CHROMIUM_NATIVE_VCODECS = new Set(['h264', 'vp8', 'vp9', 'av1']);
 const CHROMIUM_NATIVE_ACODECS = new Set(['aac', 'mp3', 'opus', 'vorbis', 'flac']);
 const pendingProxies = new Map<string, Promise<string | undefined>>();
 
+/**
+ * Detects whether a video source carries an alpha channel.
+ *
+ * VP9 yuva420p stores transparency as a separate alpha plane, so ffprobe reports the video stream as
+ * `yuv420p` and flags transparency through the `alpha_mode=1` stream tag (pix_fmt only shows `yuva*` for
+ * some muxers). Both signals are checked.
+ */
+export async function probeHasAlpha(filePath: string): Promise<boolean> {
+  try {
+    const { stdout } = await execFileAsync(
+      FFPROBE_BIN,
+      ['-v', 'quiet', '-print_format', 'json', '-show_streams', filePath],
+      { windowsHide: true }
+    );
+    const info = JSON.parse(stdout) as {
+      streams?: Array<{ codec_type?: string; pix_fmt?: string; tags?: Record<string, string> }>;
+    };
+    const stream = info.streams?.find((s) => s.codec_type === 'video');
+    const pixFmt = (stream?.pix_fmt ?? '').toLowerCase();
+    if (pixFmt.startsWith('yuva') || pixFmt === 'rgba' || pixFmt === 'bgra') return true;
+    const alphaTag = (stream?.tags?.alpha_mode ?? stream?.tags?.ALPHA_MODE ?? '').trim().toLowerCase();
+    return alphaTag === '1' || alphaTag === 'true';
+  } catch {
+    return false;
+  }
+}
+
 async function hasSparseKeyframes(filePath: string, duration: number): Promise<boolean> {
   if (duration <= 2.8) return false;
   try {
@@ -541,18 +639,31 @@ export async function ensurePlayableProxy(asset: MediaAsset): Promise<string | u
   if (asset.kind !== 'video' || !fs.existsSync(asset.path)) return undefined;
   const playableDir = getCacheDir('Playable');
   if (path.resolve(asset.path).startsWith(path.resolve(playableDir))) return undefined;
+  if (asset.hasAlpha) return undefined;
   const ext = path.extname(asset.path).toLowerCase();
   let vCodec = '';
   let aCodec = '';
+  let vPixFmt = '';
   try {
     const { stdout } = await execFileAsync(
       FFPROBE_BIN,
       ['-v', 'quiet', '-print_format', 'json', '-show_streams', asset.path],
       { windowsHide: true }
     );
-    const info = JSON.parse(stdout) as { streams?: Array<{ codec_type?: string; codec_name?: string }> };
+    const info = JSON.parse(stdout) as {
+      streams?: Array<{
+        codec_type?: string;
+        codec_name?: string;
+        pix_fmt?: string;
+        tags?: Record<string, string>;
+      }>;
+    };
     vCodec = (info.streams?.find((s) => s.codec_type === 'video')?.codec_name ?? '').toLowerCase();
     aCodec = (info.streams?.find((s) => s.codec_type === 'audio')?.codec_name ?? '').toLowerCase();
+    const vStream = info.streams?.find((s) => s.codec_type === 'video');
+    vPixFmt = (vStream?.pix_fmt ?? '').toLowerCase();
+    const alphaTag = (vStream?.tags?.alpha_mode ?? vStream?.tags?.ALPHA_MODE ?? '').trim().toLowerCase();
+    if (alphaTag === '1' || alphaTag === 'true') vPixFmt = 'yuva420p';
   } catch {
     return undefined;
   }
@@ -560,6 +671,14 @@ export async function ensurePlayableProxy(asset: MediaAsset): Promise<string | u
   const vOk = !vCodec || CHROMIUM_NATIVE_VCODECS.has(vCodec);
   const aOk = !aCodec || CHROMIUM_NATIVE_ACODECS.has(aCodec);
   const oversized = asset.width > 1920 || asset.height > 1920;
+  // Alpha-carrying sources (VP9 yuva420p rembg cutouts, Code Motion overlays) must never be
+  // re-encoded to H.264 mp4 — that silently drops the alpha channel and turns transparent
+  // overlays into opaque black plates that cover every track underneath them.
+  const hasAlpha = vPixFmt.startsWith('yuva') || vPixFmt === 'rgba' || vPixFmt === 'bgra';
+  if (hasAlpha) {
+    // Chromium decodes VP9 alpha natively; keep the original file so transparency survives.
+    return undefined;
+  }
   const sparseKeyframes = vOk && !oversized ? await hasSparseKeyframes(asset.path, asset.duration) : false;
   const containerNative =
     (CHROMIUM_NATIVE_VIDEO_EXTS.has(ext) && vOk && aOk) || (ext === '.mov' && vCodec === 'h264' && aOk);

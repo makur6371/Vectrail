@@ -2,7 +2,9 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Clip,
   ColorGrade,
+  EditorModalKind,
   ExportSettings,
+  InspectorTabKind,
   MagicProcessStep,
   MagicProgressEvent,
   MagicRunRecord,
@@ -16,12 +18,14 @@ import { AppThemeName, THEMES } from '../shared/themes';
 import {
   addTrack,
   clipEnd,
+  clipName,
   closeAllGaps,
   createSolidClip,
   detachAudioLinks,
   duplicateClips,
   evenOutAudioLevels,
   freeTrack,
+  formatTimecode,
   freezeFrameClip,
   linkedIds,
   makeClipsForAsset,
@@ -35,6 +39,7 @@ import {
   rippleTrimEdge,
   snapFrame,
   splitClipsAt,
+  trackLabel,
 } from '../shared/project';
 import { EditorSnapshot } from '../main/state';
 import type { FfmpegStatus } from '../main/engine/ffmpeg';
@@ -45,6 +50,8 @@ import { AudioMixer } from './engine/audioMixer';
 import { useI18n } from './i18n';
 import { TitleBar } from './components/TitleBar';
 import { LibraryView } from './components/LibraryView';
+import { applyResourcePreset, createResourceValues, EditingResourceBrowser, EditingResourceSettings, EditingResourceStage, type AppliedResource, type ResourceValues } from './components/EditingResourceLibrary';
+import type { ResourcePreset } from './components/resourceCatalog';
 import { PinnedSourceState, ViewerScreen } from './components/ViewerScreen';
 import { InspectorView } from './components/InspectorView';
 import { TimelinePanel } from './components/TimelinePanel';
@@ -61,7 +68,9 @@ import { MediaLinkImportModal } from './components/MediaLinkImportModal';
 import { PluginMarketplaceModal } from './components/PluginMarketplaceModal';
 import { HighlightClipperModal } from './components/HighlightClipperModal';
 import { VoiceDubbingModal } from './components/VoiceDubbingModal';
+import { RembgModal } from './components/RembgModal';
 import { MagicOverlay, MagicShowSession } from './components/MagicOverlay';
+import { CommandPaletteItem, CommandPaletteModal } from './components/CommandPaletteModal';
 
 const MAGIC_RECORDS_KEY = 'vectrail.magicRecords.v1';
 
@@ -159,7 +168,7 @@ function loadLastDarkTheme(): AppThemeName {
 }
 
 export const App: React.FC = () => {
-  const { L } = useI18n();
+  const { locale, toggleLocale, L } = useI18n();
   const [snap, setSnap] = useState<EditorSnapshot | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [tool, setTool] = useState<'select' | 'cut'>('select');
@@ -175,8 +184,17 @@ export const App: React.FC = () => {
   const [lastDarkTheme, setLastDarkTheme] = useState<AppThemeName>(loadLastDarkTheme);
   const [copiedGrade, setCopiedGrade] = useState<ColorGrade | undefined>();
   const [clipClipboard, setClipClipboard] = useState<Clip[]>([]);
-  const [modal, setModal] = useState<'export' | 'settings' | 'dji' | 'media' | 'marketplace' | 'highlights' | 'dubbing' | null>(null);
+  const [modal, setModal] = useState<EditorModalKind | null>(null);
   const [magicOpen, setMagicOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [inspectorTab, setInspectorTab] = useState<InspectorTabKind>('clip');
+  const [resourceOpen, setResourceOpen] = useState(false);
+  const [appliedResource, setAppliedResource] = useState<AppliedResource | null>(null);
+  const [resourceReveal, setResourceReveal] = useState<{ clipId: string } | undefined>();
+  const resourceApplyLock = useRef(false);
+  const [resourceSelection, setResourceSelection] = useState<{ preset: ResourcePreset; values: ResourceValues } | null>(null);
+  const [resourceBusy, setResourceBusy] = useState(false);
+  const [resourceError, setResourceError] = useState('');
   const [mcpRunning, setMcpRunning] = useState(false);
   const [meter, setMeter] = useState({ left: 0, right: 0 });
   const [dropActive, setDropActive] = useState(false);
@@ -211,6 +229,7 @@ export const App: React.FC = () => {
   const replayRecordRef = useRef<{ importResult: boolean } | null>(null);
   const handledReplayIdsRef = useRef<Set<string>>(new Set());
   const startReplayRef = useRef<((req: ReplayRequest, importResult?: boolean) => Promise<void>) | null>(null);
+  const zoomToFitRef = useRef<() => void>(() => {});
   const magicAnimatedRef = useRef(magicAnimated);
   magicAnimatedRef.current = magicAnimated;
 
@@ -233,7 +252,25 @@ export const App: React.FC = () => {
   };
 
   useEffect(() => {
-    void window.vectrail.getSnapshot().then(setSnap);
+    void window.vectrail.getSnapshot().then((initialSnap) => {
+      setSnap(initialSnap);
+      const u = initialSnap.uiState;
+      if (u) {
+        if (u.selectedIds?.length) setSelectedIds(u.selectedIds);
+        if (u.activeModal !== undefined) setModal(u.activeModal);
+        if (u.magicOpen !== undefined) setMagicOpen(u.magicOpen);
+        if (u.magicTab) setMagicPanelTab(u.magicTab === 'templates' ? 'templates' : 'run');
+        if (u.commandPaletteOpen !== undefined) setCommandPaletteOpen(u.commandPaletteOpen);
+        if (u.inspectorTab) setInspectorTab(u.inspectorTab);
+        if (u.tool) setTool(u.tool);
+        if (u.snapping !== undefined) setSnapping(u.snapping);
+        if (u.sticky !== undefined) setSticky(u.sticky);
+        if (u.showStrip !== undefined) setShowStrip(u.showStrip);
+        if (u.skim !== undefined) setSkim(u.skim);
+        if (u.audioScrub !== undefined) setAudioScrub(u.audioScrub);
+        if (u.zoomPx !== undefined) setZoomPx(u.zoomPx);
+      }
+    });
     void window.vectrail.getMcpStatus().then((m) => setMcpRunning(m.running));
     void window.vectrail.getShortcuts().then(setShortcutMap);
     void window.vectrail.getMagicAnimated().then(setMagicAnimated);
@@ -340,6 +377,93 @@ export const App: React.FC = () => {
       unsubMcpActivity();
     };
   }, []);
+
+  useEffect(() => {
+    const unsubUiCommand = window.vectrail.onUiCommand((cmd) => {
+      switch (cmd.type) {
+        case 'select_clips':
+          setSelectedIds(cmd.clipIds);
+          break;
+        case 'set_inspector_tab':
+          setInspectorTab(cmd.tab);
+          break;
+        case 'open_modal':
+          if (cmd.modal === 'marketplace') {
+            void window.vectrail.listPlugins().then(setPlugins);
+          }
+          setModal(cmd.modal);
+          break;
+        case 'toggle_magic':
+          setMagicNote(null);
+          if (cmd.tab) {
+            setMagicPanelTab(cmd.tab === 'templates' ? 'templates' : 'run');
+          }
+          setMagicOpen((v) => (cmd.open !== undefined ? cmd.open : !v));
+          break;
+        case 'toggle_command_palette':
+          setCommandPaletteOpen((v) => (cmd.open !== undefined ? cmd.open : !v));
+          break;
+        case 'set_tool':
+          setTool(cmd.tool);
+          break;
+        case 'set_timeline_flags':
+          if (cmd.snapping !== undefined) setSnapping(cmd.snapping);
+          if (cmd.sticky !== undefined) setSticky(cmd.sticky);
+          if (cmd.showStrip !== undefined) setShowStrip(cmd.showStrip);
+          if (cmd.skim !== undefined) setSkim(cmd.skim);
+          if (cmd.audioScrub !== undefined) setAudioScrub(cmd.audioScrub);
+          if (cmd.zoomPx !== undefined) setZoomPx(Math.min(240, Math.max(12, cmd.zoomPx)));
+          break;
+        case 'zoom_to_fit':
+          zoomToFitRef.current();
+          break;
+        case 'focus_time':
+          void window.vectrail.setPlayhead(cmd.time);
+          break;
+      }
+    });
+    return () => unsubUiCommand();
+  }, []);
+
+  useEffect(() => {
+    if (!snap) return;
+    const hasSelectedClip = snap.project.clips.some((c) => c.id === selectedIds[0]);
+    const effectiveInspectorTab: InspectorTabKind =
+      inspectorTab === 'transcript' ? 'transcript' : hasSelectedClip ? inspectorTab : 'sequence';
+    void window.vectrail.reportUiState({
+      selectedIds,
+      activeModal: modal,
+      magicOpen,
+      magicTab: magicPanelTab === 'templates' ? 'templates' : 'agent',
+      commandPaletteOpen,
+      inspectorTab: effectiveInspectorTab,
+      tool,
+      snapping,
+      sticky,
+      showStrip,
+      skim,
+      audioScrub,
+      zoomPx,
+      locale,
+    });
+  }, [
+    Boolean(snap),
+    snap?.project.clips,
+    selectedIds,
+    modal,
+    magicOpen,
+    magicPanelTab,
+    commandPaletteOpen,
+    inspectorTab,
+    tool,
+    snapping,
+    sticky,
+    showStrip,
+    skim,
+    audioScrub,
+    zoomPx,
+    locale,
+  ]);
 
   useEffect(() => {
     const onResize = () => {
@@ -610,6 +734,7 @@ export const App: React.FC = () => {
     const avail = Math.max(320, window.innerWidth - 130);
     setZoomPx(Math.min(240, Math.max(12, Math.floor(avail / dur))));
   };
+  zoomToFitRef.current = handleZoomToFit;
 
   const handleCopyClips = () => {
     if (!snap || selectedIds.length === 0) return;
@@ -640,6 +765,11 @@ export const App: React.FC = () => {
     const onKey = (e: KeyboardEvent) => {
       if (!snap) return;
       if (e.key === 'Escape') {
+        if (commandPaletteOpen) {
+          e.preventDefault();
+          setCommandPaletteOpen(false);
+          return;
+        }
         if (modal) {
           e.preventDefault();
           setModal(null);
@@ -653,7 +783,7 @@ export const App: React.FC = () => {
       }
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      if (modal) {
+      if (modal || commandPaletteOpen) {
         return;
       }
       const combo = formatEventCombo(e);
@@ -682,6 +812,9 @@ export const App: React.FC = () => {
         e.preventDefault();
         setMagicNote(null);
         setMagicOpen((v) => !v);
+      } else if (action === 'commandPalette') {
+        e.preventDefault();
+        setCommandPaletteOpen((v) => !v);
       } else if (action === 'split') {
         e.preventDefault();
         handleSplitAtPlayhead();
@@ -1164,6 +1297,43 @@ export const App: React.FC = () => {
     ? { worker: magicThinking.worker, stage: magicThinking.stage, status: magicThinking.status }
     : null;
 
+  const selectResource = (preset: ResourcePreset | null) => {
+    setResourceError('');
+    setResourceSelection(prev => preset ? (prev?.preset.id === preset.id ? prev : { preset, values: createResourceValues(preset) }) : null);
+    if (preset && snap.playing) void window.vectrail.setPlaying(false);
+  };
+  const closeResourceBrowser = () => {
+    setResourceOpen(false);
+    setAppliedResource(null);
+    selectResource(null);
+  };
+  const revealResourceClip = (clipId: string) => {
+    setSelectedIds([clipId]);
+    setResourceReveal({ clipId });
+  };
+  const applySelectedResource = async () => {
+    if (!resourceSelection || resourceApplyLock.current) return;
+    resourceApplyLock.current = true;
+    setResourceBusy(true);
+    setResourceError('');
+    try {
+      const { preset, values } = resourceSelection;
+      const result = await applyResourcePreset(preset, values, locale === 'zh', selectedIds);
+      setSnap(result.snapshot);
+      const clip = result.snapshot.project.clips.find(c => c.id === result.clipId);
+      if (clip) revealResourceClip(clip.id);
+      setAppliedResource({
+        title: L(preset.titleZh, preset.titleEn),
+        result: clip ? formatTimecode(clip.start, result.snapshot.project.fps)
+          : preset.category === 'caption' ? L('已更新项目字幕样式', 'Project caption style updated')
+          : L('已更新项目', 'Project updated'),
+        clipId: clip?.id,
+      });
+      selectResource(null);
+    } catch (err) { setResourceError(err instanceof Error ? err.message : String(err)); }
+    finally { resourceApplyLock.current = false; setResourceBusy(false); }
+  };
+
   const startSplitDrag = (axis: 'library' | 'inspector' | 'magic' | 'timeline', e: React.MouseEvent) => {
     e.preventDefault();
     const startX = e.clientX;
@@ -1196,8 +1366,58 @@ export const App: React.FC = () => {
     window.addEventListener('mouseup', onUp);
   };
 
+  const commandPaletteItems: CommandPaletteItem[] = [
+    { id: 'play-pause', category: L('播放', 'Playback'), label: L('播放 / 暂停', 'Play / Pause'), shortcut: 'Space', run: () => void window.vectrail.setPlaying(!snap.playing) },
+    { id: 'seek-start', category: L('播放', 'Playback'), label: L('跳到时间线开头', 'Go to Timeline Start'), run: () => void window.vectrail.setPlayhead(0) },
+    { id: 'seek-end', category: L('播放', 'Playback'), label: L('跳到时间线末尾', 'Go to Timeline End'), run: () => void window.vectrail.setPlayhead(projectDuration(snap.project)) },
+    { id: 'split', category: L('时间线', 'Timeline'), label: L('在播放头分割片段', 'Split Clip at Playhead'), shortcut: 'S', run: handleSplitAtPlayhead },
+    { id: 'add-text', category: L('时间线', 'Timeline'), label: L('添加文字标题', 'Add Title Clip'), run: handleAddText },
+    { id: 'add-solid', category: L('时间线', 'Timeline'), label: L('添加纯色图层', 'Add Solid Clip'), run: handleAddSolid },
+    { id: 'add-marker', category: L('时间线', 'Timeline'), label: L('添加时间线标记', 'Add Timeline Marker'), shortcut: 'M', run: () => mutate((p) => { if (!p.markers) p.markers = []; p.markers.push({ id: newId(), time: activePlayhead(), name: 'Marker', color: 'orange' }); }) },
+    { id: 'close-gaps', category: L('时间线', 'Timeline'), label: L('清除所有空隙', 'Close All Gaps'), shortcut: 'Alt+G', run: () => mutate((p) => closeAllGaps(p)) },
+    { id: 'even-levels', category: L('音频', 'Audio'), label: L('均衡所有音量电平', 'Even Audio Levels'), run: () => mutate((p) => evenOutAudioLevels(p)) },
+    { id: 'zoom-fit', category: L('时间线', 'Timeline'), label: L('时间线适应全长', 'Zoom Timeline to Fit'), shortcut: 'Shift+Z', run: handleZoomToFit },
+    { id: 'toggle-snap', category: L('时间线', 'Timeline'), label: L('切换磁性吸附', 'Toggle Snapping'), shortcut: 'N', run: () => setSnapping((s) => !s) },
+    { id: 'toggle-sticky', category: L('时间线', 'Timeline'), label: L('切换波纹跟随', 'Toggle Sticky Edges'), shortcut: 'R', run: () => setSticky((s) => !s) },
+    { id: 'tool-select', category: L('工具', 'Tools'), label: L('切换选择工具', 'Use Select Tool'), shortcut: 'V', run: () => setTool('select') },
+    { id: 'tool-cut', category: L('工具', 'Tools'), label: L('切换剃刀分割工具', 'Use Blade Cut Tool'), shortcut: 'C', run: () => setTool('cut') },
+    { id: 'undo', category: L('历史', 'History'), label: L('撤销上一步', 'Undo Last Action'), shortcut: 'Ctrl+Z', run: () => void window.vectrail.undo() },
+    { id: 'redo', category: L('历史', 'History'), label: L('重做', 'Redo'), shortcut: 'Ctrl+Shift+Z', run: () => void window.vectrail.redo() },
+    { id: 'import', category: L('项目', 'Project'), label: L('导入媒体文件', 'Import Media'), shortcut: 'Ctrl+I', run: () => void window.vectrail.importFilesDialog() },
+    { id: 'save', category: L('项目', 'Project'), label: L('保存项目', 'Save Project'), shortcut: 'Ctrl+S', run: () => void window.vectrail.saveProjectDialog(false) },
+    { id: 'export', category: L('项目', 'Project'), label: L('导出视频 / 工程', 'Export Video / NLE'), shortcut: 'Ctrl+E', run: () => setModal('export') },
+    { id: 'magic', category: 'AI', label: L('打开 / 收起 Magic 工作台', 'Toggle Magic AI Studio'), shortcut: 'Ctrl+K', run: () => setMagicOpen((v) => !v) },
+    { id: 'magic-templates', category: 'AI', label: L('打开 Magic 模板配方库', 'Open Magic Templates Studio'), run: () => { setMagicPanelTab('templates'); setMagicOpen(true); } },
+    { id: 'rembg', category: 'AI', label: L('打开 AI 智能人像抠图 (rembg)', 'Open AI Portrait Cutout (rembg)'), run: () => setModal('rembg') },
+    { id: 'highlights', category: 'AI', label: L('打开高光拆条插件', 'Open Highlight Clipper'), run: () => setModal('highlights') },
+    { id: 'dubbing', category: 'AI', label: L('打开 AI 配音与译制', 'Open Voiceover & Dubbing'), run: () => setModal('dubbing') },
+    { id: 'marketplace', category: L('插件', 'Plugins'), label: L('打开插件市场', 'Open Plugin Marketplace'), run: () => { void window.vectrail.listPlugins().then(setPlugins); setModal('marketplace'); } },
+    { id: 'settings', category: L('设置', 'Settings'), label: L('打开设置与 MCP 配置', 'Open Settings & MCP'), run: () => setModal('settings') },
+    { id: 'tab-clip', category: L('检查器', 'Inspector'), label: L('检查器：切换到片段标签', 'Inspector: Switch to Clip Tab'), run: () => setInspectorTab('clip') },
+    { id: 'tab-sequence', category: L('检查器', 'Inspector'), label: L('检查器：切换到序列标签', 'Inspector: Switch to Sequence Tab'), run: () => setInspectorTab('sequence') },
+    { id: 'tab-transcript', category: L('检查器', 'Inspector'), label: L('检查器：切换到文稿标签', 'Inspector: Switch to Text/Transcript Tab'), run: () => setInspectorTab('transcript') },
+    { id: 'toggle-theme', category: L('外观', 'View'), label: L('切换深色 / 浅色主题', 'Toggle Light / Dark Theme'), run: toggleLightDark },
+    { id: 'toggle-locale', category: L('外观', 'View'), label: L('切换中英文界面', 'Switch Language (ZH/EN)'), run: toggleLocale },
+    ...displayProject.clips.slice(0, 60).map((c) => {
+      const tr = trackLabel(displayProject, c.trackID);
+      const nm = clipName(displayProject, c);
+      return {
+        id: `clip-${c.id}`,
+        category: tr,
+        label: L(`选中片段: ${nm} (${c.start.toFixed(2)}s)`, `Select Clip: ${nm} (${c.start.toFixed(2)}s)`),
+        keywords: `${tr} ${c.kind} ${c.id}`,
+        run: () => {
+          setSelectedIds([c.id]);
+          setInspectorTab('clip');
+          void window.vectrail.setPlayhead(c.start);
+        },
+      };
+    }),
+  ];
+
   return (
     <div
+      data-testid="vectrail-app"
       className="w-full h-full flex flex-col relative"
       onDragOver={(e) => {
         e.preventDefault();
@@ -1290,6 +1510,10 @@ export const App: React.FC = () => {
           void window.vectrail.listPlugins().then(setPlugins);
           setModal('marketplace');
         }}
+        onOpenCommandPalette={() => {
+          setMagicNote(null);
+          setCommandPaletteOpen(true);
+        }}
         onToggleLightDark={toggleLightDark}
         onCancelExport={(id) => void window.vectrail.cancelExport(id)}
         onShowExportInExplorer={(file) => void window.vectrail.showInExplorer(file)}
@@ -1352,8 +1576,23 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      <div className="flex-1 flex min-h-0">
-        <LibraryView
+      <main className="flex-1 flex min-h-0" aria-label={L('编辑工作区', 'Editor Workspace')}>
+        <div className="flex min-h-0 shrink-0 flex-col" style={{ width: layout.libraryW, background: 'var(--panel)' }}>
+          <div className="flex shrink-0 items-center gap-1 border-b px-2 py-1.5" style={{ borderColor: 'var(--stroke)' }}>
+            <button type="button" className="vt-btn px-2 py-1 text-xs" disabled={resourceBusy}
+              aria-pressed={!resourceOpen} onClick={closeResourceBrowser}>{L('素材', 'Media')}</button>
+            <button type="button" className="vt-btn px-2 py-1 text-xs font-semibold" disabled={resourceBusy}
+              data-testid="btn-editing-resources" aria-expanded={resourceOpen}
+              style={resourceOpen ? { borderColor: 'var(--accent)', color: 'var(--accent)' } : undefined}
+              onClick={() => { if (resourceOpen) closeResourceBrowser(); else setResourceOpen(true); }}>
+              {L('剪辑资源', 'Editing Resources')}
+            </button>
+          </div>
+          {resourceOpen ? <EditingResourceBrowser zh={locale === 'zh'} selected={resourceSelection?.preset ?? null}
+            onSelect={selectResource} onClose={closeResourceBrowser} locked={resourceBusy}
+            applied={appliedResource?.clipId && !snap.project.clips.some(c => c.id === appliedResource.clipId) ? null : appliedResource}
+            onReveal={revealResourceClip}/>
+            : <div className="min-h-0 flex-1 overflow-hidden"><LibraryView
           assets={snap.project.assets}
           thumbs={snap.thumbs}
           sceneTags={snap.sceneTags ?? {}}
@@ -1393,7 +1632,8 @@ export const App: React.FC = () => {
           onSelectSource={(asset) => setPinnedSource({ asset, time: 0 })}
           onAutoEdit={() => void handleRunMagic('Make a beat-synced highlight cut.', 'local')}
           onTranscribeAsset={(id) => void handleTranscribeAsset(id)}
-        />
+        /></div>}
+        </div>
         <div
           onMouseDown={(e) => startSplitDrag('library', e)}
           onDoubleClick={() => setLayout((prev) => ({ ...prev, libraryW: DEFAULT_LAYOUT.libraryW }))}
@@ -1401,6 +1641,7 @@ export const App: React.FC = () => {
           style={{ background: 'var(--stroke)' }}
           title={L('拖拽调整素材库宽度（双击重置）', 'Drag to resize Library (double-click to reset)')}
         />
+        <div className="relative flex min-w-0 min-h-0 flex-1">
         <ViewerScreen
           project={displayProject}
           playhead={snap.playhead}
@@ -1431,6 +1672,10 @@ export const App: React.FC = () => {
           onToggleLoop={() => setLoop((l) => !l)}
           onImport={() => void window.vectrail.importFilesDialog()}
         />
+        {resourceOpen && resourceSelection && <EditingResourceStage key={resourceSelection.preset.id}
+          preset={resourceSelection.preset} values={resourceSelection.values} zh={locale === 'zh'} project={snap.project}
+          onClose={() => selectResource(null)} locked={resourceBusy}/>}
+        </div>
         <div
           onMouseDown={(e) => startSplitDrag('inspector', e)}
           onDoubleClick={() => setLayout((prev) => ({ ...prev, inspectorW: DEFAULT_LAYOUT.inspectorW }))}
@@ -1438,13 +1683,20 @@ export const App: React.FC = () => {
           style={{ background: 'var(--stroke)' }}
           title={L('拖拽调整检查器宽度（双击重置）', 'Drag to resize Inspector (double-click to reset)')}
         />
-        <InspectorView
+        {resourceOpen && resourceSelection ? <EditingResourceSettings
+          preset={resourceSelection.preset} values={resourceSelection.values} zh={locale === 'zh'} width={layout.inspectorW}
+          project={snap.project} playhead={snap.playhead} selectedIds={selectedIds} busy={resourceBusy} error={resourceError}
+          onChange={(patch) => { setResourceError(''); setResourceSelection((item) => item ? { ...item, values: { ...item.values, ...patch } } : null); }}
+          onApply={() => void applySelectedResource()} />
+          : <InspectorView
           project={displayProject}
           selectedClip={selectedClip}
           transcripts={snap.transcripts}
           playhead={snap.playhead}
           copiedGrade={copiedGrade}
           width={layout.inspectorW}
+          tab={inspectorTab}
+          onTabChange={setInspectorTab}
           onUpdateClip={(id, fn) =>
             mutate((p) => {
               const c = p.clips.find((x) => x.id === id);
@@ -1473,7 +1725,8 @@ export const App: React.FC = () => {
             })
           }
           onTranscribeAll={() => void handleTranscribeAll()}
-        />
+          onOpenRembg={() => setModal('rembg')}
+        />}
         {magicOpen && (
           <>
             <div
@@ -1521,7 +1774,7 @@ export const App: React.FC = () => {
             />
           </>
         )}
-      </div>
+      </main>
 
       <div
         onMouseDown={(e) => startSplitDrag('timeline', e)}
@@ -1532,6 +1785,7 @@ export const App: React.FC = () => {
       />
 
       <TimelinePanel
+        reveal={resourceReveal}
         project={displayProject}
         playhead={snap.playhead}
         livePlayheadRef={livePlayheadRef}
@@ -1612,6 +1866,9 @@ export const App: React.FC = () => {
 
       {toast && (
         <div
+          role="status"
+          aria-live="polite"
+          data-testid="toast-banner"
           className="fixed bottom-4 right-4 z-50 px-3 py-1.5 rounded-lg shadow-xl text-[11px] font-medium"
           style={{
             background:
@@ -1673,6 +1930,14 @@ export const App: React.FC = () => {
           onClose={() => setModal(null)}
         />
       )}
+      {modal === 'rembg' && (
+        <RembgModal
+          project={snap.project}
+          selectedClipId={selectedClip?.id}
+          onSuccessToast={(msg) => showToast(msg)}
+          onClose={() => setModal(null)}
+        />
+      )}
       {modal === 'marketplace' && (
         <PluginMarketplaceModal
           plugins={plugins}
@@ -1685,6 +1950,7 @@ export const App: React.FC = () => {
           onOpenMediaImport={() => setModal('media')}
           onOpenHighlights={() => setModal('highlights')}
           onOpenDubbing={() => setModal('dubbing')}
+          onOpenRembg={() => setModal('rembg')}
           onOpenTemplates={() => {
             setMagicPanelTab('templates');
             setMagicOpen(true);
@@ -1713,6 +1979,12 @@ export const App: React.FC = () => {
           onChangeTheme={setTheme}
           onFfmpegChange={setFfmpegStatus}
           onClose={() => setModal(null)}
+        />
+      )}
+      {commandPaletteOpen && (
+        <CommandPaletteModal
+          items={commandPaletteItems}
+          onClose={() => setCommandPaletteOpen(false)}
         />
       )}
       <MagicOverlay

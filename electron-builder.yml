@@ -17,6 +17,8 @@ extraResources:
     to: plugins
   - from: resources/ffmpeg/yt-dlp.exe
     to: yt-dlp.exe
+  - from: resources/motion/three.iife.js
+    to: motion/three.iife.js
 win:
   icon: build/icon.ico
   target:

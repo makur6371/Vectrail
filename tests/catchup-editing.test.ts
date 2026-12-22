@@ -12,8 +12,9 @@ import {
   joinCaptionWords,
 } from '../src/shared/captions';
 import { buildCodeMotionHtml } from '../src/shared/codeMotionTemplates';
-import { EDITING_SKILLS_32 } from '../src/shared/editingTemplates';
+import { EDITING_SKILLS_32, EDITING_TEMPLATES } from '../src/shared/editingTemplates';
 import { planLocalMagic } from '../src/shared/localMagic';
+import { classifySpeechScript } from '../src/shared/speechRhythm';
 import { createEmptyProject, makeClipsForAsset, splitClipsAt } from '../src/shared/project';
 import {
   computePipLayoutTransform,
@@ -1050,5 +1051,361 @@ describe('Catch-up Foundational & Vertical Capabilities', () => {
     expect(expRes.status).toBe('done');
     expect(fs.existsSync(expRes.file)).toBe(true);
     expect(fs.statSync(expRes.file).size).toBeGreaterThan(2000);
+  }, 90000);
+
+  it('supports Douyin-inspired subtitles, 8 Code Motion styles, creative transitions, Coaxial cinema look, and 5-part packaging planner', async () => {
+    expect(BUILT_IN_LOOKS.some((l) => l.name === 'Coaxial cinema')).toBe(true);
+    expect(EDITING_TEMPLATES.some((t) => t.id === 'premium-oral-packaging')).toBe(true);
+    expect(EDITING_TEMPLATES.some((t) => t.id === 'vibe-motion-showcase')).toBe(true);
+
+    const newTemplates = [
+      'cyber_holo',
+      'morph_cards',
+      'macro_3d',
+      'google_aura',
+      'reality_callout',
+      'data_progress_ring',
+      'heatmap_grid',
+      'talk_pack_frame',
+      'anime_scene',
+      'trend_curve',
+    ] as const;
+    const templateMarkers: Record<(typeof newTemplates)[number], string> = {
+      cyber_holo: 'ch-svg',
+      morph_cards: 'mc-stage',
+      macro_3d: 'vt3-canvas',
+      google_aura: 'ga-stage',
+      reality_callout: 'rc-hl',
+      data_progress_ring: 'dr-stage',
+      heatmap_grid: 'hm-stage',
+      talk_pack_frame: 'tp-stage',
+      anime_scene: 'an-stage',
+      trend_curve: 'tc-stage',
+    };
+    for (const tpl of newTemplates) {
+      const html = buildCodeMotionHtml({
+        template: tpl,
+        title: `Test ${tpl}`,
+        subtitle: 'Sub',
+        lines: [{ text: 'Line 1' }, { text: 'Line 2' }, { text: 'Line 3' }],
+        metrics: [{ label: 'Rate', value: '82%' }],
+        steps: [{ label: 'Step A' }, { label: 'Step B' }],
+        audioContext: { bpm: 120, beats: [0.5, 1.0] },
+      });
+      expect(html).toContain('window.__vectrailSeek');
+      expect(html).toContain(templateMarkers[tpl]);
+    }
+
+    const store = new ProjectStore();
+    const mcp = new MCPServer(store);
+    const call = async (name: string, args: Record<string, unknown> = {}) => {
+      const res = await mcp.handleRpc({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name, arguments: args },
+      });
+      const payload = res?.result as {
+        isError?: boolean;
+        content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
+      };
+      if (payload.isError) throw new Error(payload.content[0]?.text ?? 'MCP tool error');
+      return payload.content;
+    };
+
+    const skillIds = (
+      JSON.parse((await call('list_skills'))[0].text ?? '{}') as { skills: Array<{ id: string }> }
+    ).skills.map((s) => s.id);
+    expect(skillIds).toContain('oral-5-part-packaging');
+    expect(skillIds).toContain('vibe-motion-dual-layer');
+    expect(skillIds).toContain('contact-sheet-beat-spotting');
+
+    const imp = JSON.parse((await call('import_media', { paths: [clipA, clipB] }))[0].text ?? '{}') as {
+      imported: Array<{ id: string }>;
+    };
+    const [idA, idB] = imp.imported.map((x) => x.id);
+    await call('add_clip', { asset_id: idA, start: 0, duration: 1.4 });
+    await call('add_clip', { asset_id: idB, start: 1.4, duration: 1.4 });
+    await call('add_clip', { asset_id: idA, start: 2.8, duration: 1.2 });
+    await call('add_clip', { asset_id: idB, start: 4.0, duration: 1.2 });
+
+    const vClips = store.project.clips
+      .filter((c) => c.kind === 'video')
+      .sort((a, b) => a.start - b.start);
+    expect(vClips.length).toBe(4);
+
+    store.transcripts[idA] = {
+      duration: 2.5,
+      words: [
+        { start: 0.05, end: 0.25, text: '记住' },
+        { start: 0.26, end: 0.48, text: '本质。' },
+        { start: 0.55, end: 0.78, text: '昨天' },
+        { start: 0.8, end: 1.05, text: '实测' },
+        { start: 1.06, end: 1.32, text: '82%' },
+      ],
+    };
+    const directPlan = classifySpeechScript(vClips[0], store.transcripts[idA]);
+    expect(directPlan.counts.golden_quote).toBeGreaterThanOrEqual(1);
+    expect(directPlan.emphasisWords).toContain('82%');
+
+    const pkg = JSON.parse(
+      (
+        await call('plan_talking_head_packaging', {
+          clip_id: vClips[0].id,
+          apply_emphasis: true,
+          apply_packaging: true,
+          preset: 'editorialMix',
+        })
+      )[0].text ?? '{}'
+    ) as {
+      counts: Record<string, number>;
+      emphasis_words: string[];
+      captions: { preset: string };
+      placed_motion_clip_id?: string;
+    };
+    expect(pkg.captions.preset).toBe('editorialMix');
+    expect(pkg.emphasis_words).toContain('82%');
+    expect(pkg.placed_motion_clip_id).toBeTruthy();
+
+    const sheetBlocks = await call('look_at_media', { asset_id: idA, frames: 3 });
+    expect(sheetBlocks.some((b) => b.type === 'image' && (b.data ?? '').length > 500)).toBe(true);
+
+    const sampleImg = path.join(tmpDir, 'sample-ui.png');
+    fs.writeFileSync(
+      sampleImg,
+      Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+        'base64'
+      )
+    );
+    const imgPreview = await call('preview_code_motion', {
+      template: 'reality_callout',
+      image_path: sampleImg,
+      title: '真实截图高亮',
+      duration: 2.0,
+      width: 480,
+      height: 270,
+      times: [0.3, 1.2],
+    });
+    expect(imgPreview.some((b) => b.type === 'image' && (b.data ?? '').length > 500)).toBe(true);
+
+    for (const preset of ['editorialMix', 'varietyYellow', 'layeredSerif'] as const) {
+      await call('set_captions', { preset, highlight: true, emphasis_words: ['本质', '82%'] });
+      const ass = buildAssCaptionsDocument(store.project, store.transcripts, { width: 1280, height: 720 });
+      expect(ass).toContain('[Events]');
+      if (preset === 'layeredSerif') expect(ass).toContain('Style: Echo');
+    }
+
+    const localEditorial = planLocalMagic('开启高级字幕并加白闪转场', {
+      project: store.project,
+      pointers: { selected: [vClips[1].id], playhead: 0 },
+      clipAnalyses: {},
+      musicAnalyses: {},
+      transcripts: store.transcripts,
+      waveforms: {},
+    });
+    expect(localEditorial.changed).toBe(true);
+    expect(localEditorial.nextProject?.captions?.preset).toBe('editorialMix');
+
+    await call('set_grade', { clip_id: vClips[0].id, look: 'Coaxial cinema' });
+    await call('set_transition', { clip_id: vClips[1].id, kind: 'circleIris', duration: 0.4 });
+    await call('set_transition', { clip_id: vClips[2].id, kind: 'whipPan', duration: 0.35 });
+    await call('set_transition', { clip_id: vClips[3].id, kind: 'flashWhite', duration: 0.35 });
+
+    const previewRes = await call('preview_code_motion', {
+      template: 'data_progress_ring',
+      title: '完播率提升',
+      metrics: [{ label: '完播率', value: '82%' }],
+      duration: 2.0,
+      width: 480,
+      height: 270,
+      times: [0.2, 1.0],
+    });
+    expect(previewRes.some((b) => b.type === 'image' && (b.data ?? '').length > 500)).toBe(true);
+
+    const expRes = JSON.parse(
+      (await call('export', { name: 'douyin-pack-final', height: 360, quality: 'web', wait: true }))[0].text ?? '{}'
+    ) as { status: string; file: string; error?: string };
+    expect(expRes.error).toBeUndefined();
+    expect(expRes.status).toBe('done');
+    expect(fs.existsSync(expRes.file)).toBe(true);
+    expect(fs.statSync(expRes.file).size).toBeGreaterThan(2000);
+  }, 90000);
+
+  it('supports 4-stage workflow: explainer boards, mask/corner borders, visual FX, rich text entrances, and procedural SFX', async () => {
+    const store = new ProjectStore();
+    store.mutate((draft) => {
+      draft.exportDir = tmpDir;
+    });
+    const mcp = new MCPServer(store);
+    const call = async (name: string, args: Record<string, unknown> = {}) => {
+      const res = await mcp.handleRpc({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name, arguments: args },
+      });
+      const payload = res?.result as {
+        isError?: boolean;
+        content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
+      };
+      if (payload.isError) throw new Error(payload.content[0]?.text ?? 'MCP tool error');
+      return payload.content;
+    };
+
+    const skillIds = (
+      JSON.parse((await call('list_skills'))[0].text ?? '{}') as { skills: Array<{ id: string }> }
+    ).skills.map((s) => s.id);
+    expect(skillIds).toContain('talking-head-4stage-master');
+    const tpl = EDITING_TEMPLATES.find((t) => t.id === 'explainer-board-4stage');
+    expect(tpl).toBeDefined();
+    expect(tpl!.skillIds.length).toBeGreaterThanOrEqual(8);
+
+    const boardRes = JSON.parse(
+      (await call('add_explainer_board', {
+        style: 'xuan_paper',
+        start: 0,
+        duration: 2.4,
+        track: 'V1',
+        width: 640,
+        height: 360,
+      }))[0].text ?? '{}'
+    ) as { id: string; track: string; asset_id: string };
+    expect(boardRes.track).toBe('V1');
+    const boardAsset = store.project.assets.find((a) => a.id === boardRes.asset_id);
+    expect(boardAsset?.width).toBe(640);
+    expect(boardAsset?.height).toBe(360);
+
+    const boardBlack = JSON.parse(
+      (await call('add_explainer_board', {
+        style: 'blackboard',
+        start: 2.4,
+        duration: 1.2,
+        track: 'V1',
+        width: 640,
+        height: 360,
+      }))[0].text ?? '{}'
+    ) as { id: string; asset_id: string };
+    expect(boardBlack.id).toBeTruthy();
+
+    const fxOnBoard = JSON.parse(
+      (await call('set_clip_effects', {
+        clip_id: boardRes.id,
+        vignette: 0.45,
+        grain: 0.25,
+        blur: 0.15,
+        scanlines: 0.2,
+      }))[0].text ?? '{}'
+    ) as Array<{ effects?: { vignette?: number; grain?: number; blur?: number; scanlines?: number } }>;
+    expect(fxOnBoard[0].effects?.vignette).toBeCloseTo(0.45, 2);
+    expect(fxOnBoard[0].effects?.scanlines).toBeCloseTo(0.2, 2);
+
+    await call('set_clip_effects', { clip_id: boardBlack.id, vignette: 0.5 });
+    const clearedFx = JSON.parse(
+      (await call('set_clip_effects', { clip_id: boardBlack.id, reset: true }))[0].text ?? '{}'
+    ) as Array<{ effects?: unknown }>;
+    expect(clearedFx[0].effects).toBeUndefined();
+
+    const imp = JSON.parse((await call('import_media', { paths: [clipA] }))[0].text ?? '{}') as {
+      imported: Array<{ id: string }>;
+    };
+    await call('add_track', { kind: 'video' });
+    const vClipRes = JSON.parse(
+      (await call('add_clip', {
+        asset_id: imp.imported[0].id,
+        track: 'V2',
+        start: 0.2,
+        duration: 2.0,
+      }))[0].text ?? '{}'
+    ) as { added: Array<{ id: string; kind: string }> };
+    const vClipId = vClipRes.added.find((c) => c.kind === 'video')!.id;
+    await call('set_transform', {
+      clip_id: vClipId,
+      scale: 0.52,
+      x: -0.22,
+      y: 0,
+      corner_radius: 0.14,
+      border_width: 6,
+      border_color: '#FFE529',
+    });
+    const masked = JSON.parse(
+      (await call('set_mask', {
+        clip_id: vClipId,
+        shape: 'circle',
+        width: 0.72,
+        height: 0.72,
+        feather: 0.02,
+        border_width: 8,
+        border_color: '#FFFFFF',
+      }))[0].text ?? '{}'
+    ) as Array<{ mask?: { borderWidth?: number; borderColor?: string } }>;
+    expect(masked[0].mask?.borderWidth).toBe(8);
+    expect(masked[0].mask?.borderColor).toBe('#FFFFFF');
+
+    const tType = JSON.parse(
+      (await call('add_title', {
+        text: '实操四步法',
+        start: 0.1,
+        duration: 2.0,
+        track: 'V3',
+        x: 0.68,
+        y: 0.38,
+        size: 72,
+        entrance: 'typewriter',
+      }))[0].text ?? '{}'
+    ) as { id: string; text?: { entrance?: string } };
+    expect(tType.text?.entrance).toBe('typewriter');
+
+    const tSlide = JSON.parse(
+      (await call('add_title', {
+        text: '细节质感拉满',
+        start: 1.5,
+        duration: 1.5,
+        track: 'V3',
+        x: 0.68,
+        y: 0.56,
+        size: 64,
+        entrance: 'slideLeft',
+      }))[0].text ?? '{}'
+    ) as { id: string; text?: { entrance?: string } };
+    expect(tSlide.text?.entrance).toBe('slideLeft');
+
+    const tFlip = JSON.parse(
+      (await call('set_title_style', { clip_id: tSlide.id, entrance: 'glitch' }))[0].text ?? '{}'
+    ) as { text?: { entrance?: string } };
+    expect(tFlip.text?.entrance).toBe('glitch');
+
+    const sfxWhoosh = JSON.parse(
+      (await call('add_sfx', { kind: 'whoosh', start: 0.2, track: 'A2', gain_db: -6 }))[0].text ?? '{}'
+    ) as { id: string; track: string; asset_id: string };
+    expect(sfxWhoosh.track).toBe('A2');
+    const sfxDing = JSON.parse(
+      (await call('add_sfx', { kind: 'ding', start: 1.5, track: 'A2', gain_db: -8 }))[0].text ?? '{}'
+    ) as { id: string; track: string };
+    expect(sfxDing.track).toBe('A2');
+
+    const f1 = await call('get_frame', { time: 0.35 });
+    expect((f1[0].data ?? '').length).toBeGreaterThan(2000);
+
+    const expRes = JSON.parse(
+      (await call('export', { name: 'four-stage-workflow-e2e', height: 360, quality: 'web', wait: true }))[0].text ?? '{}'
+    ) as { status: string; file: string; error?: string };
+    expect(expRes.error).toBeUndefined();
+    expect(expRes.status).toBe('done');
+    expect(fs.existsSync(expRes.file)).toBe(true);
+    expect(fs.statSync(expRes.file).size).toBeGreaterThan(2000);
+
+    const probe = await execFileAsync(FFPROBE_BIN, [
+      '-v',
+      'error',
+      '-show_entries',
+      'stream=codec_type',
+      '-of',
+      'json',
+      expRes.file,
+    ]);
+    const streams = JSON.parse(probe.stdout) as { streams: Array<{ codec_type: string }> };
+    expect(streams.streams.some((s) => s.codec_type === 'video')).toBe(true);
+    expect(streams.streams.some((s) => s.codec_type === 'audio')).toBe(true);
   }, 90000);
 });

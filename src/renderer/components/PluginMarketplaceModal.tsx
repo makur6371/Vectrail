@@ -61,6 +61,7 @@ interface PluginMarketplaceModalProps {
   onOpenMediaImport: () => void;
   onOpenHighlights: () => void;
   onOpenDubbing: () => void;
+  onOpenRembg: () => void;
   onOpenTemplates: () => void;
   onClose: () => void;
 }
@@ -72,6 +73,7 @@ export const PluginMarketplaceModal: React.FC<PluginMarketplaceModalProps> = ({
   onOpenMediaImport,
   onOpenHighlights,
   onOpenDubbing,
+  onOpenRembg,
   onOpenTemplates,
   onClose,
 }) => {
@@ -115,6 +117,10 @@ export const PluginMarketplaceModal: React.FC<PluginMarketplaceModalProps> = ({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px]">
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={L('Vectrail 插件市场', 'Vectrail Extension Marketplace')}
+        data-testid="marketplace-dialog"
         className="w-[860px] max-w-[calc(100vw-32px)] h-[84vh] max-h-[740px] flex flex-col rounded-xl shadow-2xl overflow-hidden"
         style={{ background: 'var(--sheet)', border: '1px solid var(--sheet-field-stroke)' }}
       >
@@ -144,6 +150,7 @@ export const PluginMarketplaceModal: React.FC<PluginMarketplaceModalProps> = ({
             </span>
             <button
               onClick={onClose}
+              aria-label={L('关闭插件市场', 'Close Marketplace Dialog')}
               className="vt-hover p-1 rounded"
               style={{ color: 'var(--text-dim)' }}
               title={L('关闭 (Esc)', 'Close (Esc)')}
@@ -382,6 +389,20 @@ export const PluginMarketplaceModal: React.FC<PluginMarketplaceModalProps> = ({
                           style={{ background: 'var(--accent)', color: '#FFF' }}
                         >
                           <span>{L('打开配音工坊', 'Open Voice Studio')}</span>
+                          <ArrowUpRight size={11} />
+                        </button>
+                      )}
+                      {item.actionType === 'open_rembg' && (
+                        <button
+                          disabled={!isEnabled}
+                          onClick={() => {
+                            onClose();
+                            onOpenRembg();
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-[10.5px] font-semibold shrink-0 disabled:opacity-40"
+                          style={{ background: 'var(--accent)', color: '#FFF' }}
+                        >
+                          <span>{L('打开抠图工具', 'Open AI Cutout')}</span>
                           <ArrowUpRight size={11} />
                         </button>
                       )}

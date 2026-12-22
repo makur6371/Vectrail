@@ -10,8 +10,19 @@ import {
   CodeMotionSpec,
 } from '../../shared/codeMotionTemplates';
 import { FFMPEG_BIN, getCacheDir } from './ffmpeg';
+import { buildThreePreloadJs, threeSceneHelperJs } from './threeRuntime';
 
 const execFileAsync = promisify(execFile);
+
+/**
+ * Preload script for a Code Motion window.
+ *
+ * Order matters: the Three.js bundle is injected first so `THREE` exists before any scene script
+ * runs, then the Vectrail runtime bootstrap (motion helpers, audio/beat context) is installed.
+ */
+function buildMotionPreloadJs(bootstrapJs: string): string {
+  return [buildThreePreloadJs(), bootstrapJs, threeSceneHelperJs()].join('\n;\n');
+}
 
 export interface RenderedCodeMotionResult {
   filePath: string;
@@ -49,6 +60,23 @@ interface CaptureConfig {
   duration: number;
   transparent: boolean;
   steps: SampleStep[];
+}
+
+function resolveInlineImageSpec(spec: CodeMotionSpec): CodeMotionSpec {
+  if (spec.imageUrl || !spec.imagePath) return spec;
+  const absImg = path.resolve(spec.imagePath);
+  if (!fs.existsSync(absImg)) return spec;
+  const ext = path.extname(absImg).toLowerCase();
+  const mime =
+    ext === '.png'
+      ? 'image/png'
+      : ext === '.webp'
+      ? 'image/webp'
+      : ext === '.gif'
+      ? 'image/gif'
+      : 'image/jpeg';
+  const b64 = fs.readFileSync(absImg).toString('base64');
+  return { ...spec, imageUrl: `data:${mime};base64,${b64}` };
 }
 
 function findElectronBinary(): string | undefined {
@@ -120,6 +148,7 @@ app.whenReady().then(async () => {
     });
     await win.loadFile(${JSON.stringify(config.htmlPath)});
     await win.webContents.executeJavaScript('(document.fonts && document.fonts.ready) ? document.fonts.ready : Promise.resolve()');
+    await win.webContents.executeJavaScript('Promise.all(Array.from(document.images).map(i => i.complete ? Promise.resolve() : new Promise(r => { i.onload = r; i.onerror = r; })))');
     await win.webContents.executeJavaScript(${JSON.stringify(config.bootstrapJs)});
     const [availW, availH] = win.getContentSize();
     const fitScale = (availW < ${config.width} || availH < ${config.height}) ? Math.min(availW / ${config.width}, availH / ${config.height}) : 1;
@@ -228,6 +257,9 @@ async function captureFramesInProcess(config: CaptureConfig): Promise<void> {
     await win.loadFile(config.htmlPath);
     await win.webContents.executeJavaScript(
       '(document.fonts && document.fonts.ready) ? document.fonts.ready : Promise.resolve()'
+    );
+    await win.webContents.executeJavaScript(
+      'Promise.all(Array.from(document.images).map(i => i.complete ? Promise.resolve() : new Promise(r => { i.onload = r; i.onerror = r; })))'
     );
     await win.webContents.executeJavaScript(config.bootstrapJs);
     // Windows clamps offscreen BrowserWindow height to the display work area; zoom down to fit so bottom regions never clip.
@@ -356,11 +388,12 @@ export async function previewCodeMotionFrames(
   spec: CodeMotionSpec,
   times?: number[]
 ): Promise<PreviewCodeMotionResult> {
-  const width = Math.max(160, Math.round((spec.width ?? 1280) / 2) * 2);
-  const height = Math.max(160, Math.round((spec.height ?? 720) / 2) * 2);
-  const fps = Math.min(60, Math.max(10, Math.round(spec.fps ?? 24)));
-  const duration = Math.min(360, Math.max(0.5, spec.duration ?? 4));
-  const transparent = spec.transparent ?? spec.template === 'pill_wall';
+  const resolvedSpec = resolveInlineImageSpec(spec);
+  const width = Math.max(160, Math.round((resolvedSpec.width ?? 1280) / 2) * 2);
+  const height = Math.max(160, Math.round((resolvedSpec.height ?? 720) / 2) * 2);
+  const fps = Math.min(60, Math.max(10, Math.round(resolvedSpec.fps ?? 24)));
+  const duration = Math.min(360, Math.max(0.5, resolvedSpec.duration ?? 4));
+  const transparent = resolvedSpec.transparent ?? resolvedSpec.template === 'pill_wall';
   const rawTimes =
     times && times.length > 0
       ? times
@@ -375,23 +408,23 @@ export async function previewCodeMotionFrames(
     .sort((a, b) => a - b)
     .slice(0, 8);
   const totalFrames = Math.max(2, Math.round(duration * fps));
-  const bootstrapJs = buildVectrailRuntimeBootstrapJs(spec);
+  const bootstrapJs = buildVectrailRuntimeBootstrapJs(resolvedSpec);
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vectrail-motion-prev-'));
   const framesDir = path.join(tmpDir, 'frames');
   fs.mkdirSync(framesDir, { recursive: true });
   const preloadPath = path.join(tmpDir, 'preload.cjs');
-  fs.writeFileSync(preloadPath, bootstrapJs, 'utf8');
+  fs.writeFileSync(preloadPath, buildMotionPreloadJs(bootstrapJs), 'utf8');
 
   let htmlPath: string;
-  if (spec.htmlPath) {
-    htmlPath = path.resolve(spec.htmlPath);
+  if (resolvedSpec.htmlPath) {
+    htmlPath = path.resolve(resolvedSpec.htmlPath);
     if (!fs.existsSync(htmlPath)) {
       fs.rmSync(tmpDir, { recursive: true, force: true });
       throw new Error(`html_path not found: ${htmlPath}`);
     }
   } else {
-    const html = buildCodeMotionHtml({ ...spec, width, height, duration, fps, transparent });
+    const html = buildCodeMotionHtml({ ...resolvedSpec, width, height, duration, fps, transparent });
     htmlPath = path.join(tmpDir, 'scene.html');
     fs.writeFileSync(htmlPath, html, 'utf8');
   }
@@ -463,19 +496,20 @@ export async function previewCodeMotionFrames(
  * and encodes either alpha-transparent VP9 WebM or crisp H.264 MP4 ready for timeline compositing.
  */
 export async function renderCodeMotionVideo(spec: CodeMotionSpec): Promise<RenderedCodeMotionResult> {
-  const width = Math.max(160, Math.round((spec.width ?? 1280) / 2) * 2);
-  const height = Math.max(160, Math.round((spec.height ?? 720) / 2) * 2);
-  const fps = Math.min(60, Math.max(10, Math.round(spec.fps ?? 24)));
-  const duration = Math.min(360, Math.max(0.5, spec.duration ?? 4));
-  const transparent = spec.transparent ?? spec.template === 'pill_wall';
+  const resolvedSpec = resolveInlineImageSpec(spec);
+  const width = Math.max(160, Math.round((resolvedSpec.width ?? 1280) / 2) * 2);
+  const height = Math.max(160, Math.round((resolvedSpec.height ?? 720) / 2) * 2);
+  const fps = Math.min(60, Math.max(10, Math.round(resolvedSpec.fps ?? 24)));
+  const duration = Math.min(360, Math.max(0.5, resolvedSpec.duration ?? 4));
+  const transparent = resolvedSpec.transparent ?? resolvedSpec.template === 'pill_wall';
   const totalFrames = Math.max(2, Math.round(duration * fps));
-  const bootstrapJs = buildVectrailRuntimeBootstrapJs(spec);
-  const htmlContent = spec.htmlPath
+  const bootstrapJs = buildVectrailRuntimeBootstrapJs(resolvedSpec);
+  const htmlContent = resolvedSpec.htmlPath
     ? undefined
-    : buildCodeMotionHtml({ ...spec, width, height, duration, fps, transparent });
+    : buildCodeMotionHtml({ ...resolvedSpec, width, height, duration, fps, transparent });
 
   const key = hashSceneInputs(
-    spec,
+    resolvedSpec,
     { width, height, fps, totalFrames, transparent, bootstrapJs },
     htmlContent
   );
@@ -491,7 +525,7 @@ export async function renderCodeMotionVideo(spec: CodeMotionSpec): Promise<Rende
   const framesDir = path.join(tmpDir, 'frames');
   fs.mkdirSync(framesDir, { recursive: true });
   const preloadPath = path.join(tmpDir, 'preload.cjs');
-  fs.writeFileSync(preloadPath, bootstrapJs, 'utf8');
+  fs.writeFileSync(preloadPath, buildMotionPreloadJs(bootstrapJs), 'utf8');
   const htmlPath = spec.htmlPath ? path.resolve(spec.htmlPath) : path.join(tmpDir, 'scene.html');
   if (!spec.htmlPath && htmlContent !== undefined) {
     fs.writeFileSync(htmlPath, htmlContent, 'utf8');

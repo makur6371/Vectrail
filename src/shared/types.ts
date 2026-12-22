@@ -1,3 +1,5 @@
+import type { ReferenceGrid } from './referenceGrid';
+
 export interface RGBA {
   r: number;
   g: number;
@@ -24,6 +26,17 @@ export interface Track {
 
 export type ClipKind = 'video' | 'audio' | 'image' | 'solid' | 'text';
 
+export type TextEntrance =
+  | 'none'
+  | 'pop'
+  | 'slideUp'
+  | 'fade'
+  | 'slideLeft'
+  | 'slideRight'
+  | 'flipX'
+  | 'typewriter'
+  | 'glitch';
+
 export interface TextStyle {
   string: string;
   fontName: string;
@@ -34,7 +47,7 @@ export interface TextStyle {
   y: number;
   rotation?: number;
   opacity?: number;
-  entrance?: 'none' | 'pop' | 'slideUp' | 'fade';
+  entrance?: TextEntrance;
   strokeColor?: RGBA;
   strokeWidth?: number;
   bgColor?: RGBA;
@@ -61,7 +74,17 @@ export interface ColorGrade {
   highlights?: WheelPoint;
 }
 
-export type TransitionKind = 'dissolve' | 'dipToBlack' | 'wipe' | 'slideLeft' | 'slideUp' | 'zoomIn';
+export type TransitionKind =
+  | 'dissolve'
+  | 'dipToBlack'
+  | 'wipe'
+  | 'slideLeft'
+  | 'slideUp'
+  | 'zoomIn'
+  | 'whipPan'
+  | 'flashWhite'
+  | 'circleIris'
+  | 'zoomOut';
 
 export interface Transition {
   kind: TransitionKind;
@@ -110,6 +133,8 @@ export interface ClipTransform {
   cropTop?: number;
   cropBottom?: number;
   cornerRadius?: number;
+  borderWidth?: number;
+  borderColor?: string;
   zoom?: ZoomMove;
   keyframes?: TransformKeyframe[];
 }
@@ -141,6 +166,21 @@ export interface MaskConfig {
   rotation?: number;
   /** Inverts the mask cutout region when true. */
   invert?: boolean;
+  /** Optional outline border width in pixels at 1080p baseline (0..32). */
+  borderWidth?: number;
+  /** Optional outline border hex color (default #FFFFFF). */
+  borderColor?: string;
+}
+
+export interface ClipEffects {
+  /** Dark cinematic vignette around edges (0..1). */
+  vignette?: number;
+  /** Film grain / screen noise intensity (0..1). */
+  grain?: number;
+  /** Soft background blur (0..1). */
+  blur?: number;
+  /** CRT scanlines / tech monitor overlay (0..1). */
+  scanlines?: number;
 }
 
 export interface LumaKeyConfig {
@@ -195,6 +235,7 @@ export interface Clip {
   chromaKey?: ChromaKeyConfig;
   lumaKey?: LumaKeyConfig;
   mask?: MaskConfig;
+  effects?: ClipEffects;
   stabilize?: StabilizeMode;
   transitionIn?: Transition;
   freeze?: boolean;
@@ -211,9 +252,12 @@ export interface MediaAsset {
   path: string;
   relativePath?: string;
   playablePath?: string;
+  /** True when the source carries an alpha channel (VP9 yuva420p rembg cutouts, transparent overlays). */
+  hasAlpha?: boolean;
   folder?: string;
   name: string;
   kind: MediaKind;
+  referenceGrid?: ReferenceGrid;
   duration: number;
   width: number;
   height: number;
@@ -235,7 +279,14 @@ export interface PlayRange {
   out: number;
 }
 
-export type CaptionPreset = 'classic' | 'viralPill' | 'neonGlow';
+export type CaptionPreset =
+  | 'classic'
+  | 'viralPill'
+  | 'neonGlow'
+  | 'editorialMix'
+  | 'varietyYellow'
+  | 'layeredSerif'
+  | 'referenceKeywordOutline';
 
 export interface CaptionStyle {
   size: number;
@@ -498,3 +549,51 @@ export interface ReplayRequest {
   speed: number;
   record: boolean;
 }
+
+export type EditorModalKind =
+  | 'export'
+  | 'settings'
+  | 'dji'
+  | 'media'
+  | 'marketplace'
+  | 'highlights'
+  | 'dubbing'
+  | 'rembg';
+
+export type InspectorTabKind = 'clip' | 'sequence' | 'transcript';
+
+export interface EditorUiState {
+  selectedIds: string[];
+  activeModal: EditorModalKind | null;
+  magicOpen: boolean;
+  magicTab: 'agent' | 'templates';
+  commandPaletteOpen: boolean;
+  inspectorTab: InspectorTabKind;
+  tool: 'select' | 'cut';
+  snapping: boolean;
+  sticky: boolean;
+  showStrip: boolean;
+  skim: boolean;
+  audioScrub: boolean;
+  zoomPx: number;
+  locale?: 'zh' | 'en';
+}
+
+export type EditorUiCommand =
+  | { type: 'select_clips'; clipIds: string[] }
+  | { type: 'set_inspector_tab'; tab: InspectorTabKind }
+  | { type: 'open_modal'; modal: EditorModalKind | null }
+  | { type: 'toggle_magic'; open?: boolean; tab?: 'agent' | 'templates' }
+  | { type: 'toggle_command_palette'; open?: boolean }
+  | { type: 'set_tool'; tool: 'select' | 'cut' }
+  | {
+      type: 'set_timeline_flags';
+      snapping?: boolean;
+      sticky?: boolean;
+      showStrip?: boolean;
+      skim?: boolean;
+      audioScrub?: boolean;
+      zoomPx?: number;
+    }
+  | { type: 'zoom_to_fit' }
+  | { type: 'focus_time'; time: number };

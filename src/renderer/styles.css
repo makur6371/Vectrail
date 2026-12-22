@@ -100,13 +100,23 @@ input, textarea, select {
   color: #FFFFFF !important;
 }
 
+:where(button, a, input, select, textarea, [tabindex]):focus-visible {
+  outline: 1.5px solid var(--accent);
+  outline-offset: 1px;
+}
+
+[data-testid="timeline-a11y-overlay"] [role="option"]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+  background: rgba(255, 74, 28, 0.14);
+}
+
 input[type="range"] {
   -webkit-appearance: none;
   appearance: none;
   background: var(--well);
   height: 4px;
   border-radius: 2px;
-  outline: none;
 }
 
 input[type="range"]::-webkit-slider-thumb {

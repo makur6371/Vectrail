@@ -155,6 +155,10 @@ export const MediaLinkImportModal: React.FC<Props> = ({ onClose }) => {
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px]">
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={L('万能视频链接解析', 'Universal Video Link Import')}
+        data-testid="media-link-dialog"
         className="w-[790px] max-w-[calc(100vw-32px)] h-[80vh] max-h-[720px] flex flex-col rounded-xl shadow-2xl overflow-hidden"
         style={{ background: 'var(--sheet)', border: '1px solid var(--sheet-field-stroke)' }}
       >
@@ -189,7 +193,7 @@ export const MediaLinkImportModal: React.FC<Props> = ({ onClose }) => {
               <Settings2 size={12} />
               {L('设置与引擎', 'Settings')}
             </button>
-            <button onClick={onClose} className="vt-hover p-1 rounded" style={{ color: 'var(--text-dim)' }}>
+            <button onClick={onClose} aria-label={L('关闭链接解析窗口', 'Close Media Link Import Dialog')} className="vt-hover p-1 rounded" style={{ color: 'var(--text-dim)' }}>
               <X size={16} />
             </button>
           </div>

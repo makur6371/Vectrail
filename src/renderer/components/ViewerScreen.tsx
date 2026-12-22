@@ -297,8 +297,10 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
   })();
 
   return (
-    <div
+    <section
       ref={containerRef}
+      aria-label={L('监视器预览区', 'Video Viewer')}
+      data-testid="viewer-panel"
       className="flex-1 flex flex-col min-w-0 h-full"
       style={{ background: 'var(--bg)' }}
     >
@@ -307,7 +309,16 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
       >
         {!hasClips && !activeSource && project.assets.length === 0 ? (
           <div
+            role="button"
+            tabIndex={0}
+            aria-label={L('点击或按 Ctrl+I 导入媒体', 'Click or press Ctrl+I to import media')}
             onClick={onImport}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                onImport();
+              }
+            }}
             className="w-full max-w-md h-52 rounded-xl flex flex-col items-center justify-center cursor-pointer vt-hover transition-colors"
             style={{ background: 'var(--panel)', border: '1px dashed var(--outline)' }}
           >
@@ -479,6 +490,7 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
                 >
                   <input
                     type="range"
+                    aria-label={L('素材预览时间', 'Scrub Source Time')}
                     min={0}
                     max={Math.max(0.05, pinnedSource.asset.duration)}
                     step={0.02}
@@ -515,6 +527,7 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
                   </button>
                   <button
                     onClick={() => onChangePinnedSource(null)}
+                    aria-label={L('返回时间线视图', 'Back to Timeline')}
                     className="p-0.5 rounded"
                     style={{ color: '#A8A8A4' }}
                     title={L('返回时间线视图', 'Back to Timeline')}
@@ -537,6 +550,8 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
             <input
               autoFocus
               onFocus={(e) => e.target.select()}
+              aria-label={L('输入跳转时间码', 'Seek Timecode Input')}
+              data-testid="viewer-timecode-input"
               value={timeInput}
               onChange={(e) => setTimeInput(e.target.value)}
               onBlur={() => {
@@ -557,6 +572,8 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
                 setTimeInput(formatTimecode(livePlayheadRef && playing ? livePlayheadRef.current : playhead, project.fps));
                 setEditingTime(true);
               }}
+              aria-label={L('当前播放头时间码，点击输入跳转', 'Current playhead timecode, click to seek')}
+              data-testid="viewer-timecode-btn"
               className="mono-num text-[15px] font-medium tracking-tight hover:opacity-80"
               style={{ color: 'var(--text)' }}
               title={L('点击输入时间码跳转', 'Click to enter timecode')}
@@ -573,6 +590,8 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
           {onJumpEdit && (
             <button
               onClick={() => onJumpEdit(false)}
+              aria-label={L('上一剪切点 (Up)', 'Previous Edit (Up)')}
+              data-testid="btn-prev-edit"
               className="p-1.5 rounded vt-hover transition-colors"
               style={{ color: 'var(--text-dim)' }}
               title={L('上一剪切点 (Up)', 'Previous edit (Up)')}
@@ -582,6 +601,8 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
           )}
           <button
             onClick={() => onStep(-1)}
+            aria-label={L('上一帧 (Left)', 'Previous Frame (Left)')}
+            data-testid="btn-step-back"
             className="p-1.5 rounded vt-hover transition-colors"
             style={{ color: 'var(--text-dim)' }}
             title={L('上一帧 (Left)', 'Previous frame (Left)')}
@@ -590,6 +611,9 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
           </button>
           <button
             onClick={onTogglePlay}
+            aria-label={playing ? L('暂停 (Space)', 'Pause (Space)') : L('播放 (Space)', 'Play (Space)')}
+            aria-pressed={playing}
+            data-testid="btn-play-pause"
             className="w-8 h-8 rounded-full flex items-center justify-center transition-transform active:scale-95"
             style={{ background: 'var(--text)', color: 'var(--on-text)' }}
             title={L('播放 / 暂停 (Space)', 'Play / Pause (Space)')}
@@ -598,6 +622,8 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
           </button>
           <button
             onClick={() => onStep(1)}
+            aria-label={L('下一帧 (Right)', 'Next Frame (Right)')}
+            data-testid="btn-step-forward"
             className="p-1.5 rounded vt-hover transition-colors"
             style={{ color: 'var(--text-dim)' }}
             title={L('下一帧 (Right)', 'Next frame (Right)')}
@@ -607,6 +633,8 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
           {onJumpEdit && (
             <button
               onClick={() => onJumpEdit(true)}
+              aria-label={L('下一剪切点 (Down)', 'Next Edit (Down)')}
+              data-testid="btn-next-edit"
               className="p-1.5 rounded vt-hover transition-colors"
               style={{ color: 'var(--text-dim)' }}
               title={L('下一剪切点 (Down)', 'Next edit (Down)')}
@@ -639,6 +667,10 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
                 setGuideMenuOpen((v) => !v);
                 setZoomMenuOpen(false);
               }}
+              aria-label={L('构图辅助线与安全区', 'Composition Guides & Safe Zone')}
+              aria-expanded={guideMenuOpen}
+              aria-haspopup="menu"
+              data-testid="btn-viewer-guides"
               className="vt-hover inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10.5px] font-medium transition-colors"
               style={{
                 background: guideMode !== 'off' ? 'rgba(255,74,28,0.16)' : 'var(--field)',
@@ -652,6 +684,8 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
             </button>
             {guideMenuOpen && onMutate && (
               <div
+                role="menu"
+                aria-label={L('辅助线模式', 'Guide Modes')}
                 className="absolute right-0 bottom-7 z-40 w-28 rounded-lg py-1 shadow-2xl"
                 style={{ background: 'var(--sheet)', border: '1px solid var(--sheet-field-stroke)' }}
               >
@@ -687,6 +721,10 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
                 setZoomMenuOpen((v) => !v);
                 setGuideMenuOpen(false);
               }}
+              aria-label={L('监视器画面缩放', 'Viewer Zoom')}
+              aria-expanded={zoomMenuOpen}
+              aria-haspopup="menu"
+              data-testid="btn-viewer-zoom"
               className="vt-hover inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10.5px] font-medium transition-colors"
               style={{ background: 'var(--field)', color: 'var(--text-dim)', border: '1px solid var(--stroke)' }}
               title={L('画面缩放', 'Viewer zoom')}
@@ -696,6 +734,8 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
             </button>
             {zoomMenuOpen && (
               <div
+                role="menu"
+                aria-label={L('缩放比例', 'Zoom Options')}
                 className="absolute right-0 bottom-7 z-40 w-24 rounded-lg py-1 shadow-2xl"
                 style={{ background: 'var(--sheet)', border: '1px solid var(--sheet-field-stroke)' }}
               >
@@ -722,6 +762,9 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
           </div>
           <button
             onClick={onToggleLoop}
+            aria-label={L('循环播放 (L)', 'Toggle Loop (L)')}
+            aria-pressed={loop}
+            data-testid="btn-loop"
             className="p-1.5 rounded vt-hover transition-colors"
             style={{ color: loop ? 'var(--accent)' : 'var(--text-dim)' }}
             title={L('循环播放 (L)', 'Loop (L)')}
@@ -730,6 +773,8 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
           </button>
           <button
             onClick={handleFullscreen}
+            aria-label={L('全屏预览 (F)', 'Fullscreen Viewer (F)')}
+            data-testid="btn-fullscreen"
             className="p-1.5 rounded vt-hover transition-colors"
             style={{ color: 'var(--text-dim)' }}
             title={L('全屏预览 (F)', 'Fullscreen (F)')}
@@ -738,6 +783,6 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
           </button>
         </div>
       </div>
-    </div>
+    </section>
   );
 };

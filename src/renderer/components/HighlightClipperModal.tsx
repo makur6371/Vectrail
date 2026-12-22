@@ -104,6 +104,10 @@ export const HighlightClipperModal: React.FC<HighlightClipperModalProps> = ({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={L('长视频高光拆条插件', 'Highlight Clipper Plugin')}
+        data-testid="highlights-dialog"
         className="w-[640px] max-h-[84vh] rounded-xl flex flex-col overflow-hidden shadow-2xl"
         style={{ background: 'var(--sheet)', border: '1px solid var(--sheet-border)', color: 'var(--text)' }}
       >
@@ -117,7 +121,7 @@ export const HighlightClipperModal: React.FC<HighlightClipperModalProps> = ({
               {L('长视频高光拆条插件', 'Highlight Clipper Plugin')}
             </span>
           </div>
-          <button onClick={onClose} className="p-1 rounded hover:bg-white/10">
+          <button onClick={onClose} aria-label={L('关闭高光拆条窗口', 'Close Highlight Clipper Dialog')} className="p-1 rounded hover:bg-white/10">
             <X className="w-4 h-4" />
           </button>
         </div>
