@@ -1,0 +1,227 @@
+import { normalizeReferenceTitle, type ReferenceTitleVariant } from './referenceLaunchEffects';
+import { DATA_COLORS, DATA_EXPLAINER_ID } from './referenceDataExplainer';
+import { PIKA_ID } from './referencePika';
+import { openDesignMotionThemes } from './openDesignMotionThemes';
+import { openDesignPresets, getOpenDesignPreset, defaultOpenDesignTheme, supportsOpenDesignImage } from './openDesignPresets';
+import { REFERENCE_GRIDS } from './referenceGrid';
+import { RESOURCE_SOUNDS, RESOURCE_TRANSITIONS } from './referenceTools';
+import { ZHOU_BACKDROPS } from './referenceZhou';
+
+export const resourceCategories = [
+  ['sound', '音效', 'Sounds'],
+  ['background', '背景', 'Backgrounds'],
+  ['caption', '字幕', 'Captions'],
+  ['transition', '转场', 'Transitions'],
+  ['pip', '画中画', 'Picture-in-picture'],
+  ['motion', '关键帧与特效', 'Motion & effects'],
+  ['graphic', '图文组件', 'Graphic elements'],
+] as const;
+export type ResourceCategory = typeof resourceCategories[number][0];
+export type ResourcePreset = { id: string; category: ResourceCategory; titleZh: string; titleEn: string; tags?: string };
+
+function group(category: ResourceCategory, entries: readonly (readonly [string, string, string, string?])[]): ResourcePreset[] {
+  return entries.map(([id, titleZh, titleEn, tags]) => ({ id, category, titleZh, titleEn, tags }));
+}
+
+const soundNames = [['掠过','Whoosh'],['回闪','Flashback'],['提示','Ding'],['弹出','Pop'],['点击','Click'],['打字','Typing'],['重击','Impact'],['电波','Radio']] as const;
+const transitionNames = [['溶解','Dissolve'],['过黑场','Dip to black'],['擦除','Wipe'],['左推','Slide left'],['上推','Slide up'],['推进','Zoom in'],['甩镜','Whip pan'],['闪白','White flash'],['圆形揭幕','Circle iris'],['拉远','Zoom out']] as const;
+
+const baseResourcePresets = [
+  ...openDesignPresets.map(p => ({ id:p.id, category:"graphic" as const, titleZh:p.titleZh, titleEn:p.titleEn, tags:"OpenDesign Code Motion HTML animation 动效 " + p.descriptionZh + " " + p.descriptionEn })),
+  ...group('sound', RESOURCE_SOUNDS.map((id, i) => [id, ...soundNames[i], '音效 sfx'])),
+  ...group('background', [
+    ...REFERENCE_GRIDS.filter(g => g.id.endsWith('revised') || g.grid.geometry === 'flat').map((g): [string, string, string, string] => [
+      g.id, g.grid.geometry === 'flat' ? '平面滚动网格' : g.grid.geometry === 'floor' ? '单透视网格' : '双透视网格', g.label, '点点学剪辑 方格 三维 grid scrolling',
+    ]),
+    ...ZHOU_BACKDROPS.map((p): [string, string, string, string] => [p.id, p.zh, p.en, '周惊蛰 教程 口播']),
+    ['solid', '纯色底板', 'Solid color', '讲题 黑板 纯色'],
+  ]),
+  ...group('caption', [
+    ['classic','经典白字','Classic white','口播 教程'],
+    ['viralPill','口播胶囊','Speech pill','口播 黑底'],
+    ['varietyYellow','综艺黄字','Variety yellow'],
+    ['neonGlow','霓虹发光','Neon glow'],
+    ['editorialMix','编辑风混排','Editorial mix'],
+    ['layeredSerif','衬线层叠','Layered serif'],
+    ['keyword','词级重点字','Timed keyword outline','Super豆 描边'],
+  ]),
+  ...group('transition', RESOURCE_TRANSITIONS.map((id, i) => [id, ...transitionNames[i], '切点 转场'])),
+  ...group('pip', [
+    ['circle','人物圆窗','Circle inset','奶盐 圆形'],
+    ['rect','矩形录屏窗','Rectangle inset','教程 屏幕'],
+    ['comparison','双画面对比','Before / after','Super豆 口播'],
+  ]),
+  ...group('motion', [
+    ['fade_up','淡入上浮','Fade and rise','关键帧'],
+    ['fade_in','原位淡入','Fade in place','关键帧'],
+    ['slide_in','侧滑淡入','Slide and fade','关键帧'],
+    ['pointer','定位环与指标','Pointer & metric','阿杜 追踪 图表'],
+    ['recording_focus','录屏聚焦','Recording focus','周惊蛰 教程 放大'],
+  ]),
+  ...group('graphic', [
+    ['data_explainer','数据讲解 · 双柱动效','Data explainer · Rising bars','数据 双柱 指标 对比 讲解 高亮'],
+    ['jack_split_bars','双色分段数据对比','Jack split data bars','Jack 双柱 数据 对比'],
+    ['jack_flow','三步流程＋圆窗','Jack three-step flow','Jack 流程 三卡 画中画'],
+    ['pika_browser_gallery','暖纸 · 滚动浏览器教程','Pika tutorial gallery','Pika 镜头 光照 三列卡片 滚动'],
+    ['paragraph','段落动效卡','Paragraph card','Super豆 章节'],
+    ['chapter','章节索引','Chapter index','周惊蛰 教程 进度'],
+    ['version','立体版本号','3D version','阿杜 3D字幕'],
+    ['price','立体价格','3D price','阿杜 3D字幕'],
+    ['short','立体短标题','3D headline','阿杜 3D字幕'],
+  ]),
+];
+
+export interface ResourceValues {
+  duration: number; speed: number; primary: string; secondary: string;
+  title: string; unit: string; subtitle: string; assetId: string; secondAssetId: string;
+  leftValue?: number; rightValue?: number;
+  targetId: string; gain: number; size: number; x: number; y: number; themeId?: string; replaceClipId?: string;
+}
+export function createResourceValues(p: ResourcePreset): ResourceValues {
+  const od = getOpenDesignPreset(p.id);
+  const theme = defaultOpenDesignTheme(p.id);
+  const grid = REFERENCE_GRIDS.find(g => g.id === p.id)?.grid;
+  const zhou = ZHOU_BACKDROPS.find(z => z.id === p.id);
+  const title = p.category === 'graphic' && ['version','price','short'].includes(p.id)
+    ? normalizeReferenceTitle({ variant: p.id as ReferenceTitleVariant }) : undefined;
+  return { duration: p.category === 'transition' ? .22 : (p.category === 'motion' && (p.id.startsWith('fade_') || p.id === 'slide_in')) ? .3
+      : p.category === 'pip' && p.id !== 'comparison' ? 4 : p.id === 'pointer' ? 3.8 : title ? 2.6 : 5,
+    speed: grid?.speed ?? 69,
+    primary: od ? theme.tokens.accent : grid?.background ?? zhou?.a ?? title?.face ?? (p.id === DATA_EXPLAINER_ID ? DATA_COLORS.mint : p.id === 'solid' ? '#19312c' : p.id === 'pointer' ? '#6cf4a6' : '#ffffff'),
+    secondary: grid?.line ?? zhou?.b ?? title?.extrusion ?? (p.id === DATA_EXPLAINER_ID ? DATA_COLORS.gold : '#e1fcf0'),
+    themeId: od ? theme.id : undefined, title: od ? od.titleZh : title?.title ?? (p.id === 'pointer' ? '指标变化' : ''), unit: p.id === PIKA_ID ? 'camera' : title?.unit ?? '',
+    subtitle: od ? od.descriptionZh : p.id === 'pointer' ? '+64%' : '', assetId: '', secondAssetId: '', targetId: '', gain: -12,
+    ...(p.id === DATA_EXPLAINER_ID ? {leftValue:36,rightValue:62} : p.id === 'jack_split_bars' ? {leftValue:64,rightValue:88} : {}),
+    size: p.category === 'caption' ? 64 : p.id === 'pointer' ? .13 : .23,
+    x: p.id === 'pointer' ? .66 : .85, y: p.id === 'pointer' ? .51 : .38 };
+}
+
+export type ResourceParameter = {
+  key: keyof ResourceValues;
+  type: 'number'|'string'|'color'|'asset-id'|'clip-id'|'enum';
+  required?: boolean;
+  defaultValue?: string|number;
+  min?:number;
+  max?:number;
+  maxLength?:number;
+  options?:string[];
+  description:string;
+};
+export type ResourceApplyMode = 'asset'|'project-style'|'clip-effect'|'timeline-content';
+export type ResourcePreviewFidelity = 'rendered'|'illustrative'|'audio';
+export interface ResourceCatalogEntry extends ResourcePreset {
+  previewFidelity: ResourcePreviewFidelity;
+  route: string;
+  applyMode: ResourceApplyMode;
+  requires: string[];
+  parameters: ResourceParameter[];
+  useCases: string[];
+  mcpReady: boolean;
+  mcpTool?:string;
+}
+
+function describePreset(p: ResourcePreset): ResourceCatalogEntry {
+  const defaults=createResourceValues(p);
+  const parameters: ResourceParameter[]=[];
+  const requires: string[]=[];
+  const param = (key: keyof ResourceValues,type: ResourceParameter['type'],description:string,
+      opts:Partial<ResourceParameter>={})=>{
+    const v=defaults[key];
+    parameters.push({key,type,description,...(v!==undefined?{defaultValue:v}:{}),...opts});
+  };
+  const number=(key:keyof ResourceValues,min:number,max:number,desc:string,defaultValue?:number)=>param(key,'number',desc,{min,max,...(defaultValue!==undefined?{defaultValue}:{})});
+  const color=(key:'primary'|'secondary',desc:string)=>param(key,'color',desc);
+  const title=(maxLength:number,description='Editable headline or visible text.')=>param('title','string',description,{maxLength});
+  const duration=(min:number,max:number)=>number('duration',min,max,'Requested seconds; actual placement is frame-snapped.');
+  const asset=(required=false,key:'assetId'|'secondAssetId'='assetId',description='Existing project image/video asset ID; no filesystem path.')=>param(key,'asset-id',description,{required});
+  const isOpenDesign=Boolean(getOpenDesignPreset(p.id));
+  const grid=REFERENCE_GRIDS.some(g=>g.id===p.id);
+  const zhou=ZHOU_BACKDROPS.some(z=>z.id===p.id);
+  const target=p.category==='transition'||p.category==='motion'&&!['pointer','recording_focus'].includes(p.id);
+  let route:string;
+  let applyMode:ResourceApplyMode='timeline-content';
+  let previewFidelity:ResourcePreviewFidelity='illustrative';
+  let useCases:string[]=[];
+  if(isOpenDesign){
+    route='renderOpenDesignMotion';
+    previewFidelity='rendered';
+    title(120);param('subtitle','string','Editable supporting copy (not a voiceover).',{maxLength:160});
+    duration(.5,30);param('themeId','enum','Choose a full supported palette.',{options:openDesignMotionThemes.map(t=>t.id)});
+    color('primary','Optional accent hex override. If omitted, selected theme supplies its own accent.');
+    if(supportsOpenDesignImage(p.id)) asset(false,'assetId','Optional existing project still image: PNG/JPEG/WebP no larger than 2 MiB.');
+    param('replaceClipId','clip-id','Optional saved OpenDesign clip of the same preset to re-render at its existing timeline position; omit start or match existing start.');
+    requires.push('Local motion renderer; optional supplied image must be valid and local. Re-render requires an eligible unlocked saved motion clip and no overlap.');
+    useCases=['Product demo / product launch / feature walkthrough','Educational explainer and animated typography','Reusable code motion with saved generator parameters'];
+  }else if(grid){
+    route='placeReferenceGrid';previewFidelity='rendered';duration(1,30);
+    color('primary','Grid background');color('secondary','Grid line color'); number('speed',-280,280,'Scrolling speed, pixels per second.');
+    useCases=['Technical or educational scrolling grid backdrop'];
+  }else if(zhou||p.id==='chapter'||p.id==='recording_focus'){
+    route='applyZhouReference';if(zhou)previewFidelity='rendered';duration(p.id==='chapter'?3:1,30);
+    if(zhou){color('primary','Background tone A');color('secondary','Background tone B');}
+    if(p.id==='chapter'){title(120,'Chapter labels separated by |; 2–8 labels when provided, max 14 characters per label.');requires.push('When providing chapter labels specify at least two.');}
+    if(p.id==='recording_focus'){asset(true);requires.push('Existing source image/video asset.'); title(14);color('primary','Frame tone.');}
+    if(p.id==='warm_room')asset(false);
+    useCases=[p.id==='chapter'?'Tutorial section index':p.id==='recording_focus'?'Screen recording focus inset':'Tutorial or talk background'];
+  }else if(p.id==='solid'){
+    route='createSolidClip';duration(.3,30);color('primary','Solid background fill.');useCases=['Clean full-frame color backdrop'];
+  }else if(p.category==='caption'){
+    route='setProjectCaptionStyle';applyMode='project-style';number('size',14,160,'Caption font size.');
+    requires.push('Changes project-wide style only, not transcript; ordinary styles may be configured before enabling captions.');
+    if(p.id==='keyword'){param('title','string','Comma-separated emphasis keywords.',{required:true,maxLength:120});requires.push('Existing enabled word-timed captions on timeline and nonempty keywords.');}
+    useCases=['Talking-head or narration captions','Tutorial emphasis'];
+  }else if(p.category==='sound'){
+    route='applyReferenceTool.sound';applyMode='asset';previewFidelity='audio';number('gain',-36,3,'Audio gain, dB.');
+    useCases=['Accent a cut, transition, action or text entrance with generated sound'];
+  }else if(p.category==='transition'){
+    route='applyReferenceTool.transition';applyMode='clip-effect';duration(.04,1.6);
+    param('targetId','clip-id','Incoming clip ID (same-track preceding neighbor within .12 s).',{required:true});
+    requires.push('Two adjacent visual clips on the same unlocked track; incoming kind image/video/solid; duration capped at half either clip.');
+    useCases=['Apply a transition at a specific existing clip boundary'];
+  }else if(p.id===DATA_EXPLAINER_ID){
+    route='appendDataExplainer';duration(2,30);title(32);param('subtitle','string','First label.',{maxLength:16});
+    param('unit','string','Second label.',{maxLength:16});number('leftValue',0,99999999,'Actual first value.',36);number('rightValue',0,99999999,'Actual second value.',62);
+    color('primary','First bar color');color('secondary','Second bar color');asset(false);useCases=['Numeric comparison with editable chart and optional presenter inset'];
+  }else if(p.id==='jack_split_bars'||p.id==='jack_flow'){
+    route='appendJackTemplate';duration(2,20);title(24);param('subtitle','string','First item name.',{maxLength:16});param('unit','string','Second item name.',{maxLength:16});
+    if(p.id==='jack_flow')param('secondAssetId','string','Third item name; legacy field name, not an asset ID here.',{maxLength:16});
+    else{number('leftValue',0,99999999,'Actual first value.',64);number('rightValue',0,99999999,'Actual second value.',88);}
+    asset(false);useCases=['Process explanation or metric comparison with optional presenter'];
+  }else if(p.id===PIKA_ID){
+    route='appendPikaGallery';duration(1,30);title(32);param('subtitle','string','Highlighted keyword.',{maxLength:10});param('unit','enum','Example set.',{options:['camera','lighting'],defaultValue:'camera'});asset(false);
+    useCases=['Camera or lighting tutorial gallery'];
+  }else if(p.id==='comparison'||p.id==='paragraph'){
+    route='appendSuperDouTemplate';duration(1,30);title(32);asset(false,'assetId','Optional existing visual asset (left/primary).');
+    if(p.id==='comparison'){asset(false,'secondAssetId','Optional existing visual asset (right).');requires.push('Omitted left/right asset IDs use illustrative placeholders, not real A/B media.');}
+    useCases=['Before/after comparison or paragraph explanation'];
+  }else if(p.category==='pip'){
+    route='applyReferenceTool.pip';duration(.3,30);asset(true);
+    requires.push('Existing image/video asset; not an audio asset.');color('primary','Inset border');
+    number('x',.05,.95,'Normalized horizontal center');number('y',.05,.95,'Normalized vertical center');number('size',.05,.65,'Normalized inset size');
+    useCases=['Speaker or screen insert on an overlay layer'];
+  }else if(p.id==='pointer'){
+    route='applyReferencePointer';duration(1,15);title(20);param('subtitle','string','Metric label value.',{maxLength:14});color('primary','Pointer accent');
+    useCases=['Locate a metric or on-screen detail'];
+  }else if(target){
+    route='applyReferenceTool.keyframe';applyMode='clip-effect';duration(.05,2);
+    param('targetId','clip-id','Existing target clip ID.',{required:true});requires.push('Unlocked image/video clip, no existing transform keyframes.');
+    useCases=['Add an entrance animation to a selected clip'];
+  }else{
+    route='applyReferenceTitle';duration(.7,15);title(p.id==='short'?6:10);if(p.id==='price')param('unit','string','Price unit.',{maxLength:4});color('primary','Foreground face');color('secondary','Extrusion tint');asset(false);
+    useCases=['3D text headline, version label, or price annotation'];
+  }
+  return {...p,route,applyMode,previewFidelity,requires,parameters,useCases,mcpReady:true,mcpTool:'apply_editing_resource'};
+}
+export const resourcePresets: ResourceCatalogEntry[]=baseResourcePresets.map(describePreset);
+export function getResourcePreset(id: string): ResourceCatalogEntry|undefined {
+  return resourcePresets.find(p=>p.id===id);
+}
+export function listResourcePresets(filters:{category?:ResourceCategory;query?:string;mcpReady?:boolean}={}):ResourceCatalogEntry[] {
+  const words=(filters.query??'').trim().toLowerCase().split(/\s+/).filter(Boolean);
+  return resourcePresets.filter(p=>(!filters.category||p.category===filters.category) &&
+    (filters.mcpReady===undefined||p.mcpReady===filters.mcpReady) &&
+    words.every(word=>[p.titleZh,p.titleEn,p.tags??'',p.id,...p.useCases].join(' ').toLowerCase().includes(word)));
+}
+export function searchResourcePresets(category:ResourceCategory,query:string):ResourceCatalogEntry[]{
+  return listResourcePresets({category,query});
+}

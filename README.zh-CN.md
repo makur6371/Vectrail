@@ -29,6 +29,23 @@ Vectrail 受 [Editroom](https://github.com/robbietilton/Editroom) 启发独立�
 
 v1.3.1 提供 88 个 MCP 工具和 50 项资源预设，分为音效、背景、字幕、转场、画中画、关键帧与特效、图文组件七类。资源库支持先预览后应用；部分预览卡为效果示意，不等于最终渲染结果。
 
+**开发中的源码（尚未发布新版安装包）：** 共 75 项资源、92 个 MCP 工具。人用资源库支持 OpenDesign 代码动效实时播放、暂停、重播、同类切换；AI 通过 MCP 直接检索、获取参数、按时间轴应用并按需验收，无需操作 UI。两条路径共用同一个实际套用执行器。[资源目录与 Agent 工作流](docs/EDITING_RESOURCE_CATALOG.md)。
+
+## 插件与扩展市场
+
+当前插件市场有 **5 个已注册运行时插件、1 个内置剪辑模板引擎、3 个规划中的项目**。
+
+| 插件 | 源码 |
+| --- | --- |
+| DJI 无线 / USB 素材导入 | [dji-wireless-import](src/main/plugins/dji-wireless-import/) |
+| 万能视频链接导入 | [media-import](src/main/plugins/media-import/) |
+| 长视频高光拆条 | [highlight-clipper](src/main/plugins/highlight-clipper/) |
+| AI 配音与多语种译制 | [voice-dubbing](src/main/plugins/voice-dubbing/) |
+| AI 人像抠图去背 | [rembg-matting](src/main/plugins/rembg-matting/) |
+
+[完整插件导航](plugins/README.md) · [开发者目录说明](src/main/plugins/README.md)。根目录 plugins/ 只存放随安装包发布的独立 Python 辅助程序，完整插件实现位于 src/main/plugins/。剪辑资源、模板、MCP 工具按独立体系管理。
+
+
 ## 如何接入 Codex 和 Claude Code？
 
 1. 打开 Vectrail，在设置里的 AI Agents & MCP Server 找到对应客户端。

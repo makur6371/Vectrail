@@ -1,3 +1,7 @@
+import { discoverEditingResources, getEditingResource, previewEditingResource, applyEditingResource } from './resourceTools';
+import { openDesignCodeMotionSpec, normalizeOpenDesignClipSettings, openDesignPresets } from '../../shared/openDesignPresets';
+import { buildOpenDesignMotionHtml, validateOpenDesignMotionSpec } from '../../shared/openDesignMotionRuntime';
+import { placeOpenDesignMotion, projectOpenDesignSpec } from '../engine/openDesignPlacement';
 import fs from 'node:fs';
 import https from 'node:https';
 import http from 'node:http';
@@ -121,7 +125,7 @@ import {
 } from '../engine/analyzer';
 
 export const MCP_INSTRUCTIONS =
-  'Vectrail is an AI-native Windows video editor. Times are in seconds. Video tracks are V1, V2, ... (V1 is bottom; higher tracks overlay lower ones) and audio tracks are A1, A2, .... A video with sound is placed as a linked pair unless muted/detached. SPEED RULES: (1) Call get_ui_state or get_project+list_media once; (2) For multi-step edits, batch up to 32 tool calls inside run_mcp_batch (supports "$prev.clip_id" / "$steps.0.id" references) instead of single-call loops; (3) For full style workflows, inspect list_templates / get_template and run apply_template for deterministic multi-track assembly + boards + SFX + QA; (4) Verify multiple timestamps at once via inspect_timeline_strip or get_frame before export. Use ui_action (select_and_focus, open_template_studio, etc.) + Ctrl+Shift+P Command Palette when coordinating with live UI/UIA.';
+  'Vectrail is an AI-native Windows video editor. Times are in seconds. Video tracks are V1, V2, ... (V1 is bottom; higher tracks overlay lower ones) and audio tracks are A1, A2, .... A video with sound is placed as a linked pair unless muted/detached. SPEED RULES: (1) Call get_ui_state or get_project+list_media once; (2) For multi-step edits, batch up to 32 tool calls inside run_mcp_batch (supports "$prev.clip_id" / "$steps.0.id" references) instead of single-call loops; (3) For full style workflows, inspect list_templates / get_template and run apply_template for deterministic multi-track assembly + boards + SFX + QA; (4) Verify multiple timestamps at once via inspect_timeline_strip or get_frame before export. For editing resources use list_editing_resources/get_editing_resource, then apply_editing_resource directly by known resource_id and validated parameters: never open or simulate clicking the resource UI as the default. Inspect returned clip IDs and actual frames only as needed; preview_editing_resource is optional, read-only, and reports limitations/failures. Use ui_action + Ctrl+Shift+P only when explicitly coordinating with live UI/UIA.';
 
 export interface MCPToolDefinition {
   name: string;
@@ -215,6 +219,10 @@ function def(
 }
 
 export const MCP_TOOL_DEFINITIONS: MCPToolDefinition[] = [
+  def('list_editing_resources', 'List/search editing resources', 'Discover resource IDs, categories, apply routes and supported parameter schemas without opening UI.', {category:str('Optional category'),query:str('Optional query'),mcp_ready:bool('Filter for direct MCP support')},[],true),
+  def('get_editing_resource', 'Get editing resource', 'Get exact parameter schema, defaults and target requirements before applying a resource.', {resource_id:str('Catalog resource ID')},['resource_id'],true),
+  def('preview_editing_resource', 'Preview editing resource', 'Preview an actual rendered frame or motion strip without changing the live project. SFX returns raw WAV base64; gain is applied on the timeline. Preview is optional.', {resource_id:str('Catalog resource ID'),parameters:{type:'object',description:'Parameters per get_editing_resource'},start:num('Required insertion timestamp in seconds; optional for style preview'),target_clip_id:str('Explicit clip for transitions/keyframes'),track:str('Optional fixed insertion policy (new-top/new-bottom/new-audio) or existing target track assertion'),preview_time:num('Optional actual staged timeline time to sample')},['resource_id'],true),
+  def('apply_editing_resource', 'Apply editing resource', 'Apply a catalog preset directly, atomically. For new content specify start; for transitions/keyframes specify target_clip_id; use exact parameters from get_editing_resource. Does not require UI or preview.', {resource_id:str('Catalog resource ID'),parameters:{type:'object',description:'Parameters per get_editing_resource'},start:num('Required insertion timestamp in seconds; not applicable to clip effect/caption style'),target_clip_id:str('Explicit clip for transitions/keyframes'),track:str('Optional track assertion; fixed insertion policy new-top/new-bottom/new-audio')},['resource_id']),
   def('get_project', 'Get project', 'The sequence (size, frame rate, length), tracks, and every clip with its id, track, times, source, grade, sound and transition.', {}, [], true),
   def('list_media', 'List media', 'Everything in the library: id, name, kind, length, size, frame rate, whether people talk in it, and saved notes.', {}, [], true),
   def('import_media', 'Import media', 'Adds files or folders recursively to the library.', { paths: { type: 'array', items: { type: 'string' }, description: 'Absolute file or folder paths.' } }, ['paths']),
@@ -508,6 +516,9 @@ export const MCP_TOOL_DEFINITIONS: MCPToolDefinition[] = [
     'Preview Code-Motion keyframes',
     'Fast keyframe design-sheet preview (~1s): renders 1-8 timestamps of a preset template, custom HTML, or local html_path scene (with audio/lyric runtime context injected) into a horizontal strip JPEG so you can verify layout, typography, transparency, and beat alignment before rendering the full video.',
     {
+      open_design_preset: { type:'string', enum:openDesignPresets.map(p=>p.id), description:'OpenDesign-inspired editable resource preset; optional title, subtitle, accent_color, duration, theme_id.' },
+      theme_id: str('OpenDesign palette id; optional'),
+      open_design_motion: { type:'object', description:'Validated declarative composition: id,width,height,duration,background?,clips[]. Text/rect/ellipse/line/arrow/progress/image (inline validated data only); no arbitrary JS. See open-design-code-motion skill.' },
       template: {
         type: 'string',
         enum: VALID_CODE_MOTION_TEMPLATES,
@@ -557,6 +568,9 @@ export const MCP_TOOL_DEFINITIONS: MCPToolDefinition[] = [
     'Render Code-Motion graphic video',
     'Renders an AE/Remotion/Opus-style animated infographic, code walkthrough, bento metrics card, tilted pill wall, beat-synced lyric_mv, or custom HTML/CSS/SVG/Canvas/Three.js animation deterministically via Chromium (up to 360s) into an alpha-transparent WebM or crisp MP4 and places it on the timeline.',
     {
+      open_design_preset: { type:'string', enum:openDesignPresets.map(p=>p.id), description:'OpenDesign-inspired editable resource preset; optional title, subtitle, accent_color, duration, theme_id.' },
+      theme_id: str('OpenDesign palette id; optional'),
+      open_design_motion: { type:'object', description:'Validated declarative composition: id,width,height,duration,background?,clips[]. Text/rect/ellipse/line/arrow/progress/image (inline validated data only); no arbitrary JS. See open-design-code-motion skill.' },
       template: {
         type: 'string',
         enum: VALID_CODE_MOTION_TEMPLATES,
@@ -1103,11 +1117,25 @@ function ensureVideoTrack(draft: Project, name: string): { id: string } {
   return draft.videoTracks[idx - 1];
 }
 
+function parseOpenDesignPresetArgs(args:Record<string,unknown>) {
+  return normalizeOpenDesignClipSettings({presetId:String(args.open_design_preset),title:String(args.title??''),subtitle:String(args.subtitle??''),
+    accentColor:String(args.accent_color??''),duration:asNum(args.duration)??5,themeId:typeof args.theme_id==='string'?args.theme_id:undefined,imageAssetId:typeof args.image_asset_id==='string'?args.image_asset_id:undefined});
+}
 function parseCodeMotionSpec(
   args: Record<string, unknown>,
   defaultWidth: number,
   defaultHeight: number
 ): CodeMotionSpec {
+  if(args.open_design_motion!==undefined) {
+    if(args.open_design_preset!==undefined || args.html || args.html_path) throw new Error('Choose one OpenDesign source');
+    const spec=validateOpenDesignMotionSpec(args.open_design_motion);
+    return {template:'custom_html',html:buildOpenDesignMotionHtml(spec),width:spec.width,height:spec.height,duration:spec.duration,
+      transparent:spec.background==='transparent',fps:asNum(args.fps)??24};
+  }
+  if(args.open_design_preset!==undefined) {
+    if(args.html || args.html_path) throw new Error('Choose one OpenDesign source');
+    return openDesignCodeMotionSpec(parseOpenDesignPresetArgs(args),asNum(args.width)??defaultWidth,asNum(args.height)??defaultHeight,asNum(args.fps)??24);
+  }
   const htmlPath =
     typeof args.html_path === 'string' && args.html_path.trim()
       ? args.html_path.trim()
@@ -1272,7 +1300,12 @@ async function resolveCodeMotionSpecWithMedia(
   defaultHeight: number,
   store: ProjectStore
 ): Promise<CodeMotionSpec> {
+  if(args.open_design_preset!==undefined){
+    if(args.open_design_motion!==undefined || args.html || args.html_path) throw new Error('Choose one OpenDesign source');
+    return projectOpenDesignSpec(store,parseOpenDesignPresetArgs(args),asNum(args.width)??defaultWidth,asNum(args.height)??defaultHeight,asNum(args.fps)??24);
+  }
   const spec = parseCodeMotionSpec(args, defaultWidth, defaultHeight);
+  if(args.open_design_motion!==undefined) return spec;
   let audioContext: CodeMotionAudioContext | undefined = spec.audioContext;
   if (typeof args.audio_asset_id === 'string' && args.audio_asset_id.trim()) {
     const aId = args.audio_asset_id.trim();
@@ -1619,6 +1652,10 @@ async function executeMCPTool(
   };
 
   switch (name) {
+    case 'list_editing_resources': return jsonOut(discoverEditingResources(args));
+    case 'get_editing_resource': return jsonOut(getEditingResource(args));
+    case 'preview_editing_resource': return previewEditingResource(store,args);
+    case 'apply_editing_resource': return jsonOut(await applyEditingResource(store,args));
     case 'get_project':
       return jsonOut(projectToJson(store));
 
@@ -2883,6 +2920,13 @@ async function executeMCPTool(
     }
 
     case 'render_code_motion': {
+      if(args.open_design_preset!==undefined && args.place!==false) {
+        if(args.open_design_motion!==undefined || args.html || args.html_path) throw new Error('Choose one OpenDesign source');
+        const result=await placeOpenDesignMotion(store,parseOpenDesignPresetArgs(args),{start:asNum(args.start)});
+        const clip=store.project.clips.find(c=>c.id===result.clipId)!;
+        touchCursor('rendered OpenDesign motion',clip.id,clip.start);
+        return jsonOut({clip:clipToJson(clip,store.project),openDesignSettings:clip.openDesignMotion,placement:'new unlocked video track'});
+      }
       const start = snapFrame(Math.max(0, asNum(args.start) ?? store.playhead), p.fps);
       const spec = await resolveCodeMotionSpecWithMedia(args, p.width, p.height, store);
       const rendered = await renderCodeMotionVideo(spec);

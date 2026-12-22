@@ -1,20 +1,22 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { dataExplainerScene, dataTextSize, DATA_COLORS, type DataExplainerOptions } from '../../shared/referenceDataExplainer';
 
-export function DataExplainerPreview({ options, canvasWidth = 540, canvasHeight = 960, fps = 30, compact = false, zh = true, source }:{
-  options: DataExplainerOptions; canvasWidth?: number; canvasHeight?: number; fps?: number; compact?: boolean; zh?: boolean;
+export function DataExplainerPreview({ options, canvasWidth = 540, canvasHeight = 960, fps = 30, compact = false, zh = true, source, paused=false }:{
+  options: DataExplainerOptions; canvasWidth?: number; canvasHeight?: number; fps?: number; compact?: boolean; zh?: boolean; paused?:boolean;
   source?: { href: string; video: boolean; name: string };
 }) {
   const s = dataExplainerScene(options, canvasWidth, canvasHeight, fps, zh), c = DATA_COLORS;
   const h = 480, w = h * s.aspect;
   const [time, setTime] = useState(0);
+  const pauseRef=useRef(paused);pauseRef.current=paused;
   useEffect(() => {
     if (compact || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
     let raf = 0;
-    const start = performance.now();
+    let last=performance.now(), elapsed=0;
     setTime(0);
     const tick = (at: number) => {
-      const next = Math.min(s.duration, (at - start) / 1000);
+      if(!pauseRef.current)elapsed+=(at-last)/1000;last=at;
+      const next = Math.min(s.duration,elapsed);
       setTime(next);
       if (next < s.duration) raf = window.requestAnimationFrame(tick);
     };

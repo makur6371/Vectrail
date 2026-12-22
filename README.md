@@ -70,9 +70,26 @@ Vectrail is a native Windows video studio (MIT open source) built around **4 cor
 - **Extension marketplace** for managing ready and planned integrations, including iPhone import, digital human, voice cloning, and watch folders.
 - **FFmpeg export engine** with hardware probing, audio-only WAV, aspect presets, `.cube` LUT baking, and caption burn-in.
 
+### Plugins and extension marketplace
+
+Vectrail includes **5 registered runtime plugins**, **1 built-in editing template engine**, and **3 roadmap cards** in the marketplace.
+
+| Runtime plugin | Source |
+| --- | --- |
+| DJI wireless / USB media import | [DJI plugin](src/main/plugins/dji-wireless-import/) |
+| Universal video link import | [Media import](src/main/plugins/media-import/) |
+| Long-video highlight clipper | [Highlight clipper](src/main/plugins/highlight-clipper/) |
+| AI voiceover and multilingual dubbing | [Voice dubbing](src/main/plugins/voice-dubbing/) |
+| AI subject cutout (rembg) | [Subject cutout](src/main/plugins/rembg-matting/) |
+
+[Full plugin inventory and architecture](plugins/README.md) · [Plugin developer guide](src/main/plugins/README.md). The top-level plugins folder contains only packaged Python helpers, not every plugin implementation.
+
+
 ### Editing resource library
 
 Open **Editing Resources** beside the media library to browse sound effects, backgrounds, captions, transitions, picture-in-picture layouts, keyframe effects, and motion components. Previewing a resource does not edit the timeline; apply only after choosing the target. Code Motion includes Three.js scenes and editable data-explainer templates. Some cards provide illustrative previews rather than full rendered results. These resources are included in the v1.3.1 release.
+
+**Development source (not yet a released binary):** 75 presets and 92 MCP tools. The resource library supports live playback for OpenDesign code motion, with pause, replay, and same-category switching. Agents use `list_editing_resources`, `get_editing_resource`, `apply_editing_resource`, and optional `preview_editing_resource` directly; the human Apply button and MCP use the same native resource executor. [Shared resource catalog and workflow](docs/EDITING_RESOURCE_CATALOG.md).
 
 ## Download
 

@@ -9,6 +9,32 @@ export interface VerticalSkillEntry {
 
 export const BUILTIN_VERTICAL_SKILLS: VerticalSkillEntry[] = [
   {
+    id: 'editing-resource-mcp',
+    title: 'Direct resource editing via MCP / 剪辑资源直接调用',
+    category: 'motion',
+    summary: 'Discover and apply the shared editing-resource catalog directly from MCP without operating the human preview UI.',
+    tags: ['resource-library','mcp','agent-editing','captions','backgrounds','transitions','motion','资源库','自动剪辑'],
+    content: [
+      '# Agent-first resource editing / AI 原生剪辑',
+      'The desktop resource library is a human browsing and live-preview interface, not an Agent workflow requirement. Use MCP directly; do not automate clicks on resource cards.',
+      '1. Discover resources with list_editing_resources({category?, query?, mcp_ready?}), searching in Chinese or English. Use get_editing_resource({resource_id}) to check the exact parameter keys, defaults, prerequisites, supported route and fidelity. Do not infer that a human-visible card is applicable if the returned metadata says it is unsupported.',
+      '2. Inspect the actual project/timeline/media and choose IDs, start time or target clip. Use apply_editing_resource({resource_id, parameters?, start?, target_clip_id?, track?}). Supply explicit start time for placement and an explicit target clip for clip-relative effects. Use only parameter keys declared for this resource; imported assets are referenced by project ID.',
+      '3. For unfamiliar styles or risky placement, preview_editing_resource({resource_id, parameters?, start?, target_clip_id?, track?, preview_time?}) is optional and read-only; it must not be used as a required UI step. Inspect the returned preview fidelity and result. For known settings, apply directly.',
+      '4. Verify the structured response and actual timeline/clip IDs. Inspect real frame output and audio where necessary, audit timing and overlaps, and use undo or adjust parameters if needed. Never claim success when the response reports failure or missing prerequisites.',
+      '5. Built-in resources share their implementation with the human library. Do not mistake a demonstration card or low-resolution preview for final export. If no existing resource fits, use the restricted declarative Code Motion or the specialized editing tools and validate the result.',
+      'Human preview is for choice and visual comparison; MCP is for intent, precise parameterized editing, and automated result verification. Respect the project boundary and user approval for any paid generation or publishing.',
+    ].join('\n'),
+  },
+  {id:'open-design-code-motion',title:'OpenDesign-inspired deterministic code motion',category:'motion',
+   summary:'Create editable resource presets or restricted declarative timeline motion; preview when useful, verify rendered results.',
+   tags:['opendesign','hyperframes','code-motion','motion-graphics'],content:[
+    '# OpenDesign-inspired motion workflow',
+    'Use preview_code_motion with open_design_preset for a built-in ID, plus title, subtitle, accent_color, duration, theme_id. For promo, light leak or warm grain presets, optional image_asset_id must reference an already imported project image (local PNG/JPEG/WebP, max 2 MiB). For unfamiliar settings, inspect real keyframes before rendering; for known presets, render_code_motion directly with the same parameter contract and verify the resulting clip. The preset creates a rendered clip with editable generator parameters, on a new video track.',
+    'For a custom declarative composition, use open_design_motion: {id,width,height,duration,background?,clips:[{id,start,duration,trackIndex,zIndex,kind:"text"|"rect"|"ellipse"|"line"|"arrow"|"progress"|"image",x,y,width,height,color,background?,radius?,fontSize?,fontWeight?,text?,frames?:[{at,x,y,scale,rotate,opacity,ease?}]}]}. Inspect a preview for custom compositions before rendering. Text, rectangles, ellipses, lines, arrows, progress indicators and validated embedded images are supported, no arbitrary external scripts, network media, or GSAP runtime compatibility.',
+    'Design with one focal point, consistent typography and spacing, staged transitions, safe-area margins for portrait and landscape, legible contrast; avoid overwhelming motion, inspect early/middle/late frames and replay reproducibility.',
+    'Custom composition output is raster footage, not individually editable native layers. Keep the source JSON if future re-rendering is needed. Use built-in presets when you need persistent editable generator controls.',
+   ].join("\n")},
+  {
     id: 'real-3d-motion',
     title: 'Real 3D Motion Scenes (Three.js)',
     category: 'motion',

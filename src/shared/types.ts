@@ -243,6 +243,8 @@ export interface Clip {
   reversed?: boolean;
   ramp?: SpeedRamp;
   captioned?: boolean;
+  /** Editable generator settings for a rendered resource; not embedded text layers. */
+  openDesignMotion?: import("./openDesignPresets").OpenDesignClipSettings;
 }
 
 export type MediaKind = 'video' | 'audio' | 'image';

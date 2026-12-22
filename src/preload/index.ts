@@ -205,6 +205,10 @@ export interface VectrailBridgeAPI {
   applyReferenceTitle: (options: ReferenceTitleOptions) => Promise<{ snapshot: EditorSnapshot; clipId: string }>;
   previewReferenceGrid: (grid: ReferenceGrid, time?: number) => Promise<string>;
   placeReferenceGrid: (grid: ReferenceGrid, duration: number, name: string, updateClipId?: string) => Promise<{ snapshot: EditorSnapshot; clipId: string }>;
+  previewOpenDesignMotion: (settings: import("../shared/openDesignPresets").OpenDesignClipSettings) => Promise<PreviewCodeMotionResult>;
+  openDesignPreviewDocument: (settings: import("../shared/openDesignPresets").OpenDesignClipSettings) => Promise<{html:string;width:number;height:number;duration:number}>;
+  applyEditingResource: (args: Record<string, unknown>, zh:boolean) => Promise<{snapshot:EditorSnapshot;clipId?:string}>;
+  renderOpenDesignMotion: (settings: import("../shared/openDesignPresets").OpenDesignClipSettings, options?: { start?: number; replaceClipId?: string }) => Promise<{snapshot: EditorSnapshot; clipId: string}>;
   previewCodeMotion: (spec: CodeMotionSpec) => Promise<PreviewCodeMotionResult>;
   renderCodeMotion: (
     spec: CodeMotionSpec,
@@ -377,6 +381,10 @@ const api: VectrailBridgeAPI = {
   applyReferenceTitle: (options) => ipcRenderer.invoke('vectrail:apply-reference-title', options),
   previewReferenceGrid: (grid, time) => ipcRenderer.invoke('vectrail:preview-reference-grid', grid, time),
   placeReferenceGrid: (grid, duration, name, updateClipId) => ipcRenderer.invoke('vectrail:place-reference-grid', grid, duration, name, updateClipId),
+  previewOpenDesignMotion: (settings) => ipcRenderer.invoke('vectrail:preview-open-design-motion', settings),
+  openDesignPreviewDocument: (settings) => ipcRenderer.invoke('vectrail:open-design-preview-document', settings),
+  applyEditingResource: (args, zh) => ipcRenderer.invoke('vectrail:apply-editing-resource', args, zh),
+  renderOpenDesignMotion: (settings, options) => ipcRenderer.invoke('vectrail:render-open-design-motion', settings, options),
   previewCodeMotion: (spec) => ipcRenderer.invoke('vectrail:preview-code-motion', spec),
   renderCodeMotion: (spec, options) => ipcRenderer.invoke('vectrail:render-code-motion', spec, options),
   minimizeWindow: () => ipcRenderer.send('vectrail:win-minimize'),

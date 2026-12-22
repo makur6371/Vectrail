@@ -47,6 +47,7 @@ interface InspectorViewProps {
   onDetachAudio: (clipID: string) => void;
   onTranscribeAll?: () => void;
   onOpenRembg?: () => void;
+  onEditOpenDesignMotion?: (clip: Clip) => void;
 }
 
 const ColorWheel: React.FC<{
@@ -230,6 +231,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
   onDetachAudio,
   onTranscribeAll,
   onOpenRembg,
+  onEditOpenDesignMotion,
 }) => {
   const { L } = useI18n();
   const [localTab, setLocalTab] = useState<InspectorTabKind>('clip');
@@ -613,6 +615,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
         </>
       ) : (
         <>
+          {selectedClip.openDesignMotion && onEditOpenDesignMotion && <button type="button" className="vt-btn w-full p-2 text-xs" onClick={()=>onEditOpenDesignMotion(selectedClip)}>{L("编辑代码动效参数","Edit motion generator")}</button>}
           {selectedClip.kind !== 'audio' && (
             <>
               <Section
@@ -1772,7 +1775,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                 </select>
               </div>
             )}
-            {selectedClip.kind !== 'audio' && (
+          {selectedClip.kind !== 'audio' && (
               <>
                 <div className="flex items-center justify-between pt-1">
                   <span className="text-[11px]" style={{ color: 'var(--text-dim)' }}>

@@ -18,6 +18,9 @@ import { placeReferenceGrid, referenceGridPng } from './engine/referenceGrid';
 import type { CodeMotionSpec } from '../shared/codeMotionTemplates';
 import { addTrack, computeExportRenderSize, makeClipsForAsset, resolveOverlaps, snapFrame } from '../shared/project';
 import { previewCodeMotionFrames, renderCodeMotionVideo } from './engine/codeMotion';
+import { placeOpenDesignMotion, previewOpenDesignMotion, openDesignPreviewDocument } from './engine/openDesignPlacement';
+import { applyEditingResource } from './mcp/resourceTools';
+import type { OpenDesignClipSettings } from '../shared/openDesignPresets';
 import {
   deleteUserTemplate,
   importUserTemplates,
@@ -975,6 +978,13 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   ipcMain.handle('vectrail:place-reference-grid', (_e, grid: ReferenceGrid, duration: number, name: string, updateClipId?: string) =>
     placeReferenceGrid(store, grid, duration, typeof name === 'string' ? name : 'Grid',
       typeof updateClipId === 'string' ? updateClipId : undefined));
+  ipcMain.handle('vectrail:preview-open-design-motion', (_e, settings: OpenDesignClipSettings) => previewOpenDesignMotion(store, settings));
+  ipcMain.handle('vectrail:open-design-preview-document', (_e, settings: OpenDesignClipSettings) => openDesignPreviewDocument(store, settings));
+  ipcMain.handle('vectrail:apply-editing-resource', async (_e, args: Record<string, unknown>, zh?:boolean) => {
+    const result=await applyEditingResource(store,args,zh===true);
+    return {snapshot:store.snapshot(),clipId:result.clip_id};
+  });
+  ipcMain.handle('vectrail:render-open-design-motion', (_e, settings: OpenDesignClipSettings, options?: { start?: number; replaceClipId?: string }) => placeOpenDesignMotion(store, settings, options));
   ipcMain.handle('vectrail:preview-code-motion', async (_e, spec: CodeMotionSpec) => {
     const p = store.project;
     return previewCodeMotionFrames({

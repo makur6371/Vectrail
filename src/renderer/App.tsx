@@ -51,7 +51,7 @@ import { useI18n } from './i18n';
 import { TitleBar } from './components/TitleBar';
 import { LibraryView } from './components/LibraryView';
 import { applyResourcePreset, createResourceValues, EditingResourceBrowser, EditingResourceSettings, EditingResourceStage, type AppliedResource, type ResourceValues } from './components/EditingResourceLibrary';
-import type { ResourcePreset } from './components/resourceCatalog';
+import { resourcePresets, type ResourcePreset } from './components/resourceCatalog';
 import { PinnedSourceState, ViewerScreen } from './components/ViewerScreen';
 import { InspectorView } from './components/InspectorView';
 import { TimelinePanel } from './components/TimelinePanel';
@@ -1691,6 +1691,13 @@ export const App: React.FC = () => {
           : <InspectorView
           project={displayProject}
           selectedClip={selectedClip}
+          onEditOpenDesignMotion={(clip)=>{
+            const motion=clip.openDesignMotion; if(!motion || resourceApplyLock.current)return;
+            const preset=resourcePresets.find(p=>p.id===motion.presetId); if(!preset)return;
+            if(snap.playing)void window.vectrail.setPlaying(false);
+            setResourceOpen(true); setAppliedResource(null); setResourceError('');
+            setResourceSelection({preset,values:{...createResourceValues(preset),title:motion.title,subtitle:motion.subtitle,primary:motion.accentColor,duration:motion.duration,themeId:motion.themeId,assetId:motion.imageAssetId??"",replaceClipId:clip.id}});
+          }}
           transcripts={snap.transcripts}
           playhead={snap.playhead}
           copiedGrade={copiedGrade}

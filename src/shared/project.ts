@@ -617,8 +617,9 @@ export function sanitizeProject(p: Project): void {
       c.transform.zoom = fitZoomMove(c.transform.zoom, c.duration);
     }
   }
-  if (p.captions && !p.clips.some((c) => c.captioned)) {
-    p.captions = undefined;
+  // A project-wide caption style can be chosen before any clip is transcribed.
+  // Remove orphan word corrections, but keep the selected style until explicitly cleared.
+  if (!p.clips.some((c) => c.captioned)) {
     p.captionFixes = undefined;
   }
 }

@@ -1,3 +1,4 @@
+import { getOpenDesignPreset, defaultOpenDesignTheme } from '../../shared/openDesignPresets';
 import { useId, type CSSProperties } from 'react';
 import { DataExplainerPreview } from './DataExplainerPreview';
 import { JackResourcePreview } from './JackResourcePreview';
@@ -83,6 +84,15 @@ export function ResourcePreview({ preset, zh, compact = false, values, hideMedia
   const gridFill = uid + '-grid';
   const circle = !match(/rect|square|矩形|方形/i);
   const twoGrids = match(/dual|mirror|double|双透视|镜像/i);
+  if (getOpenDesignPreset(id)) {
+    const {tokens}=defaultOpenDesignTheme(id);
+    return <div className="aspect-video flex flex-col justify-center rounded p-2 overflow-hidden" style={{background:tokens.background,color:tokens.text,border:'1px solid '+tokens.border}}>
+      <span className="text-[10px]" style={{color:tokens.muted}}>OpenDesign · Code Motion</span>
+      <strong className="truncate text-xs">{name}</strong>
+      <div className="flex gap-1 py-1">{[tokens.accent,tokens.accentSecondary,tokens.surface].map((color,i)=><span key={i} className="h-1.5 w-5 rounded" style={{background:color,border:'1px solid '+tokens.border}}/>)}</div>
+      <span className="text-[9px]" style={{color:tokens.muted}}>{zh?'主题示意 · 选择后实际渲染':'Palette sample · select for rendered preview'}</span>
+    </div>;
+  }
   if (id === 'data_explainer') return <DataExplainerPreview options={{}} compact zh={zh}/>;
   if (id === 'jack_split_bars' || id === 'jack_flow') return <JackResourcePreview compact={compact} zh={zh} kind={id==='jack_flow'?'flow':'split-bars'} title={values?.title} leftLabel={values?.subtitle} rightLabel={values?.unit} thirdLabel={values?.secondAssetId} leftValue={values?.leftValue} rightValue={values?.rightValue} presenterAssetId={values?.assetId}/>;
   if (id === PIKA_ID) return <PikaGalleryPreview values={values} compact={compact}/>;
