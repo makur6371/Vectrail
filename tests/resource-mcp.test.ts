@@ -27,7 +27,11 @@ describe('direct MCP editing resources',()=>{
         return JSON.parse(r.content.find(x=>x.type==='text')!.text!);
       }
       const list=await call('list_editing_resources');
-      expect(list.count).toBe(75);
+      expect(list.count).toBe(124);
+      expect(list.visual_intents).toHaveLength(7);
+      const ranked=await call('list_editing_resources',{intent:'comparison'});expect(ranked.resources[0].id).toBe('comparison');
+      expect(ranked.guidance).toContain('comparable');
+      expect((await raw('list_editing_resources',{intent:'unknown'})).isError).toBe(true);
       expect(new Set(list.resources.map((r:any)=>r.category)).size).toBe(7);
       expect((await call('list_editing_resources',{category:'sound',query:'whoosh'})).resources[0].id).toBe('whoosh');
       expect((await call('get_editing_resource',{resource_id:'keyword'})).resource.parameters).toEqual(expect.arrayContaining([expect.objectContaining({key:'title',required:true})]));

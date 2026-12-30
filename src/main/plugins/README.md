@@ -1,6 +1,6 @@
 # Built-in plugin implementations / 内置插件实现
 
-Five runtime plugins are registered by the Electron main process in [index.ts](../index.ts).
+Six runtime plugins (including the iPhone import Beta in development source) are registered by the Electron main process in [index.ts](../index.ts).
 
 | Directory | Plugin ID |
 | --- | --- |
@@ -9,6 +9,7 @@ Five runtime plugins are registered by the Electron main process in [index.ts](.
 | [highlight-clipper/](highlight-clipper/) | highlight-clipper |
 | [voice-dubbing/](voice-dubbing/) | voice-clone-dubbing |
 | [rembg-matting/](rembg-matting/) | rembg-matting |
+| [ios-import/](ios-import/) | apple-ios-import |
 
 - [types.ts](types.ts): plugin contract / 插件接口。
 - [manager.ts](manager.ts): registration, enable/disable, health and failure isolation / 注册、启停、健康状态与故障隔离。

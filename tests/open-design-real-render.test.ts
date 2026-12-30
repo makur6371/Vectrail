@@ -21,6 +21,12 @@ const title='视觉讲解 / A < B & C';
 const subtitle='真实场景 | 数据变化 | 下一步行动';
 type RenderCase={id:string;width:number;height:number;html:string;expectedColors?:string[]};
 const cases:RenderCase[]=presets.flatMap(p=>[[640,360],[360,640]].map(([width,height])=>({id:p.id,width,height,html:openDesignCodeMotionSpec({presetId:p.id,title,subtitle,accentColor:'#79d6a8',duration:4,themeId:'telemetry'},width,height,12).html!})));
+for(const p of presets.filter(p=>p.id.startsWith('od_editorial_'))) {
+  for(const [width,height] of [[640,360],[360,640]]) {
+    const html=openDesignCodeMotionSpec({presetId:p.id,title:p.titleZh,subtitle:'展示 / 讲解 / 实操',accentColor:'',duration:4},width,height,12).html!;
+    cases.push({id:'default_'+p.id,width,height,html});
+  }
+}
 const themeCaseIds = ['od_product_promo','od_edu_stat'];
 const themeIds = ['paper-editorial','modular-mint','night-cinema','studio-violet'];
 for(const presetId of themeCaseIds)for(const themeId of themeIds){
@@ -67,7 +73,8 @@ fs.writeFileSync(path.join(out,'report.json'),JSON.stringify(reports,null,2));ap
     console.log('OPEN_DESIGN_QA_DIR',root);
     const summary=reports.map(r=>({id:r.id,size:r.width+'x'+r.height,frames:r.frames.length,colors:r.frames.map((f:any)=>f.colors),bright:r.frames.map((f:any)=>f.bright.toFixed(2)),distinct:new Set(r.frames.map((f:any)=>f.hash)).size,repeat:r.frames[1]?.hash===r.frames[3]?.hash,palette:r.frames[1]?.palette,overflow:r.frames.map((f:any)=>f.bounds.textOutside),scroll:r.frames.map((f:any)=>f.bounds.doc),errors:r.errors}));
     console.log(JSON.stringify(summary));
-    expect(reports.length).toBe(cases.length);for(const r of reports){expect(r.errors,`${r.id} ${r.width}`).toEqual([]);expect(r.frames.length).toBe(4);for(const f of r.frames){expect(f.size).toEqual({width:r.width,height:r.height});expect(f.colors).toBeGreaterThan(r.id==='od_product_organic'&&f.t===.2?1:r.id==='runtime_shapes_image'?3:4);expect(f.bright).toBeGreaterThan(.01);}expect(r.frames[1].colors).toBeGreaterThan(r.id==='runtime_shapes_image'?4:8);if(r.expectedColors){expect(r.frames[1].palette[0],r.id+' actual background').toBeGreaterThan(1000);expect(r.frames[1].palette[1],r.id+' actual foreground').toBeGreaterThan(30);}expect(r.frames[1].hash,`${r.id} backward seek`).toBe(r.frames[3].hash);if(r.id==='runtime_shapes_image'){
+    expect(reports.length).toBe(cases.length);for(const r of reports){expect(r.errors,`${r.id} ${r.width}`).toEqual([]);expect(r.frames.length).toBe(4);for(const f of r.frames){expect(f.size).toEqual({width:r.width,height:r.height});// Transparent reveal presets may intentionally begin empty; the settled frame must still be visible and motion deterministic.
+      const earlyReveal=f.t===.2&&['od_caption_layered_hit','od_caption_drop_reveal'].includes(r.id);expect(f.colors,r.id+String(f.t)).toBeGreaterThan(earlyReveal?0:r.id==='od_product_organic'&&f.t===.2?1:r.id==='runtime_shapes_image'?3:4);expect(f.bright).toBeGreaterThan(.01);}expect(r.frames[1].colors).toBeGreaterThan(r.id==='runtime_shapes_image'?4:8);if(r.expectedColors){expect(r.frames[1].palette[0],r.id+' actual background').toBeGreaterThan(1000);expect(r.frames[1].palette[1],r.id+' actual foreground').toBeGreaterThan(30);}expect(r.frames[1].hash,`${r.id} backward seek`).toBe(r.frames[3].hash);if(r.id==='runtime_shapes_image'){
  const near=(actual:number[],target:number[])=>expect(actual.every((v,i)=>Math.abs(v-target[i])<5)).toBe(true);
  near(r.frames[1].probes[0],[240,40,80]);near(r.frames[1].probes[1],[40,180,240]);near(r.frames[1].probes[2],[82,197,255]);near(r.frames[1].probes[3],[255,186,79]);
  near(r.frames[0].probes[4],[51,68,85]);near(r.frames[1].probes[4],[53,214,171]);near(r.frames[2].probes[5],[53,214,171]);

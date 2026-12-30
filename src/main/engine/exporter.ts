@@ -20,7 +20,7 @@ import { buildAssCaptionsDocument, buildCaptionBlocks } from '../../shared/capti
 import { normalizeCrop, sortedKeyframes, transformAt, zoomedOffset } from '../../shared/zoomMove';
 import { trackAudioActivity, WaveformEnvelopeInput } from '../../shared/audioLevels';
 import { detectSilenceCandidates, mapTranscriptToTimeline } from '../../shared/transcriptEdit';
-import { checkHardwareEncoders, FFMPEG_BIN, resolveDrawtextFontOption, runFfmpegBuffer } from './ffmpeg';
+import { checkHardwareEncoders, FFMPEG_BIN, getFilterComplexFileFlag, resolveDrawtextFontOption, runFfmpegBuffer } from './ffmpeg';
 import { encodeRgbaPng } from './boardGenerator';
 
 function formatFfmpegFailure(stderr: string, code: number | null): string {
@@ -1442,7 +1442,7 @@ export class ExportManager {
           // debug dump is best-effort
         }
       }
-      args.push('-/filter_complex', filterScriptPath);
+      args.push(await getFilterComplexFileFlag(), filterScriptPath);
     }
 
     if (isAudioOnly) {

@@ -2,6 +2,7 @@ import {describe,it,expect} from 'vitest';
 import {resourcePresets,resourceCategories,searchResourcePresets,getResourcePreset,listResourcePresets,createResourceValues} from '../src/shared/editingResourceCatalog';
 import * as compatibility from '../src/renderer/components/resourceCatalog';
 import {openDesignPresets, supportsOpenDesignImage} from '../src/shared/openDesignPresets';
+import {TALKING_HEAD_LAYOUTS} from '../src/shared/talkingHeadLayoutPresets';
 
 const originalIds = [
   'whoosh','flashback','ding','pop','click','typing','impact','radio',
@@ -9,14 +10,14 @@ const originalIds = [
   'classic','viralPill','varietyYellow','neonGlow','editorialMix','layeredSerif','keyword',
   'dissolve','dipToBlack','wipe','slideLeft','slideUp','zoomIn','whipPan','flashWhite','circleIris','zoomOut',
   'circle','rect','comparison','fade_up','fade_in','slide_in','pointer','recording_focus',
-  'data_explainer','jack_split_bars','jack_flow','pika_browser_gallery','paragraph','chapter','version','price','short'
+  'data_explainer','jack_split_bars','jack_flow','pika_browser_gallery','proof_board','paragraph','chapter','version','price','short'
 ];
 describe('shared editing resource discovery contract',()=>{
-  it('retains original 50 IDs, plus current OpenDesign presets, with renderer identity',()=>{
+  it('retains original resource IDs, plus current OpenDesign presets, with renderer identity',()=>{
     expect(resourceCategories).toHaveLength(7);
-    expect(originalIds).toHaveLength(50);
-    expect(resourcePresets.map(p=>p.id)).toEqual([...openDesignPresets.map(p=>p.id),...originalIds]);
-    expect(new Set(resourcePresets.map(p=>p.id)).size).toBe(75);
+    expect(originalIds).toHaveLength(51);
+    expect(resourcePresets.map(p=>p.id)).toEqual([...TALKING_HEAD_LAYOUTS.map(p=>p.id),...openDesignPresets.map(p=>p.id),...originalIds]);
+    expect(new Set(resourcePresets.map(p=>p.id)).size).toBe(51+TALKING_HEAD_LAYOUTS.length+openDesignPresets.length);
     expect(compatibility.resourcePresets).toBe(resourcePresets);
     expect(compatibility.createResourceValues).toBe(createResourceValues);
   });
@@ -30,6 +31,12 @@ describe('shared editing resource discovery contract',()=>{
     expect(getResourcePreset('dissolve')?.route).toBe('applyReferenceTool.transition');
     expect(listResourcePresets({mcpReady:true})).toHaveLength(resourcePresets.length);
     expect(JSON.stringify(resourcePresets)).toBe(snapshot);
+  });
+  it('maps seven visual intents to existing resources, ranks candidates and supports category intersection',()=>{
+    const compare=listResourcePresets({intent:'comparison'});expect(compare[0].id).toBe('comparison');expect(compare.every(x=>x.visualIntents.includes('comparison'))).toBe(true);
+    expect(listResourcePresets({intent:'comparison',category:'pip'}).map(x=>x.id)).toEqual(['comparison']);
+    expect(listResourcePresets({intent:'process'}).map(x=>x.id)).toContain('od_editorial_review_pins');
+    expect(listResourcePresets({query:'展示证据'}).map(x=>x.id)).toContain('recording_focus');
   });
   it('publishes accurate parameter keys, constraints, and route distinctions',()=>{
     const all=resourcePresets;

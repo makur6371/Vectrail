@@ -210,8 +210,11 @@ export async function probeMediaAsset(filePath: string): Promise<MediaAsset> {
       ['-v', 'quiet', '-print_format', 'json', '-show_streams', resolved],
       { windowsHide: true }
     );
-    const info = JSON.parse(stdout) as { streams?: Array<{ width?: number; height?: number }> };
+    const info = JSON.parse(stdout) as { streams?: Array<{ width?: number; height?: number; pix_fmt?: string }> };
     const vs = info.streams?.[0];
+    // Preserve explicit still-image alpha metadata for native cutout overlays.
+    const imagePixFmt = (vs?.pix_fmt ?? '').toLowerCase();
+    const hasImageAlpha = /^(?:yuva|gbrap|rgba|bgra|argb|abgr|ya8|ya16)/.test(imagePixFmt);
     return {
       id: newId(),
       path: resolved,
@@ -222,6 +225,7 @@ export async function probeMediaAsset(filePath: string): Promise<MediaAsset> {
       height: vs?.height ?? 1080,
       fps: 30,
       hasAudio: false,
+      ...(hasImageAlpha ? { hasAlpha: true } : {}),
     };
   }
 
@@ -239,6 +243,7 @@ export async function probeMediaAsset(filePath: string): Promise<MediaAsset> {
       avg_frame_rate?: string;
       r_frame_rate?: string;
       duration?: string;
+      nb_frames?: string;
       pix_fmt?: string;
       tags?: Record<string, string>;
     }>;
@@ -251,15 +256,33 @@ export async function probeMediaAsset(filePath: string): Promise<MediaAsset> {
   const hasAlpha =
     vPixFmt.startsWith('yuva') || vPixFmt === 'rgba' || vPixFmt === 'bgra' || alphaTag === '1' || alphaTag === 'true';
   const kind: MediaKind = vStream && !AUDIO_EXTS.has(ext) ? 'video' : 'audio';
-  let duration = Number.parseFloat(info.format?.duration ?? vStream?.duration ?? aStream?.duration ?? '0') || 0;
-  if (duration <= 0) duration = 1;
-
-  let fps = 30;
-  const rateStr = vStream?.avg_frame_rate || vStream?.r_frame_rate;
-  if (rateStr && rateStr.includes('/')) {
-    const [num, den] = rateStr.split('/').map(Number);
-    if (num > 0 && den > 0) fps = standardFPS(num / den);
-  }
+  // A container can outlive its picture stream (e.g. an AAC tail).
+  // Using that longer duration for the visual clip creates black frames at cuts.
+  const positive = (value?: string): number => {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  };
+  const taggedDuration = (stream?: (typeof streams)[number]): number => {
+    const tag = Object.entries(stream?.tags ?? {}).find(([key]) => key.toUpperCase() === 'DURATION')?.[1];
+    const match = tag?.match(/^(\d+):(\d{2}):(\d{2}(?:\.\d+)?)$/);
+    return match ? Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]) : 0;
+  };
+  const streamDuration = (stream?: (typeof streams)[number]) =>
+    positive(stream?.duration) || taggedDuration(stream);
+  const rate = (value?: string): number => {
+    const [num, den] = (value ?? '').split('/').map(Number);
+    return Number.isFinite(num) && num > 0 && Number.isFinite(den) && den > 0 ? num / den : 0;
+  };
+  const averageFps = rate(vStream?.avg_frame_rate);
+  const rawFps = averageFps || rate(vStream?.r_frame_rate);
+  const fps = rawFps > 0 ? standardFPS(rawFps) : 30;
+  const frames = positive(vStream?.nb_frames);
+  const framesDuration = averageFps > 0 && frames > 0 ? frames / averageFps : 0;
+  const formatDuration = positive(info.format?.duration);
+  // Preserve video stream length; linked audio deliberately shares the visual clip's duration.
+  const duration = (kind === 'video'
+    ? streamDuration(vStream) || framesDuration || formatDuration || streamDuration(aStream)
+    : formatDuration || streamDuration(aStream) || streamDuration(vStream)) || 1;
 
   return {
     id: newId(),
@@ -870,4 +893,222 @@ export async function measureAudioLoudness(filePath: string): Promise<AudioLoudn
   } catch {
     return {};
   }
+}
+
+// Keep file-backed filters even for short graphs: input paths also consume the Windows command-line budget.
+let filterFlagCache: { bin: string; flag: '-/filter_complex' | '-filter_complex_script' } | undefined;
+export async function getFilterComplexFileFlag(): Promise<'-/filter_complex' | '-filter_complex_script'> {
+  if (filterFlagCache?.bin === FFMPEG_BIN) return filterFlagCache.flag;
+  const { stdout } = await execFileAsync(FFMPEG_BIN, ['-version'], { windowsHide: true, timeout: 6000 });
+  const match = stdout.match(/ffmpeg version (?:n)?(\d+)/i);
+  const flag = match && Number(match[1]) >= 7 ? '-/filter_complex' : '-filter_complex_script';
+  filterFlagCache = { bin: FFMPEG_BIN, flag };
+  return flag;
+}
+
+export interface ExportQaBlackSegment {
+  start: number;
+  end: number;
+  duration: number;
+}
+
+export interface ExportQaReport {
+  ok: boolean;
+  filePath: string;
+  sizeBytes: number;
+  duration?: number;
+  bitRate?: number;
+  video?: {
+    codec?: string;
+    width?: number;
+    height?: number;
+    rFrameRate?: string;
+    avgFrameRate?: string;
+    fps?: number;
+    avgFps?: number;
+    nbFrames?: number;
+    isCfr?: boolean;
+  };
+  audio?: {
+    codec?: string;
+    sampleRate?: number;
+    channels?: number;
+  };
+  blackSegments: ExportQaBlackSegment[];
+  warnings: string[];
+  notes: string[];
+}
+
+function parseRationalFps(raw?: string): number | undefined {
+  if (!raw) return undefined;
+  const parts = raw.split('/');
+  if (parts.length === 2) {
+    const num = Number(parts[0]);
+    const den = Number(parts[1]);
+    if (Number.isFinite(num) && num > 0 && Number.isFinite(den) && den > 0) return num / den;
+    return undefined;
+  }
+  const val = Number(raw);
+  return Number.isFinite(val) && val > 0 ? val : undefined;
+}
+
+export async function inspectExportQa(
+  filePath: string,
+  options?: {
+    minBlackDuration?: number;
+    blackPixelThreshold?: number;
+    expectedFps?: number;
+    expectedWidth?: number;
+    expectedHeight?: number;
+    expectedSampleRate?: number;
+    timeoutMs?: number;
+  }
+): Promise<ExportQaReport> {
+  if (!filePath || !fs.existsSync(filePath)) {
+    throw new Error(`Export file not found: ${filePath}`);
+  }
+  const stat = fs.statSync(filePath);
+  if (!stat.isFile() || stat.size === 0) throw new Error('Export QA requires a nonempty regular file.');
+  const warnings: string[] = [];
+  const notes: string[] = [];
+  if (stat.size <= 0) {
+    warnings.push('Export file is empty (0 bytes).');
+  }
+
+  const timeoutMs = Math.max(1000, Math.min(120000, options?.timeoutMs ?? 120000));
+  const { stdout: probeOut } = await execFileAsync(
+    FFPROBE_BIN,
+    [
+      '-v', 'error',
+      '-show_entries', 'format=duration,bit_rate,size:stream=codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,sample_rate,channels,nb_frames',
+      '-of', 'json',
+      filePath,
+    ],
+    { windowsHide: true, timeout: 30000, maxBuffer: 4 * 1024 * 1024 }
+  );
+  const probe = JSON.parse(probeOut) as {
+    format?: { duration?: string; bit_rate?: string };
+    streams?: Array<{
+      codec_type?: string;
+      codec_name?: string;
+      width?: number;
+      height?: number;
+      r_frame_rate?: string;
+      avg_frame_rate?: string;
+      sample_rate?: string;
+      channels?: number;
+      nb_frames?: string;
+    }>;
+  };
+  const vStream = probe.streams?.find((s) => s.codec_type === 'video');
+  const aStream = probe.streams?.find((s) => s.codec_type === 'audio');
+
+  const durationRaw = Number(probe.format?.duration);
+  const bitRateRaw = Number(probe.format?.bit_rate);
+  const duration = Number.isFinite(durationRaw) ? Math.round(durationRaw * 1000) / 1000 : undefined;
+  const bitRate = Number.isFinite(bitRateRaw) ? Math.round(bitRateRaw) : undefined;
+
+  if (!vStream && !aStream) warnings.push('No audio or video streams found.');
+  if (!vStream && (options?.expectedWidth || options?.expectedHeight || options?.expectedFps)) warnings.push('Expected video stream was not found.');
+  if (!aStream && options?.expectedSampleRate) warnings.push('Expected audio stream was not found.');
+  let video: ExportQaReport['video'];
+  if (vStream) {
+    const fps = parseRationalFps(vStream.r_frame_rate);
+    const avgFps = parseRationalFps(vStream.avg_frame_rate);
+    const nbFramesRaw = Number(vStream.nb_frames);
+    const isCfr = fps !== undefined && avgFps !== undefined ? Math.abs(fps - avgFps) <= 0.05 : undefined;
+    video = {
+      codec: vStream.codec_name,
+      width: vStream.width,
+      height: vStream.height,
+      rFrameRate: vStream.r_frame_rate,
+      avgFrameRate: vStream.avg_frame_rate,
+      fps: fps !== undefined ? Math.round(fps * 1000) / 1000 : undefined,
+      avgFps: avgFps !== undefined ? Math.round(avgFps * 1000) / 1000 : undefined,
+      nbFrames: Number.isFinite(nbFramesRaw) ? nbFramesRaw : undefined,
+      isCfr,
+    };
+    notes.push('CFR/VFR is estimated from stream-level frame rates, not verified frame-by-frame.');
+    if (isCfr === false) {
+      warnings.push(`Video appears VFR (r_frame_rate=${vStream.r_frame_rate}, avg_frame_rate=${vStream.avg_frame_rate}).`);
+    }
+    if (options?.expectedFps && (avgFps === undefined || Math.abs(avgFps - options.expectedFps) > 0.1)) {
+      warnings.push(`Video fps ${video.fps} differs from expected ${options.expectedFps}.`);
+    }
+    if (options?.expectedWidth && vStream.width && vStream.width !== options.expectedWidth) {
+      warnings.push(`Video width ${vStream.width} differs from expected ${options.expectedWidth}.`);
+    }
+    if (options?.expectedHeight && vStream.height && vStream.height !== options.expectedHeight) {
+      warnings.push(`Video height ${vStream.height} differs from expected ${options.expectedHeight}.`);
+    }
+  }
+
+  let audio: ExportQaReport['audio'];
+  if (aStream) {
+    const srRaw = Number(aStream.sample_rate);
+    const sampleRate = Number.isFinite(srRaw) ? srRaw : undefined;
+    audio = {
+      codec: aStream.codec_name,
+      sampleRate,
+      channels: aStream.channels,
+    };
+    const expectedSr = options?.expectedSampleRate;
+    if (expectedSr !== undefined && sampleRate !== expectedSr) {
+      warnings.push(`Audio sample rate is ${sampleRate} Hz (expected ${expectedSr} Hz).`);
+    }
+  }
+
+  const blackSegments: ExportQaBlackSegment[] = [];
+  if (vStream) {
+    const minBlack = Math.min(5, Math.max(0.005, Number.isFinite(options?.minBlackDuration) ? options!.minBlackDuration! : 0.01));
+    const pixTh = Math.min(0.5, Math.max(0.01, Number.isFinite(options?.blackPixelThreshold) ? options!.blackPixelThreshold! : 0.10));
+    const bdArgs = [
+      '-hide_banner',
+      '-nostats',
+      '-i', filePath,
+      '-map', '0:v:0',
+      '-vf', `blackdetect=d=${minBlack}:pix_th=${pixTh}`,
+      '-an',
+      '-f', 'null',
+      '-',
+    ];
+    let stderr = '';
+    try {
+      const res = await execFileAsync(FFMPEG_BIN, bdArgs, {
+        windowsHide: true,
+        timeout: timeoutMs,
+        maxBuffer: 8 * 1024 * 1024,
+      });
+      stderr = res.stderr ?? '';
+    } catch (err: unknown) {
+      const e = err as { stderr?: string; message?: string };
+      stderr = e?.stderr ?? '';
+      warnings.push(`blackdetect exited early: ${e?.message ?? 'unknown error'}`);
+    }
+    for (const m of stderr.matchAll(/black_start:([\d.]+)\s+black_end:([\d.]+)\s+black_duration:([\d.]+)/g)) {
+      blackSegments.push({
+        start: Math.round(Number(m[1]) * 1000) / 1000,
+        end: Math.round(Number(m[2]) * 1000) / 1000,
+        duration: Math.round(Number(m[3]) * 1000) / 1000,
+      });
+    }
+    if (blackSegments.length > 0) {
+      notes.push(
+        `Detected ${blackSegments.length} black segment(s); intentional black intros/outros or dipToBlack transitions may also appear here.`
+      );
+    }
+  }
+
+  return {
+    ok: warnings.length === 0 && blackSegments.length === 0,
+    filePath,
+    sizeBytes: stat.size,
+    duration,
+    bitRate,
+    video,
+    audio,
+    blackSegments,
+    warnings,
+    notes,
+  };
 }

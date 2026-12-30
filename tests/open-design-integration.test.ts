@@ -28,7 +28,7 @@ function fixture(){
 afterEach(()=>{vi.restoreAllMocks();vi.unstubAllGlobals();});
 describe('OpenDesign resource integration',()=>{
   it('adds all searchable graphics and builds actual deterministic HTML without project mutation',()=>{
-    expect(openDesignPresets.length).toBeGreaterThanOrEqual(24);expect(resourcePresets).toHaveLength(50+openDesignPresets.length);
+    expect(openDesignPresets.length).toBeGreaterThanOrEqual(24);expect(resourcePresets).toHaveLength(58+openDesignPresets.length);
     expect(searchResourcePresets('graphic','OpenDesign')).toHaveLength(openDesignPresets.length);
     expect(BUILTIN_VERTICAL_SKILLS.find(s=>s.id==='open-design-code-motion')).toBeTruthy();
     const project=createEmptyProject(640,360,24);const snapshot=JSON.stringify(project);

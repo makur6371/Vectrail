@@ -72,7 +72,7 @@ Vectrail is a native Windows video studio (MIT open source) built around **4 cor
 
 ### Plugins and extension marketplace
 
-Vectrail includes **5 registered runtime plugins**, **1 built-in editing template engine**, and **3 roadmap cards** in the marketplace.
+Vectrail includes **6 registered runtime plugins** (including an unreleased iPhone import Beta), **1 built-in editing template engine**, and **2 roadmap cards** in the marketplace.
 
 | Runtime plugin | Source |
 | --- | --- |
@@ -81,6 +81,7 @@ Vectrail includes **5 registered runtime plugins**, **1 built-in editing templat
 | Long-video highlight clipper | [Highlight clipper](src/main/plugins/highlight-clipper/) |
 | AI voiceover and multilingual dubbing | [Voice dubbing](src/main/plugins/voice-dubbing/) |
 | AI subject cutout (rembg) | [Subject cutout](src/main/plugins/rembg-matting/) |
+| iPhone/iPad original import (Beta) | [USB and LocalSend receiver](docs/IOS_IMPORT_GUIDE.md) |
 
 [Full plugin inventory and architecture](plugins/README.md) · [Plugin developer guide](src/main/plugins/README.md). The top-level plugins folder contains only packaged Python helpers, not every plugin implementation.
 
@@ -89,7 +90,9 @@ Vectrail includes **5 registered runtime plugins**, **1 built-in editing templat
 
 Open **Editing Resources** beside the media library to browse sound effects, backgrounds, captions, transitions, picture-in-picture layouts, keyframe effects, and motion components. Previewing a resource does not edit the timeline; apply only after choosing the target. Code Motion includes Three.js scenes and editable data-explainer templates. Some cards provide illustrative previews rather than full rendered results. These resources are included in the v1.3.1 release.
 
-**Development source (not yet a released binary):** 75 presets and 92 MCP tools. The resource library supports live playback for OpenDesign code motion, with pause, replay, and same-category switching. Agents use `list_editing_resources`, `get_editing_resource`, `apply_editing_resource`, and optional `preview_editing_resource` directly; the human Apply button and MCP use the same native resource executor. [Shared resource catalog and workflow](docs/EDITING_RESOURCE_CATALOG.md).
+**Development source (not yet a released binary):** 124 presets, including 66 code motion presets, 14 visual themes, and 92 MCP tools. A visual-intent filter helps humans and agents choose assets according to the purpose of each shot. The resource library supports live playback for OpenDesign code motion, with pause, replay, and same-category switching. Agents use `list_editing_resources`, `get_editing_resource`, `apply_editing_resource`, and optional `preview_editing_resource` directly; the human Apply button and MCP use the same native resource executor. [Shared resource catalog and workflow](docs/EDITING_RESOURCE_CATALOG.md).
+
+For version upgrades, see the [Windows upgrade guide](docs/UPGRADE_GUIDE.md).
 
 ## Download
 

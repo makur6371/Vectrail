@@ -63,6 +63,7 @@ import {
   testCloudAiConnection,
 } from './magic/agentConnect';
 import { PluginManager } from './plugins/manager';
+import { IosImportPlugin } from './plugins/ios-import/service';
 import { DjiWirelessImportService } from './plugins/dji-wireless-import/service';
 import { MediaImportService } from './plugins/media-import/service';
 import { HighlightClipperService } from './plugins/highlight-clipper/service';
@@ -123,6 +124,10 @@ if (process.argv.includes('--mcp')) {
     }
   });
   let mainWindow: BrowserWindow | null = null;
+  const iosImport = new IosImportPlugin(store,path.join(app.getPath('videos'),'Vectrail Imports','iPhone'),state=>{
+    if(mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('vectrail:ios-import-state',state);
+  });
+  pluginManager.register(iosImport);
 
   const gotSingleInstanceLock = app.requestSingleInstanceLock();
   if (!gotSingleInstanceLock) {
@@ -476,6 +481,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     });
   });
 
+  app.on('before-quit', () => { void iosImport.dispose(); });
   app.on('window-all-closed', () => {
     void pluginManager.disposeAll();
     mcpServer.stop();
@@ -845,6 +851,23 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   ipcMain.handle('vectrail:set-plugin-enabled', (_e, pluginId: string, enabled: boolean) =>
     pluginManager.setEnabled(pluginId, enabled)
   );
+  // Device reads / LAN listening require the visible editor's explicit UI invocation.
+  const registerIos = (name:string,handler:(...args:any[])=>unknown)=>ipcMain.handle('vectrail:ios-'+name,(event,...args)=>{
+    if(!mainWindow||event.sender!==mainWindow.webContents||event.senderFrame!==mainWindow.webContents.mainFrame)throw new Error('Only the editor may control device import');
+    return handler(...args);
+  });
+  registerIos('open',()=>iosImport.openDialog());
+  registerIos('close',()=>iosImport.closeDialog());
+  registerIos('state',()=>iosImport.snapshot());
+  registerIos('scan-usb',()=>iosImport.scanUsb());
+  registerIos('list-media',(deviceId:string)=>iosImport.listUsbMedia(deviceId));
+  registerIos('copy',(deviceId:string,ids:string[])=>iosImport.copyUsb(deviceId,ids));
+  registerIos('cancel-usb',()=>iosImport.cancelUsb());
+  registerIos('start-wifi',(host:string)=>iosImport.startWifi(host));
+  registerIos('approve',(sessionId:string)=>iosImport.confirmWifi(sessionId,true));
+  registerIos('reject',(sessionId:string)=>iosImport.confirmWifi(sessionId,false));
+  registerIos('stop-wifi',()=>iosImport.stopWifi());
+  registerIos('import',(ids:string[])=>iosImport.importSelected(ids));
   ipcMain.handle('vectrail:dji-get-state', () => djiPlugin.snapshot());
   ipcMain.handle('vectrail:dji-refresh-env', () => djiPlugin.refreshEnvironment());
   ipcMain.handle('vectrail:dji-install-bleak', () => djiPlugin.installBleakDependency());

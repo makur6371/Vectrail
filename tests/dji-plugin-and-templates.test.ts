@@ -639,7 +639,10 @@ describe('Versioning and Plugin Marketplace catalog', () => {
   it('reads unified version from package.json and keeps marketplace catalog consistent', () => {
     const pkg = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8')) as { version: string };
     expect(getVectrailVersion()).toBe(pkg.version);
-    expect(pkg.version).toBe('1.3.1');
+    expect(pkg.version).toMatch(/^\d+\.\d+\.\d+$/);
+    const lock = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package-lock.json'), 'utf8'));
+    expect(lock.version).toBe(pkg.version);
+    expect(lock.packages[''].version).toBe(pkg.version);
 
     const ids = new Set(PLUGIN_MARKETPLACE_CATALOG.map((p) => p.id));
     expect(ids.size).toBe(PLUGIN_MARKETPLACE_CATALOG.length);

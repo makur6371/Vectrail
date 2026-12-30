@@ -1,3 +1,4 @@
+import { originalMotionInput } from '../../shared/originalMotionInputs';
 import { getOpenDesignPreset, supportsOpenDesignImage, type OpenDesignClipSettings } from '../../shared/openDesignPresets';
 import { openDesignMotionThemes, getOpenDesignMotionTheme } from '../../shared/openDesignMotionThemes';
 import { useEffect, useRef, useState } from 'react';
@@ -10,6 +11,10 @@ import { normalizeReferencePointer, normalizeReferenceTitle, type ReferenceTitle
 import { appendDataExplainer, DATA_EXPLAINER_ID, type DataExplainerOptions } from '../../shared/referenceDataExplainer';
 import { appendJackTemplate } from '../../shared/referenceJack';
 import { appendPikaGallery, PIKA_ID } from '../../shared/referencePika';
+import { appendChapterAvatarRail,chapterRailAnchors } from '../../shared/referenceChapterRail';
+import { appendProofBoard,PROOF_BOARD_ID,proofBoardColors,proofBoardLayout } from '../../shared/referenceProofBoard';
+import { appendTalkingHeadLayout,getTalkingHeadLayout } from '../../shared/talkingHeadLayoutPresets';
+import { TalkingHeadLayoutPreview } from './TalkingHeadLayoutPreview';
 import { appendSuperDouTemplate } from '../../shared/referenceSuperDou';
 import type { ReferenceSound, ReferenceToolInput } from '../../shared/referenceTools';
 import { normalizeZhouReference, ZHOU_BACKDROPS, type ZhouReferenceKind } from '../../shared/referenceZhou';
@@ -17,7 +22,8 @@ import type { CaptionPreset, Clip, Project, TransitionKind } from '../../shared/
 import { DataExplainerPreview } from './DataExplainerPreview';
 import { PikaGalleryPreview, ResourcePreview } from './ResourcePreview';
 import { OpenDesignLivePreview } from './OpenDesignLivePreview';
-import { resourceCategories, searchResourcePresets, getResourcePreset, createResourceValues, type ResourceValues, type ResourceCategory, type ResourcePreset } from './resourceCatalog';
+import { resourceCategories, listResourcePresets, visualIntents, getResourcePreset, createResourceValues, type ResourceValues, type ResourceCategory, type ResourcePreset } from './resourceCatalog';
+import type { VisualIntentId } from '../../shared/visualIntentCatalog';
 
 export { createResourceValues, type ResourceValues };
 
@@ -32,8 +38,9 @@ export function EditingResourceBrowser({ zh, selected, onSelect, onClose, locked
 }) {
   const [category, setCategory] = useState<ResourceCategory>('background');
   const [query, setQuery] = useState('');
-  useEffect(()=>{ if(selected && selected.category!==category){setCategory(selected.category);setQuery('');} },[selected?.id]);
-  const entries = searchResourcePresets(category, query);
+  const [intent,setIntent]=useState<VisualIntentId|''>('');
+  useEffect(()=>{ if(!intent && selected && selected.category!==category){setCategory(selected.category);setQuery('');} },[selected?.id,intent]);
+  const entries = listResourcePresets({category:intent?undefined:category,query,intent:intent||undefined});
   const selectedIndex = entries.findIndex(p=>p.id===selected?.id);
   const prev=selectedIndex>0?entries[selectedIndex-1]:undefined;
   const next=selectedIndex>=0?entries[selectedIndex+1]:entries[0];
@@ -45,12 +52,18 @@ export function EditingResourceBrowser({ zh, selected, onSelect, onClose, locked
       <p className="mt-1 text-[10px]" style={{ color: 'var(--text-dim)' }}>{zh ? '先选样式看效果，再套用' : 'Select to preview, then apply'}</p>
       <div className="mt-2 flex flex-wrap gap-1" aria-label={zh ? '资源分类' : 'Resource categories'}>
         {resourceCategories.map(([id, cn, en]) => { const Icon = icons[id]; return <button key={id} type="button"
-          disabled={locked} aria-pressed={category === id} onClick={() => { if (category !== id) { setCategory(id); setQuery(''); onSelect(null); } }}
+          disabled={locked} aria-pressed={!intent && category === id} onClick={() => { if (intent || category !== id) { setIntent(''); setCategory(id); setQuery(''); onSelect(null); } }}
           className="vt-btn inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[10px]"
-          style={category === id ? { borderColor: 'var(--accent)', color: 'var(--accent)', background: 'var(--raised)' } : undefined}>
+          style={!intent && category === id ? { borderColor: 'var(--accent)', color: 'var(--accent)', background: 'var(--raised)' } : undefined}>
           <Icon size={12}/>{zh ? cn : en}
         </button>; })}
       </div>
+      <label className="mt-2 flex items-center gap-1.5 text-[10px]" style={{color:'var(--text-dim)'}}>{zh?'画面目的':'Visual intent'}
+        <select className="vt-input min-w-0 flex-1" aria-label={zh?'按画面目的筛选':'Filter by visual intent'} disabled={locked} value={intent} onChange={e=>{setIntent(e.currentTarget.value as VisualIntentId|'');setQuery('');onSelect(null);}}>
+          <option value="">{zh?'按分类浏览':'Browse by category'}</option>
+          {visualIntents.map(x=><option key={x.id} value={x.id}>{zh?x.zh:x.en}</option>)}
+        </select>
+      </label>
       <label className="mt-2 flex items-center gap-1.5" style={{ color: 'var(--text-dim)' }}>
         <Search size={13}/><input className="vt-input min-w-0 flex-1" value={query} onChange={e => setQuery(e.currentTarget.value)}
           aria-label={zh ? '搜索当前资源分类' : 'Search current resource category'} placeholder={zh ? '搜索当前分类' : 'Search this category'}/>
@@ -93,6 +106,19 @@ function dataOptions(v: ResourceValues): DataExplainerOptions {
 
 export function openDesignSettings(p: ResourcePreset, v: ResourceValues): OpenDesignClipSettings {
   return { presetId:p.id, title:v.title, subtitle:v.subtitle, accentColor:v.primary, duration:v.duration, themeId:v.themeId, imageAssetId: v.assetId || undefined };
+}
+function ChapterRailPreview({values,project,paused,zh}:{values:ResourceValues;project:Project;paused:boolean;zh:boolean}){
+ const [elapsed,setElapsed]=useState(0);
+ useEffect(()=>{setElapsed(0)},[values.title,values.subtitle,values.duration,values.assetId]);
+ useEffect(()=>{if(paused)return;const t=window.setInterval(()=>setElapsed(x=>(x+.08)%8),80);return()=>window.clearInterval(t)},[paused]);
+ let rail:ReturnType<typeof chapterRailAnchors>;
+ try{rail=chapterRailAnchors(values.title,values.subtitle,values.duration,project.fps)}catch(e){return <p className="p-4 text-xs">{String(e)}</p>}
+ const time=elapsed/8*rail.end,active=Math.max(0,rail.times.filter(t=>t<=time).length-1),n=rail.labels.length,ratio=project.width/project.height;
+ const a=project.assets.find(a=>a.id===values.assetId&&a.kind==='image'),href=a?'vectrail-media://local?path='+encodeURIComponent(a.playablePath||a.path):'';
+ return <div className="relative overflow-hidden" style={{width:'min(100%,42rem,calc(100cqh * '+ratio+'))',aspectRatio:ratio,background:'#262626'}}>
+ <div className="absolute flex rounded-full overflow-hidden" style={{top:'8.75%',left:'7%',width:'86%',height:ratio<1?'3.5%':'5.5%',background:'#393630'}}>{rail.labels.map((label,i)=><div key={i} className="flex-1 text-center truncate flex items-center justify-center rounded-full" style={{background:i===active?'#F8EAD0':'transparent',color:i===active?'#312D27':'#FFF5E6',fontSize:'clamp(7px,1.5cqh,15px)'}}>{label}</div>)}</div>
+ <div className="absolute rounded-full overflow-hidden" style={{top:'4%',left:(.07+.86*(active+.5)/n)*100+'%',transform:'translateX(-50%)',transition:'left .18s ease',width:Math.min(7.8,7.8/ratio)+'%',aspectRatio:1,background:'#F8EAD0',border:'1px solid white'}}>{href&&<img className="w-full h-full object-cover" src={href} alt={a?.name}/>}</div>
+ <div className="absolute inset-x-0 bottom-[8%] text-center text-xs text-white">{zh?'章节导航示意 · 8秒加速预览':'CHAPTER RAIL / 8s compressed preview'}</div></div>;
 }
 function NativePreview({ preset, values, zh, project, replay, paused }: {
   preset: ResourcePreset; values: ResourceValues; zh: boolean; project: Project; replay: number; paused:boolean;
@@ -140,6 +166,27 @@ function NativePreview({ preset, values, zh, project, replay, paused }: {
       : src ? <img src={src} draggable={false} alt={zh ? preset.titleZh + '预览' : preset.titleEn + ' preview'} className="max-h-full w-full object-contain"/>
         : <span role="status" className="text-xs">{zh ? '加载预览…' : 'Loading preview…'}</span>}
   </div>;
+  if(preset.id==='chapter'&&(values.subtitle.trim()||values.assetId))return <ChapterRailPreview key={replay} values={values} project={project} paused={paused} zh={zh}/>;
+  if(getTalkingHeadLayout(preset.id))return <TalkingHeadLayoutPreview id={preset.id} zh={zh} project={project} paused={paused} values={{title:values.title,subtitle:values.subtitle,unit:values.unit,primary:values.primary,secondary:values.secondary,duration:values.duration,presenterAssetId:values.assetId,visualAssetId:values.secondAssetId,backgroundAssetId:values.thirdAssetId}}/>;
+  if(preset.id===PROOF_BOARD_ID){
+    const layout=proofBoardLayout(project.width,project.height);
+    const L=(zhText:string,en:string)=>zh?zhText:en;
+    const pane=(id:string|undefined,b:typeof layout.left,label:string)=>{
+      const a=project.assets.find(a=>a.id===id&&a.kind!=='audio');const href=a?'vectrail-media://local?path='+encodeURIComponent(a.playablePath||a.path):'';
+      return <div style={{position:'absolute',left:(b.x-b.w/2)*100+'%',top:(b.y-b.h/2)*100+'%',width:b.w*100+'%',height:b.h*100+'%',background:proofBoardColors.panel,border:'2px solid '+proofBoardColors.frame,borderRadius:'4%',boxShadow:'3px 4px 8px #0004'}}>
+        <div style={{position:'absolute',bottom:'100%',width:'100%',textAlign:'center',color:proofBoardColors.ink,fontSize:'clamp(8px,1.6cqh,15px)',fontWeight:700}}>{label}</div>
+        <div className="h-full w-full overflow-hidden rounded" style={{display:'grid',placeItems:'center'}}>
+         {a?.kind==='image'?<img src={href} alt={a.name} className="h-full w-full object-contain"/>:a?.kind==='video'?<video src={href} muted autoPlay={!paused} loop playsInline aria-label={a.name} className="h-full w-full object-contain"/>:<small className="text-center text-white">{L('等待素材','ADD MEDIA')}</small>}
+        </div>
+      </div>
+    };
+    const ratio=project.width/project.height;
+    return <div className="relative overflow-hidden" style={{width:'min(100%, 42rem, calc(100cqh * '+ratio+'))',aspectRatio:ratio,background:values.primary,color:proofBoardColors.ink}}>
+      <div className="absolute left-[8%] right-[8%] text-center font-bold" style={{top:(layout.titleY-.024)*100+'%',fontSize:'clamp(10px,3.4cqh,24px)'}}>{values.title||L('口播 · 前后对照','EDIT / BEFORE & AFTER')}</div>
+      {pane(values.assetId,layout.left,L('原始口播','ORIGINAL'))}{pane(values.secondAssetId,layout.right,L('精剪成片','EDITED'))}{pane(values.thirdAssetId,layout.timeline,L('真实时间线','TIMELINE'))}
+      <div className="absolute bottom-[3%] w-full text-center" style={{fontSize:'clamp(8px,1.5cqh,14px)'}}>{L('布局示意 · 实际同步待核对','LAYOUT PREVIEW / VERIFY SYNC')}</div>
+    </div>;
+  }
   if (preset.id === DATA_EXPLAINER_ID) return <DataExplainerPreview key={replay} paused={paused} options={dataOptions(values)}
     canvasWidth={project.width} canvasHeight={project.height} fps={project.fps} zh={zh}
     source={previewAsset && href ? { href, video:previewAsset.kind==='video', name:previewAsset.name } : undefined}/>;
@@ -185,7 +232,7 @@ export function EditingResourceStage(props: { preset: ResourcePreset; values: Re
     const root=demoRef.current;if(!root)return;
     root.querySelectorAll('svg').forEach(svg=>{if(paused)svg.pauseAnimations?.();else svg.unpauseAnimations?.();});
     root.querySelectorAll('video').forEach(video=>{if(paused)video.pause();else void video.play().catch(()=>{});});
-  },[paused,replay,actual,preset.id,props.values.assetId]);
+  },[paused,replay,actual,preset.id,props.values.assetId,props.values.secondAssetId,props.values.thirdAssetId]);
   return <section className="absolute inset-0 z-10 flex min-h-0 flex-col" style={{ background: 'var(--bg)' }}
     aria-label={zh ? '资源预览区' : 'Resource preview stage'}>
     <header className="flex shrink-0 items-center justify-between gap-2 border-b px-3 py-2" style={{ borderColor: 'var(--stroke)' }}>
@@ -279,8 +326,10 @@ export function EditingResourceSettings({ preset: p, values: v, zh, project, pla
     : L('选一个未锁定、且没有关键帧的图片或视频片段。', 'Select a video/image clip without keyframes on an unlocked track.');
   const needsKeyword = isKeyword && !splitWords(v.title).length;
   const missingCaption=isKeyword&&!project.clips.some(c=>c.captioned);
-  const primaryEnabled = isOpenDesign || isData || p.category === 'background' || needsSource || isThree || p.id === 'pointer';
-  const titleEnabled = isOpenDesign || isData || isJack || isPika || isThree || isKeyword || ['paragraph','comparison','chapter','pointer','recording_focus'].includes(p.id);
+  const isProofBoard=p.id===PROOF_BOARD_ID;
+  const talkingHead=getTalkingHeadLayout(p.id);
+  const primaryEnabled = Boolean(talkingHead) || isProofBoard || isOpenDesign || isData || p.category === 'background' || needsSource || isThree || p.id === 'pointer';
+  const titleEnabled = Boolean(talkingHead) || isProofBoard || isOpenDesign || isData || isJack || isPika || isThree || isKeyword || ['paragraph','comparison','chapter','pointer','recording_focus'].includes(p.id);
   const notice = isOpenDesign && v.replaceClipId ? L('重新渲染所选动效片段','Re-render selected motion clip') : noTarget ? (v.targetId || selectedIds.length > 1 ? L('请在上方明确选择一个有效片段。', 'Choose one eligible clip above.') : missingTarget) : missingCaption ? L('先为至少一个时间线片段启用字幕。','Enable captions on at least one timeline clip first.') : needsKeyword ? L('输入需要描边的词；套用前须生成并启用词级字幕。', 'Enter keywords; enable word-timed captions before applying.')
     : needsSource && !source.some(a => a.id === v.assetId) ? L('先从素材库导入并选择一段图片或视频。', 'Import and select an image or video from your media.')
       : p.category === 'caption' ? L('更新项目字幕样式，不新增字幕内容。', 'Changes the project caption style, not the transcript.')
@@ -289,7 +338,7 @@ export function EditingResourceSettings({ preset: p, values: v, zh, project, pla
   const field = (key: 'duration' | 'speed' | 'gain' | 'size' | 'x' | 'y', label: string, min: number, max: number, step: number) =>
     <label className="block text-xs">{label}<input className="vt-input mt-1 w-full" type="number" min={schema?.parameters.find(x=>x.key===key)?.min??min} max={schema?.parameters.find(x=>x.key===key)?.max??max} step={step} value={v[key]}
       onChange={e => { const value = e.currentTarget.valueAsNumber; if (Number.isFinite(value)) onChange({ [key]: value }); }}/></label>;
-  const media = (key: 'assetId'|'secondAssetId', title: string) => <label className="block text-xs">{title}
+  const media = (key: 'assetId'|'secondAssetId'|'thirdAssetId', title: string) => <label className="block text-xs">{title}
     <select className="vt-input mt-1 w-full" value={v[key]} onChange={e => onChange({ [key]: e.currentTarget.value })}>
       <option value="">{needsSource ? L('选择素材', 'Select media') : isData ? L('不加人物圆窗','No presenter inset') : L('使用占位画面', 'Use placeholder')}</option>
       {source.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
@@ -310,13 +359,16 @@ export function EditingResourceSettings({ preset: p, values: v, zh, project, pla
         {(needsSource || isData || isJack || isPika || isThree || p.id === 'paragraph' || p.id === 'comparison' || p.id === 'warm_room') &&
           media('assetId', p.id === 'comparison' ? L('左侧素材', 'Left media') : isData ? L('讲解人素材（可选）','Presenter media (optional)') : L('使用素材', 'Source media'))}
         {p.id === 'comparison' && media('secondAssetId', L('右侧素材','Right media'))}
+        {p.id==='chapter' && <><label className="block text-xs">{L('真实章节起点（秒，| 分隔）','Real chapter starts (seconds; | separated)')}<input className="vt-input mt-1 w-full" value={v.subtitle} placeholder="0|10|32|53" onChange={e=>onChange({subtitle:e.currentTarget.value})}/></label><label className="block text-xs">{L('头像图片（可选）','Avatar image (optional)')}<select className="vt-input mt-1 w-full" value={v.assetId} onChange={e=>onChange({assetId:e.currentTarget.value})}><option value="">{L('圆点标记','Dot marker')}</option>{project.assets.filter(a=>a.kind==='image').map(a=><option key={a.id} value={a.id}>{a.name}</option>)}</select></label><small>{L('填写与章节数一致的真实时间起点；留空保留原均分章节预设。','Supply a start for each chapter; blank uses the legacy evenly spaced preset.')}</small></>}
+        {talkingHead && <>{p.id!=='talking_head_spatial_labels'&&media('assetId',L('人物素材（透明抠像优先）','Presenter (alpha cutout preferred)'))}{media('secondAssetId',L('真实画面素材（可选）','Supporting visual (optional)'))}{media('thirdAssetId',L('背景素材（可选）','Backdrop (optional)'))}<label className="block text-xs">{L('字幕 / 解释文字','Subtitle / explanation')}<input className="vt-input mt-1 w-full" maxLength={42} value={v.subtitle} onChange={e=>onChange({subtitle:e.currentTarget.value})}/></label><label className="block text-xs">{p.id==='talking_head_spatial_labels'?L('关键词（用 | 分隔）','Keywords (| separated)'):L('补充标签','Supporting label')}<input className="vt-input mt-1 w-full" maxLength={50} value={v.unit} onChange={e=>onChange({unit:e.currentTarget.value})}/></label><small>{L('使用现有人物/实拍素材、文字和背景，套用后独立可编辑。不自动抠像或复制音频；非透明素材使用画中画。','Native editable media and text. No automatic cutout or duplicated audio; opaque media uses framed inset.')}</small></>}
+        {isProofBoard && <>{media('assetId',L('原始口播（可选）','Original (optional)'))}{media('secondAssetId',L('精剪成片（可选）','Edited (optional)'))}{media('thirdAssetId',L('真实时间线录屏/截图（可选）','Timeline capture (optional)'))}<small>{L('三个画面独立可编辑；不会导入重复音频，真实对照请先对齐两段素材。','All panes remain editable. No duplicate audio; align sources first.')}</small></>}
         {titleEnabled && <label className="block text-xs">{isKeyword ? L('关键词（逗号分隔）', 'Keywords (comma-separated)') : L('标题 / 文字', 'Title / text')}
           <input className="vt-input mt-1 w-full" maxLength={titleMax??32} value={v.title}
             placeholder={isKeyword ? L('例：关键帧，自动剪辑', 'e.g. motion, editing') : undefined} onChange={e => onChange({ title: e.currentTarget.value })}/>
         </label>}
         {isOpenDesign && <>
           {supportsOpenDesignImage(p.id) && <label className="block text-xs">{L("项目图片（可选）","Project image (optional)")}<select className="vt-input mt-1 w-full" value={v.assetId} onChange={e=>onChange({assetId:e.currentTarget.value})}><option value="">{L("使用预设图形","Use preset graphics")}</option>{v.assetId && !project.assets.some(a=>a.id===v.assetId&&a.kind==="image") && <option value={v.assetId} disabled>{L("原图片不可用","Original image unavailable")}</option>}{project.assets.filter(a=>a.kind==="image").map(a=><option key={a.id} value={a.id}>{a.name}</option>)}</select><small>{L("仅本地 PNG/JPEG/WebP，最多 2 MiB","Local PNG/JPEG/WebP only, max 2 MiB")}</small></label>}
-          <label className="block text-xs">{L('副标题','Subtitle')}<input className="vt-input mt-1 w-full" maxLength={160} value={v.subtitle} onChange={e=>onChange({subtitle:e.currentTarget.value})}/></label>
+          <label className="block text-xs">{originalMotionInput(p.id) ? L(originalMotionInput(p.id)!.subtitleZh,originalMotionInput(p.id)!.subtitleEn) : L('副标题','Subtitle')}<input className="vt-input mt-1 w-full" maxLength={160} value={v.subtitle} onChange={e=>onChange({subtitle:e.currentTarget.value})}/></label>
           <label className="block text-xs">{L('主题色调','Theme palette')}<select className="vt-input mt-1 w-full" value={v.themeId??getOpenDesignMotionTheme().id} onChange={e=>{const theme=getOpenDesignMotionTheme(e.currentTarget.value);onChange({themeId:theme.id,primary:theme.tokens.accent});}}>
             {openDesignMotionThemes.map(theme=><option key={theme.id} value={theme.id}>{L(theme.titleZh,theme.titleEn)}</option>)}
           </select></label>
@@ -341,7 +393,7 @@ export function EditingResourceSettings({ preset: p, values: v, zh, project, pla
           value={v.subtitle} onChange={e => onChange({ subtitle: e.currentTarget.value })}/></label>}
         {primaryEnabled && <div className="flex flex-wrap gap-3">
           <label className="flex items-center gap-1 text-xs">{L('主色', 'Main color')}<input type="color" value={v.primary} onChange={e => onChange({ primary: e.currentTarget.value })}/></label>
-          {(isData || isGrid || isZhouBackground || isThree) && <label className="flex items-center gap-1 text-xs">{L('辅色', 'Secondary color')}<input type="color" value={v.secondary}
+          {(talkingHead || isData || isGrid || isZhouBackground || isThree) && <label className="flex items-center gap-1 text-xs">{L('辅色', 'Secondary color')}<input type="color" value={v.secondary}
             onChange={e => onChange({ secondary: e.currentTarget.value })}/></label>}
         </div>}
         {p.category === 'caption' ? field('size', L('字号', 'Font size'), 14, 160, 1) : p.category === 'sound'
@@ -393,6 +445,7 @@ export async function applyResourcePreset(p: ResourcePreset, v: ResourceValues, 
   const duration = Math.min(30, Math.max(.04, v.duration));
   const grid = REFERENCE_GRIDS.find(g => g.id === p.id)?.grid;
   if (grid) return api.placeReferenceGrid(normalizeReferenceGrid({ ...grid, background: v.primary, line: v.secondary, speed: v.speed }), duration, L(p.titleZh, p.titleEn));
+  if(p.id==='chapter'&&(v.subtitle.trim()||v.assetId)){const next=appendChapterAvatarRail(current.project,{title:v.title,starts:v.subtitle,duration:v.duration,start:current.playhead,avatarId:v.assetId||undefined});return {snapshot:await api.mutateProject(next.project,true),clipId:next.firstClipId};}
   if (ZHOU_BACKDROPS.some(z => z.id === p.id) || p.id === 'chapter' || p.id === 'recording_focus') return api.applyZhouReference(zhouOptions(p, v));
   if (p.id === 'solid') {
     const draft = structuredClone(current.project);
@@ -425,6 +478,8 @@ export async function applyResourcePreset(p: ResourcePreset, v: ResourceValues, 
     const next=appendPikaGallery(current.project,{mode:v.unit==='lighting'?'lighting':'camera',duration,start:current.playhead,title:v.title,keyword:v.subtitle,assetId});
     return {snapshot:await api.mutateProject(next.project,true),clipId:next.firstClipId};
   }
+  if(getTalkingHeadLayout(p.id)){const next=appendTalkingHeadLayout(current.project,{id:p.id,start:current.playhead,duration,title:v.title,subtitle:v.subtitle,unit:v.unit,primary:v.primary,secondary:v.secondary,presenterAssetId:assetId,visualAssetId:v.secondAssetId||undefined,backgroundAssetId:v.thirdAssetId||undefined},zh);return {snapshot:await api.mutateProject(next.project,true),clipId:next.firstClipId};}
+  if(p.id===PROOF_BOARD_ID){const next=appendProofBoard(current.project,{title:v.title,duration,start:current.playhead,beforeAssetId:assetId,afterAssetId:v.secondAssetId||undefined,timelineAssetId:v.thirdAssetId||undefined,primary:v.primary},zh);return {snapshot:await api.mutateProject(next.project,true),clipId:next.firstClipId};}
   if (p.id === 'comparison' || p.id === 'paragraph') {
     const isCompare = p.id === 'comparison';
     const next = appendSuperDouTemplate(current.project, {

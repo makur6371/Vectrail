@@ -1,5 +1,7 @@
 import { ChildProcess, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import { MAKUR_MATERIALS_AGENT_GUIDANCE } from '../../shared/makurMaterials';
+import { VIDEO_STYLE_AGENT_GUIDANCE } from '../../shared/videoStyleLibrary';
 import os from 'node:os';
 import path from 'node:path';
 import { ProjectStore } from '../state';
@@ -319,7 +321,9 @@ async function runCloudAiMagic(
   const sysPrompt = [
     'You are the AI editing planner inside Vectrail (Windows non-linear video editor).',
     'Track names are V1, V2, ... and A1, A2, .... Always pass clip_id/clip_ids or asset_id from Project state.',
-    'Use apply_template when executing a template blueprint, run_mcp_batch for compound multi-step actions, and audit_cuts(auto_fix=true) at the end.',
+    VIDEO_STYLE_AGENT_GUIDANCE,
+    'This Cloud AI planning route passes textual tool results only; it cannot visually inspect image bytes. Never claim to have seen a frame, and explain when a human or vision-capable external MCP Agent needs to review actual pixels. In the first read-only round request video-style-library and both filtered skill lists together; read selected cards and inspect candidates before applying. Include text-based QA calls after edits in the same plan.',
+    'Use apply_template only if the selected blueprint fits the content; run_mcp_batch for compound multi-step actions, and audit_cuts after edits (do not auto-fix beyond the user’s requested scope).',
     'Convert the user editing request into a clean JSON sequence of up to 36 MCP tool calls.',
     'Respond ONLY with valid JSON: {"summary":"short human summary","steps":[{"tool":"tool_name","args":{...}}]}',
     'Available tools:',
@@ -330,12 +334,16 @@ async function runCloudAiMagic(
     'get_project',
     'list_media',
     'analyze_media',
+    'look_at_media',
     'get_transcript',
     'search_media',
     'list_looks',
     'get_ui_state',
     'list_skills',
     'get_skill',
+    'list_editing_resources',
+    'get_editing_resource',
+    'preview_editing_resource',
     'list_templates',
     'get_template',
     'get_frame',
@@ -350,7 +358,8 @@ async function runCloudAiMagic(
   const ranSteps: string[] = [];
   let finalSummary = '';
 
-  for (let round = 0; round < 4; round++) {
+  let maxRounds = 4;
+  for (let round = 0; round < maxRounds; round++) {
     if (ctrl?.aborted) {
       return { ok: false, summary: 'Stopped.', steps: ranSteps };
     }
@@ -463,8 +472,36 @@ async function runCloudAiMagic(
         throw err;
       }
       ranSteps.push(step.tool);
+      // Creative discovery can need separate master, selected-card, and resource contract rounds. Keep the existing limit for ordinary edits.
+      if ((step.tool === 'get_skill' && /^(video-style-|director-method-)/.test(String(step.args?.id ?? ''))) ||
+          (step.tool === 'list_skills' && ['video-style','director-method'].includes(String(step.args?.category ?? '')))) maxRounds = 7;
       const txt = out.filter((c) => c.type === 'text').map((c) => c.text ?? '').join('\n');
-      toolResults.push({ tool: step.tool, result: txt.slice(0, 1200) });
+      // Skills carry the actual decision rules. Truncating to 1200 characters
+      // made detailed style cards effectively unreadable in the cloud planner.
+      const limit = step.tool === 'get_skill' ? 20000
+        : step.tool === 'list_skills' ? 22000
+        : step.tool === 'get_editing_resource' ? 12000
+        : step.tool === 'list_editing_resources' ? 24000
+        : step.tool === 'get_transcript' ? 48000 : 1200;
+      let bounded = txt;
+      if (out.some(c => c.type === 'image')) bounded += '\n[Image bytes omitted in Cloud text-only planner; do not claim visual verification.]';
+      if (step.tool === 'list_editing_resources') {
+        try {
+          const parsed = JSON.parse(txt) as { resources?: Array<Record<string, unknown>>; count?: number };
+          if (Array.isArray(parsed.resources)) {
+            const candidates = parsed.resources.slice(0, 20).map(r => ({
+              id: r.id, titleZh: r.titleZh, titleEn: r.titleEn, category: r.category,
+              visualIntents: r.visualIntents, useCases: r.useCases, requires: r.requires,
+              previewFidelity: r.previewFidelity, mcpReady: r.mcpReady,
+            }));
+            bounded = JSON.stringify({ ...parsed, resources: candidates, candidatesShown: candidates.length,
+              detail: 'Read get_editing_resource for actual params; narrow the query to inspect further candidates.' });
+          }
+        } catch { /* Preserve the raw result on parse failure. */ }
+      }
+      toolResults.push({ tool: step.tool, result: bounded.length > limit
+        ? bounded.slice(0, limit) + '\n[truncated; request narrower results]'
+        : bounded });
       if (!readOnlyTools.has(step.tool)) didEdit = true;
       const batchFailure = readMcpBatchFailure(step.tool, txt);
       const resSummary = batchFailure ?? summarizeToolResult(txt);
@@ -486,7 +523,7 @@ async function runCloudAiMagic(
       );
       if (batchFailure) return { ok: false, summary: batchFailure, steps: ranSteps };
     }
-    if (didEdit || round === 3) break;
+    if (didEdit || round === maxRounds-1) break;
     messages.push(
       { role: 'assistant', content },
       {
@@ -891,8 +928,10 @@ export async function runMagicPrompt(
       const markerNote = markerNotes.length ? `Markers: ${markerNotes.join(', ')}. ` : '';
       const contextLine = targetClipIds.length ? `Target clip ids: ${targetClipIds.join(', ')}. ` : '';
       const speedGuidance = [
+        MAKUR_MATERIALS_AGENT_GUIDANCE,
+        VIDEO_STYLE_AGENT_GUIDANCE,
         'Live project snapshot is already provided below — do NOT spend round-trips calling get_project or list_media first.',
-        'Prefer run_mcp_batch to combine multi-step edits (supports "$prev.id"/"$steps.0.clip_id" refs) or apply_template for full blueprint replication, inspect multi-frame cuts once via inspect_timeline_strip or get_frame, and finish with audit_cuts(auto_fix=true).',
+        'Prefer run_mcp_batch to combine multi-step edits (supports "$prev.id"/"$steps.0.clip_id" refs) or apply_template for full blueprint replication, inspect multi-frame cuts once via inspect_timeline_strip or get_frame, and inspect cuts. Auto-fix only when explicitly within the requested edit boundary; do not alter surrounding shots.',
       ].join(' ');
       const fullPrompt = `You are editing in Vectrail for Windows via the vectrail MCP server. ${speedGuidance}\nProject snapshot: ${JSON.stringify(compactState)}\n${contextLine}User request: ${effectivePrompt}`;
       const fullPromptWithMentions = `${fullPrompt} ${mentionNote}${rangeNote}${markerNote}`.trim();

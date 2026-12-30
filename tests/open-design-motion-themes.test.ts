@@ -10,10 +10,10 @@ function contrast(a:string,b:string):number {
   return (values[0]+.05)/(values[1]+.05);
 }
 describe('OpenDesign-inspired original motion themes',()=>{
-  it('has twelve unique, bilingual, constrained visual themes',()=>{
-    expect(openDesignMotionThemes).toHaveLength(12);
-    expect(new Set(openDesignMotionThemes.map(t=>t.id)).size).toBe(12);
-    expect(openDesignMotionThemes.filter(t=>t.dark)).toHaveLength(5);
+  it('has fourteen unique, bilingual, constrained visual themes',()=>{
+    expect(openDesignMotionThemes).toHaveLength(14);
+    expect(new Set(openDesignMotionThemes.map(t=>t.id)).size).toBe(14);
+    expect(openDesignMotionThemes.filter(t=>t.dark)).toHaveLength(7);
     for(const theme of openDesignMotionThemes) {
       expect(theme.titleZh).not.toBe(theme.titleEn);
       expect(theme.descriptionZh).toBeTruthy();

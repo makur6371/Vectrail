@@ -7,6 +7,9 @@ import { normalizeReferencePointer, normalizeReferenceTitle, type ReferenceTitle
 import { appendDataExplainer, DATA_EXPLAINER_ID } from '../../shared/referenceDataExplainer';
 import { appendJackTemplate } from '../../shared/referenceJack';
 import { appendPikaGallery, PIKA_ID } from '../../shared/referencePika';
+import { appendChapterAvatarRail } from '../../shared/referenceChapterRail';
+import { appendProofBoard,PROOF_BOARD_ID } from '../../shared/referenceProofBoard';
+import { appendTalkingHeadLayout,getTalkingHeadLayout } from '../../shared/talkingHeadLayoutPresets';
 import { appendSuperDouTemplate } from '../../shared/referenceSuperDou';
 import { buildCaptionBlocks, defaultCaptionStyle } from '../../shared/captions';
 import { addTrack, cloneProject, createSolidClip, clipEnd, snapFrame } from '../../shared/project';
@@ -19,6 +22,9 @@ import { applyReferencePointer, applyReferenceTitle } from '../engine/referenceL
 import { placeOpenDesignMotion, previewOpenDesignMotion } from '../engine/openDesignPlacement';
 import { renderTimelineFrameJpeg } from '../engine/exporter';
 import { ProjectStore } from '../state';
+import { getVisualIntent, visualIntents } from '../../shared/visualIntentCatalog';
+import { getVideoStyleCard } from '../../shared/videoStyleCards';
+import { getVideoDirectorMethod } from '../../shared/videoDirectorMethods';
 
 type Args = Record<string, unknown>;
 const fail=(s:string):never=>{throw new Error(s);};
@@ -41,12 +47,35 @@ function preset(args:Args) {
   return p;
 }
 export function discoverEditingResources(args:Args) {
-  unknownKeys(args,['category','query','mcp_ready']);
+  unknownKeys(args,['category','query','mcp_ready','intent','style_id','director_method_id']);
   const category=args.category===undefined?undefined:string(args.category,'category') as ResourceCategory;
   if(category&&!['sound','background','caption','transition','pip','motion','graphic'].includes(category))fail('Unknown category');
   if(args.mcp_ready!==undefined&&typeof args.mcp_ready!=='boolean')fail('Invalid mcp_ready');
-  const resources=listResourcePresets({category,query:args.query===undefined?undefined:string(args.query,'query',500),mcpReady:args.mcp_ready as boolean|undefined});
-  return {ok:true,count:resources.length,resources};
+  const intent=args.intent===undefined?undefined:getVisualIntent(string(args.intent,'intent'));
+  if(args.intent!==undefined&&!intent)fail('Unknown visual intent');
+  const style = args.style_id===undefined ? undefined : getVideoStyleCard(string(args.style_id,'style_id').replace(/^video-style-/, ''));
+  const method = args.director_method_id===undefined ? undefined : getVideoDirectorMethod(string(args.director_method_id,'director_method_id').replace(/^director-method-/, ''));
+  if(args.style_id!==undefined&&!style)fail('Unknown video style');
+  if(args.director_method_id!==undefined&&!method)fail('Unknown director method');
+  const filters = {category,query:args.query===undefined?undefined:string(args.query,'query',500),mcpReady:args.mcp_ready as boolean|undefined};
+  const baseline=listResourcePresets({...filters,intent:intent?.id});
+  const styleUses = style?.uses.filter(u => !intent || u.intent===intent.id) ?? [];
+  const styleIds = [...new Set(styleUses.flatMap(u=>u.resourceIds))];
+  const methodCandidates = method && (!intent || method.intents.some(i=>i===intent.id)) ? method.resourceCandidates : [];
+  const methodIds = methodCandidates.map(x=>x.id);
+  // A selected style/intent or compatible method can surface additional conditional candidates; category/query/readiness filters are never bypassed.
+  const preferenceIds = new Set([...styleIds,...methodIds]);
+  const eligible = preferenceIds.size ? listResourcePresets(filters).filter(p=>preferenceIds.has(p.id)) : [];
+  const resources = [...new Map([...baseline,...eligible].map(p=>[p.id,p])).values()];
+  if(style || method) {
+    const score=(id:string)=>{const a=styleIds.indexOf(id),b=methodIds.indexOf(id);return (a<0?0:100-a)+(b<0?0:50-b);};
+    resources.sort((a,b)=>score(b.id)-score(a.id));
+  }
+  const visible=new Set(resources.map(r=>r.id));
+  return {ok:true,count:resources.length,resources,visual_intents:visualIntents.map(({id,zh,en,guidance})=>({id,zh,en,guidance})),...(intent?{selected_intent:intent.id,guidance:intent.guidance}:{}),
+    ...(style?{selected_style:style.id,style_preferences:styleUses.map(u=>({...u,resourceIds:u.resourceIds.filter(id=>visible.has(id))}))}:{}),
+    ...(method?{selected_director_method:method.id,method_preferences:methodCandidates.filter(c=>visible.has(c.id))}:{}),
+    ...(style||method?{recommendation_scope:'Conditional candidates only; check asset requirements, exact parameters and the actual project. This is not a shot plan or automatic application.'}:{})};
 }
 export function getEditingResource(args:Args){unknownKeys(args,['resource_id']);return {ok:true,resource:preset(args)};}
 const isTarget=(p:ResourcePreset)=>p.category==='transition'||p.category==='motion'&&!['pointer','recording_focus'].includes(p.id);
@@ -117,6 +146,7 @@ async function run(d:ProjectStore,p:ResourcePreset,v:ResourceValues,targetId?:st
   if(getOpenDesignPreset(p.id))return (await placeOpenDesignMotion(d,odSettings(p,v),{start:at,replaceClipId:v.replaceClipId})).clipId;
   const grid=REFERENCE_GRIDS.find(g=>g.id===p.id)?.grid;
   if(grid)return (await placeReferenceGrid(d,normalizeReferenceGrid({...grid,background:v.primary,line:v.secondary,speed:v.speed}),duration,zh?p.titleZh:p.titleEn)).clipId;
+  if(p.id==='chapter'&&(v.subtitle.trim()||assetId)){const next=appendChapterAvatarRail(d.project,{title:v.title,starts:v.subtitle,duration:v.duration,start:at,avatarId:assetId});d.replaceProject(next.project);return next.firstClipId;}
   if(ZHOU_BACKDROPS.some(z=>z.id===p.id)||p.id==='chapter'||p.id==='recording_focus')return (await applyZhouReference(d,normalizeZhouReference({kind:p.id as ZhouReferenceKind,duration,a:v.primary,b:v.secondary,labels:v.title.trim()||undefined,startOffset:p.id==='recording_focus'?.65:undefined,assetId}))).clipId;
   if(p.id==='solid'){let id='';d.mutate(project=>{const bg=addTrack(project,'video');project.videoTracks=[bg,...project.videoTracks.filter(t=>t.id!==bg.id)];id=createSolidClip(project,v.primary,at,duration,bg.id).id;});return id;}
   if(p.category==='caption'){
@@ -131,6 +161,8 @@ async function run(d:ProjectStore,p:ResourcePreset,v:ResourceValues,targetId?:st
   if(p.id===DATA_EXPLAINER_ID){const next=appendDataExplainer(d.project,{title:v.title,duration,labels:[v.subtitle,v.unit],values:[v.leftValue,v.rightValue],colors:[v.primary,v.secondary],presenterAssetId:assetId,start:at},zh);d.replaceProject(next.project);return next.firstClipId;}
   if(p.id==='jack_split_bars'||p.id==='jack_flow'){const next=appendJackTemplate(d.project,{kind:p.id==='jack_flow'?'flow':'split-bars',duration,start:at,title:v.title,leftLabel:v.subtitle,rightLabel:v.unit,thirdLabel:v.secondAssetId,leftValue:v.leftValue,rightValue:v.rightValue,presenterAssetId:assetId},zh);d.replaceProject(next.project);return next.firstClipId;}
   if(p.id===PIKA_ID){const next=appendPikaGallery(d.project,{mode:v.unit==='lighting'?'lighting':'camera',duration,start:at,title:v.title,keyword:v.subtitle,assetId});d.replaceProject(next.project);return next.firstClipId;}
+  if(getTalkingHeadLayout(p.id)){const next=appendTalkingHeadLayout(d.project,{id:p.id,start:at,duration,title:v.title,subtitle:v.subtitle,unit:v.unit,primary:v.primary,secondary:v.secondary,presenterAssetId:assetId,visualAssetId:v.secondAssetId||undefined,backgroundAssetId:v.thirdAssetId||undefined},zh);d.replaceProject(next.project);return next.firstClipId;}
+  if(p.id===PROOF_BOARD_ID){const next=appendProofBoard(d.project,{title:v.title,duration,start:at,beforeAssetId:assetId,afterAssetId:v.secondAssetId||undefined,timelineAssetId:v.thirdAssetId||undefined,primary:v.primary},zh);d.replaceProject(next.project);return next.firstClipId;}
   if(p.id==='comparison'||p.id==='paragraph'){const next=appendSuperDouTemplate(d.project,{kind:p.id,title:v.title,duration,start:at,leftAssetId:assetId,rightAssetId:v.secondAssetId||undefined,leftLabel:p.id==='comparison'?(zh?'原片':'Original'):(zh?'段落卡片':'Paragraph card'),rightLabel:zh?'加好特效':'With effects'},zh);d.replaceProject(next.project);return next.firstClipId;}
   if(p.category==='pip')return (await applyReferenceTool(d,{mode:'pip',shape:p.id as 'circle'|'rect',assetId,duration,x:v.x,y:v.y,size:v.size,border:v.primary})).clipId;
   if(p.id==='pointer')return (await applyReferencePointer(d,normalizeReferencePointer({duration,label:v.title,value:v.subtitle,accent:v.primary}))).clipId;

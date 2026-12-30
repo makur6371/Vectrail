@@ -556,6 +556,7 @@ export type EditorModalKind =
   | 'export'
   | 'settings'
   | 'dji'
+  | 'ios'
   | 'media'
   | 'marketplace'
   | 'highlights'

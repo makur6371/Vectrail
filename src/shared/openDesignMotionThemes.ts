@@ -78,7 +78,13 @@ export const openDesignMotionThemes: readonly OpenDesignMotionTheme[] = Object.f
     ['Give the feature a single dominant panel','Use thin outlines and sparing gradients','Anchor pointer motion to a relevant element']),
   theme('acid-stage','电光舞台','Acid stage','深石墨与酸青、蓝紫，高冲击但保持可读','Graphite, acid lime and periwinkle for energetic posters',true,
     ['#171C1B','#25302C','#F5FBEA','#B4C8BD','#CEEF59','#A8B9FF','#56665E'],4,18,800,
-    ['One large statement dominates the scene','Use shape wipes instead of strobing','Contrast first, saturation second'])
+    ['One large statement dominates the scene','Use shape wipes instead of strobing','Contrast first, saturation second']),
+  theme('editorial-spectrum','霓彩海报','Spectrum poster','蓝青橙红颗粒渐变，适合章节切换','Blue, cyan and coral color field for section cards',true,
+    ['#172040','#32243E','#FFF7EC','#E5E9FC','#FF8A5F','#00B6D1','#D2B5E2'],5,16,850,
+    ['Large contrast headline','Keep texture subtle','Avoid hard flashes']),
+  theme('editorial-ember','橙黑仪表','Ember console','深棕黑背景与橙色指标，适合技术讲解','Warm charcoal and vivid amber metrics',true,
+    ['#1A100C','#34271F','#FAE9D9','#BCA79B','#FF7038','#F2C16C','#5E4231'],9,20,800,
+    ['Use one accent for conclusions','Use cards to contextualize evidence','Data labels remain legible'])
 
 ]);
 export function getOpenDesignMotionTheme(id?: string): OpenDesignMotionTheme {

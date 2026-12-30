@@ -1,3 +1,4 @@
+import type { IosImportState } from '../shared/iosImportTypes';
 import { contextBridge, ipcRenderer } from 'electron';
 import type {
   ActionHistoryEntry,
@@ -154,6 +155,19 @@ export interface VectrailBridgeAPI {
   openExternalUrl: (url: string) => Promise<void>;
   listPlugins: () => Promise<PluginSummary[]>;
   setPluginEnabled: (pluginId: string, enabled: boolean) => Promise<PluginSummary[]>;
+  openIosImport:()=>Promise<IosImportState>;
+  closeIosImport:()=>Promise<IosImportState>;
+  getIosImportState:()=>Promise<IosImportState>;
+  onIosImportState:(cb:(state:IosImportState)=>void)=>()=>void;
+  scanIosUsb:()=>Promise<IosImportState>;
+  listIosMedia:(deviceId:string)=>Promise<IosImportState>;
+  copyIosUsb:(deviceId:string,ids:string[])=>Promise<IosImportState>;
+  cancelIosUsb:()=>Promise<IosImportState>;
+  startIosWifi:(host:string)=>Promise<IosImportState>;
+  approveIosWifi:(sessionId:string)=>Promise<IosImportState>;
+  rejectIosWifi:(sessionId:string)=>Promise<IosImportState>;
+  stopIosWifi:()=>Promise<IosImportState>;
+  importIosFiles:(ids:string[])=>Promise<IosImportState>;
   getDjiState: () => Promise<DjiPluginStateSnapshot>;
   onDjiState: (cb: (snap: DjiPluginStateSnapshot) => void) => () => void;
   refreshDjiEnv: () => Promise<DjiPluginStateSnapshot>;
@@ -317,6 +331,19 @@ const api: VectrailBridgeAPI = {
   openExternalUrl: (url) => ipcRenderer.invoke('vectrail:open-external', url),
   listPlugins: () => ipcRenderer.invoke('vectrail:list-plugins'),
   setPluginEnabled: (pluginId, enabled) => ipcRenderer.invoke('vectrail:set-plugin-enabled', pluginId, enabled),
+  openIosImport:()=>ipcRenderer.invoke('vectrail:ios-open'),
+  closeIosImport:()=>ipcRenderer.invoke('vectrail:ios-close'),
+  getIosImportState:()=>ipcRenderer.invoke('vectrail:ios-state'),
+  onIosImportState:(cb)=>{const listener=(_e:Electron.IpcRendererEvent,state:IosImportState)=>cb(state);ipcRenderer.on('vectrail:ios-import-state',listener);return ()=>ipcRenderer.removeListener('vectrail:ios-import-state',listener);},
+  scanIosUsb:()=>ipcRenderer.invoke('vectrail:ios-scan-usb'),
+  listIosMedia:(deviceId)=>ipcRenderer.invoke('vectrail:ios-list-media',deviceId),
+  copyIosUsb:(deviceId,ids)=>ipcRenderer.invoke('vectrail:ios-copy',deviceId,ids),
+  cancelIosUsb:()=>ipcRenderer.invoke('vectrail:ios-cancel-usb'),
+  startIosWifi:(host)=>ipcRenderer.invoke('vectrail:ios-start-wifi',host),
+  approveIosWifi:(sessionId)=>ipcRenderer.invoke('vectrail:ios-approve',sessionId),
+  rejectIosWifi:(sessionId)=>ipcRenderer.invoke('vectrail:ios-reject',sessionId),
+  stopIosWifi:()=>ipcRenderer.invoke('vectrail:ios-stop-wifi'),
+  importIosFiles:(ids)=>ipcRenderer.invoke('vectrail:ios-import',ids),
   getDjiState: () => ipcRenderer.invoke('vectrail:dji-get-state'),
   onDjiState: (cb) => {
     const listener = (_e: Electron.IpcRendererEvent, snap: DjiPluginStateSnapshot) => cb(snap);

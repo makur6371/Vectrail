@@ -10,6 +10,7 @@ export type PluginMarketplaceStatus = 'installed' | 'built_in' | 'coming_soon';
 
 export type MarketplaceActionType =
   | 'open_dji'
+  | 'open_ios'
   | 'open_media'
   | 'open_templates'
   | 'open_highlights'
@@ -164,31 +165,15 @@ export const PLUGIN_MARKETPLACE_CATALOG: MarketplacePluginEntry[] = [
     actionType: 'open_templates',
   },
   {
-    id: 'apple-ios-import',
-    category: 'device_import',
-    status: 'coming_soon',
-    version: 'Roadmap',
-    author: 'Vectrail Ecosystem',
-    name: 'iPhone / iPad Direct Import',
-    nameZh: 'iPhone / iPad 高速素材导入',
-    tagline: 'USB cable & local Wi-Fi import for HEVC, ProRes & Apple Log clips',
-    taglineZh: '支持 USB 有线与局域网无线导入 HEVC、Apple Log 与 ProRes 原片',
-    description:
-      'Import original iPhone camera roll videos, Live Photos, and spatial/Apple Log footage directly into Vectrail without iCloud compression or explorer bottlenecks.',
-    descriptionZh:
-      '绕过 Windows 资源管理器 MTP 断连与 iCloud 压缩限制，高速同步 iPhone 相机胶卷原片、Apple Log 与多机位素材到工程素材库。',
-    capabilities: [
-      'USB Apple Mobile Device & local Wi-Fi companion transfer',
-      'Apple Log / HDR tone-mapping metadata recognition',
-      'Incremental import by shoot date & album',
-    ],
-    capabilitiesZh: [
-      'USB 直连与局域网扫码高速传片',
-      '自动识别 Apple Log / HDR 色彩空间并匹配还原节点',
-      '按拍摄日期/相册增量去重导入',
-    ],
-    tags: ['iPhone', 'USB', 'Apple Log', 'ProRes'],
-    actionType: 'roadmap',
+    id:'apple-ios-import',runtimePluginId:'apple-ios-import',category:'device_import',status:'installed',
+    version:'0.1.0 Beta',author:'Vectrail Official',name:'iPhone / iPad Direct Import (Beta)',nameZh:'iPhone / iPad 原片导入（Beta）',
+    tagline:'USB trusted device or LocalSend on the same LAN',taglineZh:'信任电脑后 USB 拷贝，或局域网 LocalSend 接收',
+    description:'Explicitly select original photos and videos over USB, or receive files using the separate LocalSend iOS app. Verified copies are staged; import into the current media library only when confirmed. Device compatibility requires testing.',
+    descriptionZh:'USB 手动选择照片与原片，或通过 iPhone/iPad 上另行安装的 LocalSend 同一局域网发送。接收后校验文件长度，再由用户明确确认入库。真实设备兼容性待验证。',
+    capabilities:['USB requires unlock, trust and Windows portable-device support','LocalSend receiver off by default; explicitly approve each request','No automatic iCloud sync or deletion; original files retained'],
+    capabilitiesZh:['USB 需解锁、信任电脑及 Windows 便携设备支持','局域网接收默认关闭，每次传输手动批准','不自动同步 iCloud，不删除手机文件，保留原件'],
+    tags:['iPhone','iPad','USB','LocalSend','Beta'],
+    actionType:'open_ios',
   },
   {
     id: 'digital-human-avatar',

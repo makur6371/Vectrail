@@ -1,11 +1,14 @@
 import { normalizeReferenceTitle, type ReferenceTitleVariant } from './referenceLaunchEffects';
 import { DATA_COLORS, DATA_EXPLAINER_ID } from './referenceDataExplainer';
+import { TALKING_HEAD_LAYOUTS, getTalkingHeadLayout, TALKING_HEAD_LAYOUT_COLORS } from './talkingHeadLayoutPresets';
 import { PIKA_ID } from './referencePika';
 import { openDesignMotionThemes } from './openDesignMotionThemes';
 import { openDesignPresets, getOpenDesignPreset, defaultOpenDesignTheme, supportsOpenDesignImage } from './openDesignPresets';
 import { REFERENCE_GRIDS } from './referenceGrid';
 import { RESOURCE_SOUNDS, RESOURCE_TRANSITIONS } from './referenceTools';
 import { ZHOU_BACKDROPS } from './referenceZhou';
+import { getVisualIntent, intentsForResource, type VisualIntentId } from './visualIntentCatalog';
+export { visualIntents } from './visualIntentCatalog';
 
 export const resourceCategories = [
   ['sound', '音效', 'Sounds'],
@@ -27,7 +30,8 @@ const soundNames = [['掠过','Whoosh'],['回闪','Flashback'],['提示','Ding']
 const transitionNames = [['溶解','Dissolve'],['过黑场','Dip to black'],['擦除','Wipe'],['左推','Slide left'],['上推','Slide up'],['推进','Zoom in'],['甩镜','Whip pan'],['闪白','White flash'],['圆形揭幕','Circle iris'],['拉远','Zoom out']] as const;
 
 const baseResourcePresets = [
-  ...openDesignPresets.map(p => ({ id:p.id, category:"graphic" as const, titleZh:p.titleZh, titleEn:p.titleEn, tags:"OpenDesign Code Motion HTML animation 动效 " + p.descriptionZh + " " + p.descriptionEn })),
+  ...TALKING_HEAD_LAYOUTS.map(p=>({id:p.id,category:'graphic' as const,titleZh:p.titleZh,titleEn:p.titleEn,tags:'口播排版 人物 素材 信息层次 鹿姐 reference layout native editable '+p.descriptionZh+' '+p.descriptionEn})),
+  ...openDesignPresets.map(p => ({ id:p.id, category:"graphic" as const, titleZh:p.titleZh, titleEn:p.titleEn, tags:"OpenDesign Code Motion HTML animation 动效 " + (p.id.startsWith('od_vibe_') ? 'Vibe Motion-inspired 原创动效 ' : p.id.startsWith('od_caption_') ? '字幕 重点字幕 typography kinetic text alpha ' : p.id.startsWith('od_adu_') ? 'MotionGit 阿杜-inspired 原创动效 ' : '') + p.descriptionZh + " " + p.descriptionEn })),
   ...group('sound', RESOURCE_SOUNDS.map((id, i) => [id, ...soundNames[i], '音效 sfx'])),
   ...group('background', [
     ...REFERENCE_GRIDS.filter(g => g.id.endsWith('revised') || g.grid.geometry === 'flat').map((g): [string, string, string, string] => [
@@ -63,6 +67,7 @@ const baseResourcePresets = [
     ['jack_split_bars','双色分段数据对比','Jack split data bars','Jack 双柱 数据 对比'],
     ['jack_flow','三步流程＋圆窗','Jack three-step flow','Jack 流程 三卡 画中画'],
     ['pika_browser_gallery','暖纸 · 滚动浏览器教程','Pika tutorial gallery','Pika 镜头 光照 三列卡片 滚动'],
+    ['proof_board','原片精剪 · 时间线对照','Before / after proof board','折光负形 口播剪辑 展示 时间线 真实录屏 对照'],
     ['paragraph','段落动效卡','Paragraph card','Super豆 章节'],
     ['chapter','章节索引','Chapter index','周惊蛰 教程 进度'],
     ['version','立体版本号','3D version','阿杜 3D字幕'],
@@ -71,26 +76,31 @@ const baseResourcePresets = [
   ]),
 ];
 
+import { PROOF_BOARD_ID, proofBoardColors } from './referenceProofBoard';
+import { originalMotionInput } from './originalMotionInputs';
+
 export interface ResourceValues {
   duration: number; speed: number; primary: string; secondary: string;
-  title: string; unit: string; subtitle: string; assetId: string; secondAssetId: string;
+  title: string; unit: string; subtitle: string; assetId: string; secondAssetId: string; thirdAssetId?: string;
   leftValue?: number; rightValue?: number;
   targetId: string; gain: number; size: number; x: number; y: number; themeId?: string; replaceClipId?: string;
 }
 export function createResourceValues(p: ResourcePreset): ResourceValues {
   const od = getOpenDesignPreset(p.id);
+  const talkingHead=getTalkingHeadLayout(p.id);
+  const reference = originalMotionInput(p.id);
   const theme = defaultOpenDesignTheme(p.id);
   const grid = REFERENCE_GRIDS.find(g => g.id === p.id)?.grid;
   const zhou = ZHOU_BACKDROPS.find(z => z.id === p.id);
   const title = p.category === 'graphic' && ['version','price','short'].includes(p.id)
     ? normalizeReferenceTitle({ variant: p.id as ReferenceTitleVariant }) : undefined;
-  return { duration: p.category === 'transition' ? .22 : (p.category === 'motion' && (p.id.startsWith('fade_') || p.id === 'slide_in')) ? .3
-      : p.category === 'pip' && p.id !== 'comparison' ? 4 : p.id === 'pointer' ? 3.8 : title ? 2.6 : 5,
+  return { duration: talkingHead?5:reference?.duration ?? (p.category === 'transition' ? .22 : (p.category === 'motion' && (p.id.startsWith('fade_') || p.id === 'slide_in')) ? .3
+      : p.category === 'pip' && p.id !== 'comparison' ? 4 : p.id === 'pointer' ? 3.8 : title ? 2.6 : 5),
     speed: grid?.speed ?? 69,
-    primary: od ? theme.tokens.accent : grid?.background ?? zhou?.a ?? title?.face ?? (p.id === DATA_EXPLAINER_ID ? DATA_COLORS.mint : p.id === 'solid' ? '#19312c' : p.id === 'pointer' ? '#6cf4a6' : '#ffffff'),
-    secondary: grid?.line ?? zhou?.b ?? title?.extrusion ?? (p.id === DATA_EXPLAINER_ID ? DATA_COLORS.gold : '#e1fcf0'),
-    themeId: od ? theme.id : undefined, title: od ? od.titleZh : title?.title ?? (p.id === 'pointer' ? '指标变化' : ''), unit: p.id === PIKA_ID ? 'camera' : title?.unit ?? '',
-    subtitle: od ? od.descriptionZh : p.id === 'pointer' ? '+64%' : '', assetId: '', secondAssetId: '', targetId: '', gain: -12,
+    primary: talkingHead?TALKING_HEAD_LAYOUT_COLORS.primary:p.id===PROOF_BOARD_ID?proofBoardColors.paper:od ? theme.tokens.accent : grid?.background ?? zhou?.a ?? title?.face ?? (p.id === DATA_EXPLAINER_ID ? DATA_COLORS.mint : p.id === 'solid' ? '#19312c' : p.id === 'pointer' ? '#6cf4a6' : '#ffffff'),
+    secondary: talkingHead?TALKING_HEAD_LAYOUT_COLORS.secondary:grid?.line ?? zhou?.b ?? title?.extrusion ?? (p.id === DATA_EXPLAINER_ID ? DATA_COLORS.gold : '#e1fcf0'),
+    themeId: od ? theme.id : undefined, title: talkingHead?talkingHead.title:p.id===PROOF_BOARD_ID?'口播 · 前后对照':reference ? reference.title : od ? od.titleZh : title?.title ?? (p.id === 'pointer' ? '指标变化' : ''), unit: talkingHead?talkingHead.unit:p.id === PIKA_ID ? 'camera' : title?.unit ?? '',
+    subtitle: talkingHead?talkingHead.subtitle:reference ? reference.subtitle : p.id==='od_editorial_folder_index'?'脚本|素材|参考|工程|预览|成片':p.id==='od_editorial_accordion'?'概念|示例|结果':p.id==='od_editorial_review_pins'?'':od ? od.descriptionZh : p.id === 'pointer' ? '+64%' : '', assetId: '', secondAssetId: '', thirdAssetId:'', targetId: '', gain: -12,
     ...(p.id === DATA_EXPLAINER_ID ? {leftValue:36,rightValue:62} : p.id === 'jack_split_bars' ? {leftValue:64,rightValue:88} : {}),
     size: p.category === 'caption' ? 64 : p.id === 'pointer' ? .13 : .23,
     x: p.id === 'pointer' ? .66 : .85, y: p.id === 'pointer' ? .51 : .38 };
@@ -116,6 +126,7 @@ export interface ResourceCatalogEntry extends ResourcePreset {
   requires: string[];
   parameters: ResourceParameter[];
   useCases: string[];
+  visualIntents: VisualIntentId[];
   mcpReady: boolean;
   mcpTool?:string;
 }
@@ -145,21 +156,23 @@ function describePreset(p: ResourcePreset): ResourceCatalogEntry {
   if(isOpenDesign){
     route='renderOpenDesignMotion';
     previewFidelity='rendered';
-    title(120);param('subtitle','string','Editable supporting copy (not a voiceover).',{maxLength:160});
+    const reference=originalMotionInput(p.id);
+    title(120);param('subtitle','string',reference ? reference.subtitleZh+' / '+reference.subtitleEn : 'Editable supporting copy (not a voiceover).',{maxLength:160});
     duration(.5,30);param('themeId','enum','Choose a full supported palette.',{options:openDesignMotionThemes.map(t=>t.id)});
     color('primary','Optional accent hex override. If omitted, selected theme supplies its own accent.');
-    if(supportsOpenDesignImage(p.id)) asset(false,'assetId','Optional existing project still image: PNG/JPEG/WebP no larger than 2 MiB.');
+    if(supportsOpenDesignImage(p.id)) asset(false,'assetId',p.id==='od_vibe_review_grid'?'Optional 4-column × 3-row equal-cell contact sheet, PNG/JPEG/WebP <= 2 MiB.':'Optional existing project still image: PNG/JPEG/WebP no larger than 2 MiB.');
     param('replaceClipId','clip-id','Optional saved OpenDesign clip of the same preset to re-render at its existing timeline position; omit start or match existing start.');
     requires.push('Local motion renderer; optional supplied image must be valid and local. Re-render requires an eligible unlocked saved motion clip and no overlap.');
-    useCases=['Product demo / product launch / feature walkthrough','Educational explainer and animated typography','Reusable code motion with saved generator parameters'];
+    if(reference) requires.push('Illustrative animation; replace any example values with verified input. It does not perform an external AI call, scrape sources, or prove a real operation.');
+    useCases=reference ? [reference.use,'Reusable original code motion with saved generator parameters'] : ['Product demo / product launch / feature walkthrough','Educational explainer and animated typography','Reusable code motion with saved generator parameters'];
   }else if(grid){
     route='placeReferenceGrid';previewFidelity='rendered';duration(1,30);
     color('primary','Grid background');color('secondary','Grid line color'); number('speed',-280,280,'Scrolling speed, pixels per second.');
     useCases=['Technical or educational scrolling grid backdrop'];
   }else if(zhou||p.id==='chapter'||p.id==='recording_focus'){
-    route='applyZhouReference';if(zhou)previewFidelity='rendered';duration(p.id==='chapter'?3:1,30);
+    route='applyZhouReference';if(zhou)previewFidelity='rendered';duration(p.id==='chapter'?3:1,p.id==='chapter'?120:30);
     if(zhou){color('primary','Background tone A');color('secondary','Background tone B');}
-    if(p.id==='chapter'){title(120,'Chapter labels separated by |; 2–8 labels when provided, max 14 characters per label.');requires.push('When providing chapter labels specify at least two.');}
+    if(p.id==='chapter'){title(120,'Chapter labels separated by |; 2–8 labels when provided, max 14 characters per label.');param('subtitle','string','Optional real chapter start seconds, e.g. 0|10|32|53. Uses a compact avatar rail instead of the legacy evenly timed intro.',{maxLength:120});asset(false,'assetId','Optional presenter avatar image; requires explicit chapter start times.');requires.push('When providing chapter labels specify at least two. Avatar rail requires real chapter starts, one per label.');}
     if(p.id==='recording_focus'){asset(true);requires.push('Existing source image/video asset.'); title(14);color('primary','Frame tone.');}
     if(p.id==='warm_room')asset(false);
     useCases=[p.id==='chapter'?'Tutorial section index':p.id==='recording_focus'?'Screen recording focus inset':'Tutorial or talk background'];
@@ -190,6 +203,21 @@ function describePreset(p: ResourcePreset): ResourceCatalogEntry {
   }else if(p.id===PIKA_ID){
     route='appendPikaGallery';duration(1,30);title(32);param('subtitle','string','Highlighted keyword.',{maxLength:10});param('unit','enum','Example set.',{options:['camera','lighting'],defaultValue:'camera'});asset(false);
     useCases=['Camera or lighting tutorial gallery'];
+  }else if(getTalkingHeadLayout(p.id)){
+    route='appendTalkingHeadLayout';duration(1,30);title(28);
+    param('subtitle','string','Editable supporting subtitle.',{maxLength:42});param('unit','string',p.id==='talking_head_spatial_labels'?'1–3 keywords separated by |.':'Editable supporting label.',{maxLength:50});
+    color('primary','Background paper');color('secondary','Accent color');
+    if(p.id!=='talking_head_spatial_labels')asset(false,'assetId','Presenter visual, preferably already transparent. Non-alpha footage uses a framed inset; no automatic background removal.');
+    asset(false,'secondAssetId','Main real visual asset; missing media is labeled, not fabricated.');param('thirdAssetId','asset-id','Optional background visual.');
+    requires.push('Native editable title/media/solid layers; supplied media must be aligned at source start or trimmed manually afterward. No duplicate source audio. Transparent presenter requires prepared alpha asset; otherwise framed fallback.');
+    useCases=['Talking-head editorial layout with real media',getTalkingHeadLayout(p.id)!.descriptionZh,getTalkingHeadLayout(p.id)!.descriptionEn];
+  }else if(p.id===PROOF_BOARD_ID){
+    route='appendProofBoard';previewFidelity='illustrative';duration(1,30);title(36);
+    color('primary','Paper backdrop');asset(false,'assetId','Original unedited footage; aligned source starting at zero.');
+    asset(false,'secondAssetId','Edited result from same source, manually aligned before import.');
+    param('thirdAssetId','asset-id','Optional real timeline screenshot or capture, no invented evidence.');
+    requires.push('Uses existing project media; missing slots explicitly marked as placeholders. No duplicated audio; select aligned original and edited media. Short video tails labeled, not frozen for proof.');
+    useCases=['Genuine before/after portfolio with timeline capture','Outer case presentation for the same source; no fake evidence'];
   }else if(p.id==='comparison'||p.id==='paragraph'){
     route='appendSuperDouTemplate';duration(1,30);title(32);asset(false,'assetId','Optional existing visual asset (left/primary).');
     if(p.id==='comparison'){asset(false,'secondAssetId','Optional existing visual asset (right).');requires.push('Omitted left/right asset IDs use illustrative placeholders, not real A/B media.');}
@@ -210,17 +238,21 @@ function describePreset(p: ResourcePreset): ResourceCatalogEntry {
     route='applyReferenceTitle';duration(.7,15);title(p.id==='short'?6:10);if(p.id==='price')param('unit','string','Price unit.',{maxLength:4});color('primary','Foreground face');color('secondary','Extrusion tint');asset(false);
     useCases=['3D text headline, version label, or price annotation'];
   }
-  return {...p,route,applyMode,previewFidelity,requires,parameters,useCases,mcpReady:true,mcpTool:'apply_editing_resource'};
+  const intentMatches=intentsForResource(p.id);
+  return {...p,route,applyMode,previewFidelity,requires,parameters,useCases:[...useCases,...intentMatches.map(x=>`${x.zh} / ${x.en}`)],visualIntents:intentMatches.map(x=>x.id),mcpReady:true,mcpTool:'apply_editing_resource'};
 }
 export const resourcePresets: ResourceCatalogEntry[]=baseResourcePresets.map(describePreset);
 export function getResourcePreset(id: string): ResourceCatalogEntry|undefined {
   return resourcePresets.find(p=>p.id===id);
 }
-export function listResourcePresets(filters:{category?:ResourceCategory;query?:string;mcpReady?:boolean}={}):ResourceCatalogEntry[] {
+export function listResourcePresets(filters:{category?:ResourceCategory;query?:string;mcpReady?:boolean;intent?:VisualIntentId}={}):ResourceCatalogEntry[] {
   const words=(filters.query??'').trim().toLowerCase().split(/\s+/).filter(Boolean);
-  return resourcePresets.filter(p=>(!filters.category||p.category===filters.category) &&
+  const matching=resourcePresets.filter(p=>(!filters.category||p.category===filters.category) &&
     (filters.mcpReady===undefined||p.mcpReady===filters.mcpReady) &&
+    (!filters.intent||p.visualIntents.includes(filters.intent)) &&
     words.every(word=>[p.titleZh,p.titleEn,p.tags??'',p.id,...p.useCases].join(' ').toLowerCase().includes(word)));
+  const ids=getVisualIntent(filters.intent??'')?.ids as readonly string[]|undefined;
+  return ids?matching.sort((a,b)=>ids.indexOf(a.id)-ids.indexOf(b.id)):matching;
 }
 export function searchResourcePresets(category:ResourceCategory,query:string):ResourceCatalogEntry[]{
   return listResourcePresets({category,query});

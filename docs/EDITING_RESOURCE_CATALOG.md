@@ -1,6 +1,6 @@
 # Shared editing resource catalogue: human UI and MCP
 
-The shared source is src/shared/editingResourceCatalog.ts. The older renderer/components/resourceCatalog.ts is a compatibility re-export. Resource identifiers are unchanged: 50 existing editing resources and 25 OpenDesign code motion presets, seven categories. The same defaults are exposed by createResourceValues(p). Search uses case-insensitive space-separated AND tokens across bilingual title, tags, ID and use case.
+The shared source is src/shared/editingResourceCatalog.ts. The older renderer/components/resourceCatalog.ts is a compatibility re-export. Existing resource identifiers remain stable: 58 native editing resources (including proof board and seven editable talking-head layouts) and 66 code-motion presets (including six alpha opening overlays and four paired caption effects), 124 total across seven categories. Visual intent is an independent cross-category filter (opinion, evidence, causality, roles, humor, comparison, process); human and MCP queries share the same mappings. See [editorial reference workflow](REFERENCE_GUANGJUN_VIBE_MOTION.md). The same defaults are exposed by createResourceValues(p). Search uses case-insensitive space-separated AND tokens across bilingual title, tags, ID and use case.
 
 ## Agent workflow
 
@@ -22,3 +22,26 @@ The shared source is src/shared/editingResourceCatalog.ts. The older renderer/co
 - Data values default to 36/62 (data_explainer) and 64/88 (jack_split_bars) in demo UI; these are sample values only. For actual reporting supply verified facts; never label example defaults as real data.
 - Pika unit defaults to camera (the alternate is lighting). Comparison omitted media produces illustrative placeholders. Theme selection without explicit primary should use the selected palette accent; a same-preset replaceClipId retains the old time start.
 - OpenDesign image assets accepted by only explicit presets and must be a valid local PNG/JPEG/WebP ≤ 2 MiB. Other presets do not advertise arbitrary asset input.
+
+## Video style & director decision library
+
+For creative edits use [Video Style Library](VIDEO_STYLE_LIBRARY.md) before selecting resources. The optional style_id and director_method_id on list_editing_resources rank conditional candidates alongside the existing intent filter; they never bypass category/query/readiness, mutate timelines, or approve paid generation.
+
+## 2026-12-25: original reference-inspired scenes
+
+13 new registered resources share the same editable title, subtitle, accent, theme, duration, preview, application and saved-clip re-render contract. The previous 85 remain intact. Vibe Motion reference audit: [63-shot crosswalk](VIBE_MOTION_SHOT_CROSSWALK.md) (22 existing foundations, 18 composite approximations, 3 newly covered, 12 newly approximated, 8 explicit gaps; these are coverage judgments, not imported template counts). The 13 net additions are:
+
+- Vibe Motion: AI prompt composer, curved yellow-keyword scan, chapter ruler, spotlight focus, depth cascade steps, relation topology, parallel time comparison, semantic reorder, document excerpt + interpretation.
+- MotionGit/阿杜: [spatial data city, decision balance, card assembly and semantic portal](ADU_ORIGINAL_MOTION_PRESETS.md).
+
+The two user-selected visual examples now have real IDs: `od_vibe_prompt_composer` for the "给 GPT 一个任务" beat (explicitly illustrative), and `od_vibe_fisheye_keywords` for the question/keyword emphasis beat. The agent can find these by visual intent or specific text search; they are not proof of actual model calls. Every new scene is originally implemented, no upstream media, proprietary assets, or external music. Diagrams and measurements use supplied, verified values where applicable. Empty/invalid numeric inputs are visibly examples. Saved generator parameters are editable; the rendered clip is a rasterized video, not independently editable shape tracks.
+
+## Before/after proof board
+
+Added proof_board (see [reference analysis](REFERENCE_REFRACTED_NEGATIVE_FORM.md)). Shared title, duration, paper color and three optional project visual asset IDs. Native editable media, text and solid clips; no external media, cloned audio or fabricated timeline. Media starts at source zero, requires aligned sources, missing panes labeled, short video tails marked. UI previews the composition with muted media; MCP preview uses actual timeline rendering.
+
+- Reference-derived original effects: [Laowang AI edit](REFERENCE_LAOWANG_AI_EDITING.md). The review grid accepts an optional user-provided 4×3 contact sheet; subtitle contains rejected indices, not a claim of automatic analysis. The halftone chapter card is for meaningful chapter boundaries.
+
+## 2026-12-28: kinetic caption overlays
+
+Four transparent original accent-caption overlays were added, discoverable with the keyword 字幕 (under code motion / graphic, not the global project subtitle style). See [reference and selection rules](REFERENCE_JIANRU_CAPTION_PRESETS.md).

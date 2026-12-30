@@ -10,6 +10,8 @@ describe('resource library live document',()=>{
   it('adds network-blocking CSP before preset script for all shipped motion presets',()=>{
     for(const p of openDesignPresets){
       const spec=openDesignCodeMotionSpec({presetId:p.id,title:'Demo',subtitle:'Example',accentColor:defaultOpenDesignTheme(p.id).tokens.accent,duration:5},640,360,30);
+      expect(spec.html,p.id).toMatch(/<head\b[^>]*>/i);
+      expect(spec.html,p.id).toMatch(/<\/body>/i);
       const doc=makeOpenDesignLiveDocument({html:spec.html!,width:640,height:360,duration:5},'test-1');
       expect(doc.indexOf('Content-Security-Policy')).toBeLessThan(doc.indexOf('<script>'));
       expect(doc).toContain("default-src 'none'");

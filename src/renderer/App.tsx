@@ -63,6 +63,7 @@ import {
   saveMagicTab,
   SettingsModal,
 } from './components/Modals';
+import { IosImportModal } from './components/IosImportModal';
 import { DjiImportModal } from './components/DjiImportModal';
 import { MediaLinkImportModal } from './components/MediaLinkImportModal';
 import { PluginMarketplaceModal } from './components/PluginMarketplaceModal';
@@ -1917,6 +1918,7 @@ export const App: React.FC = () => {
           onClose={() => setMagicNote(null)}
         />
       )}
+      {modal === 'ios' && <IosImportModal onClose={()=>setModal(null)}/>}
       {modal === 'dji' && djiState && (
         <DjiImportModal state={djiState} onClose={() => setModal(null)} />
       )}
@@ -1954,6 +1956,7 @@ export const App: React.FC = () => {
             void window.vectrail.getDjiState().then(setDjiState);
           }}
           onOpenDjiImport={() => setModal('dji')}
+          onOpenIosImport={() => setModal('ios')}
           onOpenMediaImport={() => setModal('media')}
           onOpenHighlights={() => setModal('highlights')}
           onOpenDubbing={() => setModal('dubbing')}

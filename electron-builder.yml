@@ -17,6 +17,8 @@ extraResources:
     to: plugins
   - from: resources/ffmpeg/yt-dlp.exe
     to: yt-dlp.exe
+  - from: src/main/plugins/ios-import/usb/LICENSE.ios_transfer
+    to: licenses/ios_transfer.txt
   - from: resources/motion/three.iife.js
     to: motion/three.iife.js
 win:
@@ -29,8 +31,10 @@ win:
       arch:
         - x64
 nsis:
+  artifactName: Vectrail-Setup-${version}.exe
   oneClick: false
   allowToChangeInstallationDirectory: true
+  deleteAppDataOnUninstall: false
   createDesktopShortcut: true
   createStartMenuShortcut: true
 portable:

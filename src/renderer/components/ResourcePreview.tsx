@@ -1,4 +1,6 @@
 import { getOpenDesignPreset, defaultOpenDesignTheme } from '../../shared/openDesignPresets';
+import { getTalkingHeadLayout } from '../../shared/talkingHeadLayoutPresets';
+import { TalkingHeadLayoutPreview } from './TalkingHeadLayoutPreview';
 import { useId, type CSSProperties } from 'react';
 import { DataExplainerPreview } from './DataExplainerPreview';
 import { JackResourcePreview } from './JackResourcePreview';
@@ -93,6 +95,7 @@ export function ResourcePreview({ preset, zh, compact = false, values, hideMedia
       <span className="text-[9px]" style={{color:tokens.muted}}>{zh?'主题示意 · 选择后实际渲染':'Palette sample · select for rendered preview'}</span>
     </div>;
   }
+  if(getTalkingHeadLayout(id)) return <TalkingHeadLayoutPreview id={id} zh={zh} compact={compact} values={values}/>;
   if (id === 'data_explainer') return <DataExplainerPreview options={{}} compact zh={zh}/>;
   if (id === 'jack_split_bars' || id === 'jack_flow') return <JackResourcePreview compact={compact} zh={zh} kind={id==='jack_flow'?'flow':'split-bars'} title={values?.title} leftLabel={values?.subtitle} rightLabel={values?.unit} thirdLabel={values?.secondAssetId} leftValue={values?.leftValue} rightValue={values?.rightValue} presenterAssetId={values?.assetId}/>;
   if (id === PIKA_ID) return <PikaGalleryPreview values={values} compact={compact}/>;
@@ -225,7 +228,19 @@ export function ResourcePreview({ preset, zh, compact = false, values, hideMedia
           </g>}
         </>}
 
-        {(category === 'graphic' && !caption3D || category === 'pip' && cardComparison) && <>
+        {id==='proof_board' && <>
+          <rect width="320" height="180" fill="#e8dfd1"/>
+          <text x="160" y="21" textAnchor="middle" fontSize="12" fill="#423b32" fontWeight="700">{label('原片精剪对照','BEFORE / AFTER')}</text>
+          <text x="90" y="45" textAnchor="middle" fill="#423b32" fontSize="9">{label('原始口播','ORIGINAL')}</text>
+          <text x="212" y="33" textAnchor="middle" fill="#423b32" fontSize="9">{label('精剪成片','EDITED')}</text>
+          <rect x="53" y="51" width="75" height="73" rx="5" fill="#f7f3ea" stroke="#b3a797" strokeWidth="2"/>
+          <rect x="150" y="39" width="123" height="85" rx="5" fill="#323841" stroke="#f7f3ea" strokeWidth="2"/>
+          <rect x="53" y="139" width="220" height="29" rx="3" fill="#2d3035"/>
+          {[0,1,2].map(i=><rect key={i} x={65+i*18} y={144+i*6} width={155-i*11} height="3" fill={i%2?"#9eac9b":"#bb795b"} opacity=".85"/>)}
+          <path d="M89 71 a10 10 0 1 1 0 20 a10 10 0 1 1 0 -20" fill="#899287"/><rect x="72" y="96" width="35" height="18" rx="7" fill="#899287"/>
+          <text x="212" y="82" fill="#e8dfd1" textAnchor="middle" fontSize="12">{label('精剪画面','EDIT')}</text>
+        </>}
+        {(category === 'graphic' && !caption3D && id!=='proof_board' || category === 'pip' && cardComparison) && <>
           <rect width="320" height="180" fill="#171d27"/>
           <g className="vr-lib-animated" style={animate('fade-up')}>
             <rect x="28" y="32" width="264" height="116" rx="8" fill="#2c3548"/>

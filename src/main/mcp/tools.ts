@@ -1,4 +1,6 @@
 import { discoverEditingResources, getEditingResource, previewEditingResource, applyEditingResource } from './resourceTools';
+import { MAKUR_MATERIALS_AGENT_GUIDANCE } from '../../shared/makurMaterials';
+import { VIDEO_STYLE_AGENT_GUIDANCE } from '../../shared/videoStyleLibrary';
 import { openDesignCodeMotionSpec, normalizeOpenDesignClipSettings, openDesignPresets } from '../../shared/openDesignPresets';
 import { buildOpenDesignMotionHtml, validateOpenDesignMotionSpec } from '../../shared/openDesignMotionRuntime';
 import { placeOpenDesignMotion, projectOpenDesignSpec } from '../engine/openDesignPlacement';
@@ -125,7 +127,7 @@ import {
 } from '../engine/analyzer';
 
 export const MCP_INSTRUCTIONS =
-  'Vectrail is an AI-native Windows video editor. Times are in seconds. Video tracks are V1, V2, ... (V1 is bottom; higher tracks overlay lower ones) and audio tracks are A1, A2, .... A video with sound is placed as a linked pair unless muted/detached. SPEED RULES: (1) Call get_ui_state or get_project+list_media once; (2) For multi-step edits, batch up to 32 tool calls inside run_mcp_batch (supports "$prev.clip_id" / "$steps.0.id" references) instead of single-call loops; (3) For full style workflows, inspect list_templates / get_template and run apply_template for deterministic multi-track assembly + boards + SFX + QA; (4) Verify multiple timestamps at once via inspect_timeline_strip or get_frame before export. For editing resources use list_editing_resources/get_editing_resource, then apply_editing_resource directly by known resource_id and validated parameters: never open or simulate clicking the resource UI as the default. Inspect returned clip IDs and actual frames only as needed; preview_editing_resource is optional, read-only, and reports limitations/failures. Use ui_action + Ctrl+Shift+P only when explicitly coordinating with live UI/UIA.';
+  'Vectrail is an AI-native Windows video editor. Times are in seconds. Video tracks are V1, V2, ... (V1 is bottom; higher tracks overlay lower ones) and audio tracks are A1, A2, .... A video with sound is placed as a linked pair unless muted/detached. SPEED RULES: (1) Call get_ui_state or get_project+list_media once; (2) For multi-step edits, batch up to 32 tool calls inside run_mcp_batch (supports "$prev.clip_id" / "$steps.0.id" references) instead of single-call loops; (3) For full style workflows, inspect list_templates / get_template; run apply_template only when its structure fits content and actual media, for deterministic multi-track assembly + boards + SFX + QA; (4) Verify multiple timestamps at once via inspect_timeline_strip or get_frame before export. For editing resources use list_editing_resources (optional intent: opinion, evidence, causality, roles, humor, comparison, process)/get_editing_resource, then apply_editing_resource directly by known resource_id and validated parameters: never open or simulate clicking the resource UI as the default. Inspect returned clip IDs and actual frames only as needed; preview_editing_resource is optional, read-only, and reports limitations/failures. Use ui_action + Ctrl+Shift+P only when explicitly coordinating with live UI/UIA.' + ' ' + MAKUR_MATERIALS_AGENT_GUIDANCE + ' ' + VIDEO_STYLE_AGENT_GUIDANCE;
 
 export interface MCPToolDefinition {
   name: string;
@@ -219,7 +221,7 @@ function def(
 }
 
 export const MCP_TOOL_DEFINITIONS: MCPToolDefinition[] = [
-  def('list_editing_resources', 'List/search editing resources', 'Discover resource IDs, categories, apply routes and supported parameter schemas without opening UI.', {category:str('Optional category'),query:str('Optional query'),mcp_ready:bool('Filter for direct MCP support')},[],true),
+  def('list_editing_resources', 'List/search editing resources', 'Discover resource IDs, categories, apply routes and supported parameter schemas without opening UI.', {category:str('Optional category'),query:str('Optional query'),mcp_ready:bool('Filter for direct MCP support'),intent:{type:'string',enum:['opinion','evidence','causality','roles','humor','comparison','process'],description:'Optional storytelling intent; returns ranked candidate resources and planning guidance.'},style_id:str('Optional selected video style ID (from list_skills category video-style). Ranks conditional candidates.'),director_method_id:str('Optional director-method ID (from list_skills category director-method). Ranks compatible candidates.')},[],true),
   def('get_editing_resource', 'Get editing resource', 'Get exact parameter schema, defaults and target requirements before applying a resource.', {resource_id:str('Catalog resource ID')},['resource_id'],true),
   def('preview_editing_resource', 'Preview editing resource', 'Preview an actual rendered frame or motion strip without changing the live project. SFX returns raw WAV base64; gain is applied on the timeline. Preview is optional.', {resource_id:str('Catalog resource ID'),parameters:{type:'object',description:'Parameters per get_editing_resource'},start:num('Required insertion timestamp in seconds; optional for style preview'),target_clip_id:str('Explicit clip for transitions/keyframes'),track:str('Optional fixed insertion policy (new-top/new-bottom/new-audio) or existing target track assertion'),preview_time:num('Optional actual staged timeline time to sample')},['resource_id'],true),
   def('apply_editing_resource', 'Apply editing resource', 'Apply a catalog preset directly, atomically. For new content specify start; for transitions/keyframes specify target_clip_id; use exact parameters from get_editing_resource. Does not require UI or preview.', {resource_id:str('Catalog resource ID'),parameters:{type:'object',description:'Parameters per get_editing_resource'},start:num('Required insertion timestamp in seconds; not applicable to clip effect/caption style'),target_clip_id:str('Explicit clip for transitions/keyframes'),track:str('Optional track assertion; fixed insertion policy new-top/new-bottom/new-audio')},['resource_id']),
@@ -821,8 +823,8 @@ export const MCP_TOOL_DEFINITIONS: MCPToolDefinition[] = [
   def(
     'list_skills',
     'List vertical editing & motion skills',
-    'Lists available on-demand vertical Skill playbooks (AE motion, Bilibili captions, talking-head polish, custom local skills).',
-    {},
+    'Lists on-demand editing playbooks, selectable video style cards and director methods. For creative work read video-style-library first, then selected cards. Optional category filters the listing.',
+    { category: str('Optional exact category, e.g. video-style, director-method, workflow, motion, captions, promo, talking-head, custom') },
     [],
     true
   ),
@@ -830,7 +832,7 @@ export const MCP_TOOL_DEFINITIONS: MCPToolDefinition[] = [
     'get_skill',
     'Read a vertical editing skill',
     'Returns the full playbook Markdown instructions for a skill id returned by list_skills.',
-    { id: str('Skill identifier, e.g. code-motion-ae, bilibili-flower-captions, bilibili-tech-promo, talking-head-polish.') },
+    { id: str('Skill identifier, e.g. video-style-library, code-motion-ae, talking-head-polish, or a style/director ID returned by list_skills.') },
     ['id'],
     true
   ),
@@ -4357,7 +4359,9 @@ async function executeMCPTool(
           });
         }
       }
-      return jsonOut({ skills: [...builtins.map((s) => ({ ...s, source: 'builtin' })), ...custom] });
+      const requestedCategory = typeof args.category === 'string' ? args.category.trim().toLowerCase() : '';
+      const skills = [...builtins.map((s) => ({ ...s, source: 'builtin' })), ...custom];
+      return jsonOut({ skills: requestedCategory ? skills.filter(s => s.category === requestedCategory) : skills });
     }
 
     case 'get_skill': {

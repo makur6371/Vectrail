@@ -1,13 +1,34 @@
+import { CODE_VISUAL_DESIGN_SKILL_ID, CODE_VISUAL_DESIGN_SKILL } from './codeVisualDesign';
+import { MAKUR_MATERIALS_SKILL_ID, MAKUR_MATERIALS_SKILL } from './makurMaterials';
+import { VIDEO_STYLE_LIBRARY_SKILL_ID, VIDEO_STYLE_LIBRARY_SKILL } from './videoStyleLibrary';
+import { VIDEO_STYLE_CARDS, renderVideoStyleCardMarkdown } from './videoStyleCards';
+import { VIDEO_DIRECTOR_METHODS, formatVideoDirectorMethod } from './videoDirectorMethods';
+import { BATCH_DIRECTOR_SKILL_ID, BATCH_DIRECTOR_SKILL } from './batchDirectorWorkflow';
+
 export interface VerticalSkillEntry {
   id: string;
   title: string;
-  category: 'motion' | 'captions' | 'promo' | 'talking-head';
+  category: 'motion' | 'captions' | 'promo' | 'talking-head' | 'workflow' | 'video-style' | 'director-method';
   summary: string;
   tags: string[];
   content: string;
 }
 
 export const BUILTIN_VERTICAL_SKILLS: VerticalSkillEntry[] = [
+  { id: BATCH_DIRECTOR_SKILL_ID, title: '批量剪辑总控与分阶段审片 / Batch Director Workflow', category: 'workflow', summary: 'Coordinate content, assets, sound, rough cut, motion and review in resumable project-specific stages.', tags: ['batch','workflow','director','剪辑总控','批量剪辑','阶段审片','续跑'], content: BATCH_DIRECTOR_SKILL },
+  { id: VIDEO_STYLE_LIBRARY_SKILL_ID, title: '视频风格与导演方法知识库 / Video Style Library', category: 'workflow',
+    summary: 'Content-led style selection, alternative treatments, shot planning, resource retrieval and accountable editing QA.',
+    tags: ['视频风格','导演','分镜','storyboard','editorial','semantic','素材'], content: VIDEO_STYLE_LIBRARY_SKILL },
+  { id: CODE_VISUAL_DESIGN_SKILL_ID, title: '代码画面设计与审片规范 / Code Visual Design', category: 'motion', summary: 'Content-first visual reduction, plain copy, quiet UI interaction, stable media layout and real-frame QA.', tags: ['设计','减法','代码画面','UI','动效','视觉验收','motion','layout'], content: CODE_VISUAL_DESIGN_SKILL },
+  ...VIDEO_STYLE_CARDS.map((card): VerticalSkillEntry => ({
+    id: 'video-style-' + card.id, title: card.titleZh + ' / ' + card.titleEn, category: 'video-style',
+    summary: card.summary, tags: [...card.tags], content: renderVideoStyleCardMarkdown(card),
+  })),
+  ...VIDEO_DIRECTOR_METHODS.map((method): VerticalSkillEntry => ({
+    id: 'director-method-' + method.id, title: method.titleZh + ' / ' + method.titleEn, category: 'director-method',
+    summary: method.summaryZh, tags: [...method.intents], content: formatVideoDirectorMethod(method),
+  })),
+  { id: MAKUR_MATERIALS_SKILL_ID, title: 'Makur AI Generated Editing Materials', category: 'motion', summary: 'Use the authorized Makur MCP for image, image edit, GIF derivatives, transparent assets and video, then import locally into Vectrail.', tags: ['makur', 'image', 'video', 'gif', 'alpha', 'first-last-frame', 'MCP'], content: MAKUR_MATERIALS_SKILL },
   {
     id: 'editing-resource-mcp',
     title: 'Direct resource editing via MCP / 剪辑资源直接调用',
@@ -29,6 +50,7 @@ export const BUILTIN_VERTICAL_SKILLS: VerticalSkillEntry[] = [
    summary:'Create editable resource presets or restricted declarative timeline motion; preview when useful, verify rendered results.',
    tags:['opendesign','hyperframes','code-motion','motion-graphics'],content:[
     '# OpenDesign-inspired motion workflow',
+    'Read get_skill({id:"code-visual-design"}) before designing or materially revising a code-generated visual; apply its design and frame-review rules with the selected style.',
     'Use preview_code_motion with open_design_preset for a built-in ID, plus title, subtitle, accent_color, duration, theme_id. For promo, light leak or warm grain presets, optional image_asset_id must reference an already imported project image (local PNG/JPEG/WebP, max 2 MiB). For unfamiliar settings, inspect real keyframes before rendering; for known presets, render_code_motion directly with the same parameter contract and verify the resulting clip. The preset creates a rendered clip with editable generator parameters, on a new video track.',
     'For a custom declarative composition, use open_design_motion: {id,width,height,duration,background?,clips:[{id,start,duration,trackIndex,zIndex,kind:"text"|"rect"|"ellipse"|"line"|"arrow"|"progress"|"image",x,y,width,height,color,background?,radius?,fontSize?,fontWeight?,text?,frames?:[{at,x,y,scale,rotate,opacity,ease?}]}]}. Inspect a preview for custom compositions before rendering. Text, rectangles, ellipses, lines, arrows, progress indicators and validated embedded images are supported, no arbitrary external scripts, network media, or GSAP runtime compatibility.',
     'Design with one focal point, consistent typography and spacing, staged transitions, safe-area margins for portrait and landscape, legible contrast; avoid overwhelming motion, inspect early/middle/late frames and replay reproducibility.',
@@ -83,6 +105,7 @@ export const BUILTIN_VERTICAL_SKILLS: VerticalSkillEntry[] = [
     content: `# Vectrail Code Motion & AE Effects Skill
 
 ## 1. Golden Rules (Never Violate)
+- Read get_skill({id:"code-visual-design"}) for the cross-style design and visual QA baseline; distinguish real interactive UI from an illustrative video composition.
 - Use built-in primitives first (\`before_after_grade\`, \`callout_focus\`, \`bento_card\`, \`code_walkthrough\`, \`flowchart_steps\`, \`pill_wall\`, \`bilibili_captions\`) via \`render_code_motion\` when they match 80%+ of the need.
 - When authoring \`template: "custom_html"\` + \`html_path\`:
   - Drive EVERY frame inside \`window.__vectrailSeek = (t, frame, fps, total, duration) => { ... }\`.

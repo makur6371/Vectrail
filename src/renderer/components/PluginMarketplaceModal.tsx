@@ -58,6 +58,7 @@ interface PluginMarketplaceModalProps {
   plugins: PluginSummary[];
   onTogglePlugin: (pluginId: string, enabled: boolean) => Promise<void>;
   onOpenDjiImport: () => void;
+  onOpenIosImport: () => void;
   onOpenMediaImport: () => void;
   onOpenHighlights: () => void;
   onOpenDubbing: () => void;
@@ -70,6 +71,7 @@ export const PluginMarketplaceModal: React.FC<PluginMarketplaceModalProps> = ({
   plugins,
   onTogglePlugin,
   onOpenDjiImport,
+  onOpenIosImport,
   onOpenMediaImport,
   onOpenHighlights,
   onOpenDubbing,
@@ -336,6 +338,13 @@ export const PluginMarketplaceModal: React.FC<PluginMarketplaceModalProps> = ({
                         >
                           <span>{L('打开导入', 'Open DJI')}</span>
                           <ArrowUpRight size={11} />
+                        </button>
+                      )}
+                      {item.actionType === 'open_ios' && (
+                        <button disabled={!isEnabled} onClick={()=>{onClose();onOpenIosImport();}}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-[10.5px] font-semibold shrink-0 disabled:opacity-45"
+                          style={{background:'var(--accent)',color:'#FFF'}}>
+                          <span>{L('打开导入','Open import')}</span><ArrowUpRight size={11}/>
                         </button>
                       )}
                       {item.actionType === 'open_templates' && (
