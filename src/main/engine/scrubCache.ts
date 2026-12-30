@@ -14,6 +14,7 @@ export class ScrubCacheManager {
   private strips = new Map<string, ScrubStripInfo>();
   private queue: MediaAsset[] = [];
   private workingId: string | null = null;
+  private idleWaiters: Array<() => void> = [];
   private onReady?: (assetId: string, strip: ScrubStripInfo) => void;
 
   constructor(onReady?: (assetId: string, strip: ScrubStripInfo) => void) {
@@ -43,6 +44,12 @@ export class ScrubCacheManager {
     void this.pump();
   }
 
+  /** Wait for queued thumbnail writes and their FFmpeg workers to finish. */
+  waitForIdle(): Promise<void> {
+    if (!this.workingId && this.queue.length === 0) return Promise.resolve();
+    return new Promise<void>((resolve) => this.idleWaiters.push(resolve));
+  }
+
   private async pump(): Promise<void> {
     if (this.workingId || !this.queue.length) return;
     const asset = this.queue.shift()!;
@@ -58,6 +65,7 @@ export class ScrubCacheManager {
     } finally {
       this.workingId = null;
       if (this.queue.length) void this.pump();
+      else for (const resolve of this.idleWaiters.splice(0)) resolve();
     }
   }
 

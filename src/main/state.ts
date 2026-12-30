@@ -546,9 +546,12 @@ export class ProjectStore {
   }
 
   async waitForIdle(): Promise<void> {
-    while (this.pendingWarmups.size > 0) {
-      await Promise.allSettled([...this.pendingWarmups]);
-    }
+    do {
+      while (this.pendingWarmups.size > 0) {
+        await Promise.allSettled([...this.pendingWarmups]);
+      }
+      await this.scrubCache.waitForIdle();
+    } while (this.pendingWarmups.size > 0);
   }
 
   async importFiles(paths: string[]): Promise<MediaAsset[]> {
