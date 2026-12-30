@@ -31,16 +31,16 @@ Fast timeline, real-time WebGL grading, FFmpeg export, local transcription, agen
 
 Vectrail is a free, MIT-licensed, locally running AI-native video editor for Windows 10/11 x64. It is an independent Editroom-inspired Windows alternative, not the official Editroom macOS application. It is also an option for creators looking for an open-source alternative to CapCut / Jianying or a video editing MCP server with a real, editable timeline.
 
-**[Latest release](https://github.com/makur6371/Vectrail/releases/latest) at this update: [v1.3.1](https://github.com/makur6371/Vectrail/releases/tag/v1.3.1) (December 22, 2026).** It includes 88 registered MCP tools, 50 editing resource presets in seven categories, and a production build verified by 125 tests across 33 test files. The project edits existing footage, not just generated video; users can review and change the AI's edits manually.
+**[Latest release](https://github.com/makur6371/Vectrail/releases/latest): [v1.3.2](https://github.com/makur6371/Vectrail/releases/tag/v1.3.2) (December 30, 2026).** It includes 92 registered editing tools exposed via MCP, 124 editing resource presets in seven categories (66 code motion presets), and a production build verified by 268 tests across 65 test files on Windows. The project edits existing footage, not just generated video; users can review and change the AI's edits manually.
 
 ## Why Vectrail
 
 Vectrail is a native Windows video studio (MIT open source) built around **4 core pillars**:
 
-1. **AI Agent Editing via MCP (88 Tools)**: Connect **Codex**, **Claude Code**, **Claude Desktop**, or any MCP agent directly to `127.0.0.1:47920/mcp` — inspect frames visually, automate cuts & grading, undo ranges (`batch_undo`), and record 30fps **Action Replay** videos.
+1. **AI Agent Editing (92 Tools)**: Connect **Codex**, **Claude Code**, **Claude Desktop**, or any MCP agent directly to `127.0.0.1:47920/mcp` — inspect frames visually, automate cuts & grading, undo ranges (`batch_undo`), and record 30fps **Action Replay** videos.
 2. **Vertical, Production-Ready Auto-Editing**: Whisper speech transcription, filler/retake/silence cleanup, `audit_cuts` safety checks (detect clipped words, audio fades, caption safe zones), multi-cam switching, plus **Jianying/CapCut draft & `.fcpxml` export**.
 3. **Code Motion Engine (Remotion-Style Video in Timeline)**: Deterministically render HTML, CSS, SVG, Canvas, and **Three.js** graphics synced to audio BPM into alpha-transparent WebM or MP4 overlays (templates including `bilibili_captions`, `bento_card`, `code_walkthrough`, `lyric_mv`, and `custom_html` up to 360s).
-4. **Rich Extension Marketplace**: Expandable plugin ecosystem with **DJI wireless/USB ingest**, **universal social link importer** (Douyin, TikTok, Bilibili, Xiaohongshu, YouTube), **16/32 editing skills**, **highlight clipper**, **cloud dubbing**, and upcoming iPhone/digital-human pipelines.
+4. **Rich Extension Marketplace**: Expandable plugin ecosystem with **DJI wireless/USB ingest**, **universal social link importer** (Douyin, TikTok, Bilibili, Xiaohongshu, YouTube), **16/32 editing skills**, **highlight clipper**, **cloud dubbing**, iPhone/iPad original import (Beta), and a planned digital-human pipeline.
 
 | Area | What you get |
 | --- | --- |
@@ -49,7 +49,7 @@ Vectrail is a native Windows video studio (MIT open source) built around **4 cor
 | **Media** | Hover-scrub thumbnails, source `I/O` ranges, proxy/remux support for difficult formats, Whisper transcription, and automatic scene tags. |
 | **Code Motion** | Offscreen Chromium alpha `.webm` / composited rendering with BPM beat sync (`bilibili_captions`, `bento_card`, `before_after_grade`, `lyric_mv`). |
 | **Export** | Hardware H.264/HEVC with software fallback, Lanczos + CAS upscaling, loudness normalization, caption burn-in, and social aspect presets. |
-| **AI & Automation** | Magic AI bar, OpenAI-compatible Cloud AI, Codex/Claude connectors, and a local 88-tool MCP server (`http://127.0.0.1:47920/mcp` + stdio bridge). |
+| **AI & Automation** | Magic AI bar, OpenAI-compatible Cloud AI, Codex/Claude connectors, and a local 92-tool MCP server (`http://127.0.0.1:47920/mcp` + stdio bridge). |
 | **Action Replay** | Scrolling action log with range batch undo, multi-cursor high-density replay of recorded edits, and 30fps MP4 capture into `Videos/Vectrail/Replays`. |
 | **Camera Import** | DJI wireless discovery, live diagnostics, resumable original-file transfer, USB mass-storage ingest, checksum verification, and auto project import. |
 
@@ -72,7 +72,7 @@ Vectrail is a native Windows video studio (MIT open source) built around **4 cor
 
 ### Plugins and extension marketplace
 
-Vectrail includes **6 registered runtime plugins** (including an unreleased iPhone import Beta), **1 built-in editing template engine**, and **2 roadmap cards** in the marketplace.
+Vectrail includes **6 registered runtime plugins** (including iPhone/iPad original import (Beta)), **1 built-in editing template engine**, and **2 roadmap cards** in the marketplace.
 
 | Runtime plugin | Source |
 | --- | --- |
@@ -88,9 +88,11 @@ Vectrail includes **6 registered runtime plugins** (including an unreleased iPho
 
 ### Editing resource library
 
-Open **Editing Resources** beside the media library to browse sound effects, backgrounds, captions, transitions, picture-in-picture layouts, keyframe effects, and motion components. Previewing a resource does not edit the timeline; apply only after choosing the target. Code Motion includes Three.js scenes and editable data-explainer templates. Some cards provide illustrative previews rather than full rendered results. These resources are included in the v1.3.1 release.
+Open **Editing Resources** beside the media library to browse sound effects, backgrounds, captions, transitions, picture-in-picture layouts, keyframe effects, and motion components. Previewing a resource does not edit the timeline; apply only after choosing the target. Code Motion includes Three.js scenes and editable data-explainer templates. Some cards provide illustrative previews rather than full rendered results. These resources are included in the v1.3.2 release.
 
-**Development source (not yet a released binary):** 124 presets, including 66 code motion presets, 14 visual themes, and 92 MCP tools. A visual-intent filter helps humans and agents choose assets according to the purpose of each shot. The resource library supports live playback for OpenDesign code motion, with pause, replay, and same-category switching. Agents use `list_editing_resources`, `get_editing_resource`, `apply_editing_resource`, and optional `preview_editing_resource` directly; the human Apply button and MCP use the same native resource executor. [Shared resource catalog and workflow](docs/EDITING_RESOURCE_CATALOG.md).
+**Released in v1.3.2:** 124 presets, including 66 code motion presets, 14 visual themes, and 92 MCP tools. A visual-intent filter helps humans and agents choose assets according to the purpose of each shot. The resource library supports live playback for OpenDesign code motion, with pause, replay, and same-category switching. Agents use `list_editing_resources`, `get_editing_resource`, `apply_editing_resource`, and optional `preview_editing_resource` directly; the human Apply button and MCP use the same native resource executor. [Shared resource catalog and workflow](docs/EDITING_RESOURCE_CATALOG.md).
+
+The Makur AI materials skill supports an external agent that already has the authorized Makur MCP connected. End-to-end generation and a built-in remote adapter are not verified or included in this release. See [v1.3.2 release notes](docs/RELEASE_NOTES_v1.3.2.md).
 
 For version upgrades, see the [Windows upgrade guide](docs/UPGRADE_GUIDE.md).
 

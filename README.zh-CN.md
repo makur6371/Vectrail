@@ -10,10 +10,10 @@ Vectrail 受 [Editroom](https://github.com/robbietilton/Editroom) 启发独立�
 
 ## 下载 Windows 版
 
-**v1.3.1（2026 年 12 月 22 日）**：125 项测试、33 个测试文件通过，Windows CI 和正式发布工作流成功。
+**v1.3.2（2026 年 12 月 30 日）**：268 项测试、65 个测试文件通过，Windows CI 和正式发布工作流成功。
 
-- [Windows 安装版](https://github.com/makur6371/Vectrail/releases/download/v1.3.1/Vectrail.Setup.1.3.1.exe)
-- [Windows 免安装便携版](https://github.com/makur6371/Vectrail/releases/download/v1.3.1/Vectrail-Windows-Portable-1.3.1-x64.exe)
+- [Windows 安装版](https://github.com/makur6371/Vectrail/releases/download/v1.3.2/Vectrail-Setup-1.3.2.exe)
+- [Windows 免安装便携版](https://github.com/makur6371/Vectrail/releases/download/v1.3.2/Vectrail-Windows-Portable-1.3.2-x64.exe)
 
 本地需要 FFmpeg 和 FFprobe，可通过 `winget install Gyan.FFmpeg` 安装。开源代码可以自行构建，使用部分云端模型或第三方 AI 服务可能产生额外费用。
 
@@ -27,13 +27,15 @@ Vectrail 受 [Editroom](https://github.com/robbietilton/Editroom) 启发独立�
 | 人工精剪 | 多轨、转场、变速、关键帧、蒙版、WebGL2 实时调色、3D LUT |
 | 素材与成片 | DJI 导入、媒体链接导入、FFmpeg 导出、剪映/CapCut 草稿和 FCPXML |
 
-v1.3.1 提供 88 个 MCP 工具和 50 项资源预设，分为音效、背景、字幕、转场、画中画、关键帧与特效、图文组件七类。资源库支持先预览后应用；部分预览卡为效果示意，不等于最终渲染结果。
+v1.3.2 提供 92 个 MCP 剪辑工具和 124 项资源预设，分为音效、背景、字幕、转场、画中画、关键帧与特效、图文组件七类。资源库支持先预览后应用；部分预览卡为效果示意，不等于最终渲染结果。
 
-**开发中的源码（尚未发布新版安装包）：** 共 124 项资源（含 66 个代码动效）、14 套主题、92 个 MCP 工具，并支持七种画面目的筛选。人用资源库支持 OpenDesign 代码动效实时播放、暂停、重播、同类切换；AI 通过 MCP 直接检索、获取参数、按时间轴应用并按需验收，无需操作 UI。两条路径共用同一个实际套用执行器。[资源目录与 Agent 工作流](docs/EDITING_RESOURCE_CATALOG.md)。
+**v1.3.2 新增能力：** 共 124 项资源（含 66 个代码动效）、14 套主题、92 个 MCP 工具，并支持七种画面目的筛选。人用资源库支持 OpenDesign 代码动效实时播放、暂停、重播、同类切换；AI 通过 MCP 直接检索、获取参数、按时间轴应用并按需验收，无需操作 UI。两条路径共用同一个实际套用执行器。[资源目录与 Agent 工作流](docs/EDITING_RESOURCE_CATALOG.md)。
+
+夸创 AI 素材生成工作流 Skill 可协助已经独立连接授权夸创 MCP 的外部 Agent 生成并导入素材；本版未验证真实生成全链路，也未内置远程生成适配器。详见 [v1.3.2 更新说明](docs/RELEASE_NOTES_v1.3.2.md)。
 
 ## 插件与扩展市场
 
-当前插件市场有 **6 个已注册运行时插件（含尚未发布的 iPhone 导入 Beta）、1 个内置剪辑模板引擎、2 个规划中的项目**。
+当前插件市场有 **6 个已注册运行时插件（含 iPhone/iPad 原片导入 Beta）、1 个内置剪辑模板引擎、2 个规划中的项目**。
 
 | 插件 | 源码 |
 | --- | --- |
