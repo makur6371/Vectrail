@@ -42,7 +42,7 @@ describe('OpenDesign real rendering QA',()=>{
     const config=cases.map((v,i)=>{ const file=path.join(root,`scene-${i}.html`); fs.writeFileSync(file,v.html); return {id:v.id,width:v.width,height:v.height,file,expectedColors:v.expectedColors}; });
     const worker=path.join(root,'worker.cjs');
     fs.writeFileSync(worker, `
-const {app,BrowserWindow,session}=require('electron');const fs=require('fs'),path=require('path'),crypto=require('crypto');
+const {app,BrowserWindow,session,nativeImage}=require('electron');const fs=require('fs'),path=require('path'),crypto=require('crypto');
 const config=${JSON.stringify(config)},out=${JSON.stringify(root)};
 app.setPath('userData',path.join(out,'electron-user')); app.disableHardwareAcceleration(); app.commandLine.appendSwitch('force-device-scale-factor','1'); app.commandLine.appendSwitch('no-sandbox'); app.commandLine.appendSwitch('disable-gpu-sandbox'); app.commandLine.appendSwitch('disable-features','RendererCodeIntegrity');
 app.whenReady().then(async()=>{const reports=[];
@@ -53,7 +53,15 @@ let frames=[];
 try{await win.loadFile(c.file); await win.webContents.executeJavaScript('document.fonts.ready'); await win.webContents.executeJavaScript('Promise.all(Array.from(document.images).map(i => i.complete ? Promise.resolve() : new Promise(r => { i.onload = r; i.onerror = r; })))');
 for(const t of [0.2,1.8,3.6,1.8]){
 const bounds=await win.webContents.executeJavaScript(\`(async()=>{if(typeof window.__vectrailSeek!=='function')throw Error('Missing seek');window.__vectrailSeek(\${t});await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>requestAnimationFrame(r))));const body=document.body;const nodes=[...document.querySelectorAll('body *')].filter(x=>x.children.length===0&&x.textContent.trim()&&getComputedStyle(x).visibility==='visible'&&Number(getComputedStyle(x).opacity)>0);return {viewport:[innerWidth,innerHeight],body:[body.scrollWidth,body.scrollHeight],doc:[document.documentElement.scrollWidth,document.documentElement.scrollHeight],textOutside:nodes.filter(el=>{const r=el.getBoundingClientRect();return r.width>0&&r.height>0&&(r.left<-2||r.top<-2||r.right>innerWidth+2||r.bottom>innerHeight+2);}).map(el=>el.textContent.slice(0,40)).slice(0,12)};})()\`);
-const img=await win.webContents.capturePage();if(img.isEmpty())throw Error('empty image');
+// The offscreen compositor can capture the preceding frame while the canvas has already been drawn.
+// Wait for the requested frame, and for this full-screen opaque Canvas2D scene verify against its actual pixels.
+const canvasData=c.id==='od_adu_semantic_portal'?await win.webContents.executeJavaScript('document.getElementById("stage").toDataURL("image/png")'):null;
+const expected=canvasData?nativeImage.createFromDataURL(canvasData).toBitmap():null;
+const waitPaint=()=>new Promise(resolve=>{let timer;const finish=()=>{clearTimeout(timer);win.webContents.removeListener('paint',finish);resolve()};win.webContents.once('paint',finish);timer=setTimeout(finish,400);win.webContents.invalidate()});
+let img;const deadline=Date.now()+2500;
+do{await waitPaint();img=await win.webContents.capturePage();if(!img.isEmpty()&&(!expected||img.toBitmap().equals(expected)))break;}while(Date.now()<deadline);
+if(!img||img.isEmpty())throw Error('empty image');
+if(expected&&!img.toBitmap().equals(expected))throw Error('offscreen capture did not match requested canvas frame at '+t);
 const bitmap=img.toBitmap(), colors=new Set();let bright=0, samples=0;
 for(let j=0;j<bitmap.length;j+=148){const b=bitmap[j],g=bitmap[j+1],r=bitmap[j+2]; if(Math.max(r,g,b)>25)bright++; samples++; colors.add((r>>4)*256+(g>>4)*16+(b>>4));}
 const name=c.id+'-'+c.width+'x'+c.height+'-'+frames.length+'.png';fs.writeFileSync(path.join(out,name),img.toPNG());
