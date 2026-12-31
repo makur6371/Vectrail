@@ -6,7 +6,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { AddressInfo } from 'node:net';
 import { ProjectStore } from '../state';
-import { getCacheDir } from '../engine/ffmpeg';
+import { getDurableDataDir } from '../engine/ffmpeg';
+import { writeDurableJson } from '../storage/durableJson';
 import { getVectrailVersion } from '../version';
 import { ExternalMcpActivityEvent } from '../../shared/types';
 import { callMCPTool, MCP_INSTRUCTIONS, MCP_TOOL_DEFINITIONS } from './tools';
@@ -15,9 +16,12 @@ import { readMcpBatchFailure } from './batchOutcome';
 
 export const MCP_DEFAULT_PORT = 47920;
 
-export function runtimePortFile(): string {
-  return path.join(getCacheDir('Runtime'), 'mcp-port.json');
+function runtimeDirectory():string {
+  const dir=getDurableDataDir('Runtime'),meta=fs.lstatSync(dir);
+  if(!meta.isDirectory()||meta.isSymbolicLink())throw Error('Vectrail Runtime directory is unavailable or linked.');
+  return dir;
 }
+export function runtimePortFile(): string {return path.join(runtimeDirectory(),'mcp-port.json');}
 
 export function findBridgeScript(): string {
   const candidates = [
@@ -30,38 +34,22 @@ export function findBridgeScript(): string {
 }
 
 export function ensureRuntimeBridgeScript(): string {
-  const src = findBridgeScript();
-  const dest = path.join(getCacheDir('Runtime'), 'vectrail-mcp-bridge.js');
-  try {
-    fs.mkdirSync(path.dirname(dest), { recursive: true });
-    if (fs.existsSync(src)) {
-      fs.copyFileSync(src, dest);
-      return dest;
-    }
-    // In unbuilt test/dev runs (before `npm run build`), transpile bridge.ts into the Runtime bridge path.
-    const tsCandidates = [
-      path.resolve(__dirname, './bridge.ts'),
-      path.resolve(process.cwd(), 'src/main/mcp/bridge.ts'),
-    ];
-    const tsSrc = tsCandidates.find((p) => fs.existsSync(p));
-    if (tsSrc) {
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      const ts = require('typescript') as typeof import('typescript');
-      const raw = fs.readFileSync(tsSrc, 'utf8');
-      const compiled = ts.transpileModule(raw, {
-        compilerOptions: {
-          module: ts.ModuleKind.CommonJS,
-          target: ts.ScriptTarget.ES2022,
-          esModuleInterop: true,
-        },
-      });
-      fs.writeFileSync(dest, compiled.outputText, 'utf8');
-      return dest;
-    }
-  } catch {
-    // fall back to source path if copy fails
+  const src=findBridgeScript(),dest=path.join(runtimeDirectory(),'vectrail-mcp-bridge.js');
+  let compiled:Buffer;
+  if(fs.existsSync(src))compiled=fs.readFileSync(src);
+  else {
+    // Development/tests transpile the same standalone source; never return an
+    // old copy or an application-internal bridge with a different Runtime.
+    const tsSrc=[path.resolve(__dirname,'./bridge.ts'),path.resolve(process.cwd(),'src/main/mcp/bridge.ts')].find(p=>fs.existsSync(p));
+    if(!tsSrc)throw Error('Vectrail MCP bridge source is unavailable.');
+    const ts=require('typescript') as typeof import('typescript');
+    compiled=Buffer.from(ts.transpileModule(fs.readFileSync(tsSrc,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,esModuleInterop:true}}).outputText,'utf8');
   }
-  return fs.existsSync(dest) ? dest : src;
+  try{const old=fs.lstatSync(dest);if(!old.isFile()||old.isSymbolicLink())throw Error('Vectrail MCP bridge path is unsafe.');if(fs.readFileSync(dest).equals(compiled))return dest;}
+  catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e;}
+  const temp=dest+'.tmp-'+process.pid+'-'+crypto.randomBytes(8).toString('hex');let fd:number|undefined;
+  try{fd=fs.openSync(temp,'wx',0o600);fs.writeFileSync(fd,compiled);fs.fsyncSync(fd);fs.closeSync(fd);fd=undefined;fs.renameSync(temp,dest);return dest;}
+  finally{if(fd!==undefined)fs.closeSync(fd);try{fs.unlinkSync(temp);}catch{/* only own temporary copy */}}
 }
 
 interface JsonRpcRequest {
@@ -100,6 +88,7 @@ export class MCPServer {
   private onExternalTool?: (ev: ExternalMcpActivityEvent) => void;
   private magicDraft?: ScopedDraft;
   private liveInFlight = 0;
+  private runtimeId?:string;
   running = false;
   listeningPort?: number;
   problem?: string;
@@ -154,7 +143,7 @@ export class MCPServer {
 
   start(port = MCP_DEFAULT_PORT): void {
     if (this.server || !this.enabled) return;
-    ensureRuntimeBridgeScript();
+    try{ensureRuntimeBridgeScript();}catch(e){this.problem=e instanceof Error?e.message:String(e);this.onStatusChange?.();return;}
     const srv = http.createServer((req, res) => {
       void this.handleHttp(req, res);
     });
@@ -179,17 +168,12 @@ export class MCPServer {
       const addr = srv.address() as AddressInfo | null;
       this.listeningPort = addr?.port ?? port;
       this.running = true;
+      this.runtimeId=crypto.randomBytes(16).toString('hex');
       if (port === MCP_DEFAULT_PORT) this.problem = undefined;
-      ensureRuntimeBridgeScript();
       try {
-        fs.writeFileSync(
-          runtimePortFile(),
-          JSON.stringify({ port: this.listeningPort, pid: process.pid }),
-          'utf8'
-        );
-      } catch {
-        // ignore runtime file write errors
-      }
+        ensureRuntimeBridgeScript();
+        writeDurableJson(runtimePortFile(),{port:this.listeningPort,pid:process.pid,runtimeId:this.runtimeId});
+      } catch {this.problem='MCP Runtime discovery could not be written safely.';}
       this.onStatusChange?.();
       } finally {finishStartup();}
     }); } catch(e){finishStartup();throw e;}
@@ -203,11 +187,13 @@ export class MCPServer {
     this.server = undefined;
     this.running = false;
     this.listeningPort = undefined;
+    const stoppedRuntimeId=this.runtimeId;this.runtimeId=undefined;
     try {
       const pf = runtimePortFile();
       if (fs.existsSync(pf)) {
-        const data = JSON.parse(fs.readFileSync(pf, 'utf8')) as { pid?: number };
-        if (data.pid === process.pid) fs.unlinkSync(pf);
+        const meta=fs.lstatSync(pf);if(!meta.isFile()||meta.isSymbolicLink())throw Error('Unsafe Runtime record');
+        const data = JSON.parse(fs.readFileSync(pf, 'utf8')) as { pid?: number;runtimeId?:string };
+        if (stoppedRuntimeId&&data.pid===process.pid&&data.runtimeId===stoppedRuntimeId) fs.unlinkSync(pf);
       }
     } catch {
       // ignore cleanup error
@@ -223,15 +209,17 @@ export class MCPServer {
 
   private async handleHttp(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     res.setHeader('Access-Control-Allow-Origin', 'http://127.0.0.1');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Mcp-Session-Id, X-Vectrail-Client, X-Editroom-Client, X-Vectrail-Draft-Token');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Mcp-Session-Id, X-Vectrail-Client, X-Editroom-Client, X-Vectrail-Draft-Token, X-Vectrail-Runtime-Id');
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
       res.end();
       return;
     }
+    const route=req.headers['x-vectrail-runtime-id'];
+    if(route!==undefined&&(!this.runtimeId||route!==this.runtimeId)){res.writeHead(409,{'Content-Type':'application/json'});res.end(JSON.stringify({error:'MCP Runtime identity mismatch'}));return;}
     if (req.method === 'GET' && req.url === '/health') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, port: this.listeningPort, tools: MCP_TOOL_DEFINITIONS.length }));
+      res.end(JSON.stringify({ ok: true, port: this.listeningPort, runtimeId:this.runtimeId, tools: MCP_TOOL_DEFINITIONS.length }));
       return;
     }
     if (req.method !== 'POST' || !req.url?.startsWith('/mcp')) {

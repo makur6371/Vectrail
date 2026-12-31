@@ -201,18 +201,29 @@ describe('Vectrail v1.4 CLI Daemon, Security & Live SSE Review', () => {
 
     await execCli('cut', { clipId: vClipId, time: 1.5 });
 
-    // Apply editing resource (OpenDesign Code Motion) reusing resourceTools
-    await execCli('apply', {
-      mode: 'resource',
-      resourceId: 'od_edu_stat',
-      start: 1.5,
-      parameters: {
-        title: 'Vectrail CLI Review',
-        subtitle: '98% | Live Sync Ready',
-        duration: 1.5,
-        themeId: 'telemetry',
-      },
-    });
+    // 2.0 factual resources require actual evidence, including the HTTP daemon.
+    const beforeResource = JSON.parse((await requestRaw(state.port, 'GET', `/api/review/snapshot?token=${state.viewToken}`)).body) as ReviewEnvelope;
+    const firstHalf = beforeResource.snapshot.project.clips.find(c => c.id === vClipId)!;
+    const originalAsset = beforeResource.snapshot.project.assets.find(a => a.id === assetId)!;
+    expect(firstHalf.duration).toBeCloseTo(1.5, 1);
+    expect(originalAsset.duration).toBeCloseTo(3, 1);
+    const percent = Math.round(firstHalf.duration / originalAsset.duration * 100);
+    expect(percent).toBe(50);
+    const parameters = { title: 'Synthetic split progress', subtitle: `${percent}% | First half of synthetic fixture`, duration: 1.5, themeId: 'telemetry' };
+    const rejected = await requestRaw(state.port, 'POST', '/api/cli/exec', { 'X-Vectrail-Admin-Token': state.adminToken },
+      { command: 'apply', params: { mode: 'resource', resourceId: 'od_edu_stat', start: 1.5, parameters } });
+    expect(rejected.status).toBe(400);
+    expect(JSON.parse(rejected.body).error).toMatch(/Evidence required/);
+    const afterRejection = JSON.parse((await requestRaw(state.port, 'GET', `/api/review/snapshot?token=${state.viewToken}`)).body) as ReviewEnvelope;
+    expect(afterRejection.snapshot.project).toEqual(beforeResource.snapshot.project);
+    // The daemon intentionally increments event revision to publish a rejected-command receipt; no edit or undo state changes.
+    expect(afterRejection.snapshot.canUndo).toBe(beforeResource.snapshot.canUndo);
+    expect(afterRejection.snapshot.canRedo).toBe(beforeResource.snapshot.canRedo);
+    expect(afterRejection.activity).toEqual(expect.arrayContaining([expect.objectContaining({command:'error',status:'error',summary:expect.stringMatching(/Evidence required/)})]));
+    const refs = [{ kind: 'asset', ref: assetId }, { kind: 'clip', ref: vClipId }];
+    const applied = await execCli('apply', { mode: 'tool', tool: 'apply_editing_resource',
+      args: { resource_id: 'od_edu_stat', start: 1.5, parameters, evidence_refs: refs } });
+    expect(applied.result).toMatchObject({ ok: true, project_changed: true, declared_evidence_refs: refs, evidence_status: expect.stringMatching(/not independently verified/) });
 
     // Wait briefly for SSE flush
     await new Promise((r) => setTimeout(r, 120));

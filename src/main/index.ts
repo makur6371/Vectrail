@@ -101,8 +101,9 @@ import { RembgCutoutRequest, RembgMattingService, RembgModel } from './plugins/r
 import { AgentConnectorPlugin } from './plugins/agent-connector/service';
 
 if (process.argv.includes('--mcp')) {
-  const port = Number.parseInt(process.env.VECTRAIL_MCP_PORT || process.env.EDITROOM_MCP_PORT || '', 10) || MCP_DEFAULT_PORT;
-  runStdioMcpBridge(port);
+  // Explicitly bind the read-only bridge to the one selected profile Runtime.
+  // The bridge itself never follows profile pointers or falls back to a port.
+  runStdioMcpBridge(undefined,path.join(resolveAppDataRoot(),'Runtime'));
 } else {
   const dataWriteLease=(()=>{try{return openProfileWriter('desktop');}catch(e){const reason=e instanceof Error?e.message:String(e);dialog.showErrorBox('Vectrail 数据保护 / Data protected',reason+'\n\n若另一个备份或资料切换正在运行，请先等待完成。若系统曾异常退出，请先核实所有 Vectrail、CLI 及后台写入进程均停止，保留原资料及写锁记录，再进行人工诊断恢复。软件不会自动删除任何锁、工程或资料。');app.exit(1);throw e;}})();
   // Every existing renderer command is covered, including future channels by default.

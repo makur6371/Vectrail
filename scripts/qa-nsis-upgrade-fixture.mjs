@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import http from 'node:http';
-import {spawn,execFile} from 'node:child_process';
+import {spawn,spawnSync,execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import assert from 'node:assert/strict';
 const exec=promisify(execFile),[phase,exeArg,profileArg,qaArg]=process.argv.slice(2);
@@ -62,6 +62,18 @@ async function app(isLegacy,fn){
   const rpc=async(name,args={})=>{const res=await fetch('http://127.0.0.1:47920/mcp',{method:'POST',headers:{'content-type':'application/json','x-vectrail-client':'NSIS Synthetic QA'},body:JSON.stringify({jsonrpc:'2.0',id:++rpcId,method:'tools/call',params:{name,arguments:args}}),signal:AbortSignal.timeout(90000)});assert(res.ok,'Actual MCP HTTP failed');const v=await res.json();assert(!v.error&&!v.result?.isError,'Actual MCP tool failed: '+name);return v.result?.content??[]};
   // Wait for actual main server; never assert based only on a listening port.
   await until(async()=>{try{const res=await fetch('http://127.0.0.1:47920/mcp',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:0,method:'tools/list',params:{}}),signal:AbortSignal.timeout(900)});const v=await res.json();return v.result?.tools?.some(t=>t.name==='get_project')}catch{return false}},30000,'Actual MCP service unavailable');
+  if(!isLegacy){
+   const bridge=path.join(profile,'Runtime','vectrail-mcp-bridge.js');
+   const sidecar=JSON.parse(fs.readFileSync(path.join(profile,'Runtime','mcp-port.json'),'utf8'));
+   assert.equal(sidecar.port,47920);assert.match(sidecar.runtimeId,/^[0-9a-f]{32}$/);
+   assert(fs.lstatSync(bridge).isFile()&&!fs.lstatSync(bridge).isSymbolicLink());
+   const bridgeEnv={...env,VECTRAIL_MCP_CLIENT:'NSIS Synthetic copied bridge QA'};
+   delete bridgeEnv.VECTRAIL_MCP_DRAFT_CAPABILITY_FILE;
+   const result=spawnSync(process.execPath,[bridge],{env:bridgeEnv,encoding:'utf8',windowsHide:true,timeout:30000,input:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/list',params:{}})+'\n'});
+   assert.equal(result.status,0,result.error?.message??result.stderr);
+   const reply=JSON.parse(result.stdout.trim());assert(!reply.error&&reply.result?.tools?.some(x=>x.name==='get_project'));
+   console.log('PASS actual installed standalone copied bridge Node tool catalog (active-profile runtime identity)');
+  }
   const snapshot=()=>call('getSnapshot');
   const preview=async()=>{
    // Existing project open is a native IPC; ensure actual timeline frame and renderer canvas.

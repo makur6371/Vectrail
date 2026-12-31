@@ -60,7 +60,8 @@ describe('Vectrail v2.0 Agent Connector plugin boundary', () => {
 
     // Full sweep does NOT even enumerate runtimes while disabled (only built-ins).
     const all = await manager.discoverAllProviders(true);
-    expect(Object.keys(all).sort()).toEqual(['cloud', 'local']);
+    expect(Object.keys(all).sort()).toEqual(['cloud']);
+    expect(Object.keys(all)).not.toContain('local');
 
     // Manual editing works regardless of the plugin state.
     await mcp.handleRpc({
@@ -123,7 +124,8 @@ describe('Vectrail v2.0 Agent Connector plugin boundary', () => {
     expect(oc.models.map((m) => m.id)).toEqual(['opencode/alpha-free', 'opencode/beta-free']);
 
     const all = await manager.discoverAllProviders(true);
-    expect(Object.keys(all)).toEqual(expect.arrayContaining(['codex', 'claude', 'opencode', 'pi', 'cloud', 'local']));
+    expect(Object.keys(all)).toEqual(expect.arrayContaining(['codex', 'claude', 'opencode', 'pi', 'cloud']));
+    expect(Object.keys(all)).not.toContain('local');
 
     await mcp.handleRpc({
       jsonrpc: '2.0',

@@ -1,6 +1,6 @@
 import http from 'node:http';
 import {assertQaProfileReady,closeNativeQaApp,cleanupFailedNativeQaApp} from './qa-native-clean-exit.mjs';
-import fs from 'node:fs'; import path from 'node:path';import {spawn,execFile} from 'node:child_process'; import {promisify} from 'node:util'; import assert from 'node:assert/strict';
+import fs from 'node:fs'; import path from 'node:path';import {spawn,spawnSync,execFile} from 'node:child_process'; import {promisify} from 'node:util'; import assert from 'node:assert/strict';
 const exec=promisify(execFile),root=process.cwd(),rundir=fs.mkdtempSync(path.join(root,'qa-cache','desktop-qa-'));console.log('Evidence directory',rundir);
 const orig=path.resolve(process.env.VECTRAIL_QA_PROJECT),project=path.join(rundir,'Desktop-QA.vectrail');fs.copyFileSync(orig,project);
 const cache=process.env.VECTRAIL_CACHE_DIR;assertQaProfileReady(cache,[orig,project]);
@@ -21,7 +21,17 @@ try{
  const grab=async name=>{const s=await send('Page.captureScreenshot',{format:'png',captureBeyondViewport:false});fs.writeFileSync(path.join(rundir,name),Buffer.from(s.data,'base64'));};await grab('agent-preview.png');
  const before=await snapshot();await evaluate('window.__qaUpdates=[];window.vectrail.onSnapshot(s=>window.__qaUpdates.push(s.project.clips.length));true');
  let rpcid=0;const rpc=async(name,args)=>{const req=await fetch('http://127.0.0.1:47886/mcp',{method:'POST',headers:{'content-type':'application/json','x-vectrail-client':'Native QA'},body:JSON.stringify({jsonrpc:'2.0',id:++rpcid,method:'tools/call',params:{name,arguments:args}})});assert.equal(req.status,200);const r=await req.json();assert(!r.result.isError,JSON.stringify(r.result));return r.result.content;};
- const result=await rpc('add_title',{text:'DESKTOP QA',start:1.6,duration:1.1,track:'V3',size:80,x:.5,y:.5});await wait(500);const after=await snapshot();assert.equal(after.clips.length,before.clips.length+1);assert(await evaluate('window.__qaUpdates.includes('+after.clips.length+')'));console.log('PASS native desktop MCP edit & renderer live IPC update');
+ // Actual copied bridge in the active package profile must work with a separate Node.
+ const bridge=path.join(cache,'Runtime','vectrail-mcp-bridge.js');
+ const sidecar=JSON.parse(fs.readFileSync(path.join(cache,'Runtime','mcp-port.json'),'utf8'));
+ assert.equal(sidecar.port,47886);assert.match(sidecar.runtimeId,/^[0-9a-f]{32}$/);
+ assert(fs.lstatSync(bridge).isFile()&&!fs.lstatSync(bridge).isSymbolicLink());
+ const bridgeEnv={...process.env,VECTRAIL_MCP_PORT:String(sidecar.port),VECTRAIL_MCP_CLIENT:'Native packaged bridge QA'};
+ delete bridgeEnv.VECTRAIL_MCP_DRAFT_CAPABILITY_FILE;
+ const bridged=spawnSync(process.execPath,[bridge],{env:bridgeEnv,encoding:'utf8',windowsHide:true,timeout:30000,input:JSON.stringify({jsonrpc:'2.0',id:++rpcid,method:'tools/call',params:{name:'add_title',arguments:{text:'DESKTOP QA',start:1.6,duration:1.1,track:'V3',size:80,x:.5,y:.5}}})+'\n'});
+ assert.equal(bridged.status,0,bridged.error?.message??bridged.stderr);const bridgeReply=JSON.parse(bridged.stdout.trim());assert(!bridgeReply.error&&!bridgeReply.result?.isError);
+ console.log('PASS actual packaged standalone copied bridge Node edit (profile sidecar, matching runtime identity)');
+ await wait(500);const after=await snapshot();assert.equal(after.clips.length,before.clips.length+1);assert(await evaluate('window.__qaUpdates.includes('+after.clips.length+')'));console.log('PASS native desktop MCP edit & renderer live IPC update');
  await menuClick('btn-undo');const undone=await snapshot();assert.equal(undone.clips.length,before.clips.length);await menuClick('btn-redo');assert.equal((await snapshot()).clips.length,after.clips.length);console.log('PASS native GUI undo & redo');
  await evaluate('window.vectrail.setPlayhead(2)');await wait(1000);await grab('desktop-title.png');
  const outContent=await rpc('export',{name:'Desktop-native-render',wait:true,format:'video',height:360,codec:'h264',quality:'web',include_audio:true});const outPath=path.join(rundir,'Desktop-native-render.mp4');assert(fs.existsSync(outPath),JSON.stringify(outContent));const {stdout}=await exec('ffprobe',['-v','error','-show_format','-show_streams','-of','json',outPath]);const p=JSON.parse(stdout);assert.equal(p.streams.find(s=>s.codec_type==='video').codec_name,'h264');assert.equal(p.streams.find(s=>s.codec_type==='audio').codec_name,'aac');assert(Number(p.format.duration)>=2.9);console.log('PASS native desktop engine export actual ffprobe',p.format.duration,p.streams.map(s=>({type:s.codec_type,codec:s.codec_name,width:s.width,height:s.height})));
