@@ -89,7 +89,7 @@ jobs:
       - name: Package native macOS app
         if: '!cancelled()'
         run: |
-          npx electron-builder --mac --dir --${{ matrix.arch }} --publish never --config.mac.identity=null
+          npx electron-builder --mac dmg --${{ matrix.arch }} --publish never --config.mac.identity=null
           app="$(find release -name Vectrail.app -type d -print -quit)"
           test -n "$app"
           echo "VECTRAIL_QA_APP=$app" >> "$GITHUB_ENV"
@@ -105,6 +105,41 @@ jobs:
           VECTRAIL_CDP_PORT: '47789'
           VECTRAIL_MCP_PORT: '47889'
         run: node scripts/qa-macos-restart.mjs
+      - name: Verify and mount distributable DMG
+        if: '!cancelled() && env.VECTRAIL_QA_APP != null'
+        run: |
+          dmg="$(find release -maxdepth 1 -name '*.dmg' -type f -print -quit)"
+          test -n "$dmg"
+          echo "DMG distribution: $dmg"
+          stat -f 'DMG bytes: %z' "$dmg"
+          shasum -a 256 "$dmg"
+          hdiutil verify "$dmg"
+          mount="$PWD/qa-cache/dmg-mount"
+          mkdir "$mount"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$dmg"
+          trap 'hdiutil detach "$mount"' EXIT
+          app="$mount/Vectrail.app"
+          test -d "$app"
+          test -L "$mount/Applications"
+          original="$VECTRAIL_QA_APP/Contents"
+          contents="$app/Contents"
+          file "$contents/MacOS/Vectrail" "$contents/Resources/native-agent/node"
+          lipo -archs "$contents/MacOS/Vectrail" | grep -Fx '${{ matrix.machine }}'
+          lipo -archs "$contents/Resources/native-agent/node" | grep -Fx '${{ matrix.machine }}'
+          env PATH=/nonexistent "$contents/Resources/native-agent/node" --version | grep -Fx 'v24.15.0'
+          for rel in MacOS/Vectrail Resources/app.asar Resources/native-agent/node Resources/native-agent/worker.mjs Resources/native-agent/runtime.json Resources/native-agent/NODE-LICENSE Resources/native-agent/THIRD_PARTY_NOTICES.txt; do
+            cmp "$original/$rel" "$contents/$rel"
+            shasum -a 256 "$contents/$rel"
+          done
+          node -e 'const fs=require("node:fs"),path=require("node:path"),crypto=require("node:crypto");const dir=process.argv[1],m=JSON.parse(fs.readFileSync(path.join(dir,"runtime.json")));if(m.platform!=="darwin"||m.arch!==process.arch||m.node!=="24.15.0"||m.coreVersion!=="1.12.0"||!m.bundled)throw Error("manifest mismatch");for(const [name,hash] of [["worker.mjs",m.workerHash],["THIRD_PARTY_NOTICES.txt",m.noticeHash]])if(crypto.createHash("sha256").update(fs.readFileSync(path.join(dir,name))).digest("hex")!==hash)throw Error("hash mismatch: "+name);console.log("PASS DMG native worker manifest");' "$contents/Resources/native-agent"
+          echo "Signing inspection (no signing or notarization requested):"
+          codesign -dv --verbose=2 "$app" 2>&1 || true
+          VECTRAIL_QA_APP="$app" VECTRAIL_CACHE_DIR="$PWD/qa-cache/dmg-launch-cache" node scripts/qa-macos-desktop.mjs
+          echo "PASS mounted DMG app launch, native editing, export and Pi mock"
+          hdiutil detach "$mount"
+          trap - EXIT
+          echo 'PASS DMG unmounted cleanly'
+
       - name: Upload synthetic visual evidence only
         if: always()
         uses: actions/upload-artifact@v4
