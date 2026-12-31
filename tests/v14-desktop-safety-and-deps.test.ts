@@ -144,13 +144,16 @@ describe('Vectrail v1.4/2.0 Core Safety, Dependency Doctor & NekoDrop QA', () =>
       });
     });
 
-    // Trigger a genuine FFmpeg failure (odd height=3 fails libx264 yuv420p)
+    // Trigger a genuine FFmpeg muxer failure independently of hardware encoder.
+    const invalidTarget = path.join(tmpDir, 'existing.not_a_media_container');
+    fs.writeFileSync(invalidTarget, originalBytes);
     const job = await exporter.startExport(
       store.project,
-      { format: 'video', height: 3, codec: 'h264', quality: 'web', includeAudio: false, shape: 'original', reframeX: 0, reframeY: 0, rangeOnly: false },
-      outPath
+      { format: 'video', height: 180, codec: 'h264', quality: 'web', includeAudio: false, shape: 'original', reframeX: 0, reframeY: 0, rangeOnly: false },
+      invalidTarget
     );
     expect(job.status).toBe('failed');
+    expect(createHash('sha256').update(fs.readFileSync(invalidTarget)).digest('hex')).toBe(originalHash);
     const afterHash = createHash('sha256').update(fs.readFileSync(outPath)).digest('hex');
     expect(afterHash).toBe(originalHash);
 
@@ -187,7 +190,7 @@ describe('Vectrail v1.4/2.0 Core Safety, Dependency Doctor & NekoDrop QA', () =>
     expect(legacy?.isLegacy).toBe(true);
     expect(legacy?.missingCapabilities).toContain('whisper filter');
 
-    const macSources = listSourceCandidates('darwin-arm64');
+    const macSources = listSourceCandidates('darwin-arm64', 'darwin', 'arm64');
     expect(macSources.find((s) => s.id === 'npmmirror-611')?.verifiedOnHost).toBe(false);
 
     const exeName = process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg';

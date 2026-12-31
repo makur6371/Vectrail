@@ -119,13 +119,16 @@ describe('Shared Core P0/P1: Atomic Save, Recovery, Export Probe/Fault-Injection
       });
     });
 
-    // 1. FFmpeg error (odd height) preserves existing output
+    // 1. Real FFmpeg muxer error preserves an existing target (independent of encoder).
+    const invalidTarget = path.join(outDir, 'existing.not_a_media_container');
+    fs.writeFileSync(invalidTarget, sentinel);
     const failJob = await exporter.startExport(
       store.project,
-      { format: 'video', height: 3, codec: 'h264', quality: 'web', includeAudio: false, shape: 'original', reframeX: 0, reframeY: 0, rangeOnly: false },
-      outPath
+      { format: 'video', height: 180, codec: 'h264', quality: 'web', includeAudio: false, shape: 'original', reframeX: 0, reframeY: 0, rangeOnly: false },
+      invalidTarget
     );
     expect(failJob.status).toBe('failed');
+    expect(createHash('sha256').update(fs.readFileSync(invalidTarget)).digest('hex')).toBe(sentinelHash);
     expect(createHash('sha256').update(fs.readFileSync(outPath)).digest('hex')).toBe(sentinelHash);
 
     // 2. Fault injection right before atomic rename (after real FFmpeg + ffprobe succeeded!)
