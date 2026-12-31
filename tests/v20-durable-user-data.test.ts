@@ -23,7 +23,7 @@ describe('durable user record safety, fixtures only',()=>{
  it('same platform appdata root is independent of installation directory; isolate override separate',()=>{
    expect(resolveVectrailAppDataRoot('win32',{APPDATA:'W:/UserData'},'/home/test')).toBe(path.join('W:/UserData','Vectrail'));
    expect(resolveVectrailAppDataRoot('darwin',{},'/home/test')).toBe(path.join('/home/test','Library','Application Support','Vectrail'));
-   expect(resolveVectrailAppDataRoot('linux',{XDG_DATA_HOME:'/fixture-data'},'/home/test')).toBe('/fixture-data/Vectrail');
+   expect(resolveVectrailAppDataRoot('linux',{XDG_DATA_HOME:'/fixture-data'},'/home/test')).toBe(path.join('/fixture-data','Vectrail'));
    expect(getDurableDataDir('Config')).toBe(path.join(root,'user-data','Config'));
  });
  it('valid previous settings preserve all known and unknown fields across upgrade writes',()=>{

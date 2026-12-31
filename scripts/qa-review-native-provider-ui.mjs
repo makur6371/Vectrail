@@ -1,7 +1,8 @@
 import http from 'node:http';
+import {assertQaProfileReady,closeNativeQaApp,cleanupFailedNativeQaApp} from './qa-native-clean-exit.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
-import {spawn,execFileSync} from 'node:child_process';
+import {spawn} from 'node:child_process';
 import assert from 'node:assert/strict';
 assert(process.env.VECTRAIL_UI_QA_CONFIRM==='1','Use a disposable independent checkout and set VECTRAIL_UI_QA_CONFIRM=1');
 const root=process.cwd(), out=path.join(root,'qa-provider-ui','evidence');
@@ -29,13 +30,14 @@ await new Promise(r=>mock.listen(0,'127.0.0.1',r));
 const url='http://127.0.0.1:'+mock.address().port+'/v1';
 let child,ws,session,send,evaluate,serial=0;
 const log=fs.createWriteStream(path.join(out,'electron.log'));
+const exe=path.resolve(process.env.VECTRAIL_QA_EXE);
 async function stop(){
-  try{ws?.close()}catch{}
-  if(child&&child.exitCode===null&&child.signalCode===null){const gone=new Promise(r=>child.once('exit',r));if(process.platform==='win32'&&child.pid){try{execFileSync('taskkill',['/PID',String(child.pid),'/T','/F'],{windowsHide:true,timeout:5000});}catch{child.kill('SIGTERM');}}else child.kill('SIGTERM');await Promise.race([gone,sleep(2000)]);}
-  child=undefined;ws=undefined;await sleep(350);
+  await closeNativeQaApp({child,cache,evaluate,exe});
+  try{ws?.close()}catch{};child=undefined;ws=undefined;
 }
 async function start(){
-  child=spawn(path.resolve(process.env.VECTRAIL_QA_EXE),process.platform==="linux"&&process.env.VECTRAIL_QA_HEADLESS==="1"?["--ozone-platform=headless","--headless"]:[],{env:{...process.env,VECTRAIL_CACHE_DIR:cache,VECTRAIL_CDP_PORT:String(cdpPort),VECTRAIL_MCP_PORT:String(mcpPort),VECTRAIL_DISABLE_A11Y:'1'},stdio:['ignore','pipe','pipe']});
+  assertQaProfileReady(cache);
+  child=spawn(exe,process.platform==="linux"&&process.env.VECTRAIL_QA_HEADLESS==="1"?["--ozone-platform=headless","--headless"]:[],{env:{...process.env,VECTRAIL_CACHE_DIR:cache,VECTRAIL_CDP_PORT:String(cdpPort),VECTRAIL_MCP_PORT:String(mcpPort),VECTRAIL_DISABLE_A11Y:'1'},stdio:['ignore','pipe','pipe']});
   child.stdout.pipe(log,{end:false});child.stderr.pipe(log,{end:false});
   let page;
   for(let i=0;i<300;i++){try{const list=await (await fetch('http://127.0.0.1:'+cdpPort+'/json/list',{signal:AbortSignal.timeout(500)})).json();page=list.find(t=>t.type==='page'&&t.url.includes('/dist/index.html'));if(page)break;}catch{}await sleep(200)}
@@ -115,6 +117,6 @@ try{
  const post=await list();assert.equal(row(post,'QA Alpha').id,a.id);assert.equal(post.selected.providerId,a.id);assert.equal(row(post,'QA Alpha').credentialStatus,previous==='session-only'?'missing':'configured');assert(!row(post,'QA Beta revised'));
  await screenshot('restart-list');
  const integrity={wide:1440,narrow:910,providerIdsDistinct:true,modelBrandsVerified: true,addEditSelectDisableDelete:true,modelVerificationTrueAndFailure:true,ASRPreserved:true,rawKeyNeverReturnedOrStored:true,secretStorageAvailable:pre.secureStorageAvailable,afterRestartKey:row(post,'QA Alpha').credentialStatus,explicitMockCalls:calls.length,allLoopback:true};
- fs.writeFileSync(path.join(out,'qa-summary.json'),JSON.stringify(integrity,null,2));console.log('PASS REAL ELECTRON GUI',JSON.stringify(integrity));
-}catch(e){console.error(e.stack);try{await screenshot('failure');console.error(await evaluate('document.body.innerText'))}catch{};process.exitCode=1}
-finally{await stop();mock.closeAllConnections();mock.close();log.end();}
+ await stop();fs.writeFileSync(path.join(out,'qa-summary.json'),JSON.stringify(integrity,null,2));console.log('PASS REAL ELECTRON GUI',JSON.stringify(integrity));
+}catch(e){console.error(e.stack);try{await screenshot('failure');console.error(await evaluate('document.body.innerText'))}catch{};process.exitCode=1;try{await cleanupFailedNativeQaApp(child)}catch(cleanup){console.error(cleanup.message)}}
+finally{ws?.close();mock.closeAllConnections();mock.close();log.end();}

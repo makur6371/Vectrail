@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 // Tests actual packaged Electron entry with a disposable profile, no mock loader,
-// no provider key/model, no consent override or external media, on CI or Dot Linux.
+// only a no-key loopback model, no consent override or external media, on CI or Dot Linux.
+import {assertQaProfileReady,closeNativeQaApp,cleanupFailedNativeQaApp} from './qa-native-clean-exit.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import {randomUUID} from 'node:crypto';
-import {spawn,execFile} from 'node:child_process';
-import {promisify} from 'node:util';
+import {spawn} from 'node:child_process';
 import assert from 'node:assert/strict';
 assert.equal(process.env.VECTRAIL_NATIVE_QA_ALLOWED,'1','Explicit isolated native QA only');
 assert(process.env.GITHUB_ACTIONS==='true'||(process.platform==='linux'&&process.env.VECTRAIL_DOT_LINUX_QA==='1'),'Refusing non-CI/user hardware');
@@ -28,12 +28,12 @@ if(process.platform==='linux'){
 }
 const args=process.platform==='linux'&&process.env.VECTRAIL_QA_HEADLESS==='1'?['--ozone-platform=headless','--headless']:[];
 const log=fs.createWriteStream(path.join(run,'electron.log'));
+assertQaProfileReady(cache);
 const child=spawn(exe,args,{env,stdio:['ignore','pipe','pipe'],windowsHide:true});
 child.stdout.pipe(log);child.stderr.pipe(log);
 let ws,lastExit,spawnError,discussionServer;
 child.on('error',err=>{spawnError=err;});
 child.on('exit',(code,signal)=>{lastExit={code,signal};});
-const exec=promisify(execFile);
 const result={platform:process.platform,arch:process.arch,version:JSON.parse(fs.readFileSync('package.json','utf8')).version,checks:[]};
 const pass=name=>{result.checks.push(name);console.log('PASS packaged Home UI: '+name);};
 const mustWait=async(fn,label,ms=30000)=>{const end=Date.now()+ms;while(Date.now()<end){if(spawnError)throw spawnError;if(lastExit)throw Error('packaged application exited: '+JSON.stringify(lastExit));if(await fn())return;await sleep(150);}throw Error('timeout: '+label);};
@@ -132,10 +132,10 @@ try{
  // Actual bundled native Pi worker and UI: ordinary Home discussion is scoped
  // read-only. The localhost responder cannot acquire write permissions, and
  // a native approval dialog would prevent the bounded turn from completing.
- let discussionCalls=0,discussionToolNames=[];
+ let discussionCalls=0,discussionToolNames=[],invalidDiscussion=false;
  discussionServer=http.createServer(async(req,res)=>{
    if(req.method!=='POST'||req.url!=='/v1/chat/completions'){res.writeHead(404).end();return;}
-   try{let raw='';for await(const chunk of req)raw+=chunk;const body=JSON.parse(raw);discussionCalls++;discussionToolNames=(body.tools??[]).map(t=>t.function.name);
+   try{let raw='';for await(const chunk of req)raw+=chunk;const body=JSON.parse(raw);discussionCalls++;const names=(body.tools??[]).map(t=>t.function.name);discussionToolNames.push(...names);if(body.model!=='qa-home-local'||!Array.isArray(body.messages)||!names.includes('workspace_list')||names.some(n=>['workspace_create','workspace_write_brief','workspace_handoff','workspace_import_reference','add_title','download_media'].includes(n))){invalidDiscussion=true;res.writeHead(400).end('QA scoped model/palette mismatch');return;}
      res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-cache'});
      const packet=(delta,reason=null)=>res.write('data: '+JSON.stringify({id:'qa-read-only',object:'chat.completion.chunk',created:1,model:'qa-home-local',choices:[{index:0,delta,finish_reason:reason}]})+'\n\n');
      packet({role:'assistant',content:'QA read-only discussion complete.'});packet({},'stop');res.end('data: [DONE]\n\n');
@@ -144,7 +144,8 @@ try{
  await new Promise((resolve,reject)=>{discussionServer.once('error',reject);discussionServer.listen(0,'127.0.0.1',resolve);});
  const mockEndpoint='http://127.0.0.1:'+discussionServer.address().port+'/v1';
  const saved=await ev('window.vectrail.saveProvider('+JSON.stringify({name:'QA Home Local',baseUrl:mockEndpoint,protocol:'openai-chat',models:['qa-home-local'],authKind:'none-loopback',source:'manual',enabled:true})+')');
- const native=await ev("window.vectrail.agentDiscoverProvider('cloud',true)");const option=native.models.find(m=>m.id.includes(saved.id));assert(option);
+ assert.equal(saved.authKind,'none-loopback');assert.equal(saved.protocol,'openai-chat');assert.equal(saved.credentialStatus,'not-required');
+ const native=await ev("window.vectrail.agentDiscoverProvider('cloud',true)");const option=native.models.find(m=>m.id==='vp:'+encodeURIComponent(saved.id)+':'+encodeURIComponent('qa-home-local'));assert(option,'Exact namespaced no-key model missing');
  const beforeDiscussion=JSON.stringify((await snap()).project);
  const beforeSessions=await ev('window.vectrail.workbenchListSessions()');
  await mustWait(()=>ev(`Array.from(document.querySelector('[data-testid=workbench-model]').options).some(o=>o.value===${JSON.stringify(option.id)})`),'actual Home model option');
@@ -153,22 +154,17 @@ try{
  await mustWait(()=>ev('!document.querySelector("[data-testid=btn-home-start-agent]").disabled'),'actual ordinary discussion enabled');
  await click(q('btn-home-start-agent'));
  await mustWait(async()=>{const sessions=await ev('window.vectrail.workbenchListSessions()');if(sessions.length!==beforeSessions.length+1)return false;const created=sessions.find(s=>!beforeSessions.some(old=>old.id===s.id));if(!created)return false;const current=await ev('window.vectrail.workbenchGetSession('+JSON.stringify(created.id)+')');return !!current?.messages?.some(m=>m.role==='assistant'&&m.content.includes('QA read-only discussion complete.'))&&!await ev('window.vectrail.workbenchGetActive()');},'read-only discussion completes without native approval',60000);
- assert(discussionCalls>=1);assert(discussionToolNames.includes('workspace_list'));
+ assert(discussionCalls>=1);assert(!invalidDiscussion);assert(discussionToolNames.includes('workspace_list'));
  assert(!discussionToolNames.some(n=>['workspace_create','workspace_write_brief','workspace_handoff','workspace_import_reference','add_title','download_media'].includes(n)));
  assert.equal(JSON.stringify((await snap()).project),beforeDiscussion);
  pass('actual packaged bundled Pi ordinary read-only Home turn completed without native approval, write tools or project mutation');
  discussionServer.closeAllConnections();await new Promise(r=>discussionServer.close(r));discussionServer=undefined;
+ await closeNativeQaApp({child,cache,evaluate:ev,exe,projects:[first.filePath]});
  result.ok=true;
-}catch(e){console.error(e.stack||e);process.exitCode=1;result.ok=false;}
+}catch(e){console.error(e.stack||e);process.exitCode=1;result.ok=false;try{await cleanupFailedNativeQaApp(child)}catch(cleanup){console.error(cleanup.message)}}
 finally{
   ws?.close();
   if(discussionServer){discussionServer.closeAllConnections();await new Promise(r=>discussionServer.close(r));}
-  if(!lastExit&&child.pid){
-    if(process.platform==='win32'){try{await exec('taskkill',['/PID',String(child.pid),'/T','/F'],{windowsHide:true,timeout:5000});}catch{child.kill();}}
-    else child.kill('SIGTERM');
-    const until=Date.now()+5000;while(!lastExit&&Date.now()<until)await sleep(100);
-    if(!lastExit){child.kill('SIGKILL');process.exitCode=1;result.ok=false;}
-  }
   log.end();
   fs.writeFileSync(path.join(run,'result.json'),JSON.stringify(result,null,2)+'\n');
 }

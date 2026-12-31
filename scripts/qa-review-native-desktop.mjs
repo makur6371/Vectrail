@@ -1,7 +1,9 @@
 import http from 'node:http';
+import {assertQaProfileReady,closeNativeQaApp,cleanupFailedNativeQaApp} from './qa-native-clean-exit.mjs';
 import fs from 'node:fs'; import path from 'node:path';import {spawn,execFile} from 'node:child_process'; import {promisify} from 'node:util'; import assert from 'node:assert/strict';
 const exec=promisify(execFile),root=process.cwd(),rundir=fs.mkdtempSync(path.join(root,'qa-cache','desktop-qa-'));console.log('Evidence directory',rundir);
 const orig=path.resolve(process.env.VECTRAIL_QA_PROJECT),project=path.join(rundir,'Desktop-QA.vectrail');fs.copyFileSync(orig,project);
+const cache=process.env.VECTRAIL_CACHE_DIR;assertQaProfileReady(cache,[orig,project]);
 const bin=path.resolve(process.env.VECTRAIL_QA_EXE), log=fs.createWriteStream(path.join(rundir,'electron.log'));const child=spawn(bin,[...(process.platform==="linux"&&process.env.VECTRAIL_QA_HEADLESS==="1"?["--ozone-platform=headless","--headless"]:[]),project],{stdio:['ignore','pipe','pipe']});child.stdout.pipe(log);child.stderr.pipe(log);
 const wait=ms=>new Promise(r=>setTimeout(r,ms));let ws, mock;
 try{
@@ -40,5 +42,7 @@ try{
  const commit=await evaluate('window.vectrail.agentCommitDraft('+JSON.stringify(second.id)+').then(x=>({ok:x.ok,message:x.message}))');assert(commit.ok,commit.message);assert((await snapshot()).clips.some(c=>c.text?.string==='NATIVE PI AGENT 02'||c.text==='NATIVE PI AGENT 02'));await menuClick('btn-undo');assert((await snapshot()).clips.some(c=>c.text?.string==='NATIVE PI AGENT 01'||c.text==='NATIVE PI AGENT 01'));console.log('PASS packaged native Pi actual worker local mock two turns, retained history, draft no early commit, real commit and GUI undo; no forbidden tools in catalog');
  const plugins=await evaluate('window.vectrail.setPluginEnabled("rembg-matting",false)');const callMcp=async(method,params={})=>{const r=await fetch('http://127.0.0.1:47886/mcp',{method:'POST',headers:{'content-type':'application/json','x-vectrail-client':'Native QA'},body:JSON.stringify({jsonrpc:'2.0',id:++rpcid,method,params})});return r.json()};const toolList=await callMcp('tools/list');assert(toolList.result.tools.some(t=>t.name==='add_title'));assert(!toolList.result.tools.some(t=>t.name==='rembg_status'));const denied=await callMcp('tools/call',{name:'rembg_status',arguments:{}});assert(denied.error||denied.result?.isError);console.log('PASS packaged plugin gate hides and rejects disabled rembg; core tool remains');
  await menuClick('btn-settings');assert(await evaluate('!!document.querySelector("[data-testid=settings-dialog]")'));await grab('settings.png');console.log('PASS original settings layout accessible from immersive menu');
+ await rpc('save_project',{});assert(await evaluate('window.vectrail.getSnapshot().then(s=>!s.isDirty)'),'Final edited project must be saved before normal exit');
+ await closeNativeQaApp({child,cache,evaluate,exe:bin,projects:[orig,project]});
 
-}catch(e){console.error('FAIL',e.stack);process.exitCode=1}finally{try{ws?.close()}catch{};mock?.closeAllConnections();mock?.close();if (process.platform==='win32' && child.pid) { try { await exec('taskkill',['/PID',String(child.pid),'/T','/F']); } catch { child.kill(); } } else { child.kill('SIGTERM'); } await wait(500);log.end()}
+}catch(e){console.error('FAIL',e.stack);process.exitCode=1;try{await cleanupFailedNativeQaApp(child)}catch(cleanup){console.error(cleanup.message)}}finally{try{ws?.close()}catch{};mock?.closeAllConnections();mock?.close();log.end()}
