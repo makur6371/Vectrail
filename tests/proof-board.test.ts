@@ -38,7 +38,7 @@ describe('Native editable proof board',()=>{
      const preview=await callMCPTool('preview_editing_resource',args,store);
      const img=preview.find(x=>x.type==='image');expect(img?.type).toBe('image');if(img?.type==='image')fs.writeFileSync(path.join(temp,w+'x'+h+'.jpg'),Buffer.from(img.data,'base64'));
      expect(JSON.stringify(store.project)).toBe(before);
-     const result=await callMCPTool('apply_editing_resource',args,store);
+     const result=await callMCPTool('apply_editing_resource',{...args,evidence_refs:[{kind:'asset',ref:args.parameters.assetId},{kind:'asset',ref:args.parameters.secondAssetId},{kind:'asset',ref:args.parameters.thirdAssetId}]},store);
      const txt=result.find(x=>x.type==='text');if(txt?.type!=='text')throw Error('Missing result');
      expect(JSON.parse(txt.text).ok).toBe(true);
      expect(store.project.clips.filter(c=>c.assetID).map(c=>c.assetID)).toEqual(assets.map(a=>a.id));
@@ -53,7 +53,7 @@ describe('Native editable proof board',()=>{
    const store=new ProjectStore();store.replaceProject(createEmptyProject(360,640,15),false);
    const [v,after,tl]=await store.importFiles([vid,path.join(temp,'fixture-1.png'),path.join(temp,'fixture-2.png')]);
    const args={resource_id:PROOF_BOARD_ID,start:0,parameters:{title:'真实素材对齐测试',duration:2,assetId:v.id,secondAssetId:after.id,thirdAssetId:tl.id}};
-   const out=await callMCPTool('apply_editing_resource',args,store);
+   const out=await callMCPTool('apply_editing_resource',{...args,evidence_refs:[{kind:'asset',ref:args.parameters.assetId},{kind:'asset',ref:args.parameters.secondAssetId},{kind:'asset',ref:args.parameters.thirdAssetId}]},store);
    expect(out.find(x=>x.type==='text')?.type).toBe('text');
    const clip=store.project.clips.find(c=>c.assetID===v.id)!;
    expect(clip).toMatchObject({kind:'video',start:0});expect(clip.duration).toBeGreaterThan(.8);expect(clip.duration).toBeLessThanOrEqual(v.duration+1e-6);

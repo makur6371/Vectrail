@@ -161,7 +161,7 @@ describe('Independent dual-path QA',()=>{
  it('batch resource failure is protocol failure and later stages stop, previous valid stage has single undo',async()=>{
   const {store}=makeStore();const server=new MCPServer(store),before=key(store);
   const response=await server.handleRpc({id:1,jsonrpc:'2.0',method:'tools/call',params:{name:'run_mcp_batch',arguments:{steps:[
-    {tool:'apply_editing_resource',args:{resource_id:'comparison',start:1,parameters:{duration:1.5}}},
+    {tool:'apply_editing_resource',args:{resource_id:'paragraph',start:1,parameters:{duration:1.5}}},
     {tool:'apply_editing_resource',args:{resource_id:'circle',start:1,parameters:{assetId:'missing'}}},
     {tool:'apply_editing_resource',args:{resource_id:'click',start:2}}
   ]}}});

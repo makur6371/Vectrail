@@ -16,6 +16,7 @@ interface PersistedSettings {
   autoSave?: boolean;
   magicAnimated?: boolean;
   recentProjects?: string[];
+  workspaceProjects?: string[];
   pluginsEnabled?: Record<string, boolean>;
   djiImport?: Partial<DjiPluginSettings>;
   mediaImport?: Partial<MediaImportPluginSettings>;
@@ -296,6 +297,12 @@ export function saveMediaImportSettings(patch: Partial<MediaImportPluginSettings
   });
 }
 
+/** Persistent project index, distinct from the bounded recent history. No disk scan. */
+export function getWorkspaceProjectPaths(): string[] {
+  const current = readSettingsFile();
+  return [...new Set([...(Array.isArray(current.recentProjects)?current.recentProjects:[]), ...(Array.isArray(current.workspaceProjects)?current.workspaceProjects:[])].filter(p=>typeof p === 'string' && path.isAbsolute(p)).map(p=>path.resolve(p)))];
+}
+
 export function getRecentProjects(): string[] {
   const list = readSettingsFile().recentProjects ?? [];
   return list.filter((p) => typeof p === 'string' && fs.existsSync(p));
@@ -306,7 +313,8 @@ export function addRecentProject(filePath: string): string[] {
     const resolved = path.resolve(filePath);
     const current = readSettingsFile();
     const next = [resolved, ...(current.recentProjects ?? []).filter((p) => p !== resolved)].slice(0, 8);
-    writeSettingsFile({ ...current, recentProjects: next });
+    const workspaceProjects = [...new Set([resolved, ...(current.workspaceProjects ?? []), ...(current.recentProjects ?? [])].filter(p=>typeof p==='string'&&path.isAbsolute(p)))];
+    writeSettingsFile({ ...current, recentProjects: next, workspaceProjects });
     return next;
   });
 }
@@ -314,7 +322,8 @@ export function addRecentProject(filePath: string): string[] {
 export function clearRecentProjects(): string[] {
   return withSettingsLock(() => {
     const current = readSettingsFile();
-    writeSettingsFile({ ...current, recentProjects: [] });
+    const workspaceProjects = [...new Set([...(current.workspaceProjects ?? []), ...(current.recentProjects ?? [])].filter(p=>typeof p==='string'&&path.isAbsolute(p)))];
+    writeSettingsFile({ ...current, recentProjects: [], workspaceProjects });
     return [];
   });
 }

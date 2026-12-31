@@ -1240,6 +1240,8 @@ export class ExportManager {
             `Install an FFmpeg build with freetype support (Dependency Doctor -> official source) or remove the text clip.`
         );
       }
+      // The caller may have cancelled while the preflight awaited FFmpeg.
+      if (entry.cancelled) return { ...info };
       const args = await this.buildFfmpegArgs(
         project,
         settings,
@@ -1250,6 +1252,9 @@ export class ExportManager {
         transcripts,
         waveforms
       );
+      // Argument preparation may await frame/overlay work. A cancelled
+      // export must not launch a fresh encoding process after that await.
+      if (entry.cancelled) return { ...info };
       await new Promise<void>((resolve, reject) => {
         const proc = spawn(FFMPEG_BIN, args, { windowsHide: true });
         entry.proc = proc;

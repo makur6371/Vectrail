@@ -259,12 +259,16 @@ export const TitleBar: React.FC<TitleBarProps> = ({
     );
   }
 
+  const isHome = workspaceMode === 'home';
   return (
     <header
       role="banner"
       aria-label={L('顶部工具栏', 'Vectrail Title Bar')}
       data-testid="titlebar"
-      className="vectrail-titlebar titlebar-drag grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2 px-3 h-10 shrink-0"
+      data-home={isHome || undefined}
+      className={isHome
+        ? 'titlebar-drag flex justify-between items-center gap-2 px-3 h-10 shrink-0'
+        : 'vectrail-titlebar titlebar-drag grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2 px-3 h-10 shrink-0'}
       style={{
         background: 'var(--panel)',
         borderBottom: '1px solid var(--stroke)',
@@ -295,6 +299,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           </svg>
           <span className="titlebar-brand">Vectrail</span>
         </span>
+        {!isHome && <>
         <button
           className={btnClass}
           style={{ background: 'transparent', color: 'var(--text-dim)' }}
@@ -456,9 +461,10 @@ export const TitleBar: React.FC<TitleBarProps> = ({
             />
           )}
         </div>
+        </>}
       </div>
 
-      <div className="flex items-center justify-center gap-2 justify-self-center min-w-0">
+      {!isHome && <div className="flex items-center justify-center gap-2 justify-self-center min-w-0">
         {onChangeWorkspaceMode && (
           <div
             role="tablist"
@@ -512,7 +518,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
             />
           )}
         </div>
-      </div>
+      </div>}
 
       <div className="titlebar-secondary flex items-center gap-1 justify-self-end whitespace-nowrap shrink-0">
         {visibleExports && (
@@ -628,7 +634,8 @@ export const TitleBar: React.FC<TitleBarProps> = ({
 
         {magicStatus && (
           <div className="titlebar-nodrag inline-flex items-center gap-1">
-            {magicActivityText && (
+            {magicActivityText && isHome && <span role="status" className="text-[11px] truncate max-w-[180px]" style={{color:'var(--text-dim)'}}>{magicActivityText}</span>}
+            {magicActivityText && !isHome && (
               <button
                 onClick={onOpenMagic}
                 className="text-[11px] font-medium px-1.5 truncate max-w-[180px] hover:underline"
@@ -654,6 +661,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           </div>
         )}
 
+        {!isHome && <>
         <button
           data-magic-anchor="magicButton"
           data-testid="btn-magic"
@@ -753,6 +761,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           <Settings size={14} strokeWidth={1.5} />
         </button>
 
+        </>}
         <div className="titlebar-nodrag flex items-center ml-1">
           <button
             className="p-1.5 rounded vt-hover transition-colors"

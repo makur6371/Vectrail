@@ -119,7 +119,7 @@ describe('Video style library: semantic choice, live resource query and reproduc
     expect(preview.isError,JSON.stringify(preview.content[0])).toBe(false);
     expect(preview.content.some(x=>x.type==='image' && (x.data?.length??0)>1000)).toBe(true);
     expect(JSON.stringify(store.project)).toBe(projectBefore);
-    const result=await call('apply_editing_resource',{resource_id:'data_explainer',start:0,parameters:params});
+    const result=await call('apply_editing_resource',{resource_id:'data_explainer',start:0,parameters:params,evidence_refs:[{kind:'user_statement',ref:'Fixture catalog: 音效 8, 转场 10'}]});
     expect(result.project_changed).toBe(true);
     expect(store.project.clips.length).toBeGreaterThan(1);
     const rendered=await raw('get_frame',{time:1.8});

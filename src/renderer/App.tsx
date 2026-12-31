@@ -64,6 +64,8 @@ import { TitleBar } from './components/TitleBar';
 import { AgentStudioPanel } from './components/AgentStudioPanel';
 import { agentSelectionReady } from './components/AgentConnectionPicker';
 import { WorkspaceHome } from './components/WorkspaceHome';
+import { HomeWorkbench, useHomeWorkbench } from './components/HomeWorkbench';
+import { ProjectWorkspaceDialog, type ProjectWorkspaceDialogState } from './components/ProjectWorkspaceDialog';
 import { LibraryView } from './components/LibraryView';
 import { applyResourcePreset, createResourceValues, EditingResourceBrowser, EditingResourceSettings, EditingResourceStage, type AppliedResource, type ResourceValues } from './components/EditingResourceLibrary';
 import { resourcePresets, type ResourcePreset } from './components/resourceCatalog';
@@ -198,6 +200,7 @@ function loadLastDarkTheme(): AppThemeName {
 
 export const App: React.FC = () => {
   const { locale, toggleLocale, L } = useI18n();
+  const homeWorkbench=useHomeWorkbench();
   const [snap, setSnap] = useState<EditorSnapshot | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [tool, setTool] = useState<'select' | 'cut'>('select');
@@ -256,6 +259,8 @@ export const App: React.FC = () => {
   const [plugins, setPlugins] = useState<PluginSummary[]>([]);
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>(loadInitialWorkspaceMode);
   const [recentCards, setRecentCards] = useState<RecentProjectCard[]>([]);
+  const [allProjectCards,setAllProjectCards]=useState<RecentProjectCard[]>([]);
+  const [projectDialog,setProjectDialog]=useState<ProjectWorkspaceDialogState|null>(null);
   const [agentProvider, setAgentProvider] = useState<AgentProviderId>(() => {
     try {
       const saved = localStorage.getItem('vectrail.agentProvider.v1');
@@ -369,6 +374,7 @@ export const App: React.FC = () => {
     void window.vectrail.getMagicAnimated().then(setMagicAnimated);
     void window.vectrail.getRecentProjects().then(setRecentProjects);
     void window.vectrail.getRecentProjectCards().then(setRecentCards);
+    void window.vectrail.listProjectWorkspaces().then(setAllProjectCards).catch(()=>undefined);
     void window.vectrail.getFfmpegStatus().then(setFfmpegStatus);
     void window.vectrail.getRecoveryInfo().then(setRecoveryInfo);
     void window.vectrail.getDjiState().then(setDjiState);
@@ -1076,6 +1082,12 @@ export const App: React.FC = () => {
 
   const activeAgentSession =
     agentSessions.find((s) => s.id === activeAgentSessionId) ?? agentSessions[0] ?? null;
+  useEffect(()=>{
+    if(!homeWorkbench.result&&!homeWorkbench.task)return;
+    void window.vectrail.listProjectWorkspaces().then(setAllProjectCards).catch(()=>undefined);
+    void window.vectrail.getRecentProjectCards().then(setRecentCards).catch(()=>undefined);
+  },[homeWorkbench.result?.workspaceId,homeWorkbench.task?.workspace.workspaceId,homeWorkbench.result?.state]);
+
 
   // Preserve a resumed session's actual provider/model rather than silently using the newest account.
   useEffect(() => {
@@ -1113,7 +1125,49 @@ export const App: React.FC = () => {
     }
     if (nextMode === 'home') {
       void window.vectrail.getRecentProjectCards().then(setRecentCards);
+    void window.vectrail.listProjectWorkspaces().then(setAllProjectCards).catch(()=>undefined);
     }
+  };
+
+  const refreshProjectIndex=()=>{void window.vectrail.getRecentProjects().then(setRecentProjects);void window.vectrail.getRecentProjectCards().then(setRecentCards);void window.vectrail.listProjectWorkspaces().then(setAllProjectCards);};
+  const projectError=(e:unknown)=>showToast((e instanceof Error?e.message:String(e)).replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i,''),'error');
+  const openKnownProject=async(fp:string,mode:'agent'|'edit'='agent')=>{
+    const next=await window.vectrail.openProjectWorkspace(fp);setSnap(next);refreshProjectIndex();changeWorkspaceMode(mode);return next;
+  };
+  const openWorkbenchProject=async(workspaceId:string,sessionId?:string,reviewTaskId?:string)=>{
+    const cards=await window.vectrail.listProjectWorkspaces();setAllProjectCards(cards);
+    const card=cards.find(c=>c.exists&&c.workspaceId===workspaceId);
+    if(!card)throw Error(L('关联项目已不可用。','The related project is unavailable.'));
+    if(reviewTaskId){
+      const task=await window.vectrail.workbenchGetTask(reviewTaskId);
+      const active=await window.vectrail.workbenchGetActive();
+      const current=await window.vectrail.getSnapshot();
+      if(active?.phase!=='review'||active.taskId!==reviewTaskId||task?.workspace.workspaceId!==workspaceId||task.sessionId!==sessionId||current.filePath!==card.filePath)
+        throw Error(L('草稿已变化或项目不匹配，请返回工作台刷新。','The draft or project changed; return to Workbench.'));
+      const draft=await window.vectrail.workbenchGetDraftPreview(reviewTaskId);
+      if(!draft)throw Error(L('当前草稿不可预览，不能提交。','The draft is not available to preview.'));
+      setSnap(current);setAgentDraftProject(draft);
+    }else await openKnownProject(card.filePath,'agent');
+    if(sessionId){
+      const linked=await window.vectrail.agentGetSession(sessionId);
+      if(linked){setAgentSessions(prev=>[linked,...prev.filter(s=>s.id!==linked.id)]);setActiveAgentSessionId(linked.id);}
+      else if(reviewTaskId)throw Error(L('剪辑会话不存在，不能审阅。','Editing session unavailable; cannot review.'));
+    }
+    changeWorkspaceMode('agent');
+  };
+  const resolveWorkbenchDraft=async(sid:string,decision:'commit'|'discard')=>{
+    if(homeWorkbench.active?.phase==='review'&&homeWorkbench.task?.sessionId===sid){
+      if(await homeWorkbench.review(decision)){
+        setSnap(await window.vectrail.getSnapshot());setAgentDraftProject(null);refreshProjectIndex();
+      }
+      return;
+    }
+    if(homeWorkbench.busy){showToast(L('请先在工作台处理当前任务。','Resolve the current Workbench task first.'),'info');return;}
+    const res=decision==='commit'?await window.vectrail.agentCommitDraft(sid):await window.vectrail.agentDiscardDraft(sid);
+    setSnap(res.snapshot);setAgentDraftProject(null);showToast(res.message);
+  };
+  const editProjectName=(card:RecentProjectCard)=>{
+    void window.vectrail.resolveProjectWorkspace(card.filePath).then(ref=>setProjectDialog({kind:'rename',card:{...card,title:ref.displayName,workspaceId:ref.workspaceId,revision:ref.revision}})).catch(projectError);
   };
 
   const prepareAutoEdit = () => {setAgentSuggestion('Make a beat-synced highlight cut.'); changeWorkspaceMode('agent');};
@@ -1728,9 +1782,7 @@ export const App: React.FC = () => {
         }
         const projFile = paths.find((fp) => /\.(vectrail|editroom)$/i.test(fp));
         if (projFile) {
-          void window.vectrail.openProjectPath(projFile).then(() => {
-            void window.vectrail.getRecentProjects().then(setRecentProjects);
-          });
+          void window.vectrail.openProjectPath(projFile).then(next=>{setSnap(next);refreshProjectIndex();}).catch(projectError);
         } else if (paths.length) {
           void window.vectrail.importPaths(paths);
         }
@@ -1753,29 +1805,21 @@ export const App: React.FC = () => {
         replayCapture={snap.replayCapture}
         replayBusy={magicShow?.kind === 'replay'}
         recentProjects={recentProjects}
-        onNew={() => void window.vectrail.newProject()}
-        onOpen={() =>
-          void window.vectrail.openProjectDialog().then(() => {
-            void window.vectrail.getRecentProjects().then(setRecentProjects);
-            void window.vectrail.getRecentProjectCards().then(setRecentCards);
-          })
-        }
-        onOpenRecent={(fp) =>
-          void window.vectrail.openProjectPath(fp).then(() => {
-            void window.vectrail.getRecentProjects().then(setRecentProjects);
-            void window.vectrail.getRecentProjectCards().then(setRecentCards);
-          })
-        }
+        onNew={() => setProjectDialog({kind:'create',mode:workspaceMode==='edit'?'edit':'agent'})}
+        onOpen={() => void window.vectrail.openProjectDialog().then(next=>{setSnap(next);refreshProjectIndex();}).catch(projectError)}
+        onOpenRecent={fp => void openKnownProject(fp,workspaceMode==='edit'?'edit':'agent').catch(projectError)}
         onClearRecents={() => void window.vectrail.clearRecentProjects().then(setRecentProjects)}
         onSave={() =>
           void window.vectrail.saveProjectDialog(false).then(() => {
             void window.vectrail.getRecentProjects().then(setRecentProjects);
             void window.vectrail.getRecentProjectCards().then(setRecentCards);
+    void window.vectrail.listProjectWorkspaces().then(setAllProjectCards).catch(()=>undefined);
           })
         }
         onSaveAs={() => void window.vectrail.saveProjectDialog(true).then(() => {
           void window.vectrail.getRecentProjects().then(setRecentProjects);
           void window.vectrail.getRecentProjectCards().then(setRecentCards);
+    void window.vectrail.listProjectWorkspaces().then(setAllProjectCards).catch(()=>undefined);
         })}
         onToggleProfessional={toggleAllAgentEditPanels}
         professionalOpen={allAgentEditPanelsOpen}
@@ -1960,8 +2004,18 @@ export const App: React.FC = () => {
         </div>
       )}
 
+      {workspaceMode!=='home'&&homeWorkbench.busy&&<div data-testid="workbench-project-status" role="status" className="flex items-center justify-between px-4 py-2 gap-2 text-[12px] shrink-0" style={{background:'var(--panel)',borderBottom:'1px solid var(--stroke)'}}>
+        <span>{homeWorkbench.error||(homeWorkbench.active?.phase==='review'?L('工作台草稿待审阅，确认后才写入时间线。','Workbench draft awaits review; confirm before applying.'):L('工作台正在处理任务。','Workbench task in progress.'))}</span>
+        <div className="flex items-center gap-2 shrink-0">
+          <button type="button" className="vt-hover px-2 py-1 rounded" onClick={()=>changeWorkspaceMode('home')}>{L('返回工作台','Back to Workbench')}</button>
+          {homeWorkbench.active&&homeWorkbench.active.phase!=='review'&&<button type="button" onClick={()=>void homeWorkbench.stop()} className="vt-hover px-2 py-1 rounded">{L('停止','Stop')}</button>}
+        </div>
+      </div>}
       {workspaceMode === 'home' ? (
         <WorkspaceHome
+          workbench={<HomeWorkbench controller={homeWorkbench} status={agentProviderStatuses.cloud} cards={allProjectCards}
+            isDirty={snap.isDirty} onSettings={()=>{setSettingsInitialCategory('providers');setModal('settings');}}
+            onOpenProject={openWorkbenchProject}/>}
           project={snap.project}
           projectTitle={snap.title}
           projectFilePath={snap.filePath}
@@ -1969,6 +2023,9 @@ export const App: React.FC = () => {
           missingAssetIds={snap.missingAssetIds}
           thumbs={snap.thumbs}
           recentCards={recentCards}
+          allCards={allProjectCards}
+          onRenameProject={editProjectName}
+          onProjectDetails={card=>setProjectDialog({kind:'details',card})}
           plugins={plugins}
           provider={agentProvider}
           providerStatuses={agentProviderStatuses}
@@ -1980,39 +2037,23 @@ export const App: React.FC = () => {
           onChangeModel={setAgentModel}
           onChangeEffort={setAgentEffort}
           onRefreshProvider={refreshAgentProvider}
-          onStartAgentTask={(promptText, target, attachments) => {
-            void (async () => {
-              if (target === 'new') {
-                await window.vectrail.newProject();
-              } else if (target !== 'current' && target) {
-                await window.vectrail.openProjectPath(target);
+          onStartAgentTask={async(promptText,target,attachments)=>{
+            try{
+              if(target==='new'){setProjectDialog({kind:'create',mode:'agent',prompt:promptText});return false;}
+              if(target!=='current'){
+                await openKnownProject(target,'agent');
+                // Prepare the prompt on the newly opened project. Do not dispatch against the old session.
+                setAgentSuggestion(promptText);return true;
               }
-              changeWorkspaceMode('agent');
-              await handleAgentSendTurn(promptText, attachments);
-            })();
+              changeWorkspaceMode('agent');await handleAgentSendTurn(promptText,attachments);return true;
+            }catch(e){projectError(e);return false;}
           }}
-          onEnterProject={(mode) => changeWorkspaceMode(mode)}
-          onNewProject={(enterMode = 'agent') => {
-            void window.vectrail.newProject().then(() => {
-              changeWorkspaceMode(enterMode);
-            });
-          }}
-          onOpenProjectDialog={() => {
-            void window.vectrail.openProjectDialog().then((next) => {
-              setSnap(next);
-              void window.vectrail.getRecentProjects().then(setRecentProjects);
-              void window.vectrail.getRecentProjectCards().then(setRecentCards);
-              if (next.filePath) changeWorkspaceMode('agent');
-            });
-          }}
-          onOpenProjectPath={(fp, enterMode = 'agent') => {
-            void window.vectrail.openProjectPath(fp).then((next) => {
-              setSnap(next);
-              void window.vectrail.getRecentProjects().then(setRecentProjects);
-              void window.vectrail.getRecentProjectCards().then(setRecentCards);
-              changeWorkspaceMode(enterMode);
-            });
-          }}
+          onEnterProject={mode=>changeWorkspaceMode(mode)}
+          onNewProject={(mode='agent')=>setProjectDialog({kind:'create',mode})}
+          onOpenProjectDialog={()=>void window.vectrail.openProjectDialog().then(next=>{
+            const changed=next.filePath!==snap.filePath;setSnap(next);refreshProjectIndex();if(changed&&next.filePath)changeWorkspaceMode('agent');
+          }).catch(projectError)}
+          onOpenProjectPath={(fp,mode='agent')=>void openKnownProject(fp,mode).catch(projectError)}
           onImportMedia={() => void window.vectrail.importFilesDialog()}
           onRelinkAsset={(assetId) =>
             void window.vectrail.relinkAssetDialog(assetId).then((next) => setSnap(next))
@@ -2086,8 +2127,9 @@ export const App: React.FC = () => {
             onToggleReviewBeforeCommit={setAgentReviewBeforeCommit}
             onRefreshProvider={refreshAgentProvider}
             onSelectSession={(sid) => setActiveAgentSessionId(sid)}
-            onNewSession={() => void handleAgentNewSession()}
+            onNewSession={() => {if(homeWorkbench.busy){showToast(L('请先处理工作台当前任务。','Resolve the current Workbench task first.'),'info');return;}void handleAgentNewSession();}}
             onDeleteSession={(sid) => {
+              if(homeWorkbench.busy){showToast(L('请先处理工作台当前任务。','Resolve the current Workbench task first.'),'info');return;}
               void window.vectrail.agentDeleteSession(sid).then((ok) => {
                 if (ok) {
                   setAgentSessions((prev) => prev.filter((s) => s.id !== sid));
@@ -2095,25 +2137,13 @@ export const App: React.FC = () => {
                 }
               });
             }}
-            onSendTurn={(p, atts) => void handleAgentSendTurn(p, atts)}
-            onCancelRun={() => void window.vectrail.agentCancelRun(activeAgentSession?.id)}
+            onSendTurn={(p, atts) => {if(homeWorkbench.busy){showToast(L('请先处理工作台当前任务。','Resolve the current Workbench task first.'),'info');return;}void handleAgentSendTurn(p, atts);}}
+            onCancelRun={() => {if(homeWorkbench.active)void homeWorkbench.stop();else void window.vectrail.agentCancelRun(activeAgentSession?.id);}}
             onResolveApproval={(sid, reqId, dec: AgentApprovalDecision) =>
               void window.vectrail.agentResolveApproval(sid, reqId, dec)
             }
-            onCommitDraft={(sid) =>
-              void window.vectrail.agentCommitDraft(sid).then((res) => {
-                setSnap(res.snapshot);
-                setAgentDraftProject(null);
-                showToast(res.message);
-              })
-            }
-            onDiscardDraft={(sid) =>
-              void window.vectrail.agentDiscardDraft(sid).then((res) => {
-                setSnap(res.snapshot);
-                setAgentDraftProject(null);
-                showToast(res.message);
-              })
-            }
+            onCommitDraft={(sid)=>void resolveWorkbenchDraft(sid,'commit').catch(projectError)}
+            onDiscardDraft={(sid)=>void resolveWorkbenchDraft(sid,'discard').catch(projectError)}
             onUndoLast={() => void window.vectrail.undo()}
             onOpenSettings={() => setModal('settings')}
             onImportMedia={() => void window.vectrail.importFilesDialog()}
@@ -2890,9 +2920,12 @@ export const App: React.FC = () => {
           }}
           onChangeTheme={setTheme}
           onFfmpegChange={setFfmpegStatus}
-          onClose={() => { setSettingsInitialCategory('general'); setModal(null); }}
+          onClose={() => { setSettingsInitialCategory('general'); setModal(null); refreshAgentProvider('cloud'); }}
         />
       )}
+      {projectDialog&&<ProjectWorkspaceDialog key={projectDialog.kind+(projectDialog.kind==='create'?'':projectDialog.card.filePath)} state={projectDialog} onClose={()=>setProjectDialog(null)}
+        onCreate={async(request)=>{const next=await window.vectrail.createProjectWorkspace(request);setSnap(next);refreshProjectIndex();if(projectDialog.kind==='create'){changeWorkspaceMode(projectDialog.mode);if(projectDialog.prompt)setAgentSuggestion(projectDialog.prompt);}}}
+        onRename={async(request)=>{await window.vectrail.renameProjectWorkspace(request);refreshProjectIndex();}}/>}
       {commandPaletteOpen && (
         <CommandPaletteModal
           items={commandPaletteItems}

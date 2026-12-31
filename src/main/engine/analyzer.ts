@@ -108,7 +108,8 @@ function measureRgbFrame(buf: Buffer, width: number, height: number, prev?: Buff
   };
 }
 
-export async function analyzeVisualAsset(asset: MediaAsset): Promise<ClipAnalysis | undefined> {
+export async function analyzeVisualAsset(asset: MediaAsset, signal?: AbortSignal): Promise<ClipAnalysis | undefined> {
+  signal?.throwIfAborted();
   const cf = cacheFile(asset.path, 'clip');
   if (fs.existsSync(cf)) {
     try {
@@ -136,7 +137,8 @@ export async function analyzeVisualAsset(asset: MediaAsset): Promise<ClipAnalysi
     'rawvideo',
     'pipe:1',
   ];
-  const raw = await runFfmpegBuffer(args);
+  const raw = await runFfmpegBuffer(args, signal);
+  signal?.throwIfAborted();
   const count = Math.floor(raw.byteLength / frameBytes);
   if (count <= 0) return undefined;
 
@@ -163,7 +165,8 @@ export async function analyzeVisualAsset(asset: MediaAsset): Promise<ClipAnalysi
   return out;
 }
 
-export async function analyzeMusicAsset(asset: MediaAsset): Promise<MusicAnalysis | undefined> {
+export async function analyzeMusicAsset(asset: MediaAsset, signal?: AbortSignal): Promise<MusicAnalysis | undefined> {
+  signal?.throwIfAborted();
   const cf = cacheFile(asset.path, 'music');
   if (fs.existsSync(cf)) {
     try {
@@ -187,7 +190,8 @@ export async function analyzeMusicAsset(asset: MediaAsset): Promise<MusicAnalysi
     '-f',
     'f32le',
     'pipe:1',
-  ]);
+  ], signal);
+  signal?.throwIfAborted();
   const x = new Float32Array(raw.buffer, raw.byteOffset, Math.floor(raw.byteLength / 4));
   if (x.length < sampleRate) return undefined;
 

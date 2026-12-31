@@ -264,6 +264,14 @@ function inferActionMeta(
   return { actor, role, label, detail };
 }
 
+interface AssetWarmup {
+  asset: MediaAsset;
+  generation: number;
+  controller: AbortController;
+  done: Promise<void>;
+  resolve: () => void;
+}
+
 export class ProjectStore {
   project: Project;
   filePath?: string;
@@ -291,11 +299,18 @@ export class ProjectStore {
   readonly scrubCache: ScrubCacheManager;
   private listeners = new Set<(snap: EditorSnapshot) => void>();
   private projectSavedListeners = new Set<(oldKey: string, newKey: string) => void>();
+  private projectReplacingListeners = new Set<() => void>();
   private uiCommandListeners = new Set<(cmd: EditorUiCommand) => void>();
   private agentClearTimer?: NodeJS.Timeout;
   private autoSaveTimer?: NodeJS.Timeout;
   private recoveryTimer?: NodeJS.Timeout;
   private pendingWarmups = new Set<Promise<void>>();
+  // Analysis/proxy/waveform can decode an entire recording. Keep one active
+  // asset warmup per store, plus the independently serial scrub worker.
+  private warmupGeneration = 0;
+  private warmupQueue: AssetWarmup[] = [];
+  private warmupJobs = new Map<string, AssetWarmup>();
+  private activeWarmup?: AssetWarmup;
   private untitledToken = `untitled-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
   /** Draft stores are transactions, never owners of on-disk projects or recovery state. */
@@ -309,6 +324,7 @@ export class ProjectStore {
   }
 
   get title(): string {
+    if (typeof this.project.workspace?.name==='string'&&this.project.workspace.name.trim()) return this.project.workspace.name;
     if (this.filePath) return path.basename(this.filePath, path.extname(this.filePath));
     return 'Untitled';
   }
@@ -330,6 +346,15 @@ export class ProjectStore {
   onProjectSaved(fn: (oldKey: string, newKey: string) => void): () => void {
     this.projectSavedListeners.add(fn);
     return () => this.projectSavedListeners.delete(fn);
+  }
+
+  /** Notify before replacing the actual project, not a Save or an undoable edit. */
+  onProjectReplacing(fn:()=>void):()=>void {
+    this.projectReplacingListeners.add(fn);
+    return()=>this.projectReplacingListeners.delete(fn);
+  }
+  private notifyProjectReplacing():void {
+    if(!this.isDraft)for(const fn of this.projectReplacingListeners)fn();
   }
 
   snapshot(): EditorSnapshot {
@@ -457,7 +482,9 @@ export class ProjectStore {
 
   mutate(mutator: (draft: Project) => void, recordHistory = true, meta?: Partial<ActionHistoryEntry>): void {
     const before = recordHistory ? cloneProject(this.project) : undefined;
+    const workspace=this.project.workspace?{...this.project.workspace}:undefined;
     mutator(this.project);
+    if(!this.isDraft){if(workspace)this.project.workspace=workspace;else delete this.project.workspace;}
     sanitizeProject(this.project);
     if (before) this.pushHistoryStep(before, meta);
     this.isDirty = true;
@@ -466,9 +493,17 @@ export class ProjectStore {
     this.emit();
   }
 
+  /** Metadata is project-level, not an editable timeline operation. */
+  adoptWorkspaceMetadata(metadata: NonNullable<Project['workspace']>):void {
+    this.project.workspace={...metadata};for(const p of [...this.undoStack,...this.redoStack])p.workspace={...metadata};
+    if(this.isDirty)this.scheduleRecoverySnapshot();this.emit();
+  }
+
   replaceProject(nextProject: Project, recordHistory = true, meta?: Partial<ActionHistoryEntry>): void {
+    const workspace=this.project.workspace;
     const before = recordHistory ? cloneProject(this.project) : undefined;
     this.project = cloneProject(nextProject);
+    if(!this.isDraft){if(workspace)this.project.workspace={...workspace};else delete this.project.workspace;}
     sanitizeProject(this.project);
     if (before) this.pushHistoryStep(before, meta);
     this.isDirty = true;
@@ -569,6 +604,9 @@ export class ProjectStore {
         }
       }
       sanitizeProject(raw.project);
+      this.notifyProjectReplacing();
+      if(this.autoSaveTimer){clearTimeout(this.autoSaveTimer);this.autoSaveTimer=undefined;}
+      this.resetProjectWarmups();
       this.project = raw.project;
       this.filePath = raw.filePath;
       this.isDirty = true;
@@ -745,6 +783,9 @@ export class ProjectStore {
   }
 
   newProject(): void {
+    this.notifyProjectReplacing();
+    if(this.autoSaveTimer){clearTimeout(this.autoSaveTimer);this.autoSaveTimer=undefined;}
+    this.resetProjectWarmups();
     this.project = createEmptyProject();
     this.filePath = undefined;
     this.untitledToken = `untitled-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -756,11 +797,6 @@ export class ProjectStore {
     this.redoStack = [];
     this.undoEntries = [];
     this.redoEntries = [];
-    this.waveforms = {};
-    this.thumbs = {};
-    this.scrubStrips = {};
-    this.transcripts = {};
-    this.sceneTags = {};
     this.clearRecoverySnapshot();
     this.emit();
   }
@@ -777,12 +813,15 @@ export class ProjectStore {
     const resolvedOut = path.resolve(outPath);
     const projDir = path.dirname(resolvedOut);
     const serializable = cloneProject(this.project);
+    const isCopy=!!this.filePath&&(process.platform==='win32'?resolvedOut.toLowerCase()!==path.resolve(this.filePath).toLowerCase():resolvedOut!==path.resolve(this.filePath))&&!!serializable.workspace;
+    if(isCopy&&serializable.workspace)serializable.workspace={id:crypto.randomUUID(),name:path.basename(resolvedOut,path.extname(resolvedOut))};
     for (const a of serializable.assets) {
       a.relativePath = path.relative(projDir, a.path).replace(/\\/g, '/');
     }
     try {
       writeFileAtomicSync(resolvedOut, JSON.stringify(serializable, null, 2), options);
       this.filePath = resolvedOut;
+      if(isCopy&&serializable.workspace){this.project.workspace={...serializable.workspace};for(const p of [...this.undoStack,...this.redoStack])p.workspace={...serializable.workspace};}
       this.isDirty = false;
       this.lastSaveError = undefined;
       this.clearRecoverySnapshot();
@@ -801,7 +840,9 @@ export class ProjectStore {
   }
 
   dispose(): void {
+    this.cancelProjectWarmups();
     this.projectSavedListeners.clear();
+    this.projectReplacingListeners.clear();
     if (this.autoSaveTimer) {
       clearTimeout(this.autoSaveTimer);
       this.autoSaveTimer = undefined;
@@ -828,9 +869,13 @@ export class ProjectStore {
       }
     }
     sanitizeProject(raw);
+    // Index writes can fail; only notify replacement after the project has loaded and the index persisted.
+    addRecentProject(resolved);
+    this.notifyProjectReplacing();
+    if(this.autoSaveTimer){clearTimeout(this.autoSaveTimer);this.autoSaveTimer=undefined;}
+    this.resetProjectWarmups();
     this.project = raw;
     this.filePath = resolved;
-    addRecentProject(resolved);
     this.isDirty = false;
     this.lastSaveError = undefined;
     this.playhead = 0;
@@ -839,7 +884,6 @@ export class ProjectStore {
     this.redoStack = [];
     this.undoEntries = [];
     this.redoEntries = [];
-    this.scrubStrips = {};
     this.clearRecoverySnapshot();
     this.emit();
     for (const a of raw.assets) {
@@ -858,8 +902,10 @@ export class ProjectStore {
 
   async importFiles(paths: string[]): Promise<MediaAsset[]> {
     const added: MediaAsset[] = [];
+    const generation = this.warmupGeneration;
     const expanded = collectMediaFiles(paths);
     for (const entry of expanded) {
+      if (generation !== this.warmupGeneration) break;
       const resolved = entry.path;
       if (!fs.existsSync(resolved)) continue;
       const existing = this.project.assets.find((a) => path.resolve(a.path) === resolved);
@@ -874,6 +920,7 @@ export class ProjectStore {
         continue;
       }
       const asset = await probeMediaAsset(resolved);
+      if (generation !== this.warmupGeneration) break;
       if (entry.folder) asset.folder = entry.folder;
       this.mutate((p) => {
         p.assets.push(asset);
@@ -892,9 +939,11 @@ export class ProjectStore {
   async reloadAsset(assetID: string): Promise<MediaAsset | undefined> {
     const existing = this.project.assets.find((a) => a.id === assetID);
     if (!existing || !fs.existsSync(existing.path)) return undefined;
-    const probed = await probeMediaAsset(existing.path);
-    this.scrubCache.forget(assetID);
-    delete this.scrubStrips[assetID];
+    const generation = this.warmupGeneration;
+    const oldPath = existing.path;
+    const probed = await probeMediaAsset(oldPath);
+    if (generation !== this.warmupGeneration || !this.project.assets.some(a => a.id === assetID && a.path === oldPath)) return undefined;
+    this.invalidateAssetWarmup(assetID);
     this.mutate((p) => {
       const target = p.assets.find((a) => a.id === assetID);
       if (!target) return;
@@ -917,9 +966,11 @@ export class ProjectStore {
     }
     const existing = this.project.assets.find((a) => a.id === assetID);
     if (!existing) throw new Error(`Unknown asset: ${assetID}`);
+    const generation = this.warmupGeneration;
+    const oldPath = existing.path;
     const probed = await probeMediaAsset(resolved);
-    this.scrubCache.forget(assetID);
-    delete this.scrubStrips[assetID];
+    if (generation !== this.warmupGeneration || !this.project.assets.some(a => a.id === assetID && a.path === oldPath)) return undefined;
+    this.invalidateAssetWarmup(assetID);
     this.mutate(
       (p) => {
         const target = p.assets.find((a) => a.id === assetID);
@@ -948,6 +999,7 @@ export class ProjectStore {
     const unresolved: RelinkBatchReport['unresolved'] = [];
     if (!missing.length) return { relinked, unresolved };
 
+    const generation = this.warmupGeneration;
     const indexed = indexFilesInSearchDirs(searchDirs);
     const draft = cloneProject(this.project);
     const warmedIds: string[] = [];
@@ -988,6 +1040,7 @@ export class ProjectStore {
         continue;
       }
       const probed = await probeMediaAsset(matchedPath);
+      if (generation !== this.warmupGeneration) throw new Error('Project changed during asset relink. Nothing committed.');
       const oldPath = target.path;
       target.path = matchedPath;
       target.name = path.basename(matchedPath);
@@ -998,13 +1051,12 @@ export class ProjectStore {
       target.hasAudio = probed.hasAudio;
       if (probed.hasAlpha !== undefined) target.hasAlpha = probed.hasAlpha;
       delete target.playablePath;
-      this.scrubCache.forget(asset.id);
-      delete this.scrubStrips[asset.id];
       relinked.push({ assetId: asset.id, oldPath, newPath: matchedPath });
       warmedIds.push(asset.id);
     }
 
     if (relinked.length > 0) {
+      for (const id of warmedIds) this.invalidateAssetWarmup(id);
       this.replaceProject(draft, true, {
         actor: 'User',
         role: 'User',
@@ -1035,6 +1087,7 @@ export class ProjectStore {
     const projectFile = path.join(resolvedDir, fileName);
 
     const portable = cloneProject(this.project);
+    if(portable.workspace)portable.workspace={id:crypto.randomUUID(),name:portable.workspace.name};
     const copiedAssets: PortableExportReport['copiedAssets'] = [];
     const missingAssets: PortableExportReport['missingAssets'] = [];
     const usedNames = new Set<string>();
@@ -1071,6 +1124,7 @@ export class ProjectStore {
   }
 
   deleteAsset(assetID: string): void {
+    this.cancelAssetWarmup(assetID);
     this.scrubCache.forget(assetID);
     delete this.scrubStrips[assetID];
     this.mutate((p) => {
@@ -1079,66 +1133,145 @@ export class ProjectStore {
     }, true);
   }
 
-  async warmAsset(asset: MediaAsset): Promise<void> {
-    if (!fs.existsSync(asset.path)) return;
-    const task = (async () => {
-      await this.runWarmAsset(asset);
-    })();
-    this.pendingWarmups.add(task);
-    try {
-      await task;
-    } finally {
-      this.pendingWarmups.delete(task);
+  private isCurrentWarmup(job: AssetWarmup): MediaAsset | undefined {
+    if (job.controller.signal.aborted || job.generation !== this.warmupGeneration ||
+        this.warmupJobs.get(job.asset.id) !== job) return undefined;
+    return this.project.assets.find(a => a.id === job.asset.id && a.path === job.asset.path);
+  }
+
+  private cancelAssetWarmup(assetID: string): void {
+    const job = this.warmupJobs.get(assetID);
+    if (!job) return;
+    job.controller.abort();
+    this.warmupJobs.delete(assetID);
+    if (this.activeWarmup !== job) {
+      this.warmupQueue = this.warmupQueue.filter(item => item !== job);
+      job.resolve();
     }
   }
 
-  private async runWarmAsset(asset: MediaAsset): Promise<void> {
+  private invalidateAssetWarmup(assetID: string): void {
+    this.cancelAssetWarmup(assetID);
+    this.scrubCache.forget(assetID);
+    delete this.scrubStrips[assetID];
+    delete this.thumbs[assetID];
+    delete this.waveforms[assetID];
+    delete this.clipAnalyses[assetID];
+    delete this.musicAnalyses[assetID];
+    delete this.sceneTags[assetID];
+    delete this.transcripts[assetID];
+  }
+
+  private cancelProjectWarmups(): void {
+    this.warmupGeneration++;
+    for (const id of [...this.warmupJobs.keys()]) this.cancelAssetWarmup(id);
+    this.scrubCache.reset();
+  }
+
+  private resetProjectWarmups(): void {
+    this.cancelProjectWarmups();
+    // Only ephemeral maps. Persisted media, project data, transcript caches and
+    // the current project's undo history remain under their existing owners.
+    this.waveforms = {};
+    this.thumbs = {};
+    this.scrubStrips = {};
+    this.clipAnalyses = {};
+    this.musicAnalyses = {};
+    this.transcripts = {};
+    this.sceneTags = {};
+  }
+
+  async warmAsset(asset: MediaAsset): Promise<void> {
+    if (!fs.existsSync(asset.path) || !this.project.assets.some(a => a.id === asset.id && a.path === asset.path)) return;
+    const prev = this.warmupJobs.get(asset.id);
+    if (prev && this.isCurrentWarmup(prev)) return prev.done;
+    if (prev) this.cancelAssetWarmup(asset.id);
+    let resolve!: () => void;
+    const done = new Promise<void>(r => { resolve = r; });
+    const job: AssetWarmup = { asset: { ...asset }, generation: this.warmupGeneration, controller: new AbortController(), done, resolve };
+    this.warmupJobs.set(asset.id, job);
+    this.warmupQueue.push(job);
+    this.pendingWarmups.add(done);
+    void done.then(() => this.pendingWarmups.delete(done));
+    void this.pumpWarmups();
+    return done;
+  }
+
+  private async pumpWarmups(): Promise<void> {
+    if (this.activeWarmup) return;
+    while (this.warmupQueue.length) {
+      const job = this.warmupQueue.shift()!;
+      if (!this.isCurrentWarmup(job)) {
+        if (this.warmupJobs.get(job.asset.id) === job) this.warmupJobs.delete(job.asset.id);
+        job.resolve();
+        continue;
+      }
+      this.activeWarmup = job;
+      try { await this.runWarmAsset(job); }
+      finally {
+        if (this.warmupJobs.get(job.asset.id) === job) this.warmupJobs.delete(job.asset.id);
+        this.activeWarmup = undefined;
+        job.resolve();
+      }
+    }
+  }
+
+  private async runWarmAsset(job: AssetWarmup): Promise<void> {
+    const asset = job.asset;
+    const signal = job.controller.signal;
+    const current = () => this.isCurrentWarmup(job);
     try {
+      if (!current()) return;
       if (asset.kind !== 'audio') {
         if (asset.kind === 'video' && asset.hasAlpha === undefined) {
-          // Alpha-bearing sources (rembg cutouts, transparent Code Motion overlays) must not be
-          // proxied to H.264 mp4 — that drops the alpha channel and turns the overlay opaque.
-          const hasAlpha = await probeHasAlpha(asset.path);
-          const target = this.project.assets.find((a) => a.id === asset.id);
-          if (target) target.hasAlpha = hasAlpha || undefined;
+          const hasAlpha = await probeHasAlpha(asset.path, signal);
+          const target = current();
+          if (!target) return;
+          target.hasAlpha = hasAlpha || undefined;
           asset.hasAlpha = hasAlpha || undefined;
           if (hasAlpha && asset.playablePath) {
             delete asset.playablePath;
-            if (target) delete target.playablePath;
+            delete target.playablePath;
             this.emit();
           }
         }
         if (asset.kind === 'video' && !asset.playablePath) {
+          // Proxy generation is shared by canonical output path. Keep the slot
+          // until it finishes instead of terminating another caller's proxy.
           const proxy = await ensurePlayableProxy(asset);
+          const target = current();
+          if (!target) return;
           if (proxy) {
-            const target = this.project.assets.find((a) => a.id === asset.id);
-            if (target) target.playablePath = proxy;
+            target.playablePath = proxy;
             asset.playablePath = proxy;
             this.emit();
           }
         }
-        const strip = await extractThumbnailStrip(asset, asset.kind === 'image' ? 1 : 8);
+        const strip = await extractThumbnailStrip(asset, asset.kind === 'image' ? 1 : 8, signal);
+        if (!current()) return;
         this.thumbs[asset.id] = strip;
         this.emit();
-        if (asset.kind === 'video') {
-          this.scrubCache.enqueue(asset);
-        }
+        if (asset.kind === 'video') this.scrubCache.enqueue(asset);
       }
       if (asset.kind === 'audio' || asset.hasAudio) {
-        const wf = await extractWaveform(asset.path, 120);
+        const wf = await extractWaveform(asset.path, 120, signal);
+        if (!current()) return;
         this.waveforms[asset.id] = wf;
         this.emit();
       }
+      if (!current()) return;
       const cachedTr = getCachedTranscript(asset.path);
       if (cachedTr) {
         this.transcripts[asset.id] = cachedTr;
         this.emit();
       }
       if (asset.kind === 'audio') {
-        const ma = await analyzeMusicAsset(asset);
+        const ma = await analyzeMusicAsset(asset, signal);
+        if (!current()) return;
         if (ma) this.musicAnalyses[asset.id] = ma;
       } else {
-        const va = await analyzeVisualAsset(asset);
+        const va = await analyzeVisualAsset(asset, signal);
+        if (!current()) return;
         if (va) {
           this.clipAnalyses[asset.id] = va;
           this.sceneTags[asset.id] = computeClipSceneTags(va);
@@ -1146,7 +1279,7 @@ export class ProjectStore {
         }
       }
     } catch {
-      // background warm failures are non-fatal
+      // Canceled or background warm failures are non-fatal.
     }
   }
 

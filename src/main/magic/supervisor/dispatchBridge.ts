@@ -1,0 +1,138 @@
+/** Structural adapter to the real existing AgentSessionManager and workspace
+ * service. It does not start another runtime. Production IPC injection remains
+ * an explicit next step, so this file never imports global app instances. */
+import type { AgentTask, Lease, SupervisorKernel } from './kernel';
+import type { SupervisorCheckpointStore } from './persistence';
+export interface WorkspaceTarget { workspaceId:string;revision:string;canonicalProjectPath:string }
+export interface WorkspacePort { resolveProject(id:string):WorkspaceTarget }
+export interface WorkspaceGuard { assertCurrent():void; release():void }
+export interface WorkspaceLeasePort {
+  // Main UI/store owner acquires the actual project-switch/mutation lock,
+  // validates saved revision and active live snapshot, and opens explicitly
+  // authorized target if clean; no arbitrary path accepted by the model.
+  acquire(target:WorkspaceTarget):Promise<WorkspaceGuard>|WorkspaceGuard;
+}
+export interface ManagerSession<P extends string> {
+  id:string;provider:P;projectKey:string;model?:string;effort?:string;
+  status:'idle'|'running'|'waiting_approval'|'error';
+  draft:{status:'none'|'previewing'|'committed'|'discarded';summary?:string};
+}
+export interface ManagerPort<P extends string,S extends ManagerSession<P>> {
+  getSession(id:string):S|undefined;
+  sendTurn(input:{sessionId:string;provider:P;prompt:string;selectedClipIds:string[];reviewBeforeCommit:true;autoApprove:false}):Promise<S>;
+  cancelActiveRun(id:string):boolean;
+  commitDraft(id:string):{ok:boolean;message:string};
+  discardDraft(id:string):{ok:boolean;message:string};
+  onEvent(fn:(e:{type:string;session?:S})=>void):()=>void;
+}
+export interface DispatchAuthorizationPort<P extends string,S extends ManagerSession<P>> {
+  // Host must independently pin approved binding (provider account, model,
+  // workspace/revision, task, budget) to a user-originated dispatch. An agent
+  // prompt/task approval alone is not permission to charge an arbitrary route.
+  assertApproved(task:AgentTask,session:S):void;
+}
+export type DispatchEvent={taskId:string;phase:'preparing'|'running'|'waiting_approval'|'review'|'stopping'|'finished'|'blocked';state?:AgentTask['state']};
+const safeSummary='Project Agent completed its turn; open the existing project conversation for details.';
+type Active={lease:Lease;task:AgentTask;guard?:WorkspaceGuard;unsubscribe?:()=>void;preview:boolean;running:boolean;stopped:boolean};
+
+export class SupervisorDispatchBridge<P extends string,S extends ManagerSession<P>>{
+  private active?:Active;
+  private listeners=new Set<(e:DispatchEvent)=>void>();
+  constructor(private readonly kernel:SupervisorKernel,private readonly workspaces:WorkspacePort,private readonly lock:WorkspaceLeasePort,
+    private readonly manager:ManagerPort<P,S>,private readonly persistence:Pick<SupervisorCheckpointStore,'save'>,private readonly authorization:DispatchAuthorizationPort<P,S>){}
+  onEvent(fn:(e:DispatchEvent)=>void){this.listeners.add(fn);return()=>this.listeners.delete(fn);}
+  private emit(e:DispatchEvent){for(const fn of this.listeners){try{fn(e);}catch{/* listeners cannot change execution */}}}
+  private save(){this.persistence.save(this.kernel.checkpoint());}
+  private end(a:Active,ok:boolean,summary:string):AgentTask {
+    // Clear transport callback and host lock, even if persistence fails after
+    // final state, without falsely claiming the checkpoint write succeeded.
+    const finished=this.kernel.finish(a.lease,{ok,summary});
+    try{this.save();return finished;}
+    finally{
+      a.unsubscribe?.();
+      try{a.guard?.release();}finally{if(this.active===a)this.active=undefined;this.emit({taskId:a.task.id,phase:'finished',state:finished.state});}
+    }
+  }
+  /** Main host calls after a user-authorized delegate was enqueued and approved.
+   * No new session is created implicitly; missing/retired existing session fails. */
+  async runNext():Promise<AgentTask|undefined>{
+    if(this.active)return;
+    const lease=this.kernel.startNext();
+    if(!lease){this.save();return;}
+    const task=this.kernel.get(lease.taskId)!;
+    const a:Active={lease,task,preview:false,running:false,stopped:false};this.active=a;
+    this.emit({taskId:task.id,phase:'preparing'});
+    try {
+      this.save(); // Fail closed before any runtime/provider invocation.
+      const target=this.workspaces.resolveProject(task.workspace.workspaceId);
+      if(target.workspaceId!==task.workspace.workspaceId||target.revision!==task.workspace.revision)throw Error('Workspace revision changed');
+      a.guard=await this.lock.acquire(target);
+      a.guard.assertCurrent();
+      if(a.stopped)return this.end(a,false,'Task cancelled before model invocation.');
+      const session=this.manager.getSession(task.sessionId);
+      if(!session||session.projectKey!==target.canonicalProjectPath||session.status!=='idle'||session.draft.status==='previewing'||String(session.provider)==='local')
+        throw Error('Existing project session is missing, belongs to another project, or is not idle');
+      this.authorization.assertApproved(task,session);
+      a.unsubscribe=this.manager.onEvent(e=>{
+        if(e.type!=='session_updated'||e.session?.id!==task.sessionId||this.active!==a||a.stopped)return;
+        if(e.session.status==='waiting_approval')this.emit({taskId:task.id,phase:'waiting_approval'});
+        else if(e.session.status==='running')this.emit({taskId:task.id,phase:'running'});
+      });
+      a.guard.assertCurrent();a.running=true;this.emit({taskId:task.id,phase:'running'});
+      const result=await this.manager.sendTurn({sessionId:session.id,provider:session.provider,prompt:task.instruction,selectedClipIds:[],reviewBeforeCommit:true,autoApprove:false});
+      a.running=false;
+      if(result.id!==session.id||result.projectKey!==target.canonicalProjectPath||result.provider!==session.provider){
+        if(result.draft.status==='previewing')this.manager.discardDraft(session.id);
+        return this.end(a,false,'Project Agent session binding changed unexpectedly.');
+      }
+      if(a.stopped){if(result.draft.status==='previewing')this.manager.discardDraft(session.id);return this.end(a,false,'Task cancelled. Uncommitted draft discarded.');}
+      a.guard.assertCurrent();
+      if(result.status==='error')return this.end(a,false,'Project Agent reported an error; open its conversation for details.');
+      if(result.status!=='idle')return this.end(a,false,'Project Agent returned without finishing.');
+      if(result.draft.status==='previewing'){
+        a.preview=true;this.emit({taskId:task.id,phase:'review'});
+        // Hold lease + host lock until explicit commit/discard. The checkpoint
+        // remains unfinished; restart never resumes/commits a draft.
+        return this.kernel.get(task.id);
+      }
+      return this.end(a,true,safeSummary);
+    } catch {
+      // Do not expose dependency/provider exception content to the supervisor.
+      if(this.active!==a)throw Error('Checkpoint or lock finalization failed');
+      a.running=false;
+      const current=this.manager.getSession(task.sessionId);
+      if(current?.draft.status==='previewing')this.manager.discardDraft(task.sessionId);
+      this.emit({taskId:task.id,phase:'blocked'});
+      return this.end(a,false,'Project binding, lock, checkpoint or Agent execution failed.');
+    }
+  }
+  /** Trusted UI's explicit review action. Do not offer this tool to a model. */
+  resolveReview(taskId:string,decision:'commit'|'discard'):AgentTask{
+    const a=this.active;
+    if(!a||a.task.id!==taskId||!a.preview||a.running||a.stopped)throw Error('No matching preview');
+    try{
+      a.guard!.assertCurrent();
+      const target=this.workspaces.resolveProject(a.task.workspace.workspaceId);
+      if(target.revision!==a.task.workspace.revision)throw Error('Workspace revision changed');
+    }catch{
+      this.manager.discardDraft(a.task.sessionId);
+      return this.end(a,false,'Workspace changed before review. Uncommitted draft discarded.');
+    }
+    const result=decision==='commit'?this.manager.commitDraft(a.task.sessionId):this.manager.discardDraft(a.task.sessionId);
+    if(!result.ok)return this.end(a,false,'Project Agent could not finalize the preview.');
+    return this.end(a,true,decision==='commit'?'User committed Project Agent draft to the current timeline. Saving/export remain separate.':'User discarded proposed draft. Timeline unchanged.');
+  }
+  stop(taskId:string):AgentTask{
+    const a=this.active;
+    if(a?.task.id!==taskId){const t=this.kernel.cancel(taskId);this.save();return t;}
+    const t=this.kernel.cancel(taskId);a.stopped=true;this.emit({taskId,phase:'stopping'});
+    // Persistence failure must not stop cancellation of a running model.
+    try{this.save();}finally{if(a.running)this.manager.cancelActiveRun(a.task.sessionId);}
+    if(a.preview){
+      const result=this.manager.discardDraft(a.task.sessionId);
+      if(!result.ok)throw Error('Draft cancellation not confirmed; host lock retained');
+      return this.end(a,false,'Uncommitted draft cancelled.');
+    }
+    return t; // runNext releases only after manager acknowledges stop by settling.
+  }
+}

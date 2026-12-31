@@ -49,7 +49,7 @@ describe('Semantic talking-head quality toolkit',()=>{
     const store=new ProjectStore();store.replaceProject(createEmptyProject(360,640,12),false);
     const before=JSON.stringify(store.project),a={resource_id:TALKING_HEAD_METRIC_ID,start:0,parameters:{title:v.title,subtitle:'真实值:0|未知:?',duration:1.5,themeId:v.themeId,primary:v.primary}};
     const frame=await callMCPTool('preview_editing_resource',a,store);expect(frame.some(b=>b.type==='image')).toBe(true);expect(JSON.stringify(store.project)).toBe(before);
-    const output=await callMCPTool('apply_editing_resource',a,store);const msg=output.find(b=>b.type==='text');expect(msg?.type==='text'&&JSON.parse(msg.text).ok).toBe(true);
+    const output=await callMCPTool('apply_editing_resource',{...a,evidence_refs:[{kind:'user_statement',ref:'Synthetic fixture supplies 真实值:0|未知:?'}]},store);const msg=output.find(b=>b.type==='text');expect(msg?.type==='text'&&JSON.parse(msg.text).ok).toBe(true);
     expect(store.project.clips.find(c=>c.openDesignMotion?.presetId===TALKING_HEAD_METRIC_ID)?.openDesignMotion?.subtitle).toBe('真实值:0|未知:?');
     expect(store.undo()).toBe(true);expect(JSON.stringify(store.project)).toBe(before);
     console.log('BAICAI_QA_DIR',root);

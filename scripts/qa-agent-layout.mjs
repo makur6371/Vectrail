@@ -37,7 +37,7 @@ await evalJS("localStorage.setItem('vectrail.locale.v1','zh'); localStorage.remo
 await cdp('Page.reload');await sleep(2500);
 await cdp('Emulation.setDeviceMetricsOverride',{width:1440,height:900,deviceScaleFactor:1,mobile:false});
 await sleep(500);
-await click('[data-testid=btn-mode-home]');await capture('01-home');
+if(!await evalJS('!!document.querySelector("[data-testid=workspace-home]")')) await click('[data-testid=btn-mode-home]');await capture('01-home');
 await click('[data-testid=home-nav-projects]');await capture('02-projects');
 await click('[data-testid=home-nav-assets]');await capture('03-media');
 await click('[data-testid=home-nav-explore]');
@@ -45,7 +45,7 @@ const count=await evalJS("document.querySelectorAll('main button').length");
 await evalJS("Array.from(document.querySelectorAll('main button')).find(x=>x.textContent.includes('Show more')||x.textContent.includes('显示更多'))?.click(); true");
 await sleep(300);const count2=await evalJS("document.querySelectorAll('main button').length");assert(count2>count,'resource pagination should reveal more');
 await capture('04-resources');
-await click('[data-testid=btn-mode-agent]');
+if(await evalJS('!!document.querySelector("[data-testid=workspace-home]")')){await click('[data-testid=home-nav-home]');await click('[data-testid=home-project-card-current] button');}else await click('[data-testid=btn-mode-agent]');
 const menuClick=async(q)=>{await click('[data-testid=btn-titlebar-more]');await click(q)};
 assert.equal(await evalJS("document.querySelector('[data-testid=titlebar]').querySelectorAll('button').length"),5,'focused titlebar contains only back, more and window controls');
 assert(await evalJS("!document.querySelector('[data-testid=btn-save-project]') && !document.querySelector('[data-testid=btn-export]')"),'file operations must not be visible by default');
@@ -127,7 +127,7 @@ await evalJS("document.querySelector('[data-testid=btn-play-pause]').focus()");a
 assert.equal(await evalJS("getComputedStyle(document.querySelector('.viewer-transport')).opacity"),'1','keyboard reveals transport');
 await menuClick('[data-testid=btn-mode-edit]');
 assert(await evalJS("!!document.querySelector('[data-testid=btn-save-project]') && !!document.querySelector('[data-testid=btn-export]')"),'professional mode retains ordinary toolbar');
-await click('[data-testid=btn-mode-agent]');
+if(await evalJS('!!document.querySelector("[data-testid=workspace-home]")')){await click('[data-testid=home-nav-home]');await click('[data-testid=home-project-card-current] button');}else await click('[data-testid=btn-mode-agent]');
 assert.equal(await evalJS("document.querySelector('[data-testid=titlebar]').dataset.immersive"),'true','switch back to focused Agent');
 
 fs.writeFileSync(path.join(out,'layout-metrics.json'),JSON.stringify({landscape,portrait,collapsed,expanded,narrow},null,2));

@@ -67,7 +67,11 @@ describe('iPhone import UI service',()=>{
     await expect(plugin.copyUsb('device',['unknown'])).rejects.toThrow(/Select/);expect(copy).not.toHaveBeenCalled();
     const copied=await plugin.copyUsb('device',['item']);expect(copied.staged).toHaveLength(1);
     expect(store.project.assets).toHaveLength(0);
-    await plugin.importSelected([copied.staged[0].id]);expect(store.project.assets).toHaveLength(1);
+    await expect(plugin.importSelectedWithReceipt([copied.staged[0].id],()=>false)).rejects.toThrow(/Project changed/);
+    expect(store.project.assets).toHaveLength(0);expect(plugin.snapshot().staged[0].imported).toBe(false);
+    const receipt=await plugin.importSelectedWithReceipt([copied.staged[0].id]);expect(store.project.assets).toHaveLength(1);
+    expect(receipt.importedAssetIds).toEqual(store.project.assets.map(asset=>asset.id));
+    expect(receipt.state.staged[0].imported).toBe(true);
     await plugin.closeDialog();expect(plugin.snapshot().wifi.running).toBe(false);expect(plugin.snapshot().media).toHaveLength(0);
   });
 });

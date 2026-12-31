@@ -17,6 +17,7 @@ import type {
   VideoImportTask,
 } from '../../../shared/mediaImportTypes';
 import type { VectrailPlugin } from '../types';
+import { ScopedLinkImportService, type ScopedLinkWorkspace, type LinkApproval } from './scopedLinkImport';
 import { probeMediaAsset } from '../../engine/ffmpeg';
 import { getMediaImportSettings, saveMediaImportSettings } from '../../settings';
 import { BugPkAdapter, DtkNativeAdapter, type MediaResolverAdapter, refererForPlatform, YtDlpAdapter } from './adapters';
@@ -79,6 +80,7 @@ export class MediaImportService implements VectrailPlugin {
   readonly defaultEnabled = true;
 
   private enabled = true;
+  private readonly scopedImports = new Set<ScopedLinkImportService>();
   private engine: VideoImportEngineStatus & { binary: string } = {
     id: 'yt-dlp',
     available: false,
@@ -147,6 +149,15 @@ export class MediaImportService implements VectrailPlugin {
     void this.pumpQueue();
     return saved;
   }
+
+  /** Trusted supervisor factory; no raw MCP/IPC grant endpoint. Manual queue is unchanged. */
+  createScopedLinkImport(workspace:()=>ScopedLinkWorkspace|undefined,approve:(request:Readonly<LinkApproval>)=>Promise<boolean>,assertHostCommit?:()=>void):ScopedLinkImportService {
+    this.assertEnabled();
+    const service=new ScopedLinkImportService(()=>{const w=workspace();return w?.store===this.store?w:undefined;},()=>this.enabled,()=>{const s=this.getSettings();return s.enablePublicFallback&&s.publicFallbackConsent==='granted';},approve,undefined,undefined,undefined,assertHostCommit);
+    this.scopedImports.add(service);
+    return service;
+  }
+  releaseScopedLinkImport(service:ScopedLinkImportService):void {service.cancelAll();this.scopedImports.delete(service);}
 
   isEnabled(): boolean {
     return this.enabled;
@@ -252,6 +263,8 @@ export class MediaImportService implements VectrailPlugin {
 
   async dispose(): Promise<void> {
     this.enabled = false;
+    for(const service of this.scopedImports)service.cancelAll();
+    this.scopedImports.clear();
     this.probeGeneration++;
     this.cancelPublicRequests();
     this.checking=undefined;

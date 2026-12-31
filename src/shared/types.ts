@@ -334,6 +334,7 @@ export interface CaptionBlock {
 }
 
 export interface Project {
+  workspace?: import('./projectWorkspace').ProjectWorkspaceMetadata;
   version: number;
   width: number;
   height: number;

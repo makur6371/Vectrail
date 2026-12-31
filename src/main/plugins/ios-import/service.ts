@@ -257,16 +257,23 @@ export class IosImportPlugin implements VectrailPlugin {
     this.publish();
   }
   async importSelected(ids:string[]){
+    return (await this.importSelectedWithReceipt(ids)).state;
+  }
+  /** Trusted host adapter for already copied, explicitly selected originals.
+   * The guard executes synchronously at the existing atomic project commit boundary. */
+  async importSelectedWithReceipt(ids:string[],assertAuthorized:()=>boolean=()=>true):Promise<{state:IosImportState;importedAssetIds:string[]}> {
     this.requireOpen();if(this.busyImport)throw new Error('Import already running');
     if(!this.sameProject())throw new Error('Project changed; close and reopen to explicitly select this project');
     if(!Array.isArray(ids)||!ids.length||ids.length>1000||new Set(ids).size!==ids.length)throw new Error('Select copied media');
     const files=ids.map(id=>{const f=this.staged.get(id);if(!f||f.imported||!f.importSupported)throw new Error('Unknown, already imported, or not directly supported by the editor');return verifyIosTransferFile(f.root,f);});
     const gen=this.generation;this.busyImport=true;this.publish();
+    let importedAssetIds:string[]=[];
     try{
-      await importVerifiedIosFiles(this.store,files,()=>this.opened&&this.enabled&&gen===this.generation);
+      const imported=await importVerifiedIosFiles(this.store,files,()=>this.opened&&this.enabled&&gen===this.generation&&assertAuthorized());
+      importedAssetIds=imported.map(asset=>asset.id);
       this.openedProject=this.store.project;this.openedPath=this.store.filePath;
       for(const id of ids)this.staged.get(id)!.imported=true;
     }finally{this.busyImport=false;this.publish();}
-    return this.snapshot();
+    return {state:this.snapshot(),importedAssetIds};
   }
 }

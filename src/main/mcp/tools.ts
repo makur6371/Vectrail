@@ -1,5 +1,6 @@
+import { inspectWorkspacePlugins, inspectFfmpeg, getWorkspacePreferences, discoverImportCapability } from './workspaceCapabilityTools';
 import { assertDraftToolSafe } from './draftSafety';
-import { discoverEditingResources, getEditingResource, previewEditingResource, applyEditingResource } from './resourceTools';
+import { discoverEditingResources, getEditingResource, previewEditingResource, applyAgentEditingResource } from './resourceTools';
 import { isPluginEnabled, pluginIdForTool } from './pluginToolGate';
 import { MAKUR_MATERIALS_AGENT_GUIDANCE } from '../../shared/makurMaterials';
 import { VIDEO_STYLE_AGENT_GUIDANCE } from '../../shared/videoStyleLibrary';
@@ -130,7 +131,7 @@ import {
 } from '../engine/analyzer';
 
 export const MCP_INSTRUCTIONS =
-  'Vectrail is an AI-native Windows video editor. Times are in seconds. Video tracks are V1, V2, ... (V1 is bottom; higher tracks overlay lower ones) and audio tracks are A1, A2, .... A video with sound is placed as a linked pair unless muted/detached. SPEED RULES: (1) Call get_ui_state or get_project+list_media once; (2) For multi-step edits, batch up to 32 tool calls inside run_mcp_batch (supports "$prev.clip_id" / "$steps.0.id" references) instead of single-call loops; (3) For full style workflows, inspect list_templates / get_template; run apply_template only when its structure fits content and actual media, for deterministic multi-track assembly + boards + SFX + QA; (4) Verify multiple timestamps at once via inspect_timeline_strip or get_frame before export. For editing resources use list_editing_resources (optional intent: opinion, evidence, causality, roles, humor, comparison, process)/get_editing_resource, then apply_editing_resource directly by known resource_id and validated parameters: never open or simulate clicking the resource UI as the default. Inspect returned clip IDs and actual frames only as needed; preview_editing_resource is optional, read-only, and reports limitations/failures. Use ui_action + Ctrl+Shift+P only when explicitly coordinating with live UI/UIA.' + ' ' + MAKUR_MATERIALS_AGENT_GUIDANCE + ' ' + VIDEO_STYLE_AGENT_GUIDANCE;
+  'Vectrail is an AI-native Windows video editor. Times are in seconds. Video tracks are V1, V2, ... (V1 is bottom; higher tracks overlay lower ones) and audio tracks are A1, A2, .... A video with sound is placed as a linked pair unless muted/detached. SPEED RULES: (1) Call get_ui_state or get_project+list_media once; (2) For multi-step edits, batch up to 32 tool calls inside run_mcp_batch (supports "$prev.clip_id" / "$steps.0.id" references) instead of single-call loops; (3) For full style workflows, inspect list_templates / get_template; run apply_template only when its structure fits content and actual media, for deterministic multi-track assembly + boards + SFX + QA; (4) Verify multiple timestamps at once via inspect_timeline_strip or get_frame before export. For editing resources use list_editing_resources(for_agent=true, optional intent: opinion, evidence, causality, roles, humor, comparison, process)/get_editing_resource, then apply_editing_resource directly by known resource_id with explicit validated parameters and required declared evidence_refs (no default sample facts): never open or simulate clicking the resource UI as the default. Inspect returned clip IDs and actual frames only as needed; preview_editing_resource is optional, read-only, and reports limitations/failures. Use ui_action + Ctrl+Shift+P only when explicitly coordinating with live UI/UIA.' + ' ' + MAKUR_MATERIALS_AGENT_GUIDANCE + ' ' + VIDEO_STYLE_AGENT_GUIDANCE;
 
 export interface MCPToolDefinition {
   name: string;
@@ -224,10 +225,15 @@ function def(
 }
 
 export const MCP_TOOL_DEFINITIONS: MCPToolDefinition[] = [
-  def('list_editing_resources', 'List/search editing resources', 'Discover resource IDs, categories, apply routes and supported parameter schemas without opening UI.', {category:str('Optional category'),query:str('Optional query'),mcp_ready:bool('Filter for direct MCP support'),intent:{type:'string',enum:['opinion','evidence','causality','roles','humor','comparison','process'],description:'Optional storytelling intent; returns ranked candidate resources and planning guidance.'},style_id:str('Optional selected video style ID (from list_skills category video-style). Ranks conditional candidates.'),director_method_id:str('Optional director-method ID (from list_skills category director-method). Ranks compatible candidates.')},[],true),
+  def('discover_import_capability', 'Discover import workflow for intent', 'Find import readiness and required user authorization; no URL or device access.', {intent:{type:'string',enum:['reproduce_reference_video','import_phone_media','import_dji_media']}}, ['intent'], true),
+  def('list_plugins', 'Inspect bundled plugin lifecycle', 'Read cached plugin runtime state and setup guidance only.', {plugin_id:str('Optional exact bundled plugin ID')}, [], true),
+  def('inspect_ffmpeg', 'Inspect local FFmpeg capabilities', 'Bounded local version/filter probes only; no install.', {}, [], true),
+  def('get_workspace_preferences', 'Read safe application preferences', 'Read safe preferences only; excludes accounts, paths and credentials.', {}, [], true),
+
+  def('list_editing_resources', 'List/search editing resources', 'Discover resource IDs, categories, apply routes and supported parameter schemas without opening UI.', {category:str('Optional category'),query:str('Optional query'),mcp_ready:bool('Filter for direct MCP support'),intent:{type:'string',enum:['opinion','evidence','causality','roles','humor','comparison','process'],description:'Optional storytelling intent; returns ranked candidate resources and planning guidance.'},style_id:str('Optional selected video style ID (from list_skills category video-style). Ranks conditional candidates.'),director_method_id:str('Optional director-method ID (from list_skills category director-method). Ranks compatible candidates.'),for_agent:bool('Compact paginated machine-ready candidates with project prerequisites; use true for Agent.'),limit:num('Compact page size 1–12, default 8'),offset:num('Next page offset from previous result')},[],true),
   def('get_editing_resource', 'Get editing resource', 'Get exact parameter schema, defaults and target requirements before applying a resource.', {resource_id:str('Catalog resource ID')},['resource_id'],true),
   def('preview_editing_resource', 'Preview editing resource', 'Preview an actual rendered frame or motion strip without changing the live project. SFX returns raw WAV base64; gain is applied on the timeline. Preview is optional.', {resource_id:str('Catalog resource ID'),parameters:{type:'object',description:'Parameters per get_editing_resource'},start:num('Required insertion timestamp in seconds; optional for style preview'),target_clip_id:str('Explicit clip for transitions/keyframes'),track:str('Optional fixed insertion policy (new-top/new-bottom/new-audio) or existing target track assertion'),preview_time:num('Optional actual staged timeline time to sample')},['resource_id'],true),
-  def('apply_editing_resource', 'Apply editing resource', 'Apply a catalog preset directly, atomically. For new content specify start; for transitions/keyframes specify target_clip_id; use exact parameters from get_editing_resource. Does not require UI or preview.', {resource_id:str('Catalog resource ID'),parameters:{type:'object',description:'Parameters per get_editing_resource'},start:num('Required insertion timestamp in seconds; not applicable to clip effect/caption style'),target_clip_id:str('Explicit clip for transitions/keyframes'),track:str('Optional track assertion; fixed insertion policy new-top/new-bottom/new-audio')},['resource_id']),
+  def('apply_editing_resource', 'Apply editing resource', 'Apply a catalog preset directly, atomically. For new content specify start; for transitions/keyframes specify target_clip_id; use exact parameters from get_editing_resource. Does not require UI or preview.', {resource_id:str('Catalog resource ID'),parameters:{type:'object',description:'Parameters per get_editing_resource'},start:num('Required insertion timestamp in seconds; not applicable to clip effect/caption style'),target_clip_id:str('Explicit clip for transitions/keyframes'),track:str('Optional track assertion; fixed insertion policy new-top/new-bottom/new-audio'),intent:str('Actual visual intent, never use simulation as evidence'),evidence_refs:{type:'array',items:{type:'object',properties:{kind:{type:'string',enum:['asset','clip','user_statement']},ref:{type:'string'}},required:['kind','ref']},description:'Required for factual resources: existing asset/clip IDs or genuine user-supplied factual excerpts. Never invent references.'}},['resource_id']),
   def('get_project', 'Get project', 'The sequence (size, frame rate, length), tracks, and every clip with its id, track, times, source, grade, sound and transition.', {}, [], true),
   def('list_media', 'List media', 'Everything in the library: id, name, kind, length, size, frame rate, whether people talk in it, and saved notes.', {}, [], true),
   def('import_media', 'Import media', 'Adds files or folders recursively to the library.', { paths: { type: 'array', items: { type: 'string' }, description: 'Absolute file or folder paths.' } }, ['paths']),
@@ -336,10 +342,10 @@ export const MCP_TOOL_DEFINITIONS: MCPToolDefinition[] = [
   def(
     'plan_talking_head_packaging',
     'Plan 5-part talking-head packaging',
-    'Classifies spoken transcript clauses into 5 packaging categories (golden_quote, emphasis_word, person_object, event, transition), optionally updates caption emphasisWords, and when apply_packaging=true executes speech rhythm keyframes + renders a matching Code Motion overlay onto V2.',
+    'Read-only by default. Classifies spoken transcript clauses into 5 packaging categories (golden_quote, emphasis_word, person_object, event, transition), optionally updates caption emphasisWords, and when apply_packaging=true executes speech rhythm keyframes + renders a matching Code Motion overlay onto V2.',
     {
       clip_id: str('Talking-head video or audio clip id.'),
-      apply_emphasis: bool('Write extracted emphasis words into project.captions.emphasisWords (default true).'),
+      apply_emphasis: bool('Write extracted emphasis words into project.captions.emphasisWords (default false; explicit true changes project).'),
       apply_packaging: bool('If true, also applies speech-rhythm keyframes and renders/places a matching Code Motion card on V2 (default false).'),
       preset: {
         type: 'string',
@@ -1671,10 +1677,15 @@ async function executeMCPTool(
   };
 
   switch (name) {
-    case 'list_editing_resources': return jsonOut(discoverEditingResources(args));
-    case 'get_editing_resource': return jsonOut(getEditingResource(args));
+    case 'discover_import_capability': return jsonOut(discoverImportCapability(args));
+    case 'list_plugins': return jsonOut(inspectWorkspacePlugins(args));
+    case 'inspect_ffmpeg': return jsonOut(await inspectFfmpeg(args));
+    case 'get_workspace_preferences': return jsonOut(getWorkspacePreferences(args));
+
+    case 'list_editing_resources': return jsonOut(discoverEditingResources(args,store));
+    case 'get_editing_resource': return jsonOut(getEditingResource(args,store));
     case 'preview_editing_resource': return previewEditingResource(store,args);
-    case 'apply_editing_resource': return jsonOut(await applyEditingResource(store,args));
+    case 'apply_editing_resource': return jsonOut(await applyAgentEditingResource(store,args));
     case 'get_project':
       return jsonOut(projectToJson(store));
 
@@ -2429,7 +2440,7 @@ async function executeMCPTool(
         throw new Error('No transcript found for this clip. Call transcribe_media first.');
       }
       const plan = classifySpeechScript(c, tr);
-      const applyEmph = args.apply_emphasis !== false;
+      const applyEmph = args.apply_emphasis === true;
       const applyPackaging = Boolean(args.apply_packaging);
       const presetArg = typeof args.preset === 'string' ? args.preset : undefined;
       if (presetArg && !VALID_CAPTION_PRESETS.includes(presetArg as CaptionPreset)) {
@@ -2476,18 +2487,6 @@ async function executeMCPTool(
               dark: true,
               lines: quoteSegs.map((q) => ({ text: q.text })),
             }
-          : emphSeg
-          ? {
-              template: 'data_progress_ring',
-              width: Math.max(320, Math.round(p.width * 0.55)),
-              height: Math.max(200, Math.round(p.height * 0.36)),
-              duration: Math.min(3.5, Math.max(2.0, c.duration * 0.5)),
-              fps: 24,
-              transparent: true,
-              dark: true,
-              title: emphSeg.text.slice(0, 18),
-              metrics: [{ label: '重点', value: emphSeg.keywords[0] || '100%' }],
-            }
           : {
               template: 'talk_pack_frame',
               width: p.width,
@@ -2496,7 +2495,7 @@ async function executeMCPTool(
               fps: 24,
               transparent: true,
               dark: true,
-              title: '重点精讲',
+              title: emphSeg?.text.slice(0, 18) || '重点精讲',
             };
         const rendered = await renderCodeMotionVideo(motionSpec);
         const imported = await store.importFiles([rendered.filePath]);

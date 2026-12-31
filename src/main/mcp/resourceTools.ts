@@ -22,6 +22,7 @@ import { applyReferencePointer, applyReferenceTitle } from '../engine/referenceL
 import { placeOpenDesignMotion, previewOpenDesignMotion } from '../engine/openDesignPlacement';
 import { renderTimelineFrameJpeg } from '../engine/exporter';
 import { ProjectStore } from '../state';
+import { guardAgentResource, resourceAgentReadiness } from './resourceAgentContract';
 import { getVisualIntent, visualIntents } from '../../shared/visualIntentCatalog';
 import { getVideoStyleCard } from '../../shared/videoStyleCards';
 import { getVideoDirectorMethod } from '../../shared/videoDirectorMethods';
@@ -46,8 +47,8 @@ function preset(args:Args) {
   if(!p)throw new Error('Unknown editing resource: '+id);
   return p;
 }
-export function discoverEditingResources(args:Args) {
-  unknownKeys(args,['category','query','mcp_ready','intent','style_id','director_method_id']);
+export function discoverEditingResources(args:Args,store?:ProjectStore) {
+  unknownKeys(args,['category','query','mcp_ready','intent','style_id','director_method_id','for_agent','limit','offset']);
   const category=args.category===undefined?undefined:string(args.category,'category') as ResourceCategory;
   if(category&&!['sound','background','caption','transition','pip','motion','graphic'].includes(category))fail('Unknown category');
   if(args.mcp_ready!==undefined&&typeof args.mcp_ready!=='boolean')fail('Invalid mcp_ready');
@@ -71,13 +72,20 @@ export function discoverEditingResources(args:Args) {
     const score=(id:string)=>{const a=styleIds.indexOf(id),b=methodIds.indexOf(id);return (a<0?0:100-a)+(b<0?0:50-b);};
     resources.sort((a,b)=>score(b.id)-score(a.id));
   }
+  if(args.for_agent!==undefined&&typeof args.for_agent!=='boolean')fail('Invalid for_agent');
+  if(args.for_agent===true){
+    const limit=args.limit===undefined?8:Math.floor(number(args.limit,'limit',1,12));
+    const offset=args.offset===undefined?0:Math.floor(number(args.offset,'offset',0,10000));
+    const page=resources.slice(offset,offset+limit);
+    return {ok:true,count:resources.length,offset,next_offset:offset+page.length<resources.length?offset+page.length:null,resources:page.map(r=>({id:r.id,category:r.category,titleZh:r.titleZh,titleEn:r.titleEn,applyMode:r.applyMode,visualIntents:r.visualIntents,machine:resourceAgentReadiness(r,store),match_reasons:[...styleUses.filter(u=>u.resourceIds.includes(r.id)).map(u=>u.when),...methodCandidates.filter(c=>c.id===r.id).map(c=>c.reason),...(intent&&r.visualIntents.includes(intent.id)?[intent.guidance]:[])].slice(0,2)})),guidance:'Ranked candidates only. Request one get_editing_resource to load full schema; do not render all candidates.',...(intent?{selected_intent:intent.id}:{}),...(style?{selected_style:style.id}:{}),...(method?{selected_director_method:method.id}:{})};
+  }
   const visible=new Set(resources.map(r=>r.id));
   return {ok:true,count:resources.length,resources,visual_intents:visualIntents.map(({id,zh,en,guidance})=>({id,zh,en,guidance})),...(intent?{selected_intent:intent.id,guidance:intent.guidance}:{}),
     ...(style?{selected_style:style.id,style_preferences:styleUses.map(u=>({...u,resourceIds:u.resourceIds.filter(id=>visible.has(id))}))}:{}),
     ...(method?{selected_director_method:method.id,method_preferences:methodCandidates.filter(c=>visible.has(c.id))}:{}),
     ...(style||method?{recommendation_scope:'Conditional candidates only; check asset requirements, exact parameters and the actual project. This is not a shot plan or automatic application.'}:{})};
 }
-export function getEditingResource(args:Args){unknownKeys(args,['resource_id']);return {ok:true,resource:preset(args)};}
+export function getEditingResource(args:Args,store?:ProjectStore){unknownKeys(args,['resource_id']);const p=preset(args);return {ok:true,resource:p,machine:resourceAgentReadiness(p,store)};}
 const isTarget=(p:ResourcePreset)=>p.category==='transition'||p.category==='motion'&&!['pointer','recording_focus'].includes(p.id);
 function options(store:ProjectStore,args:Args,preview:boolean) {
   unknownKeys(args,['resource_id','parameters','start','target_clip_id','track',...(preview?['preview_time']:[])]);
@@ -181,6 +189,12 @@ function summarize(before:Project,after:Project,p:ResourcePreset,v:ResourceValue
   if(p.category!=='caption'&&!changed.length&&!clipId)fail('Resource produced no timeline changes');
   return {ok:true,resource_id:p.id,clip_id:clipId,affected_clips:changed.map(c=>({clip_id:c.id,track_id:c.trackID,start:c.start,duration:c.duration,kind:c.kind})),assets:assets.map(a=>({asset_id:a.id,name:a.name,kind:a.kind})),placement,applied_parameters:v,project_changed:JSON.stringify(before)!==JSON.stringify(after)};
 }
+/** Agent tool boundary only: manual UI preview/application retains its separate contract. */
+export async function applyAgentEditingResource(store:ProjectStore,args:Args){
+  const {evidence,toolArgs}=guardAgentResource(preset(args),args,store);
+  const result=await applyEditingResource(store,toolArgs);
+  return {...result,...(evidence.length?{declared_evidence_refs:evidence,evidence_status:'declared; not independently verified'}:{})};
+}
 export async function applyEditingResource(store:ProjectStore,args:Args,localeZh=false):Promise<ResourceResult>{
   const {p,v,target,start,placement}=options(store,args,false);
   const original=store.project,identity=store.filePath,before=cloneProject(original),signature=JSON.stringify(original);
@@ -205,7 +219,7 @@ export async function previewEditingResource(store:ProjectStore,args:Args):Promi
   if(p.category==='sound')return [text({ok:true,resource_id:p.id,preview_type:'raw-wav-base64',audio_base64:previewReferenceSound(p.id as ReferenceSound),mimeType:'audio/wav',gain_applied:false,requested_gain:v.gain,project_changed:false})];
   if(getOpenDesignPreset(p.id)){
     const output=await previewOpenDesignMotion(store,odSettings(p,v));
-    return [{type:'image',data:output.base64,mimeType:'image/jpeg'},text({ok:true,resource_id:p.id,preview_type:'actual-rendered-motion-strip',times:output.times,project_changed:false})];
+    return [{type:'image',data:output.base64,mimeType:'image/jpeg'},text({ok:true,resource_id:p.id,preview_type:'actual-rendered-motion-strip',content_status:'Preview only; input/sample content not verified evidence.',times:output.times,project_changed:false})];
   }
   if(p.category==='caption'&&!buildCaptionBlocks(store.project,store.transcripts).length)fail('Caption preview requires timeline captions');
   const draft=detached(store,start),before=cloneProject(draft.project);
@@ -216,6 +230,6 @@ export async function previewEditingResource(store:ProjectStore,args:Args):Promi
     const time=previewTime??(p.category==='caption'?start:clip?clip.start+Math.min(clip.duration*.5,.5):start);
     const img=await renderTimelineFrameJpeg(draft.project,time,draft.transcripts,640);
     if(!img)fail('No rendered frame at preview_time; choose a visible timeline time');
-    return [{type:'image',data:img!.toString('base64'),mimeType:'image/jpeg'},text({ok:true,resource_id:p.id,preview_type:'actual-timeline-frame',preview_time:time,staged_clips:result.affected_clips.length,project_changed:false})];
+    return [{type:'image',data:img!.toString('base64'),mimeType:'image/jpeg'},text({ok:true,resource_id:p.id,preview_type:'actual-timeline-frame',content_status:'Preview only; input/sample content not verified evidence.',preview_time:time,staged_clips:result.affected_clips.length,project_changed:false})];
   } finally { draft.dispose(); }
 }

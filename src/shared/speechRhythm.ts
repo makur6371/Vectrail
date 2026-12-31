@@ -328,8 +328,8 @@ export function classifySpeechScript(
       suggestedTemplate = 'morph_cards';
     } else if (matchedEmph.length > 0 || /\d+%|\d+倍|\d+秒/.test(lower)) {
       category = 'emphasis_word';
-      recommendedPackaging = '字幕改色加大字号 + 语义放大/数字图表动效卡';
-      suggestedTemplate = 'data_progress_ring';
+      recommendedPackaging = '字幕改色加大字号 + 语义放大；经真实数据核验后另选图表';
+      suggestedTemplate = 'talk_pack_frame';
     } else if (EVENT_CUES.some((c) => lower.includes(c))) {
       category = 'event';
       recommendedPackaging = '切入实拍 B-Roll 或 AI 接现实局部高亮截图';

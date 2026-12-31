@@ -106,7 +106,7 @@ app.whenReady().then(async()=>{
     const args={resource_id:p.id,start:0,parameters:params};
     const preview=await callMCPTool('preview_editing_resource',args,store);
     expect(preview.some(b=>b.type==='image'&&b.data.length>500),p.id).toBe(true);expect(JSON.stringify(store.project)).toBe(before);
-    const applied=await callMCPTool('apply_editing_resource',args,store);
+    const applied=await callMCPTool('apply_editing_resource',{...args,...(imageParam.assetId?{evidence_refs:[{kind:'asset',ref:imageParam.assetId}]}:{})},store);
     const b=applied.find(x=>x.type==='text');expect(b?.type==='text'&&JSON.parse(b.text).ok,p.id).toBe(true);
     const clip=store.project.clips.find(c=>c.openDesignMotion?.presetId===p.id)!;expect(clip).toBeDefined();expect(clip.openDesignMotion?.title).toBe(params.title);expect(clip.openDesignMotion?.subtitle).toBe(params.subtitle);if(p.id==='od_vibe_review_grid')expect(clip.openDesignMotion?.imageAssetId).toBe(imageParam.assetId);
     const media=store.project.assets.find(a=>a.id===clip.assetID)!.path;

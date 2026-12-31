@@ -201,6 +201,8 @@ export class AgentSessionManager {
     // Apply the same session identity transition to GUI, MCP and command saves.
     // This runs before the new file-path snapshot is published to the renderer.
     this.store.onProjectSaved((oldKey, newKey) => this.rebindProjectKey(oldKey, newKey));
+    // Release the old runtime promptly on actual project replacement.
+    this.store.onProjectReplacing(()=>{this.cancelActiveRun();this.clearPendingDraft();});
   }
 
   setAdapterOverride(provider: 'codex' | 'claude' | 'pi', adapter: CliRuntimeAdapter): void {
@@ -295,10 +297,17 @@ export class AgentSessionManager {
     }
   }
 
+  /** Project switching cannot invalidate an active turn or uncommitted preview. */
+  getWorkbenchDraftPreview(sessionId:string):Project|undefined {
+    const pending=this.pendingDraft;
+    if(!pending||pending.sessionId!==sessionId||pending.projectKey!==this.currentProjectKey()||JSON.stringify(pending.liveProject)!==JSON.stringify(this.store.project))return undefined;
+    return cloneProject(pending.draftProject);
+  }
+  hasWorkspaceLock():boolean { return Boolean(this.activeRun||this.pendingDraft||this.pendingApproval); }
+
   clearPendingDraft(): void {
     if (this.pendingDraft) {
-      this.pendingDraft = null;
-      this.emit({ type: 'draft_preview', draftProject: undefined });
+      this.discardDraft(this.pendingDraft.sessionId);
     }
   }
 
@@ -314,6 +323,19 @@ export class AgentSessionManager {
     this.ensureLoaded();
     const s = this.sessions.get(sessionId);
     return s ? structuredClone(s) : undefined;
+  }
+
+  /** Main-owned workbench archive only; never expose as a renderer IPC. */
+  restoreWorkbenchSession(saved:AgentSession):AgentSession {
+    this.ensureLoaded();
+    const old=this.sessions.get(saved.id);
+    if(old)return structuredClone(old);
+    if(!saved.id||saved.projectKey!==this.currentProjectKey()||saved.provider!=='cloud'||!saved.nativeBinding||!Array.isArray(saved.items))
+      throw Error('Archived workbench session does not match this project.');
+    bindNativeProvider(undefined,saved.nativeBinding);
+    const restored:AgentSession={...structuredClone(saved),status:'idle',activeRunId:undefined,draft:emptyDraft(),
+      items:saved.items.map(item=>item.kind==='assistant'?{...item,streaming:false}:item.kind==='tool'&&item.status==='running'?{...item,status:'unknown'}:item.kind==='progress'&&!item.done?{...item,done:true,statusText:'Interrupted'}:item)};
+    this.sessions.set(restored.id,restored);this.persist();return structuredClone(restored);
   }
 
   createSession(provider: AgentProviderId, model?: string, effort?: string): AgentSession {

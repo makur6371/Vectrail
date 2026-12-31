@@ -449,12 +449,12 @@ async function requestJson(url: string, signal?:AbortSignal): Promise<unknown> {
   throw new Error('BugPk request failed');
 }
 
-export async function resolveBugPkMedia(url: string, signal?:AbortSignal): Promise<VideoImportMedia> {
+export async function resolveBugPkMedia(url: string, signal?:AbortSignal, readJson: (url:string,signal?:AbortSignal)=>Promise<unknown> = requestJson): Promise<VideoImportMedia> {
   const platform = detectPlatform(url);
   const endpoint =
     BUGPK_ENDPOINTS.find(([candidate]) => candidate === platform)?.[1] ??
     BUGPK_ENDPOINTS.at(-1)![1];
-  const payload = (await requestJson(bugPkUrl(url, endpoint),signal)) as {
+  const payload = (await readJson(bugPkUrl(url, endpoint),signal)) as {
     code?: number;
     msg?: string;
     data?: {

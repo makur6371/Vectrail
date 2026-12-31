@@ -411,7 +411,8 @@ export interface WaveformData {
   peaks: number[];
 }
 
-export async function extractWaveform(filePath: string, peaksPerSecond = 120): Promise<WaveformData> {
+export async function extractWaveform(filePath: string, peaksPerSecond = 120, signal?: AbortSignal): Promise<WaveformData> {
+  signal?.throwIfAborted();
   const cacheFile = path.join(getCacheDir('Waveforms'), `${fileHashKey(filePath)}-${peaksPerSecond}.json`);
   if (fs.existsSync(cacheFile)) {
     try {
@@ -436,7 +437,8 @@ export async function extractWaveform(filePath: string, peaksPerSecond = 120): P
     '-f',
     'f32le',
     'pipe:1',
-  ]);
+  ], signal);
+  signal?.throwIfAborted();
 
   const floats = new Float32Array(pcm.buffer, pcm.byteOffset, Math.floor(pcm.byteLength / 4));
   const peaks: number[] = [];
@@ -458,16 +460,42 @@ export async function extractWaveform(filePath: string, peaksPerSecond = 120): P
   return out;
 }
 
-export function runFfmpegBuffer(args: string[]): Promise<Buffer> {
+export function runFfmpegBuffer(args: string[], signal?: AbortSignal, timeoutMs?: number): Promise<Buffer> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(signal.reason); return; }
     const child = spawn(FFMPEG_BIN, args, { windowsHide: true });
     const chunks: Buffer[] = [];
     const errChunks: Buffer[] = [];
-    child.stdout.on('data', (d: Buffer) => chunks.push(d));
-    child.stderr.on('data', (d: Buffer) => errChunks.push(d));
-    child.on('error', reject);
+    let errBytes = 0;
+    let stopped: Error | undefined;
+    let killTimer: NodeJS.Timeout | undefined;
+    let timeout: NodeJS.Timeout | undefined;
+    const stop = (reason: Error) => {
+      if (stopped) return;
+      stopped = reason;
+      chunks.length = 0;
+      child.kill();
+      killTimer = setTimeout(() => child.kill('SIGKILL'), 2000);
+      killTimer.unref();
+    };
+    const abort = () => stop(new Error('FFmpeg task cancelled.'));
+    const cleanup = () => {
+      signal?.removeEventListener('abort', abort);
+      if (timeout) clearTimeout(timeout);
+      if (killTimer) clearTimeout(killTimer);
+    };
+    signal?.addEventListener('abort', abort, { once: true });
+    if (timeoutMs) { timeout = setTimeout(() => stop(new Error('FFmpeg task timed out.')), timeoutMs); timeout.unref(); }
+    child.stdout.on('data', (d: Buffer) => { if (!stopped) chunks.push(d); });
+    child.stderr.on('data', (d: Buffer) => {
+      // Keep bounded diagnostics rather than retaining an unlimited log.
+      if (errBytes < 65536) { const clipped = d.subarray(0, 65536 - errBytes); errChunks.push(clipped); errBytes += clipped.length; }
+    });
+    child.on('error', (err) => { cleanup(); reject(err); });
     child.on('close', (code) => {
-      if (code === 0) resolve(Buffer.concat(chunks));
+      cleanup();
+      if (stopped) reject(stopped);
+      else if (code === 0) resolve(Buffer.concat(chunks));
       else reject(new Error(Buffer.concat(errChunks).toString('utf8') || `ffmpeg exited ${code}`));
     });
   });
@@ -476,7 +504,8 @@ export function runFfmpegBuffer(args: string[]): Promise<Buffer> {
 export async function extractFrameJpeg(
   filePath: string,
   timeSec: number,
-  maxSide = 640
+  maxSide = 640,
+  signal?: AbortSignal
 ): Promise<Buffer> {
   const args = [
     '-v',
@@ -495,13 +524,15 @@ export async function extractFrameJpeg(
     'mjpeg',
     'pipe:1',
   ];
-  return runFfmpegBuffer(args);
+  return runFfmpegBuffer(args, signal);
 }
 
 export async function extractThumbnailStrip(
   asset: MediaAsset,
-  count = 8
+  count = 8,
+  signal?: AbortSignal
 ): Promise<string[]> {
+  signal?.throwIfAborted();
   if (asset.kind === 'audio') return [];
   const cacheDir = path.join(getCacheDir('Thumbs'), `${fileHashKey(asset.path)}-${count}`);
   fs.mkdirSync(cacheDir, { recursive: true });
@@ -512,12 +543,15 @@ export async function extractThumbnailStrip(
       : Array.from({ length: count }, (_, i) => ((i + 0.5) / count) * Math.max(0.1, asset.duration));
 
   for (let i = 0; i < times.length; i++) {
+    signal?.throwIfAborted();
     const outPath = path.join(cacheDir, `f${i}.jpg`);
     if (!fs.existsSync(outPath)) {
       try {
-        const buf = await extractFrameJpeg(asset.path, times[i], 240);
+        const buf = await extractFrameJpeg(asset.path, times[i], 240, signal);
+        signal?.throwIfAborted();
         fs.writeFileSync(outPath, buf);
       } catch {
+        signal?.throwIfAborted();
         continue;
       }
     }
@@ -765,12 +799,13 @@ const pendingProxies = new Map<string, Promise<string | undefined>>();
  * `yuv420p` and flags transparency through the `alpha_mode=1` stream tag (pix_fmt only shows `yuva*` for
  * some muxers). Both signals are checked.
  */
-export async function probeHasAlpha(filePath: string): Promise<boolean> {
+export async function probeHasAlpha(filePath: string, signal?: AbortSignal): Promise<boolean> {
+  signal?.throwIfAborted();
   try {
     const { stdout } = await execFileAsync(
       FFPROBE_BIN,
       ['-v', 'quiet', '-print_format', 'json', '-show_streams', filePath],
-      { windowsHide: true }
+      { windowsHide: true, signal, timeout: 10000 }
     );
     const info = JSON.parse(stdout) as {
       streams?: Array<{ codec_type?: string; pix_fmt?: string; tags?: Record<string, string> }>;
@@ -781,6 +816,7 @@ export async function probeHasAlpha(filePath: string): Promise<boolean> {
     const alphaTag = (stream?.tags?.alpha_mode ?? stream?.tags?.ALPHA_MODE ?? '').trim().toLowerCase();
     return alphaTag === '1' || alphaTag === 'true';
   } catch {
+    signal?.throwIfAborted();
     return false;
   }
 }

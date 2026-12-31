@@ -1,11 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 import { MediaAsset, ScrubStripInfo } from '../../shared/types';
-import { FFMPEG_BIN, fileHashKey, getCacheDir } from './ffmpeg';
-
-const execFileAsync = promisify(execFile);
+import { fileHashKey, getCacheDir, runFfmpegBuffer } from './ffmpeg';
 
 const SCRUB_RATE = 8;
 const SCRUB_MAX_SIDE = 960;
@@ -14,6 +10,7 @@ export class ScrubCacheManager {
   private strips = new Map<string, ScrubStripInfo>();
   private queue: MediaAsset[] = [];
   private workingId: string | null = null;
+  private workingController?: AbortController;
   private idleWaiters: Array<() => void> = [];
   private onReady?: (assetId: string, strip: ScrubStripInfo) => void;
 
@@ -34,11 +31,18 @@ export class ScrubCacheManager {
   forget(assetId: string): void {
     this.strips.delete(assetId);
     this.queue = this.queue.filter((a) => a.id !== assetId);
+    if (this.workingId === assetId) this.workingController?.abort();
+  }
+
+  reset(): void {
+    this.strips.clear();
+    this.queue = [];
+    this.workingController?.abort();
   }
 
   enqueue(asset: MediaAsset): void {
     if (asset.kind !== 'video' || asset.duration <= 0 || !fs.existsSync(asset.path)) return;
-    if (this.strips.has(asset.id) || this.workingId === asset.id) return;
+    if (this.strips.has(asset.id) || (this.workingId === asset.id && !this.workingController?.signal.aborted)) return;
     if (this.queue.some((a) => a.id === asset.id)) return;
     this.queue.push(asset);
     void this.pump();
@@ -54,9 +58,11 @@ export class ScrubCacheManager {
     if (this.workingId || !this.queue.length) return;
     const asset = this.queue.shift()!;
     this.workingId = asset.id;
+    const controller = new AbortController();
+    this.workingController = controller;
     try {
-      const strip = await this.buildStrip(asset);
-      if (strip && strip.files.length > 0) {
+      const strip = await this.buildStrip(asset, controller.signal);
+      if (!controller.signal.aborted && strip && strip.files.length > 0) {
         this.strips.set(asset.id, strip);
         this.onReady?.(asset.id, strip);
       }
@@ -64,12 +70,14 @@ export class ScrubCacheManager {
       // non-fatal scrub warmup error
     } finally {
       this.workingId = null;
+      this.workingController = undefined;
       if (this.queue.length) void this.pump();
       else for (const resolve of this.idleWaiters.splice(0)) resolve();
     }
   }
 
-  private async buildStrip(asset: MediaAsset): Promise<ScrubStripInfo | undefined> {
+  private async buildStrip(asset: MediaAsset, signal: AbortSignal): Promise<ScrubStripInfo | undefined> {
+    signal.throwIfAborted();
     const dir = path.join(getCacheDir('Scrub'), `${fileHashKey(asset.path)}-${SCRUB_RATE}`);
     const manifestPath = path.join(dir, 'manifest.json');
     if (fs.existsSync(manifestPath)) {
@@ -84,8 +92,7 @@ export class ScrubCacheManager {
     // Cap total scrub frames on ultra-long recordings so disk stays bounded
     const rate = asset.duration > 300 ? 2 : asset.duration > 90 ? 4 : SCRUB_RATE;
     const outPattern = path.join(dir, 'f%05d.jpg');
-    await execFileAsync(
-      FFMPEG_BIN,
+    await runFfmpegBuffer(
       [
         '-hide_banner',
         '-v',
@@ -99,8 +106,9 @@ export class ScrubCacheManager {
         '5',
         outPattern,
       ],
-      { windowsHide: true, timeout: 120000 }
+      signal, 120000
     );
+    signal.throwIfAborted();
     const files = fs
       .readdirSync(dir)
       .filter((f) => f.endsWith('.jpg'))

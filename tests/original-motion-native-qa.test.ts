@@ -1,3 +1,4 @@
+import {applyEditingResource} from '../src/main/mcp/resourceTools';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -33,7 +34,8 @@ describe('Original reference effects native application and silent preview',()=>
     const preview=await call('preview_editing_resource',args,store);
     expect(preview.blocks.some(b=>b.type==='image'&&b.data.length>500),id).toBe(true);
     expect(JSON.stringify(store.project),id+' preview is read-only').toBe(before);
-    const result=await call('apply_editing_resource',args,store);
+    // This suite intentionally renders default sample values, not factual Agent output.
+    const result={json:await applyEditingResource(store,args)};
     expect(result.json?.ok,id).toBe(true);
     const clip=store.project.clips.find(c=>c.openDesignMotion?.presetId===id)!;
     expect(clip.openDesignMotion).toMatchObject({presetId:id,title:defaults.title,subtitle:defaults.subtitle,themeId:defaults.themeId});

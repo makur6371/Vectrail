@@ -136,6 +136,7 @@ export interface ActiveMagicControl {
 }
 
 let activeMagicControl: ActiveMagicControl | undefined;
+export function hasActiveMagicRun():boolean { return Boolean(activeMagicControl); }
 
 export function cancelMagicRun(runId?: string): boolean {
   if (!activeMagicControl) return false;

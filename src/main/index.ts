@@ -1,6 +1,11 @@
 import { listProviderModels, cancelProviderModels } from './providerCatalog';
 import { listProviders, saveProvider, deleteProvider, selectProvider, bindNativeProvider, acquireNativeProvider, markProviderVerification, setProviderSecretStorage } from './providerProfiles';
 import { providerModelOptionId, type ProviderDraft } from '../shared/providerProfiles';
+import { ProjectWorkspaceService } from './projectWorkspace';
+import { SupervisorWorkbench, extractUserSourceUrls, type WorkbenchInput } from './magic/supervisor/workbench';
+import { SupervisorImportCapabilityHandler, mediaImportLinkFactory, type ImportApprovalCard } from './magic/supervisor/importCapabilityHandler';
+import { registerWorkspacePluginReader } from './mcp/workspaceCapabilityTools';
+import type { ProjectCreateRequest, ProjectRenameRequest } from '../shared/projectWorkspace';
 import { app, BrowserWindow, dialog, ipcMain, protocol, shell, safeStorage } from 'electron';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -11,7 +16,6 @@ import type {
   AgentApprovalDecision,
   AgentProviderId,
   AgentSendTurnInput,
-  RecentProjectCard,
 } from '../shared/agentTypes';
 import type { DependencySourceId } from '../shared/dependencyTypes';
 import type { DjiPluginSettings } from '../shared/djiTypes';
@@ -26,7 +30,7 @@ import { applyZhouReference, previewZhouBackdrop } from './engine/referenceZhou'
 import type { ReferenceGrid } from '../shared/referenceGrid';
 import { placeReferenceGrid, referenceGridPng } from './engine/referenceGrid';
 import type { CodeMotionSpec } from '../shared/codeMotionTemplates';
-import { addTrack, computeExportRenderSize, makeClipsForAsset, projectDuration, resolveOverlaps, snapFrame } from '../shared/project';
+import { addTrack, computeExportRenderSize, makeClipsForAsset, resolveOverlaps, snapFrame } from '../shared/project';
 import { previewCodeMotionFrames, renderCodeMotionVideo } from './engine/codeMotion';
 import { placeOpenDesignMotion, previewOpenDesignMotion, openDesignPreviewDocument } from './engine/openDesignPlacement';
 import { applyEditingResource } from './mcp/resourceTools';
@@ -52,7 +56,7 @@ import {
 } from './settings';
 import { downloadWhisperModel, getWhisperStatus, WhisperStatus } from './engine/analyzer';
 import { detectSpeechCutsCloudFirst } from './engine/cloudSpeech';
-import { FfmpegStatus, getFfmpegStatus, installFfmpegWithWinget } from './engine/ffmpeg';
+import { FfmpegStatus, getFfmpegStatus, installFfmpegWithWinget, getCacheDir } from './engine/ffmpeg';
 import { DependencyManager } from './engine/dependencyManager';
 import { buildFcpxml, exportJianyingDraft } from './engine/nleExport';
 import { buildAssCaptionsDocument, buildCaptionBlocks, buildSrtCaptionsDocument } from '../shared/captions';
@@ -69,6 +73,7 @@ import {
 import { ReplayCaptureController, ReplayCaptureResult } from './engine/replayRecorder';
 import {
   cancelMagicRun,
+  hasActiveMagicRun,
   getMcpStdioTarget,
   MagicBackend,
   runMagicPrompt,
@@ -127,12 +132,76 @@ if (process.argv.includes('--mcp')) {
   const agentConnectorPlugin = new AgentConnectorPlugin();
   const agentManager = new AgentSessionManager(store, mcpServer, agentConnectorPlugin);
   agentConnectorPlugin.setOnDisabled(()=>agentManager.cancelExternalRun());
+  const projectWorkspaces = new ProjectWorkspaceService(path.join(app.getPath('documents'), 'Vectrail Projects'));
+  // One main-owned workbench instance. Lazily opened by explicit editor IPC,
+  // never starts a background worker or reads history at process startup.
+  let workbench:SupervisorWorkbench|undefined;
+  let workbenchLease=false;
+  const assertNoWorkbench=()=>{if(workbenchLease||workbench?.isBusy())throw Error('Finish or stop the Workbench task before changing this project.');};
+  const workbenchHostIdle=()=>!workbenchLease&&!store.isDirty&&!agentManager.hasWorkspaceLock()&&!hasActiveMagicRun()&&!store.replayCapture.active&&!store.exports.list().some(x=>x.status==='waiting'||x.status==='running');
+  const getWorkbench=()=>{if(workbench)return workbench;
+  const host:{isIdle:()=>boolean;prepareForSession:(target:import('../shared/projectWorkspace').ProjectWorkspaceRef)=>void;acquire:(target:import('./magic/supervisor/dispatchBridge').WorkspaceTarget)=>import('./magic/supervisor/dispatchBridge').WorkspaceGuard}={
+    isIdle:workbenchHostIdle,
+    prepareForSession(target){
+      if(!workbenchHostIdle())throw Error('Project is busy or unsaved.');
+      const current=projectWorkspaces.resolveProject(target.workspaceId);
+      if(current.revision!==target.revision||current.canonicalProjectPath!==target.canonicalProjectPath)throw Error('Project changed.');
+      if(store.filePath!==target.canonicalProjectPath)store.openFromFile(target.canonicalProjectPath);
+    },
+    acquire(target){
+      if(!workbenchHostIdle()||store.filePath!==target.canonicalProjectPath||projectWorkspaces.resolveProject(target.workspaceId).revision!==target.revision)throw Error('Project is busy or changed.');
+      workbenchLease=true;
+      const live=JSON.stringify(store.project);
+      return {assertCurrent:()=>{
+        if(!workbenchLease||store.filePath!==target.canonicalProjectPath||store.isDirty||JSON.stringify(store.project)!==live||projectWorkspaces.resolveProject(target.workspaceId).revision!==target.revision)throw Error('Project changed.');
+      },release:()=>{workbenchLease=false;}};
+    },
+  };
+  workbench=new SupervisorWorkbench(projectWorkspaces,agentManager,host,getCacheDir('SupervisorWorkbench'),(scope,progress)=>
+    new SupervisorImportCapabilityHandler(scope,projectWorkspaces,store,{
+      ...host,
+      approve:async(card:Readonly<ImportApprovalCard>)=>{
+        if(!mainWindow||mainWindow.isDestroyed())return false;
+        // Independent exact source or CDN approval, not the generic model
+        // run confirmation. No grant/token returned to model or renderer.
+        if(card.kind==='phone-staged-import')return false; // trusted staged selection UI not connected
+        const r=card.request;
+        const detail=[
+          'Project: '+card.projectName,
+          card.kind==='reference-resolve'?'Send this exact supplied URL to the external resolver:':'Download this exact approved media URL:',
+          r.url,'Recipient: '+r.recipient,'Maximum bytes: '+r.maxBytes,
+          'Only continue if you own or are authorized to import this material.',
+          'No sign-in, cookies or private account access. Successful import is saved to this project.'
+        ].join('\n');
+        const result=await dialog.showMessageBox(mainWindow,{type:'warning',buttons:['Cancel','Confirm rights and allow'],defaultId:0,cancelId:0,
+          title:card.kind==='reference-resolve'?'Authorize external link resolver':'Authorize exact reference download',message:'Approve this separate network operation?',detail});
+        return result.response===1;
+      },
+      progress:event=>progress(event.status.state)
+    },mediaImportLinkFactory(mediaImportPlugin),iosImport));
+
+  workbench.onEvent(event=>{if(mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('vectrail:workbench-event',event);});
+  return workbench;};
+  const assertProjectIdle=(switching:boolean)=>{
+    assertNoWorkbench();
+    if((!switching&&agentManager.hasWorkspaceLock())||hasActiveMagicRun()||store.replayCapture.active||store.exports.list().some(x=>x.status==='waiting'||x.status==='running'))
+      throw new Error('Finish or stop the current editing task, draft or export before changing projects.');
+    if(switching&&store.isDirty)throw new Error('Save the current project before opening or creating another project.');
+  };
+  const openExplicitProject=(fp:string)=>{
+    const ref=projectWorkspaces.inspectExplicitProject(fp);
+    if(store.filePath&&path.resolve(store.filePath)===ref.canonicalProjectPath)return store.snapshot();
+    assertProjectIdle(true);
+    store.openFromFile(ref.canonicalProjectPath);return store.snapshot();
+  };
+
   agentManager.onEvent((ev) => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('vectrail:agent-event', ev);
     }
   });
   const pluginManager = new PluginManager();
+  registerWorkspacePluginReader(()=>pluginManager.list());
   pluginManager.register(agentConnectorPlugin);
   const djiPlugin = new DjiWirelessImportService(store);
   pluginManager.register(djiPlugin);
@@ -570,18 +639,22 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
 
   ipcMain.handle('vectrail:get-snapshot', () => store.snapshot());
   ipcMain.handle('vectrail:mutate-project', (_e, nextProject: Project, recordHistory = true) => {
+    assertNoWorkbench();
     store.replaceProject(nextProject, recordHistory);
     return store.snapshot();
   });
   ipcMain.handle('vectrail:undo', () => {
+    assertNoWorkbench();
     store.undo();
     return store.snapshot();
   });
   ipcMain.handle('vectrail:redo', () => {
+    assertNoWorkbench();
     store.redo();
     return store.snapshot();
   });
   ipcMain.handle('vectrail:undo-to', (_e, targetIndex: number) => {
+    assertNoWorkbench();
     store.undoTo(targetIndex);
     return store.snapshot();
   });
@@ -659,10 +732,12 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     if (filePath && fs.existsSync(filePath)) shell.showItemInFolder(filePath);
   });
   ipcMain.handle('vectrail:reload-asset', async (_e, assetID: string) => {
+    assertNoWorkbench();
     await store.reloadAsset(assetID);
     return store.snapshot();
   });
   ipcMain.handle('vectrail:delete-asset', (_e, assetID: string) => {
+    assertNoWorkbench();
     store.deleteAsset(assetID);
     return store.snapshot();
   });
@@ -674,21 +749,44 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
       properties: ['openFile'],
     });
     if (!res.canceled && res.filePaths[0]) {
-      agentManager.clearPendingDraft();
-      store.openFromFile(res.filePaths[0]);
+      return openExplicitProject(res.filePaths[0]);
     }
     return store.snapshot();
   });
-  ipcMain.handle('vectrail:open-path', (_e, filePath: string) => {
-    if (fs.existsSync(filePath)) {
-      agentManager.clearPendingDraft();
-      store.openFromFile(filePath);
+  ipcMain.handle('vectrail:open-path', (_e, filePath: string) => openExplicitProject(filePath));
+  ipcMain.handle('vectrail:project-workspace-context', ()=>({defaultParent:projectWorkspaces.defaultParent}));
+  ipcMain.handle('vectrail:project-workspace-list', ()=>projectWorkspaces.list());
+  ipcMain.handle('vectrail:project-workspace-resolve', (_e,key:string)=>projectWorkspaces.resolveProject(key));
+  ipcMain.handle('vectrail:project-workspace-artifacts', (_e,id:string)=>projectWorkspaces.listProjectArtifacts(id));
+  ipcMain.handle('vectrail:project-workspace-parent', async()=>{
+    if(!mainWindow)return null;
+    const result=await dialog.showOpenDialog(mainWindow,{title:'Choose project parent folder',properties:['openDirectory','createDirectory']});
+    return result.canceled||!result.filePaths[0]?null:projectWorkspaces.authorizeParent(result.filePaths[0]);
+  });
+  ipcMain.handle('vectrail:project-workspace-create', (_e,request:ProjectCreateRequest)=>{
+    assertProjectIdle(true);
+    const ref=projectWorkspaces.createProject(request);
+    store.openFromFile(ref.canonicalProjectPath);return store.snapshot();
+  });
+  ipcMain.handle('vectrail:project-workspace-rename', (_e,request:ProjectRenameRequest)=>{
+    assertProjectIdle(false);
+    const ref=projectWorkspaces.renameProject(request);
+    if(store.filePath&&path.resolve(store.filePath)===ref.canonicalProjectPath){
+      store.adoptWorkspaceMetadata({id:ref.workspaceId,name:ref.displayName,...(ref.managed?{layoutVersion:1 as const}:{})});
     }
-    return store.snapshot();
+    return ref;
+  });
+  ipcMain.handle('vectrail:project-workspace-open', (_e,key:string)=>{
+    const ref=projectWorkspaces.resolveProject(key);
+    return openExplicitProject(ref.canonicalProjectPath);
+  });
+  ipcMain.handle('vectrail:project-workspace-reveal', async(_e,key:string)=>{
+    const ref=projectWorkspaces.resolveProject(key);const error=await shell.openPath(ref.rootPath);
+    if(error)throw new Error('Could not open the project folder. '+error);
   });
   ipcMain.handle('vectrail:get-recovery-info', () => store.getRecoveryInfo());
   ipcMain.handle('vectrail:restore-recovery', () => {
-    agentManager.clearPendingDraft();
+    assertNoWorkbench();
     store.restoreRecoverySnapshot();
     return store.snapshot();
   });
@@ -718,47 +816,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     return store.snapshot();
   });
   ipcMain.handle('vectrail:get-recents', () => getRecentProjects());
-  ipcMain.handle('vectrail:get-recent-cards', (): RecentProjectCard[] => {
-    const recents = getRecentProjects();
-    return recents.map((fp) => {
-      const fallbackTitle = path.basename(fp, path.extname(fp)) || 'Untitled';
-      try {
-        const stat = fs.statSync(fp);
-        const parsed = JSON.parse(fs.readFileSync(fp, 'utf8')) as Partial<Project>;
-        const width = typeof parsed.width === 'number' ? parsed.width : 1920;
-        const height = typeof parsed.height === 'number' ? parsed.height : 1080;
-        const fps = typeof parsed.fps === 'number' ? parsed.fps : 30;
-        const clips = Array.isArray(parsed.clips) ? parsed.clips : [];
-        const assets = Array.isArray(parsed.assets) ? parsed.assets : [];
-        const duration = clips.length > 0 ? projectDuration({ ...(parsed as Project), clips }) : 0;
-        return {
-          filePath: fp,
-          title: fallbackTitle,
-          updatedAt: stat.mtimeMs,
-          width,
-          height,
-          fps,
-          duration,
-          clipCount: clips.length,
-          assetCount: assets.length,
-          exists: true,
-        };
-      } catch {
-        return {
-          filePath: fp,
-          title: fallbackTitle,
-          updatedAt: 0,
-          width: 1920,
-          height: 1080,
-          fps: 30,
-          duration: 0,
-          clipCount: 0,
-          assetCount: 0,
-          exists: fs.existsSync(fp),
-        };
-      }
-    });
-  });
+  ipcMain.handle('vectrail:get-recent-cards', () => projectWorkspaces.list(getRecentProjects()));
   ipcMain.handle('vectrail:clear-recents', () => clearRecentProjects());
   ipcMain.handle('vectrail:save-dialog', async (_e, saveAs = false) => {
     if (!mainWindow) return store.snapshot();
@@ -777,7 +835,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     return store.snapshot();
   });
   ipcMain.handle('vectrail:new-project', () => {
-    agentManager.clearPendingDraft();
+    assertProjectIdle(true);
     store.newProject();
     return store.snapshot();
   });
@@ -802,7 +860,9 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     const ext = settings.format === 'audio' ? 'wav' : 'mp4';
     const size = computeExportRenderSize(store.project, settings.shape, settings.height);
     void size;
-    const defaultDir = settings.outputDir ?? (store.filePath ? path.dirname(store.filePath) : path.join(os.homedir(), 'Videos'));
+    let managedOutput:string|undefined;
+    if(store.filePath){try{managedOutput=projectWorkspaces.inspectExplicitProject(store.filePath).folders?.output;}catch{/* existing user-chosen project path fallback */}}
+    const defaultDir = settings.outputDir ?? managedOutput ?? (store.filePath ? path.dirname(store.filePath) : path.join(os.homedir(), 'Videos'));
     const res = await dialog.showSaveDialog(mainWindow, {
       title: 'Export Video',
       defaultPath: path.join(defaultDir, `${settings.name || store.title}.${ext}`),
@@ -1031,9 +1091,37 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   ipcMain.handle('vectrail:agent-delete-session', (_e, sessionId: string) =>
     agentManager.deleteSession(sessionId)
   );
-  ipcMain.handle('vectrail:agent-send-turn', (_e, input: AgentSendTurnInput) =>
-    agentManager.sendTurn(input)
-  );
+  ipcMain.handle('vectrail:agent-send-turn', (_e, input: AgentSendTurnInput) => {
+    assertNoWorkbench();return agentManager.sendTurn(input);
+  });
+  // Safe entry point for a future homepage UI. Only the visible editor may
+  // call; a single confirmation authorizes at most the selected two turns
+  // and the explicitly selected workspace create/brief scope, no fallback.
+  const registerWorkbench=(name:string,handler:(...args:any[])=>unknown)=>ipcMain.handle('vectrail:workbench-'+name,(event,...args)=>{
+    if(!mainWindow||event.sender!==mainWindow.webContents||event.senderFrame!==mainWindow.webContents.mainFrame)throw Error('Only editor may control Workbench');
+    return handler(...args);
+  });
+  registerWorkbench('create-session',(model:string)=>getWorkbench().createHomeSession(model));
+  registerWorkbench('list-sessions',()=>getWorkbench().listHomeSessions());
+  registerWorkbench('get-session',(id:string)=>getWorkbench().getHomeSession(id));
+  registerWorkbench('get-active',()=>getWorkbench().getActive());
+  registerWorkbench('get-draft-preview',(taskId:string)=>getWorkbench().getDraftPreview(taskId));
+  registerWorkbench('get-task',(id:string)=>getWorkbench().getTask(id));
+  registerWorkbench('send',async(input:WorkbenchInput)=>{
+    if(!input||typeof input.sessionId!=='string'||typeof input.prompt!=='string'||!input.prompt.trim()||input.prompt.length>8000||
+      (input.selectedWorkspaceId!==undefined&&typeof input.selectedWorkspaceId!=='string')||
+      typeof input.allowCreate!=='boolean'||typeof input.allowBrief!=='boolean'||typeof input.allowHandoff!=='boolean'||(input.allowReferenceImport!==undefined&&typeof input.allowReferenceImport!=='boolean'))throw Error('Invalid workbench request');
+    if(input.allowReferenceImport&&(!input.selectedWorkspaceId||!extractUserSourceUrls(input.prompt).length))throw Error('Reference import requires selected project and the literal HTTPS URL.');
+    const wb=getWorkbench(),home=wb.getHomeSession(input.sessionId);
+    if(!home||wb.isBusy())throw Error('Workbench is unavailable or busy.');
+    const workspaceName=input.selectedWorkspaceId?projectWorkspaces.resolveProject(input.selectedWorkspaceId).displayName:input.allowCreate?'One new project in the default Vectrail workspace directory':'No selected project';
+    const detail=['Model: '+home.binding.model,'Project: '+workspaceName,input.allowBrief?'Allow one new brief file.':'Do not write a brief.',input.allowHandoff?'Allow one follow-up project Agent turn on this same provider.':'Home turn only.',input.allowReferenceImport?'Reference URL may be imported only after an independent exact-network authorization.':'Reference import not enabled.','No model fallback.','Request: '+input.prompt.slice(0,500)].join('\n');
+    const decided=await dialog.showMessageBox(mainWindow!,{type:'question',buttons:['Cancel','Continue'],defaultId:0,cancelId:0,title:'Run Workbench request',message:'Run the selected Agent? This may use model credits.',detail});
+    if(decided.response!==1)return {ok:false,homeSessionId:home.id,summary:'User declined the workbench turn.',state:'cancelled'};
+    return wb.run(input);
+  });
+  registerWorkbench('review',(taskId:string,decision:'commit'|'discard')=>{if(decision!=='commit'&&decision!=='discard')throw Error('Invalid review decision');return getWorkbench().review(taskId,decision);});
+  registerWorkbench('stop',(sessionId:string)=>getWorkbench().stop(sessionId));
   ipcMain.handle('vectrail:agent-cancel-run', (_e, sessionId?: string) =>
     agentManager.cancelActiveRun(sessionId)
   );
@@ -1042,15 +1130,10 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     (_e, sessionId: string, requestId: string, decision: AgentApprovalDecision) =>
       agentManager.resolveApproval(sessionId, requestId, decision)
   );
-  ipcMain.handle('vectrail:agent-commit-draft', (_e, sessionId: string) => ({
-    ...agentManager.commitDraft(sessionId),
-    snapshot: store.snapshot(),
-  }));
-  ipcMain.handle('vectrail:agent-discard-draft', (_e, sessionId: string) => ({
-    ...agentManager.discardDraft(sessionId),
-    snapshot: store.snapshot(),
-  }));
+  ipcMain.handle('vectrail:agent-commit-draft', (_e, sessionId: string) => {assertNoWorkbench();return {...agentManager.commitDraft(sessionId),snapshot:store.snapshot()};});
+  ipcMain.handle('vectrail:agent-discard-draft', (_e, sessionId: string) => {assertNoWorkbench();return {...agentManager.discardDraft(sessionId),snapshot:store.snapshot()};});
   ipcMain.handle('vectrail:auto-edit', async () => {
+    assertNoWorkbench();
     await callMCPTool('auto_edit', {}, store, 'Vectrail');
   });
   ipcMain.handle('vectrail:transcribe-asset', async (_e, assetID: string, language?: string) => {

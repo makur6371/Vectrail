@@ -1,3 +1,4 @@
+import {applyEditingResource} from '../src/main/mcp/resourceTools';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -45,7 +46,7 @@ describe('Editorial reference resource QA',()=>{
     const preview=await call('preview_editing_resource',args,store);
     expect(preview.blocks.some(b=>b.type==='image'&&b.data.length>500)).toBe(true);
     expect(JSON.stringify(store.project)).toBe(before);
-    const result=await call('apply_editing_resource',args,store);
+    const result=preset.id==='od_editorial_metric_wall'?{json:await applyEditingResource(store,args)}:await call('apply_editing_resource',{...args,...(preset.id==='od_editorial_review_pins'?{evidence_refs:[{kind:'user_statement',ref:'Fixture review points: 12:构图|48:字幕|84:节奏'}]}:{})},store);
     expect(result.json.ok).toBe(true);
     const clip=store.project.clips.find(c=>c.openDesignMotion?.presetId===preset.id)!;
     expect(clip.openDesignMotion?.title).toBe(titles[index]);

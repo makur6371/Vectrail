@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   Blocks,
+  MoreHorizontal,
   Clapperboard,
   Compass,
   Film,
@@ -13,7 +14,6 @@ import {
   Plus,
   Send,
   Settings,
-  Sparkles,
   X,
 } from 'lucide-react';
 import type {
@@ -24,16 +24,19 @@ import type {
 } from '../../shared/agentTypes';
 import { pluginStateLabel } from '../../shared/pluginLifecycle';
 import type { PluginSummary } from '../../shared/djiTypes';
-import { EDITING_TEMPLATES } from '../../shared/editingTemplates';
 import { AgentConnectionPicker, agentSelectionReady } from './AgentConnectionPicker';
 import { formatTimecode, projectDuration } from '../../shared/project';
 import type { Project } from '../../shared/types';
 import { useI18n } from '../i18n';
-import { listResourcePresets, resourceCategories, resourcePresets, type ResourceCategory, type ResourcePreset } from './resourceCatalog';
+import type { ResourcePreset } from './resourceCatalog';
+import { ResourceGallery } from './ResourceGallery';
+
+const sameProjectPath=(a?:string,b?:string)=>!!a&&!!b&&(/^[a-z]:/i.test(a)?a.replace(/\\/g,'/').toLowerCase()===b.replace(/\\/g,'/').toLowerCase():a===b);
 
 type HomeSection = 'home' | 'projects' | 'explore' | 'assets' | 'plugins';
 
 interface WorkspaceHomeProps {
+  workbench?: React.ReactNode;
   project: Project;
   projectTitle: string;
   projectFilePath?: string;
@@ -41,6 +44,9 @@ interface WorkspaceHomeProps {
   missingAssetIds?: string[];
   thumbs: Record<string, string[]>;
   recentCards: RecentProjectCard[];
+  allCards: RecentProjectCard[];
+  onRenameProject: (card:RecentProjectCard)=>void;
+  onProjectDetails: (card:RecentProjectCard)=>void;
   plugins?: PluginSummary[];
   provider: AgentProviderId;
   providerStatuses: Partial<Record<AgentProviderId, AgentProviderStatus>>;
@@ -53,7 +59,7 @@ interface WorkspaceHomeProps {
     prompt: string,
     target: 'current' | 'new' | string,
     attachments: AgentAttachment[]
-  ) => void;
+  ) => Promise<boolean>;
   onEnterProject: (mode: 'edit' | 'agent') => void;
   onNewProject: (enterMode?: 'edit' | 'agent') => void;
   onOpenProjectDialog: () => void;
@@ -82,6 +88,7 @@ function formatUpdatedAt(ts: number, zh: boolean): string {
 }
 
 export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
+  workbench,
   project,
   projectTitle,
   projectFilePath,
@@ -89,6 +96,7 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
   missingAssetIds = [],
   thumbs,
   recentCards,
+  allCards, onRenameProject, onProjectDetails,
   plugins = [],
   provider,
   providerStatuses,
@@ -117,21 +125,14 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
   const { locale, L } = useI18n();
   const [section, setSection] = useState<HomeSection>('home');
   const [taskPrompt, setTaskPrompt] = useState('');
+  const [projectMenu,setProjectMenu]=useState<string|null>(null);
+  const [launchBusy,setLaunchBusy]=useState(false);
   const [targetProject, setTargetProject] = useState<'current' | 'new' | string>('current');
   const [attachments, setAttachments] = useState<AgentAttachment[]>([]);
   const [attachOpen, setAttachOpen] = useState(false);
-  const [resourceLimit, setResourceLimit] = useState(24);
-  const [resCategory, setResCategory] = useState<ResourceCategory | 'all'>('all');
-  const [resQuery, setResQuery] = useState('');
-
-  const filteredResources = useMemo(
-    () => listResourcePresets({ category: resCategory === 'all' ? undefined : resCategory, query: resQuery }),
-    [resCategory, resQuery]
-  );
-
   const curDuration = useMemo(() => projectDuration(project), [project]);
   const incompatibleAttachments = targetProject !== 'current' && attachments.length > 0;
-  const canStartTask = agentSelectionReady(provider, providerStatuses, selectedModel, connectorEnabled) && !incompatibleAttachments && Boolean(taskPrompt.trim() || attachments.length);
+  const canStartTask = !launchBusy && agentSelectionReady(provider, providerStatuses, selectedModel, connectorEnabled) && !incompatibleAttachments && Boolean(taskPrompt.trim() || attachments.length);
 
   const navItems: Array<{ id: HomeSection; label: string; icon: React.ReactNode }> = [
     { id: 'home', label: L('首页', 'Home'), icon: <Home size={16} /> },
@@ -143,9 +144,8 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
     if (!canStartTask) return;
     const text = taskPrompt.trim();
     const atts = attachments;
-    setTaskPrompt('');
-    setAttachments([]);
-    onStartAgentTask(text, targetProject, atts);
+    setLaunchBusy(true);
+    void onStartAgentTask(text,targetProject,atts).then(done=>{if(done){setTaskPrompt('');setAttachments([]);}}).finally(()=>setLaunchBusy(false));
   };
 
   const renderProjectCard = (card: {
@@ -159,6 +159,7 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
     clipCount: number;
     assetCount: number;
     isCurrent?: boolean;
+    record?: RecentProjectCard;
     onOpenAgent: () => void;
     onOpenEdit: () => void;
   }) => {
@@ -175,6 +176,7 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
         <button
           type="button"
           onClick={card.onOpenAgent}
+          disabled={card.record?.exists===false}
           aria-label={L(`打开 ${card.title}`, `Open ${card.title}`)}
           className="aspect-video w-full relative overflow-hidden flex items-center justify-center"
           style={{ background: 'var(--bg)', borderBottom: '1px solid var(--stroke)' }}
@@ -203,18 +205,24 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
           </div>
         </button>
         <div className="p-3 flex items-center justify-between gap-2">
-          <button type="button" onClick={card.onOpenAgent} className="text-left flex-1 min-w-0 rounded-sm" title={card.title}>
+          <button type="button" onClick={card.onOpenAgent} disabled={card.record?.exists===false} className="text-left flex-1 min-w-0 rounded-sm" title={card.title}>
             <div className="text-[13px] font-semibold truncate" style={{ color: 'var(--text)' }}>{card.title}</div>
             <div className="text-[11px] truncate mt-1" style={{ color: 'var(--text-dim)' }}>
               {card.subtitle} · {card.clipCount} {L('片段','clips')} · {card.assetCount} {L('素材','media')}
             </div>
           </button>
-          <button type="button" onClick={card.onOpenEdit}
+          <button type="button" onClick={card.onOpenEdit} disabled={card.record?.exists===false}
                   className="vt-hover inline-flex items-center gap-1 shrink-0 p-2 rounded-md text-[11px]"
                   style={{color:'var(--text-dim)'}} title={L('直接打开时间线编辑','Open in timeline editor')}>
             <Clapperboard size={13}/><span>{L('剪辑','Edit')}</span>
           </button>
+          {card.record?.exists&&card.record.workspaceId&&<button type="button" data-testid={'project-menu-'+card.key} className="vt-hover rounded p-1.5" title={L('项目操作','Project actions')} aria-expanded={projectMenu===card.key} onClick={()=>setProjectMenu(v=>v===card.key?null:card.key)}><MoreHorizontal size={17}/></button>}
         </div>
+        {card.record?.exists&&projectMenu===card.key&&<div className="flex gap-2 flex-wrap px-3 pb-3 text-[11px]" style={{color:'var(--text-dim)'}}>
+          <button type="button" data-testid={'project-rename-'+card.key} className="vt-hover px-2 py-1 rounded" onClick={()=>{setProjectMenu(null);onRenameProject(card.record!);}}>{L('重命名','Rename')}</button>
+          <button type="button" data-testid={'project-details-'+card.key} className="vt-hover px-2 py-1 rounded" onClick={()=>{setProjectMenu(null);onProjectDetails(card.record!);}}>{L('项目详情','Details')}</button>
+        </div>}
+        {card.record?.exists===false&&<div className="px-3 pb-2 text-[11px]" style={{color:'var(--text-dim)'}}>{L('文件无法访问','File unavailable')}</div>}
       </article>
     );
   };
@@ -298,6 +306,7 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
                     key={rc.filePath}
                     type="button"
                     onClick={() => onOpenProjectPath(rc.filePath, 'agent')}
+                    disabled={!rc.exists}
                     className="w-full text-left px-3 py-2 rounded-lg text-[13px] truncate vt-hover"
                     style={{ color: 'var(--text-dim)' }}
                     title={rc.filePath}
@@ -339,7 +348,7 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
           {section === 'home' && (
             <>
               {/* ToonFlow + OpenDesign Inspired Central Task Input */}
-              <section className="w-full max-w-[704px] 2xl:max-w-[740px] mx-auto space-y-5 pt-3">
+              {workbench ?? <section className="w-full max-w-[704px] 2xl:max-w-[740px] mx-auto space-y-5 pt-3">
                 <div className="text-center space-y-2">
                   <h1 className="text-[29px] xl:text-[31px] font-semibold tracking-tight" style={{ color: 'var(--text)' }}>
                     {L('今天想剪辑什么视频？', 'What would you like to edit today?')}
@@ -411,7 +420,7 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
                           {projectTitle}
                         </option>
                         <option value="new">{L('+ 新建空白工程', '+ New Empty Project')}</option>
-                        {recentCards.map((rc) => (
+                        {allCards.filter(rc=>rc.exists).map((rc) => (
                           <option key={rc.filePath} value={rc.filePath}>
                             {rc.title}
                           </option>
@@ -476,7 +485,7 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
                     </button>
                   </div>
                 </div>
-              </section>
+              </section>}
 
               {/* Recent & Current Projects Grid */}
               <section className="space-y-3">
@@ -517,12 +526,13 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
                     clipCount: project.clips.length,
                     assetCount: project.assets.length,
                     isCurrent: true,
+                    record:allCards.find(rc=>sameProjectPath(rc.filePath,projectFilePath)),
                     onOpenAgent: () => onEnterProject('agent'),
                     onOpenEdit: () => onEnterProject('edit'),
                   })}
 
                   {recentCards
-                    .filter((rc) => rc.filePath !== projectFilePath)
+                    .filter((rc) => !sameProjectPath(rc.filePath,projectFilePath))
                     .map((rc) =>
                       renderProjectCard({
                         key: rc.filePath,
@@ -534,6 +544,7 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
                         duration: rc.duration,
                         clipCount: rc.clipCount,
                         assetCount: rc.assetCount,
+                        record:rc,
                         onOpenAgent: () => onOpenProjectPath(rc.filePath, 'agent'),
                         onOpenEdit: () => onOpenProjectPath(rc.filePath, 'edit'),
                       })
@@ -559,6 +570,7 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
                   </button>
                   <button
                     type="button"
+                    data-testid="project-new-button"
                     onClick={() => onNewProject('agent')}
                     className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-[11.5px] font-semibold"
                     style={{ background: 'var(--accent)', color: '#FFFFFF' }}
@@ -580,11 +592,12 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
                   clipCount: project.clips.length,
                   assetCount: project.assets.length,
                   isCurrent: true,
+                  record:allCards.find(rc=>sameProjectPath(rc.filePath,projectFilePath)),
                   onOpenAgent: () => onEnterProject('agent'),
                   onOpenEdit: () => onEnterProject('edit'),
                 })}
-                {recentCards
-                  .filter((rc) => rc.filePath !== projectFilePath)
+                {allCards
+                  .filter((rc) => !sameProjectPath(rc.filePath,projectFilePath))
                   .map((rc) =>
                     renderProjectCard({
                       key: rc.filePath,
@@ -596,6 +609,7 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
                       duration: rc.duration,
                       clipCount: rc.clipCount,
                       assetCount: rc.assetCount,
+                      record:rc,
                       onOpenAgent: () => onOpenProjectPath(rc.filePath, 'agent'),
                       onOpenEdit: () => onOpenProjectPath(rc.filePath, 'edit'),
                     })
@@ -604,144 +618,8 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
             </section>
           )}
 
-          {section === 'explore' && (
-            <section className="space-y-5">
-              <div className="flex items-start justify-between gap-3 flex-wrap">
-                <div>
-                  <h2 className="text-[15px] font-semibold">{L(`素材库（${resourcePresets.length}）`, `Resource Library (${resourcePresets.length})`)}</h2>
-                  <p className="text-[11.5px] mt-1" style={{ color: 'var(--text-dim)' }}>
-                    {L('预览并套用字幕、转场、动效与版式。','Preview and apply titles, transitions, motion and layouts.')}
-                  </p>
-                </div>
-                <input
-                  value={resQuery}
-                  onChange={(e) => { setResQuery(e.target.value); setResourceLimit(24); }}
-                  placeholder={L('搜索资源名称或样式…', 'Search resources…')}
-                  className="px-2.5 py-1 rounded-lg text-[11.5px] outline-none w-52"
-                  style={{ background: 'var(--raised)', color: 'var(--text)', border: '1px solid var(--stroke)' }}
-                />
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => { setResCategory('all'); setResourceLimit(24); }}
-                  className="px-2.5 py-1 rounded-lg text-[11px] font-medium"
-                  style={{
-                    background: resCategory === 'all' ? 'var(--raised)' : 'transparent',
-                    color: resCategory === 'all' ? 'var(--accent)' : 'var(--text-dim)',
-                    border: '1px solid var(--stroke)',
-                  }}
-                >
-                  {L('全部', 'All')} ({resourcePresets.length})
-                </button>
-                {resourceCategories.map(([id, zh, en]) => (
-                  <button
-                    key={id}
-                    type="button"
-                    onClick={() => { setResCategory(id); setResourceLimit(24); }}
-                    className="px-2.5 py-1 rounded-lg text-[11px] font-medium"
-                    style={{
-                      background: resCategory === id ? 'var(--raised)' : 'transparent',
-                      color: resCategory === id ? 'var(--accent)' : 'var(--text-dim)',
-                      border: '1px solid var(--stroke)',
-                    }}
-                  >
-                    {L(zh, en)}
-                  </button>
-                ))}
-              </div>
-              {!resQuery.trim() && resCategory === 'all' && <div className="space-y-2">
-                <h3 className="text-[13px] font-semibold">{L('快速创作模板','Quick-start Templates')}</h3>
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                {EDITING_TEMPLATES.map((tpl) => (
-                  <button
-                    key={tpl.id}
-                    type="button"
-                    onClick={() => onApplyTemplatePrompt(locale === 'zh' ? tpl.promptZh : tpl.prompt)}
-                    className="text-left p-3.5 rounded-xl space-y-1.5 vt-hover transition-colors"
-                    style={{ background: 'var(--raised)', border: '1px solid var(--stroke)' }}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[12px] font-semibold" style={{ color: 'var(--text)' }}>
-                        {locale === 'zh' ? tpl.nameZh : tpl.name}
-                      </span>
-                      <span className="px-1.5 py-0.5 rounded text-[9.5px] mono-num" style={{ background: 'var(--field)', color: 'var(--text-dim)' }}>
-                        {tpl.aspect} · {tpl.targetSeconds}s
-                      </span>
-                    </div>
-                    <div className="text-[11px] line-clamp-2" style={{ color: 'var(--text-dim)' }}>
-                      {locale === 'zh' ? tpl.descriptionZh : tpl.description}
-                    </div>
-                  </button>
-                ))}
-                </div>
-              </div>}
-              <div className="space-y-2">
-                <h3 className="text-[12.5px] font-semibold" style={{ color: 'var(--text-dim)' }}>
-                  {L(`原生动效与剪辑资源包 (${filteredResources.length})`, `Native Motion & Resource Presets (${filteredResources.length})`)}
-                </h3>
-                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5">
-                  {filteredResources.slice(0, resourceLimit).map((preset) => (
-                    <div
-                      key={preset.id}
-                      className="text-left p-3 rounded-xl space-y-2 flex flex-col justify-between"
-                      style={{ background: 'var(--raised)', border: '1px solid var(--stroke)' }}
-                    >
-                      <div className="space-y-1">
-                        <div className="flex items-center gap-1.5 text-[11.5px] font-medium" style={{ color: 'var(--text)' }}>
-                          <Sparkles size={11} style={{ color: 'var(--accent)' }} className="shrink-0" />
-                          <span className="truncate">{locale === 'zh' ? preset.titleZh : preset.titleEn}</span>
-                        </div>
-                        <div className="text-[10px] line-clamp-2" style={{ color: 'var(--text-faint)' }}>
-                          {preset.category}{preset.tags ? ` · ${preset.tags}` : ''}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1.5 pt-1">
-                        {onPreviewResource && (
-                          <button
-                            type="button"
-                            onClick={() => onPreviewResource(preset)}
-                            className="flex-1 px-2 py-1 rounded text-[10.5px] font-semibold"
-                            style={{ background: 'var(--accent)', color: '#FFFFFF' }}
-                          >
-                            {L('实时预览', 'Live Preview')}
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onApplyTemplatePrompt(
-                              locale === 'zh'
-                                ? `在时间线应用剪辑资源「${preset.titleZh}」(${preset.id})`
-                                : `Apply editing resource "${preset.titleEn}" (${preset.id}) to the timeline`
-                            )
-                          }
-                          className="vt-btn px-2 py-1 rounded text-[10.5px]"
-                          style={{ background: 'var(--button)', color: 'var(--text)' }}
-                        >
-                          Agent
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-                {filteredResources.length === 0 && (
-                  <div className="py-12 text-center text-[13px]" style={{color:'var(--text-dim)'}}>
-                    {L('没有匹配的素材，试试其他关键词或分类。','No matching resources. Try another search or category.')}
-                  </div>
-                )}
-                {filteredResources.length > resourceLimit && (
-                  <div className="flex justify-center pt-3">
-                    <button type="button" onClick={() => setResourceLimit((n) => n + 24)}
-                            className="vt-btn px-4 py-2 rounded-md text-[12px]"
-                            style={{background:'var(--button)', color:'var(--text)'}}>
-                      {L(`显示更多 · ${filteredResources.length - resourceLimit} 项`,`Show more · ${filteredResources.length - resourceLimit} remaining`)}
-                    </button>
-                  </div>
-                )}
-              </div>
-            </section>
-          )}
+          {section === 'explore' && <ResourceGallery onOpenApply={onPreviewResource} onAgent={onApplyTemplatePrompt}
+            agentReady={agentSelectionReady(provider, providerStatuses, selectedModel, connectorEnabled)}/> }
 
           {section === 'plugins' && (
             <section className="space-y-4" data-testid="home-plugins-section">

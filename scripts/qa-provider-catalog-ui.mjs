@@ -68,7 +68,7 @@ async function showSettings(theme='dark',width=1440,height=900){
   await send('Page.reload');await sleep(1800);
   await send('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:false});
   await waitFor(()=>evaluate('!!document.querySelector("[data-testid=vectrail-app]")'),'app');
-  if(!await evaluate('!!document.querySelector("[data-testid=agent-workspace]")'))await click('btn-mode-agent');
+  if(!await evaluate('!!document.querySelector("[data-testid=agent-workspace]")'))await (async()=>{if(await evaluate('!!document.querySelector("[data-testid=workspace-home]")')){await click('home-nav-home');await evaluate('document.querySelector("[data-testid=home-project-card-current] button").click(); true');await new Promise(r=>setTimeout(r,350));}else await click('btn-mode-agent');})();
   await click('btn-titlebar-more');await click('btn-settings');await click('settings-nav-providers');
   await waitFor(()=>evaluate('!!document.querySelector("[data-testid=native-providers-panel]")'),'settings provider panel');
   await sleep(400);

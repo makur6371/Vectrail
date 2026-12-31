@@ -56,7 +56,7 @@ describe('direct MCP editing resources',()=>{
       await call('set_captions',{clip_ids:[sound.clip_id]});
       const caption=await call('apply_editing_resource',{resource_id:'classic',parameters:{size:42}});
       expect(caption.placement).toBe('project-style');expect(store.project.captions?.size).toBe(42);
-      const badge=await call('apply_editing_resource',{resource_id:'data_explainer',start:4,parameters:{title:'test',leftValue:3,rightValue:9}});
+      const badge=await call('apply_editing_resource',{resource_id:'data_explainer',start:4,parameters:{title:'test',subtitle:'A',unit:'B',leftValue:3,rightValue:9},evidence_refs:[{kind:'user_statement',ref:'Synthetic fixture explicitly uses A=3 and B=9'}]});
       expect(badge.affected_clips.length).toBeGreaterThan(5);
       const first=store.project.clips.find(c=>c.id===solid.clip_id)!;
       store.mutate(p=>{p.clips.push({...first,id:'adjacent-solid',start:first.start+first.duration,duration:2});});
@@ -81,12 +81,12 @@ describe('direct MCP editing resources',()=>{
         ['chapter',{duration:3,title:'One|Two|Three'}],
         ['jack_flow',{duration:2,title:'Plan',secondAssetId:'Review'}],
         ['pika_browser_gallery',{duration:1}],
-        ['comparison',{duration:1}],
-        ['pointer',{duration:2}],
+        ['paragraph',{duration:1}],
+        ['pointer',{duration:2,title:'Fixture metric',subtitle:'3 samples'}],
         ['version',{duration:1,title:'V2'}],
         ['recording_focus',{duration:1,assetId:asset.id}],
       ] as Array<[string,Record<string,unknown>]>){
-        const applied=await call('apply_editing_resource',{resource_id:id,start:11,parameters});
+        const applied=await call('apply_editing_resource',{resource_id:id,start:11,parameters,...(id==='pointer'?{evidence_refs:[{kind:'user_statement',ref:'Synthetic fixture displays 3 samples'}]}:{})});
         expect(applied.ok,id).toBe(true);expect(applied.affected_clips.length,id).toBeGreaterThan(0);
       }
       const od=list.resources.find((r:any)=>r.route==='renderOpenDesignMotion');

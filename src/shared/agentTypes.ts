@@ -236,4 +236,9 @@ export interface RecentProjectCard {
   clipCount: number;
   assetCount: number;
   exists: boolean;
+  workspaceId?: string;
+  revision?: string;
+  rootPath?: string;
+  managed?: boolean;
+  unavailableReason?: string;
 }

@@ -113,7 +113,7 @@ fs.writeFileSync(path.join(root,'seek-report.json'),JSON.stringify(report));app.
         const preview=await callMCPTool('preview_editing_resource',args,store);
         expect(preview.some(b=>b.type==='image'&&b.data.length>500),preset.id).toBe(true);
         expect(JSON.stringify(store.project)).toBe(before);
-        const result=await callMCPTool('apply_editing_resource',args,store);
+        const result=await callMCPTool('apply_editing_resource',{...args,evidence_refs:[{kind:'user_statement',ref:'Synthetic fixture input: '+inputs[i]}]},store);
         const out=result.find(b=>b.type==='text');expect(out?.type,preset.id).toBe('text');
         expect(out?.type==='text'&&JSON.parse(out.text).ok,preset.id).toBe(true);
         const clip=store.project.clips.find(c=>c.openDesignMotion?.presetId===preset.id);

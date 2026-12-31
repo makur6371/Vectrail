@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import readline from 'node:readline';
-import { MCP_TOOL_DEFINITIONS, callMCPTool } from '../mcp/tools';
+import { MCP_TOOL_DEFINITIONS, callMCPTool, type MCPToolDefinition, type MCPContentBlock } from '../mcp/tools';
 import { ProjectStore } from '../state';
 import { isToolAvailable } from '../mcp/pluginToolGate';
 import { CloudAiConfig } from '../../shared/types';
@@ -13,6 +13,7 @@ import { CloudAiConfig } from '../../shared/types';
 // reversible timeline edits only. No arbitrary file path, external downloads,
 // raw HTML execution, shell, project save/export, global UI or paid plugin calls.
 const SAFE_TOOL_NAMES = new Set([
+  'discover_import_capability','list_plugins','inspect_ffmpeg','get_workspace_preferences',
   'get_project', 'list_media', 'list_looks', 'get_transcript', 'search_media', 'list_skills', 'get_skill',
   'analyze_media', 'detect_silence', 'apply_speech_rhythm', 'plan_talking_head_packaging', 'multicam_switch',
   'list_editing_resources', 'get_editing_resource', 'list_templates', 'get_template', 'audit_cuts',
@@ -60,6 +61,19 @@ export function nativeAgentRuntime(): { node: string; worker: string } | undefin
 
 /** Start an isolated official Pi Agent Core runtime on the bundled Node. */
 export async function runNativeAgent(input: NativeAgentTurn): Promise<NativeAgentOutcome> {
+  const tools=nativeAgentTools().filter(tool => !input.allowedNames || input.allowedNames.includes(tool.name));
+  return runNativeAgentScope({...input,tools,callTool:async(name,args)=>{
+    if(name==='audit_cuts'&&(args.auto_fix||args.auto_fix_fades))throw Error('Automatic cut-wide repair is not allowed; edit the requested clips explicitly.');
+    return await callMCPTool(name,name==='list_editing_resources'?{...args,for_agent:true}:args,input.draft,'Vectrail Agent');
+  }});
+}
+/** Main-process-only scoped internal harness. Only trusted domain services may
+ * provide tool definitions + handlers, never renderer/model-supplied functions. */
+export interface NativeAgentScope extends Omit<NativeAgentTurn,'draft'|'allowedNames'> {
+  tools:readonly MCPToolDefinition[];
+  callTool:(name:string,args:Record<string,unknown>)=>Promise<MCPContentBlock[]>;
+}
+export async function runNativeAgentScope(input: NativeAgentScope): Promise<NativeAgentOutcome> {
   const runtime = nativeAgentRuntime();
   if (!runtime) return { ok: false, summary: 'The embedded Agent runtime is missing or built for a different platform. Reinstall the correct Vectrail package.' };
   const key = input.config.apiKey.trim();
@@ -70,7 +84,7 @@ export async function runNativeAgent(input: NativeAgentTurn): Promise<NativeAgen
   if (key && connection.authKind==='none-loopback') return {ok:false,summary:'No-key mode must not contain a key.'};
   if (key.length>8192 || [...key].some(c=>c.charCodeAt(0)<32 || c.charCodeAt(0)===127)) return {ok:false,summary:'Invalid API credential.'};
   if (input.signal.aborted) return { ok: false, cancelled: true, summary: 'Stopped.' };
-  const tools = nativeAgentTools().filter(tool => !input.allowedNames || input.allowedNames.includes(tool.name));
+  const tools = input.tools;
   const allowed = new Set(tools.map(tool => tool.name));
   const redact = (v: unknown): string => {
     const safe = key ? String(v ?? '').split(key).join('[REDACTED]') : String(v ?? '');
@@ -148,9 +162,7 @@ export async function runNativeAgent(input: NativeAgentTurn): Promise<NativeAgen
           try {
             if (previousFailure || input.signal.aborted || !input.isCurrentProject()) throw new Error('Project changed, turn cancelled, or an earlier tool failed.');
             if (!allowed.has(name) || !args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Tool is unavailable in the embedded Agent.');
-            // Prevent an inspection tool from making unrequested global repairs.
-            if (name === 'audit_cuts' && (args.auto_fix || args.auto_fix_fades)) throw new Error('Automatic cut-wide repair is not allowed; edit the requested clips explicitly.');
-            const blocks = await callMCPTool(name, args, input.draft, 'Vectrail Agent');
+            const blocks = await input.callTool(name,args);
             if (input.signal.aborted || !input.isCurrentProject()) throw new Error('Project changed or turn cancelled.');
             result = blocks.filter((b) => b.type === 'text').map((b) => b.text).join('\n');
             let report: { ok?: boolean; error?: unknown } | undefined;

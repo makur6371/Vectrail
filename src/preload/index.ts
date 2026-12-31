@@ -1,3 +1,6 @@
+import type { HomeSession, WorkbenchInput, WorkbenchResult, WorkbenchEvent } from '../main/magic/supervisor/workbench';
+import type { AgentTask } from '../main/magic/supervisor/kernel';
+import type { ProjectCreateRequest, ProjectRenameRequest, ProjectLifecycleContext, ProjectWorkspaceRef, WorkspaceArtifactIndex } from '../shared/projectWorkspace';
 import type { ProviderDirectory, ProviderDraft, ProviderProfile, ProviderModelCatalogResult } from '../shared/providerProfiles';
 import type { IosImportState } from '../shared/iosImportTypes';
 import { contextBridge, ipcRenderer } from 'electron';
@@ -118,6 +121,15 @@ export interface VectrailBridgeAPI {
   discardRecovery: () => Promise<null>;
   openProjectDialog: () => Promise<EditorSnapshot>;
   openProjectPath: (filePath: string) => Promise<EditorSnapshot>;
+  getProjectWorkspaceContext: () => Promise<ProjectLifecycleContext>;
+  listProjectWorkspaces: () => Promise<RecentProjectCard[]>;
+  resolveProjectWorkspace: (key:string) => Promise<ProjectWorkspaceRef>;
+  listProjectArtifacts: (id:string) => Promise<WorkspaceArtifactIndex>;
+  chooseProjectParent: () => Promise<string|null>;
+  createProjectWorkspace: (request:ProjectCreateRequest) => Promise<EditorSnapshot>;
+  renameProjectWorkspace: (request:ProjectRenameRequest) => Promise<ProjectWorkspaceRef>;
+  openProjectWorkspace: (key:string) => Promise<EditorSnapshot>;
+  revealProjectWorkspace: (key:string) => Promise<void>;
   getRecentProjects: () => Promise<string[]>;
   getRecentProjectCards: () => Promise<RecentProjectCard[]>;
   clearRecentProjects: () => Promise<string[]>;
@@ -182,6 +194,16 @@ export interface VectrailBridgeAPI {
   agentCreateSession: (provider: AgentProviderId, model?: string, effort?: string) => Promise<AgentSession>;
   agentDeleteSession: (sessionId: string) => Promise<boolean>;
   agentSendTurn: (input: AgentSendTurnInput) => Promise<AgentSession>;
+  workbenchCreateSession: (modelSelection:string)=>Promise<HomeSession>;
+  workbenchListSessions:()=>Promise<Array<{id:string;title:string;binding:HomeSession['binding']}>>;
+  onWorkbenchEvent:(cb:(event:WorkbenchEvent)=>void)=>()=>void;
+  workbenchGetSession: (id:string)=>Promise<HomeSession|undefined>;
+  workbenchGetActive:()=>Promise<WorkbenchEvent|undefined>;
+  workbenchGetDraftPreview:(taskId:string)=>Promise<Project|undefined>;
+  workbenchGetTask: (id:string)=>Promise<AgentTask|undefined>;
+  workbenchSend: (input:WorkbenchInput)=>Promise<WorkbenchResult>;
+  workbenchReview: (taskId:string,decision:'commit'|'discard')=>Promise<AgentTask>;
+  workbenchStop: (sessionId:string)=>Promise<boolean>;
   agentCancelRun: (sessionId?: string) => Promise<boolean>;
   agentResolveApproval: (sessionId: string, requestId: string, decision: AgentApprovalDecision) => Promise<boolean>;
   agentCommitDraft: (sessionId: string) => Promise<{ ok: boolean; message: string; snapshot: EditorSnapshot }>;
@@ -345,6 +367,15 @@ const api: VectrailBridgeAPI = {
   discardRecovery: () => ipcRenderer.invoke('vectrail:discard-recovery'),
   openProjectDialog: () => ipcRenderer.invoke('vectrail:open-dialog'),
   openProjectPath: (filePath) => ipcRenderer.invoke('vectrail:open-path', filePath),
+  getProjectWorkspaceContext: () => ipcRenderer.invoke('vectrail:project-workspace-context'),
+  listProjectWorkspaces: () => ipcRenderer.invoke('vectrail:project-workspace-list'),
+  resolveProjectWorkspace: key => ipcRenderer.invoke('vectrail:project-workspace-resolve',key),
+  listProjectArtifacts: id => ipcRenderer.invoke('vectrail:project-workspace-artifacts',id),
+  chooseProjectParent: () => ipcRenderer.invoke('vectrail:project-workspace-parent'),
+  createProjectWorkspace: request => ipcRenderer.invoke('vectrail:project-workspace-create',request),
+  renameProjectWorkspace: request => ipcRenderer.invoke('vectrail:project-workspace-rename',request),
+  openProjectWorkspace: key => ipcRenderer.invoke('vectrail:project-workspace-open',key),
+  revealProjectWorkspace: key => ipcRenderer.invoke('vectrail:project-workspace-reveal',key),
   getRecentProjects: () => ipcRenderer.invoke('vectrail:get-recents'),
   getRecentProjectCards: () => ipcRenderer.invoke('vectrail:get-recent-cards'),
   clearRecentProjects: () => ipcRenderer.invoke('vectrail:clear-recents'),
@@ -412,6 +443,16 @@ const api: VectrailBridgeAPI = {
     ipcRenderer.invoke('vectrail:agent-delete-session', sessionId),
   agentSendTurn: (input) =>
     ipcRenderer.invoke('vectrail:agent-send-turn', input),
+  workbenchCreateSession:model=>ipcRenderer.invoke('vectrail:workbench-create-session',model),
+  workbenchListSessions:()=>ipcRenderer.invoke('vectrail:workbench-list-sessions'),
+  onWorkbenchEvent:cb=>{const listener=(_e:Electron.IpcRendererEvent,event:WorkbenchEvent)=>cb(event);ipcRenderer.on('vectrail:workbench-event',listener);return()=>ipcRenderer.removeListener('vectrail:workbench-event',listener);},
+  workbenchGetSession:id=>ipcRenderer.invoke('vectrail:workbench-get-session',id),
+  workbenchGetActive:()=>ipcRenderer.invoke('vectrail:workbench-get-active'),
+  workbenchGetDraftPreview:taskId=>ipcRenderer.invoke('vectrail:workbench-get-draft-preview',taskId),
+  workbenchGetTask:id=>ipcRenderer.invoke('vectrail:workbench-get-task',id),
+  workbenchSend:input=>ipcRenderer.invoke('vectrail:workbench-send',input),
+  workbenchReview:(id,decision)=>ipcRenderer.invoke('vectrail:workbench-review',id,decision),
+  workbenchStop:id=>ipcRenderer.invoke('vectrail:workbench-stop',id),
   agentCancelRun: (sessionId) =>
     ipcRenderer.invoke('vectrail:agent-cancel-run', sessionId),
   agentResolveApproval: (sessionId, requestId, decision) =>
