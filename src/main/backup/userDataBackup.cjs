@@ -69,7 +69,7 @@ function scrub(v,history=false,depth=0,count={n:0},keyIndex={n:0}){
 // and runtime/model opt-in selections are omitted on cross-profile restore.
 const PREF_ENUMS={'vectrail.locale.v1':['zh','en'],'vectrail.theme.v1':['dark','grey','amber','light'],'vectrail.lastDarkTheme.v1':['dark','grey','amber'],'vectrail.workspaceMode.v1':['home','edit','agent'],'vectrail.agentPreviewLeft':['0','1'],'vectrail.mediaLayout.v1':['list','grid'],'vectrail.magicTab.v1':['claude','codex','cloud'],'vectrail.magicCliEffort.v2':['','low','medium','high','xhigh','max']};
 function preferences(p){const out={};if(object(p))for(const[k,v]of Object.entries(p)){
- if(Object.hasOwn(PREF_ENUMS,k)&&(v===null||PREF_ENUMS[k].includes(v)))out[k]=v;
+ if(Object.hasOwn(PREF_ENUMS,k)&&(v===null||PREF_ENUMS[k].includes(v)))out[k]=((k==='vectrail.theme.v1'||k==='vectrail.lastDarkTheme.v1')&&(v==='grey'||v==='amber'))?'dark':v;
  else if(k==='vectrail.layout.v1'&&v===null)out[k]=null;
  else if(k==='vectrail.layout.v1'&&typeof v==='string'){try{const q=JSON.parse(v);if(object(q))out[k]=JSON.stringify(Object.fromEntries(Object.entries(q).filter(([key,x])=>['libraryW','inspectorW','magicW','timelineH'].includes(key)&&typeof x==='number'&&Number.isFinite(x)&&x>=0&&x<=10000)))}catch{}}
  else if(k==='vectrail.agentChatWidth'&&(v===null||typeof v==='string'&&v.trim()!==''&&Number(v)>=290&&Number(v)<=480))out[k]=v;
@@ -132,7 +132,7 @@ class UserDataBackupService {
     const scanHistory=async (r,prefix,pattern)=>{
      const dir=rel(this.#root,r);await optional(dir,async d=>{await inspect(d,'directory');for(const n of await fs.readdir(d)){abort(signal);if(!pattern.test(n))continue;await addJson('Data/BackupHistory/'+prefix+'-'+n,scrub(await json(path.join(d,n)),true),'histories')}});
     };
-    for(const [r,n] of [['AgentSessions/sessions.json','ordinary-legacy.json'],['AgentSessions/durable-v1/index.json','ordinary-index.json'],['SupervisorWorkbench/home-sessions.json','supervisor-home.json'],['SupervisorWorkbench/index/supervisor-index.json','supervisor-index.json'],['Notes/media-notes.json','media-notes.json'],['Recovery/autosave-recovery.json','recovery-legacy.json'],['Plugins/dji-wireless-import/history.json','dji-history.json']]){
+    for(const [r,n] of [['AgentSessions/sessions.json','ordinary-legacy.json'],['AgentSessions/durable-v1/index.json','ordinary-index.json'],['SupervisorWorkbench/home-sessions.json','supervisor-home.json'],['SupervisorWorkbench/home-notifications.json','supervisor-notifications.json'],['SupervisorWorkbench/index/supervisor-index.json','supervisor-index.json'],['Notes/media-notes.json','media-notes.json'],['Recovery/autosave-recovery.json','recovery-legacy.json'],['Plugins/dji-wireless-import/history.json','dji-history.json']]){
      const v=await readData(r);if(v!==undefined)await addJson('Data/BackupHistory/'+n,scrub(v,true),'histories');
     }
     await scanHistory('AgentSessions/durable-v1/pages','ordinary',/^session-page-[a-f0-9]{64}\.json$/);

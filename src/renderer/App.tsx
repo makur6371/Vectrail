@@ -16,7 +16,7 @@ import {
 } from '../shared/types';
 import { buildMagicPlan, buildReplayPlan } from '../shared/magicPlan';
 import { MagicBackend } from '../main/magic/agentConnect';
-import { AppThemeName, THEMES } from '../shared/themes';
+import { AppThemeName, THEMES, normalizeAppTheme, toggleAppTheme } from '../shared/themes';
 import type {
   AgentApprovalDecision,
   AgentAttachment,
@@ -184,23 +184,8 @@ function loadInitialWorkspaceMode(): WorkspaceMode {
 }
 
 function loadSavedTheme(): AppThemeName {
-  try {
-    const v = localStorage.getItem(THEME_STORAGE_KEY);
-    if (v === 'dark' || v === 'grey' || v === 'amber' || v === 'light') return v;
-  } catch {
-    // ignore storage errors
-  }
-  return 'dark';
-}
-
-function loadLastDarkTheme(): AppThemeName {
-  try {
-    const v = localStorage.getItem(DARK_THEME_STORAGE_KEY);
-    if (v === 'dark' || v === 'grey' || v === 'amber') return v;
-  } catch {
-    // ignore storage errors
-  }
-  return 'dark';
+  try { return normalizeAppTheme(localStorage.getItem(THEME_STORAGE_KEY)); }
+  catch { return 'dark'; }
 }
 
 export const App: React.FC = () => {
@@ -221,7 +206,6 @@ export const App: React.FC = () => {
   const [zoomPx, setZoomPx] = useState(48);
   const [loop, setLoop] = useState(false);
   const [theme, setTheme] = useState<AppThemeName>(loadSavedTheme);
-  const [lastDarkTheme, setLastDarkTheme] = useState<AppThemeName>(loadLastDarkTheme);
   const [copiedGrade, setCopiedGrade] = useState<ColorGrade | undefined>();
   const [clipClipboard, setClipClipboard] = useState<Clip[]>([]);
   const [modal, setModal] = useState<EditorModalKind | null>(null);
@@ -690,17 +674,16 @@ export const App: React.FC = () => {
     root.setProperty('--sheet-label', pal.sheetLabel);
     try {
       localStorage.setItem(THEME_STORAGE_KEY, theme);
-      if (!pal.isLight) {
-        localStorage.setItem(DARK_THEME_STORAGE_KEY, theme);
-        setLastDarkTheme(theme);
-      }
+      // Retain the old key for downgrade compatibility and normalize it even
+      // when upgrading a user who currently prefers the light palette.
+      localStorage.setItem(DARK_THEME_STORAGE_KEY, 'dark');
     } catch {
       // ignore storage errors
     }
   }, [theme]);
 
   const toggleLightDark = () => {
-    setTheme((cur) => (THEMES[cur].isLight ? lastDarkTheme : 'light'));
+    setTheme(toggleAppTheme);
   };
 
   useEffect(() => {

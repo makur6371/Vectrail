@@ -163,7 +163,7 @@ if (process.argv.includes('--mcp')) {
   const projectCovers=new ProjectCoverCache(resolveAppDataRoot());
   const workMemory=new WorkMemoryRuntime(store,projectWorkspaces);
   agentManager.setWorkMemory(workMemory);
-  store.onProjectPersisted(()=>{try{workMemory.reconcileSaved();}catch{console.warn('Saved project retained; working memory receipt could not be recorded.');}});
+  store.onProjectPersisted(()=>{try{workMemory.reconcileSaved();if(workbench&&store.filePath)workbench.publishSavedNotices(projectWorkspaces.resolveProject(store.filePath).workspaceId);}catch{console.warn('Saved project retained; working memory receipt could not be recorded.');}});
   workMemory.onChange(scope=>{if(mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('vectrail:work-memory-event',scope);});
 
   // One main-owned workbench instance. Lazily opened by explicit editor IPC,
@@ -1279,11 +1279,15 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   registerWorkbench('get-active',()=>getWorkbench().getActive());
   registerWorkbench('get-draft-preview',(taskId:string)=>getWorkbench().getDraftPreview(taskId));
   registerWorkbench('get-task',(id:string)=>getWorkbench().getTask(id));
+  // Independent read-only UI status peek. Never invokes a model or alters a
+  // pending turn/controller. Main-frame admission and home ownership apply.
+  registerWorkbench('query-task-status',(homeId:string)=>{if(typeof homeId!=='string'||homeId.length>200)throw Error('Invalid conversation');return getWorkbench().answerTaskStatus(homeId,'开始了吗');});
   registerWorkbench('get-linked-project-session',(homeId:string,workspaceId:string)=>getWorkbench().getLinkedProjectSession(homeId,workspaceId));
   const getWorkbenchPermissions=()=>workbenchPermissions??=new WorkbenchPermissionGate({
     getHome:id=>getWorkbench().getHomeSession(id),
     assertBinding:binding=>{bindNativeProvider(undefined,binding);},
     resolveWorkspace:id=>projectWorkspaces.resolveProject(id),
+    reportAuthorization:(id,pending)=>getWorkbench().reportAuthorization(id,pending),
     isIdle:()=>workbenchHostIdle()&&!getWorkbench().isBusy()&&!specialistWorkbench?.isBusy(),
     approve:async card=>{
       if(!mainWindow||mainWindow.isDestroyed()||!mainWindow.isVisible())return false;
@@ -1293,6 +1297,9 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
       const result=await dialog.showMessageBox(mainWindow,{type:'question',title:'确认工作台操作',message:labels[card.scope],detail,buttons:['取消','确认本次范围'],defaultId:0,cancelId:0});
       return result.response===1;
     },
+    createDirect:(home,prompt,name)=>getWorkbench().createDirectProject(home,prompt,name),
+    statusReply:(id,prompt)=>getWorkbench().answerTaskStatus(id,prompt),
+    notify:(id,requestId,kind,anchor)=>getWorkbench().publishNotice(id,requestId,kind,anchor),
     run:input=>getWorkbench().run(input)
   });
   registerWorkbench('send',(input:WorkbenchRequest)=>{

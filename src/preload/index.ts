@@ -243,6 +243,7 @@ export interface VectrailBridgeAPI {
   workbenchGetActive:()=>Promise<WorkbenchEvent|undefined>;
   workbenchGetDraftPreview:(taskId:string)=>Promise<Project|undefined>;
   workbenchGetTask: (id:string)=>Promise<AgentTask|undefined>;
+  workbenchQueryTaskStatus:(homeId:string)=>Promise<WorkbenchResult|undefined>;
   workbenchSend: (input:WorkbenchRequest|WorkbenchInput)=>Promise<WorkbenchResult>;
   workbenchGetLinkedProjectSession:(homeId:string,workspaceId:string)=>Promise<AgentSession|undefined>;
   workbenchReview: (taskId:string,decision:'commit'|'discard')=>Promise<AgentTask>;
@@ -535,6 +536,7 @@ const api: VectrailBridgeAPI = {
   workbenchGetActive:()=>ipcRenderer.invoke('vectrail:workbench-get-active'),
   workbenchGetDraftPreview:taskId=>ipcRenderer.invoke('vectrail:workbench-get-draft-preview',taskId),
   workbenchGetTask:id=>ipcRenderer.invoke('vectrail:workbench-get-task',id),
+  workbenchQueryTaskStatus:id=>ipcRenderer.invoke('vectrail:workbench-query-task-status',id),
   workbenchSend:input=>ipcRenderer.invoke('vectrail:workbench-send',input),
   workbenchGetLinkedProjectSession:(homeId,workspaceId)=>ipcRenderer.invoke('vectrail:workbench-get-linked-project-session',homeId,workspaceId),
   workbenchReview:(id,decision)=>ipcRenderer.invoke('vectrail:workbench-review',id,decision),

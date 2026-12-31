@@ -1,4 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {MascotStatus} from './MascotStatus';
+import {directorToolMascot} from './mascotPose';
 import {
   AlertCircle,
   ArrowLeftRight,
@@ -243,6 +245,23 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
 
   const canSend = providerReady && !historicLocal && Boolean(prompt.trim() || attachments.length);
   const items = activeSession?.items ?? [];
+  const currentToolId=isRunning?[...items].reverse().find(i=>i.kind==='tool'&&i.status==='running')?.id:undefined;
+  const currentApprovalId=activeSession?.status==='waiting_approval'?[...items].reverse().find(i=>i.kind==='approval'&&i.approval.status==='pending')?.id:undefined;
+  const currentDraftId=activeSession?.draft.status==='previewing'?[...items].reverse().find(i=>i.kind==='draft'&&i.draft.status==='previewing')?.id:undefined;
+  const turnItems=items.slice(Math.max(0,items.map(i=>i.kind).lastIndexOf('user')));
+  const lastPublic=[...turnItems].reverse().find(i=>i.kind==='tool'||i.kind==='error'||i.kind==='cancelled');
+  const currentTerminalId=!isRunning&&(lastPublic?.kind==='error'||lastPublic?.kind==='cancelled')?lastPublic.id:undefined;
+  const displayToolId=currentApprovalId||currentDraftId||currentTerminalId?undefined:currentToolId||(!isRunning&&lastPublic?.kind==='tool'?lastPublic.id:undefined);
+  // A tool card can mount after a real current session event. Give it a motion
+  // key on the subsequent observed edge only; restored/initial snapshots are
+  // static, and switching session/collapsing cannot replay prior animation.
+  const priorMascotTool=useRef({sessionId:activeSession?.id,toolId:currentToolId});
+  const [freshMascotTool,setFreshMascotTool]=useState<string>();
+  useEffect(()=>{
+    const previous=priorMascotTool.current;
+    priorMascotTool.current={sessionId:activeSession?.id,toolId:currentToolId};
+    setFreshMascotTool(previous.sessionId===activeSession?.id&&previous.toolId!==currentToolId&&!!activeSession?.activeRunId&&!!currentToolId&&!collapsed?currentToolId:undefined);
+  },[activeSession?.id,activeSession?.activeRunId,currentToolId,collapsed]);
   const widthValue = typeof width === 'number' ? `${width}px` : width;
 
   return (
@@ -518,7 +537,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
                     className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-left vt-hover"
                   >
                     <div className="flex items-center gap-1.5 min-w-0">
-                      {item.status === 'running' ? (
+                      {item.id===displayToolId&&activeSession?<MascotStatus visual={directorToolMascot(item,activeSession.id,freshMascotTool===item.id?activeSession.activeRunId:undefined)} scope={'director:'+activeSession.id} size={24} visible={!collapsed}/>:item.status === 'running' ? (
                         <Loader2 size={11} className="animate-spin shrink-0" style={{ color: 'var(--accent)' }} />
                       ) : item.status === 'error' ? (
                         <AlertCircle size={11} className="shrink-0" style={{ color: '#EF4444' }} />
@@ -646,7 +665,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
                   }}
                 >
                   <div className="flex items-center gap-1.5 font-semibold" style={{ color: 'var(--text)' }}>
-                    <ShieldAlert size={13} style={{ color: 'var(--accent)' }} />
+                    {item.id===currentApprovalId?<MascotStatus visual={{pose:'waiting',label:['等待用户授权','Waiting for authorization']}} scope={'director:'+activeSession?.id} size={24} motion={false} visible={!collapsed}/>:<ShieldAlert size={13} style={{ color: 'var(--accent)' }} />}
                     <span>{apr.title}</span>
                   </div>
                   {apr.command && (
@@ -709,7 +728,8 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
                   }}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold" style={{ color: 'var(--text)' }}>
+                    <span className="font-semibold inline-flex items-center gap-1" style={{ color: 'var(--text)' }}>
+                      {item.id===currentDraftId&&<MascotStatus visual={{pose:'review',label:['草稿待审阅','Draft awaits review']}} scope={'director:'+activeSession?.id} size={24} motion={false} visible={!collapsed}/>}
                       {dr.status === 'previewing'
                         ? L('草稿预览待提交', 'Draft Ready for Review')
                         : dr.status === 'committed'
@@ -767,7 +787,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
                   className="rounded-lg p-2.5 text-[11px] flex items-start gap-2 select-text"
                   style={{ background: 'rgba(239, 68, 68, 0.12)', border: '1px solid rgba(239, 68, 68, 0.35)', color: '#F87171' }}
                 >
-                  <AlertCircle size={13} className="shrink-0 mt-0.5" />
+                  {item.id===currentTerminalId?<MascotStatus visual={{pose:'error',label:['本轮未完成','Turn failed']}} scope={'director:'+activeSession?.id} size={24} motion={false} visible={!collapsed}/>:<AlertCircle size={13} className="shrink-0 mt-0.5" />}
                   <div className="whitespace-pre-wrap break-words">{item.message}</div>
                 </div>
               );
@@ -779,7 +799,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
                 className="rounded-lg px-2.5 py-1.5 text-[10.5px]"
                 style={{ background: 'var(--bg)', border: '1px solid var(--stroke)', color: 'var(--text-faint)' }}
               >
-                {item.message}
+                {item.id===currentTerminalId&&<MascotStatus visual={{pose:'cancel',label:['已停止','Stopped']}} scope={'director:'+activeSession?.id} size={24} motion={false} visible={!collapsed}/>} {item.message}
               </div>
             );
           })
@@ -837,9 +857,8 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
           </div>
         )}
 
-        <div
-          className="rounded-xl p-2 space-y-2"
-          style={{ background: 'var(--sheet-field)', border: '1px solid var(--sheet-field-stroke)' }}
+        <div data-testid="director-chat-composer"
+          className="director-chat-composer p-2 space-y-2"
         >
           {historicLocal && <div className="text-[11px] leading-relaxed py-2" style={{color:'var(--text-dim)'}}>
             {L('旧 Local 会话仅供查看。未提交草稿已失效，原工程不变。选择可用模型后新建会话。','Retired Local history is read-only. Uncommitted drafts were discarded; your project is unchanged. Choose a model and start a new chat.')}
@@ -890,6 +909,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
                 <button
                   type="button"
                   onClick={() => setAttachMenuOpen((v) => !v)}
+                  data-testid="agent-attach-toggle"
                   className="vt-btn inline-flex items-center gap-1 px-2 py-1 rounded-md text-[10px]"
                   style={{ background: 'var(--button)', color: 'var(--text-dim)' }}
                   title={L('引用素材、播放头或选区', 'Attach media, playhead, or selection')}

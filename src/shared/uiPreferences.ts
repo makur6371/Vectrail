@@ -14,6 +14,15 @@ const mapKeys=['vectrail.agentModel.byProvider','vectrail.agentEffort.byProvider
 export const UI_PREFERENCE_KEYS=[...Object.keys(enums),...mapKeys,'vectrail.layout.v1','vectrail.agentChatWidth','vectrail.agentProvider.v1','vectrail.workbench.session.v1','vectrail.marketplace.wishlist.v1'] as const;
 export type UiPreferenceValues=Record<string,string|null>;
 export type UiPreferenceSnapshot={ok:true;values:UiPreferenceValues}|{ok:false;message:string};
+// Keep legacy enum values readable for upgrades and restoration; all writes
+// use canonical values. Do not reinterpret invalid strings or unrelated keys.
+export function normalizeUiPreference(k:string,v:string|null):string|null{
+ if((k==='vectrail.theme.v1'||k==='vectrail.lastDarkTheme.v1')&&(v==='grey'||v==='amber'))return 'dark';
+ return v;
+}
+export function normalizeUiPreferenceValues(v:UiPreferenceValues):UiPreferenceValues{
+ return Object.fromEntries(Object.entries(v).map(([k,val])=>[k,normalizeUiPreference(k,val)]));
+}
 export function isUiPreferenceKey(k:string):boolean{return UI_PREFERENCE_KEYS.includes(k);}
 const safeText=(v:unknown,max:number):v is string=>typeof v==='string'&&v.length<=max&&!/[\u0000-\u001f\u007f]/.test(v);
 export function validUiPreference(k:string,v:unknown):v is string|null{

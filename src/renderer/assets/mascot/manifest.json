@@ -1,0 +1,116 @@
+{
+  "version": 1,
+  "size": [
+    224,
+    224
+  ],
+  "static": {
+    "idle": {
+      "file": "idle.webp",
+      "bytes": 6162,
+      "sha256": "b321de252f97ff682c375505a39de9689e3b6a5b5990449d6c3aff212defd02b"
+    },
+    "plan": {
+      "file": "plan.webp",
+      "bytes": 6636,
+      "sha256": "5a3e72438c52b2ed85b2c10f278ddad9f6fe11880c870628dc01ed4798cf9670"
+    },
+    "project": {
+      "file": "project.webp",
+      "bytes": 6566,
+      "sha256": "0f65a4919025ec86f9a6ee0e1bed677bfb7f1cc2f080b8f4167ba38f61c0f11a"
+    },
+    "handoff": {
+      "file": "handoff.webp",
+      "bytes": 6604,
+      "sha256": "a28b0c45cc8e8222b5cc8194397791b8a2361064e1dad7bd822b08922a78f2c2"
+    },
+    "inspect": {
+      "file": "inspect.webp",
+      "bytes": 6514,
+      "sha256": "c9f4c9c02f3c7b1c1015369e2a08a5b7f5adf34da385f84522e09447a09b3515"
+    },
+    "waiting": {
+      "file": "waiting.webp",
+      "bytes": 6408,
+      "sha256": "bcb80a4fced760b7b3b2aa818bd742703654d8fb2abb02bf0579e3d7f3fa6621"
+    },
+    "review": {
+      "file": "review.webp",
+      "bytes": 6776,
+      "sha256": "b055395f5693e7a813bee35f60204f8cb4cacb1b826c92b618e62190a37b430d"
+    },
+    "success": {
+      "file": "success.webp",
+      "bytes": 6596,
+      "sha256": "e9db5ff0ee77f8617dd80e4679367089211432428732d0e29f38c1849ddd3e7a"
+    },
+    "cursor": {
+      "file": "cursor.webp",
+      "bytes": 6534,
+      "sha256": "279b039de0a8b74af9ab4dd7516a8292a7033427ff522753141d98e66f995dd8"
+    },
+    "cut": {
+      "file": "cut.webp",
+      "bytes": 6782,
+      "sha256": "4c2a3e928e237e89a861689c49d79c8b2942a2c096cc46aab23e01213fd1dada"
+    },
+    "play": {
+      "file": "play.webp",
+      "bytes": 6388,
+      "sha256": "bfa2a937df5b0d56642c7f95b9697d5b7c09c78e097d93de8edd086f12942718"
+    },
+    "subtitle": {
+      "file": "subtitle.webp",
+      "bytes": 6502,
+      "sha256": "d7025599ce051d2e788517cfa99e36ac48b7cdb57995b49994694d5a12018652"
+    },
+    "audio": {
+      "file": "audio.webp",
+      "bytes": 6662,
+      "sha256": "9fa7ab32a7261054944adcb8faafc67e22026e6378bc1ac927748fa2d0a427b0"
+    },
+    "material": {
+      "file": "material.webp",
+      "bytes": 6658,
+      "sha256": "d9b2deaee80f9355dbc0c3479f5cbfa391fb61fabc27a07b304db39fb77c3e1e"
+    },
+    "error": {
+      "file": "error.webp",
+      "bytes": 6566,
+      "sha256": "8ba1d370fe22c1ec4546b5088c13cd0b762aa6f3b0db9e2160247523850581fc"
+    },
+    "cancel": {
+      "file": "cancel.webp",
+      "bytes": 6490,
+      "sha256": "db4c570db072fbfa1b6181ff464e6b7939a6ab536cf51ff305d2553d3e2a54b4"
+    }
+  },
+  "animations": {
+    "cursor": {
+      "file": "cursor-once.webp",
+      "bytes": 37116,
+      "sha256": "b6fec3e6315bcccae5fb98ee590956901833b55ba0c9ee2d5226882af615f0ab",
+      "frames": 7,
+      "plays": 1,
+      "durationMs": 580
+    },
+    "handoff": {
+      "file": "handoff-once.webp",
+      "bytes": 23256,
+      "sha256": "1676662df126bc7f20b418c9231e96b36fc100e1b01dd2ef279b66bb2be855ed",
+      "frames": 7,
+      "plays": 1,
+      "durationMs": 580
+    },
+    "success": {
+      "file": "success-once.webp",
+      "bytes": 40064,
+      "sha256": "594f66bdfbfeb3cb3ef7338c277d5e0de6374ee2d66a5c86433f8ce43f89f954",
+      "frames": 7,
+      "plays": 1,
+      "durationMs": 580
+    }
+  },
+  "notes": "Trusted event edges only; reduced motion static; success verified receipt; handoff confirmed dispatch."
+}

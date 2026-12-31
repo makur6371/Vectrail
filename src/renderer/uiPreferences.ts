@@ -1,7 +1,7 @@
 /** Fixed disk-backed benign preferences, with one-time migration from legacy
  * localStorage. Unlisted keys stay in legacy localStorage (never copied to disk
  * preferences). Batch writes during layout drag; flush on renderer exit. */
-import {isUiPreferenceKey,validUiPreference,type UiPreferenceValues} from '../shared/uiPreferences';
+import {isUiPreferenceKey,validUiPreference,normalizeUiPreference,type UiPreferenceValues} from '../shared/uiPreferences';
 let values:UiPreferenceValues|undefined,error:string|undefined,pending:UiPreferenceValues={}, timer:number|undefined,activeWrite:Promise<unknown>|undefined;
 let registered=false;
 const info=(message:string)=>{error=message;try{window.dispatchEvent(new CustomEvent('vectrail-preference-error',{detail:message}));}catch{}};
@@ -32,6 +32,7 @@ function flush(){
 }
 function stage(key:string,value:string|null){
  if(!validUiPreference(key,value))return;
+ value=normalizeUiPreference(key,value);
  if(values![key]===value)return;
  values![key]=value;pending={...pending,[key]:value};
  if(timer!==undefined)window.clearTimeout(timer);
@@ -39,15 +40,23 @@ function stage(key:string,value:string|null){
 }
 export const durableLocalStorage={
  getItem(key:string):string|null{
-  if(!isUiPreferenceKey(key)||!bridge())return window.localStorage.getItem(key);
+  if(!isUiPreferenceKey(key)||!bridge()){
+   const raw=window.localStorage.getItem(key),normalized=normalizeUiPreference(key,raw);
+   if(normalized!==raw&&normalized!==null)try{window.localStorage.setItem(key,normalized);}catch{/* read remains usable */}
+   return normalized;
+  }
   load();
-  if(Object.prototype.hasOwnProperty.call(values,key))return values![key]??null;
+  if(Object.prototype.hasOwnProperty.call(values,key)){
+   const raw=values![key]??null,normalized=normalizeUiPreference(key,raw);
+   if(normalized!==raw)stage(key,normalized);
+   return normalized;
+  }
   const old=window.localStorage.getItem(key);
   if(old!==null&&validUiPreference(key,old))stage(key,old);
-  return old;
+  return normalizeUiPreference(key,old);
  },
  setItem(key:string,val:string):void{
-  if(!isUiPreferenceKey(key)||!bridge()){window.localStorage.setItem(key,val);return;}
+  if(!isUiPreferenceKey(key)||!bridge()){window.localStorage.setItem(key,normalizeUiPreference(key,val)!);return;}
   load();stage(key,val);
  },
  removeItem(key:string):void{

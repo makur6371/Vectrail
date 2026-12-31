@@ -1,13 +1,40 @@
-import {useEffect,useLayoutEffect,useRef,useState,type ReactNode} from 'react';
+import {Fragment,useEffect,useLayoutEffect,useRef,useState,type ReactNode} from 'react';
 import {ArrowUpRight, CheckCircle2, CircleAlert, FolderOpen, Loader2, Plus, Send, Square, Workflow, PanelRightClose, PanelRightOpen} from 'lucide-react';
+import type {HomeNotice,HomeNoticeKind} from '../../shared/homeNotifications';
 import type {HomeSession,WorkbenchEvent,WorkbenchResult} from '../../main/magic/supervisor/workbench';
 import type {AgentTask} from '../../main/magic/supervisor/kernel';
 import type {AgentProviderStatus,RecentProjectCard,AgentModelOption} from '../../shared/agentTypes';
 import {providerModelOptionId} from '../../shared/providerProfiles';
 import {AgentMessageMarkdown} from './AgentMessageMarkdown';
 import {HomeModelPicker} from './HomeModelPicker';
+import {MascotStatus} from './MascotStatus';
+import {idleMascot,supervisorMascot} from './mascotPose';
 import {useI18n} from '../i18n';
 
+const homeNoticeLabels:Record<HomeNoticeKind,[string,string]>={
+ received:['收到，我正在理解这次请求。','Received. I am understanding your request.'],
+ approved:['本次操作范围已确认，开始办理。','Scope confirmed. Proceeding with this action.'],
+ 'not-authorized':['本次没有获得有效授权，未执行写操作。','Not authorized. No write action started.'],
+ queued:['已提交真实导演任务，等待执行。','Director task submitted; awaiting execution.'],
+ running:['项目导演已开始执行。','The project director has started.'],
+ review:['草稿已生成，等你审阅；尚未修改正式时间线。','Draft is ready for review; the live timeline is unchanged.'],
+ 'committed-unsaved':['已应用到时间线，仍需确认保存。','Applied to the timeline; save is not yet verified.'],
+ saved:['本次剪辑结果已验证保存。','This editing result has been verified saved.'],
+ discarded:['草稿已放弃，正式时间线未改变。','Draft discarded; live timeline unchanged.'],
+ failed:['这次任务执行失败，没有确认完成。','This task failed; completion was not verified.'],
+ cancelled:['任务已停止。','Task stopped.'],
+ interrupted:['之前的任务因退出或中断未完成，没有自动重跑。','Previous task interrupted; it was not restarted automatically.'],
+ 'turn-completed-no-edit-proof':['导演回合已结束，但没有已保存剪辑的证据。','The director turn ended without proof of a saved edit.'],
+ conflict:['项目版本发生冲突，结果未确认。','The project changed; result unverified.']
+};
+function mergeNotices(...groups:(HomeNotice[]|undefined)[]):HomeNotice[]{
+ return [...new Map(groups.flatMap(g=>g??[]).map(n=>[n.id,n])).values()].sort((a,b)=>a.sequence-b.sequence);
+}
+
+function NoticeBubble({notice}:{notice:HomeNotice}){
+ const {L}=useI18n();
+ return <div className="flex justify-start"><article className="home-chat-bubble home-chat-assistant" data-testid="home-host-notice" data-notice-id={notice.id} data-kind={notice.kind}><div className="home-chat-byline">{L('总 Agent','Supervisor')}</div>{L(...homeNoticeLabels[notice.kind])}</article></div>;
+}
 type WorkbenchMode='auto'|'discuss'|'create'|'brief'|'handoff'|'reference-import';
 type ComposerDraft={prompt:string;model:string;mode:WorkbenchMode};
 const emptyComposer:ComposerDraft={prompt:'',model:'',mode:'auto'};
@@ -50,7 +77,7 @@ export function useHomeWorkbench(){
   const refreshSession=async(id:string)=>{
     const next=await window.vectrail.workbenchGetSession(id);
     if(!mounted.current||!next||sessionRef.current!==id)return next;
-    setSession(previous=>previous?.id===id&&(previous.bindingVersion??0)>(next.bindingVersion??0)?previous:next);
+    setSession(previous=>previous?.id===id?{...((previous.bindingVersion??0)>(next.bindingVersion??0)?previous:next),notices:mergeNotices(previous.notices,next.notices)}:next);
     return next;
   };
   const selectSession=async(id:string)=>{
@@ -66,6 +93,16 @@ export function useHomeWorkbench(){
     let live=true;
     const applyEvent=(event:WorkbenchEvent)=>{
       if(!live)return;
+      if(event.phase==='home-notification-warning'){if(sessionRef.current===event.homeSessionId)void refreshSession(event.homeSessionId).catch(e=>setError(errorText(e)));return;}
+      if(event.notice){
+        // Trusted publish-after-persist event. Never auto-switch another home
+        // or mutate active task state because a notification arrived.
+        if(sessionRef.current===event.homeSessionId&&event.notice.homeId===event.homeSessionId){
+          setSession(previous=>previous?.id===event.homeSessionId?{...previous,notices:mergeNotices(previous.notices,[event.notice!])}:previous);
+          void refreshSession(event.homeSessionId).catch(e=>setError(errorText(e)));
+        }
+        return;
+      }
       eventGeneration.current++;
       // A different renderer/reload can be observing an existing operation.
       if(sessionRef.current!==event.homeSessionId){
@@ -140,7 +177,7 @@ export function useHomeWorkbench(){
       const updated=await refreshSession(home.id);await refreshHistory();
       // If the approval was declined, the backend did not append the user's
       // message. Keep the editable input rather than silently losing it.
-      const accepted=!!updated&&updated.messages.length>previousCount;
+      const accepted=turn.statusOnly===true||!!updated&&updated.messages.length>previousCount;
       if(accepted)setDrafts(prev=>({...prev,[id]:{...(prev[id]??emptyComposer),prompt:prev[id]?.prompt.trim()===text?'':prev[id]?.prompt??'',mode:'auto'}}));
       return accepted;
     }catch(e){setError(errorText(e));return false;}
@@ -162,8 +199,10 @@ export function useHomeWorkbench(){
     try{
       const completed=await window.vectrail.workbenchReview(current.taskId,decision);
       setTask(completed);
-      setResult({ok:completed.state==='succeeded',homeSessionId:current.homeSessionId,workspaceId:completed.workspace.workspaceId,taskId:completed.id,
-        projectSessionId:completed.sessionId,summary:completed.handoff?.summary||completed.state,state:completed.state==='succeeded'?'complete':completed.state==='cancelled'?'cancelled':'failed'});
+      const committed=decision==='commit'&&completed.state==='succeeded',discarded=decision==='discard'&&completed.state==='succeeded';
+      setResult({ok:committed,homeSessionId:current.homeSessionId,workspaceId:completed.workspace.workspaceId,taskId:completed.id,
+        projectSessionId:completed.sessionId,summary:completed.handoff?.summary||completed.state,state:committed?'complete':discarded||completed.state==='cancelled'?'cancelled':'failed',
+        ...(committed?{receipt:{kind:'timeline-committed',id:completed.id+':commit'}}:{})});
       await refreshSession(current.homeSessionId);await refreshHistory();return true;
     }catch(e){setError(errorText(e));return false;}
     finally{
@@ -177,7 +216,7 @@ export function useHomeWorkbench(){
 export type HomeWorkbenchController=ReturnType<typeof useHomeWorkbench>;
 const phaseLabels:Record<string,[string,string]>={
   planning:['正在理解任务','Understanding the task'],handoff:['已请求项目 Agent 接手','Handing off to project Agent'],preparing:['准备项目工作区','Preparing project workspace'],running:['项目 Agent 执行中','Project Agent working'],waiting_approval:['等待审批','Waiting for approval'],review:['剪辑草稿待审阅','Draft ready for review'],stopping:['正在停止','Stopping'],finished:['本轮运行结束','Run ended'],blocked:['任务受阻','Task blocked'],
-  workspace_propose_action:['提出待授权方案','Propose action for approval'],workspace_list:['读取项目列表','Read project list'],workspace_create:['新建项目','Create project'],workspace_write_brief:['写入创作脚本','Write creative brief'],workspace_handoff:['安排项目剪辑','Schedule project editing'],workspace_import_reference:['导入已授权参考视频','Import authorized reference video'],
+  workspace_propose_action:['提出待授权方案','Propose action for approval'],workspace_list:['读取项目列表','Read project list'],workspace_task_status:['读取真实导演任务状态','Read actual director task status'],workspace_create:['新建项目','Create project'],workspace_write_brief:['写入创作脚本','Write creative brief'],workspace_handoff:['提交交接请求（非剪辑完成）','Submit handoff (not edit completion)'],workspace_import_reference:['导入已授权参考视频','Import authorized reference video'],
   awaiting_approval:['等待链接操作授权','Awaiting link approval'],resolving:['解析参考链接','Resolving link'],downloading:['下载已授权视频','Downloading authorized video'],verifying:['验证素材','Verifying media'],committing:['保存素材至工程','Saving asset to project'],imported:['已导入素材','Asset imported'],failed:['导入失败','Import failed'],cancelled:['导入已取消','Import cancelled'],
 };
 function phaseLabel(phase:string,L:(zh:string,en:string)=>string){
@@ -189,6 +228,11 @@ function phaseLabel(phase:string,L:(zh:string,en:string)=>string){
   const label=phaseLabels[kind];return label?L(...label):L('工作台运行中','Workbench working');
 }
 const resultLabels={complete:['本轮完成','Turn completed'],review:['草稿待审阅','Draft awaiting review'],failed:['未完成／任务受阻','Failed or blocked'],cancelled:['已停止／未继续执行','Stopped or not continued']} as const;
+function resultLabel(result:WorkbenchResult,L:(zh:string,en:string)=>string){
+ if(result.statusOnly)return L('实际任务状态 · 只读','Actual task status · read-only');
+ if(result.receipt?.kind==='timeline-committed')return L('已应用时间线 · 保存待核验','Timeline applied · save not verified');
+ return L(resultLabels[result.state][0],resultLabels[result.state][1]);
+}
 type OpenProject=(workspaceId:string,sessionId?:string,reviewTaskId?:string,homeId?:string)=>Promise<void>;
 const modes:Array<{id:WorkbenchMode;zh:string;en:string;description:[string,string]}>= [
   {id:'auto',zh:'自动判断',en:'Auto',description:['先只读理解；需要行动时确认具体目标与范围。','Read-only planning first; confirm the exact target and scope before actions.']},
@@ -203,6 +247,18 @@ export function HomeWorkbench({controller:wb,status,cards,onSettings,onOpenProje
   const {L}=useI18n();
   const {prompt,model,mode:storedMode}=wb.composer;
   const [navigationError,setNavigationError]=useState('');
+  const [peek,setPeek]=useState<{homeId:string;summary:string;at:number;error:boolean}>();
+  const [peeking,setPeeking]=useState(false);
+  const peekSerial=useRef(0);
+  useEffect(()=>{++peekSerial.current;setPeek(undefined);setPeeking(false);},[wb.session?.id]);
+  const queryTaskStatus=async()=>{
+    const id=wb.session?.id;if(!id||wb.isArchive||peeking)return;
+    const n=++peekSerial.current;setPeeking(true);
+    try{const result=await window.vectrail.workbenchQueryTaskStatus(id);
+      if(peekSerial.current===n&&result?.statusOnly&&result.homeSessionId===id)setPeek({homeId:id,summary:result.summary,at:Date.now(),error:false});
+    }catch{if(peekSerial.current===n)setPeek({homeId:id,summary:L('未能读取实际任务状态，请稍后手动重试。','Could not read actual task status. Please retry manually.'),at:Date.now(),error:true});}
+    finally{if(peekSerial.current===n)setPeeking(false);}
+  };
   const [details,setDetails]=useState(false);
   const [activityOpen,setActivityOpen]=useState(()=>window.innerWidth>=1200);
   const activityToggle=useRef<HTMLButtonElement>(null);
@@ -237,13 +293,14 @@ export function HomeWorkbench({controller:wb,status,cards,onSettings,onOpenProje
   const sessionTitle=wb.isArchive?(wb.history.find(h=>h.id===wb.session?.id)?.title||L('历史对话','Archived conversation')):L('总 Agent','Supervisor');
   const scope=modes.find(m=>m.id===mode)!;
   useEffect(()=>{setActionsOpen(false);},[wb.composerKey]);
+  const groupedNotices=new Map<number,HomeNotice[]>();for(const n of wb.session?.notices??[]){const group=groupedNotices.get(n.afterMessages)??[];group.push(n);groupedNotices.set(n.afterMessages,group);}
   const pendingVisible=wb.pendingMessage&&wb.session&&wb.pendingMessage.id===wb.session.id&&wb.session.messages.length<=wb.pendingMessage.previousCount;
   useLayoutEffect(()=>{
     const el=messages.current;if(!el)return;
     const saved=wb.scrollPositions.get(wb.composerKey);el.scrollTop=saved??el.scrollHeight;
     nearBottom.current=el.scrollHeight-el.scrollTop-el.clientHeight<72;
   },[wb.composerKey,activeConversation]);
-  useEffect(()=>{const el=messages.current;if(el&&nearBottom.current)el.scrollTop=el.scrollHeight;},[wb.session?.messages.length,wb.active?.phase,wb.events.length,wb.result,wb.pendingMessage,activeConversation]);
+  useEffect(()=>{const el=messages.current;if(el&&nearBottom.current)el.scrollTop=el.scrollHeight;},[wb.session?.messages.length,wb.session?.notices?.length,wb.active?.phase,wb.events.length,wb.result,wb.pendingMessage,activeConversation]);
   const run=()=>{
     if(!canSend)return;nearBottom.current=true;setNavigationError('');setActionsOpen(false);
     void wb.send(prompt,selected,mode,readOrAuto||mode==='create'?undefined:target);
@@ -287,11 +344,11 @@ export function HomeWorkbench({controller:wb,status,cards,onSettings,onOpenProje
     if(event.callKey&&/^tool(?::|-completed:|-error:)/.test(event.phase))cards.set(event.callKey,event);
     return cards;
   },new Map<string,WorkbenchEvent>()).values());
-  const statusCard=(wb.active||wb.events.length>0||wb.result)&&<section data-testid="workbench-status" className="rounded-xl px-4 py-3 space-y-2 text-[12px]" data-phase={wb.active?.phase||wb.result?.state||'idle'} style={{background:'var(--panel)',border:'1px solid var(--stroke)'}}>
+  const statusCard=(wb.active||wb.events.length>0||wb.result)&&<section data-testid="workbench-status" className="rounded-xl px-4 py-3 space-y-2 text-[12px]" data-phase={wb.active?.phase||(wb.result?.statusOnly?'status-read':wb.result?.state)||'idle'} style={{background:'var(--panel)',border:'1px solid var(--stroke)'}}>
       <div className="flex items-center justify-between gap-2 flex-wrap">
         <div className="flex items-center gap-2">
           {wb.active&&wb.active.phase!=='review'?<Loader2 size={15} className="animate-spin"/>:wb.result?.state==='failed'?<CircleAlert size={15}/>:<Workflow size={15}/>}
-          <strong data-testid="home-public-work-state">{label||(wb.result?L(resultLabels[wb.result.state][0],resultLabels[wb.result.state][1]):L('本轮运行状态','Last run status'))}</strong>
+          <strong data-testid="home-public-work-state">{label||(wb.result?resultLabel(wb.result,L):L('本轮运行状态','Last run status'))}</strong>
         </div>
         {wb.active&&wb.active.phase!=='review'&&<button data-testid="workbench-stop" type="button" className="vt-hover px-2 py-1 rounded flex items-center gap-1" onClick={()=>void wb.stop()}><Square size={11}/>{L('停止','Stop')}</button>}
       </div>
@@ -309,19 +366,29 @@ export function HomeWorkbench({controller:wb,status,cards,onSettings,onOpenProje
       </div>}
       {!wb.busy&&finalWorkspace&&<button type="button" data-testid="workbench-open-project" onClick={()=>void open(finalWorkspace,finalSession)} className="vt-hover rounded flex items-center gap-1 px-2 py-1.5">{L('打开关联项目','Open related project')}<ArrowUpRight size={12}/></button>}
     </section>;
+  const mascot=supervisorMascot({active:wb.active,pending:wb.pending,result:wb.result,archive:wb.isArchive,error:!!wb.error&&wb.events.length>0});
+  const pendingReply=wb.pending&&!wb.result&&!wb.isArchive;
+  const showMascotRow=!wb.isArchive&&(pendingReply||!!wb.active||mascot.pose==='success'||mascot.pose==='error'||mascot.pose==='cancel'||mascot.pose==='review'||wb.result?.receipt?.kind==='timeline-committed');
   const linkedProjects=Object.entries(wb.session?.workspaceSessions??{});
   const toggleActivity=()=>{
     if(activityOpen&&activityPanel.current?.contains(document.activeElement))activityToggle.current?.focus();
     setActivityOpen(v=>!v);
   };
   return <section data-testid="home-workbench" data-state={activeConversation?'conversation':'welcome'} className="flex-1 min-h-0 min-w-0 flex flex-col overflow-hidden">
-    <header data-testid="workbench-conversation-header" className="shrink-0 flex items-center justify-between gap-3 px-5 xl:px-8 min-h-[55px]" style={{borderBottom:'1px solid var(--stroke)',background:'var(--bg)'}}>
+    <header data-testid="workbench-conversation-header" className="home-conversation-header shrink-0 grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-3 px-5 xl:px-8 min-h-[64px]" style={{borderBottom:'1px solid var(--stroke)',background:'var(--bg)'}}>
       <div className="min-w-0">
         {wb.isArchive&&<div className="text-[10px]" style={{color:'var(--text-dim)'}}>{L('历史会话 · 只读','Archived · Read only')}</div>}
-        <div className="font-semibold text-[14px] truncate" title={sessionTitle}>{sessionTitle}</div>
+        <div className="font-semibold text-[14px] truncate flex items-center gap-1.5" title={sessionTitle}><span>{sessionTitle}</span></div>
         {wb.isArchive&&<button type="button" data-testid="workbench-return-main" disabled={wb.busy} onClick={()=>void wb.selectSession('')} className="vt-hover underline text-[11px]">{L('返回总 Agent','Return to Supervisor')}</button>}
       </div>
-      <button ref={activityToggle} type="button" data-testid="home-activity-toggle" aria-controls="home-activity-side" aria-expanded={activityOpen} onClick={toggleActivity} className="vt-hover rounded-md px-3 py-2 flex items-center gap-1.5 text-[12px]" title={L('目标、进度和活动','Goals, progress and activity')}>
+      <div data-testid="home-role-avatar" className="flex items-center justify-center gap-2 min-w-0" aria-label={L('总 Agent 当前状态','Supervisor current status')}>
+        <MascotStatus visual={wb.isArchive?idleMascot:mascot} scope="home-role-header" size={46} motion={false}/>
+        <div className="home-role-avatar-text min-w-0">
+          <strong className="block text-[12px] leading-tight">{L('总 Agent','Supervisor')}</strong>
+          <span className="block text-[10px] leading-tight truncate" style={{color:'var(--text-dim)'}}>{L(...(wb.isArchive?idleMascot:mascot).label)}</span>
+        </div>
+      </div>
+      <button ref={activityToggle} type="button" data-testid="home-activity-toggle" aria-controls="home-activity-side" aria-expanded={activityOpen} onClick={toggleActivity} className="justify-self-end vt-hover rounded-md px-3 py-2 flex items-center gap-1.5 text-[12px]" title={L('目标、进度和活动','Goals, progress and activity')}>
         {activityOpen?<PanelRightClose size={16}/>:<PanelRightOpen size={16}/>} {L('活动','Activity')}{(wb.active||wb.pending)&&<span role="status" className="rounded-full px-1.5 text-[10px]" style={{color:'var(--accent)'}}>{reviewing?L('待审阅','Review'):L('进行中','Running')}</span>}
       </button>
     </header>
@@ -336,20 +403,24 @@ export function HomeWorkbench({controller:wb,status,cards,onSettings,onOpenProje
             <p className="text-[13px] xl:text-[14px]" style={{color:'var(--text-dim)'}}>{L('把想法告诉总 Agent。','Tell your supervisor what you have in mind.')}</p>
           </header>{welcomeProjects}
         </div>}
-        {wb.session?.messages.map((m,i)=><div key={i} className={m.role==='user'?'flex justify-end':'flex justify-start'}>
+        {(groupedNotices.get(0)??[]).map(n=><NoticeBubble key={n.id} notice={n}/>)}
+        {wb.session?.messages.map((m,i)=><Fragment key={i}><div className={m.role==='user'?'flex justify-end':'flex justify-start'}>
           <article data-testid={'home-chat-'+m.role} className={'home-chat-bubble '+(m.role==='user'?'home-chat-user whitespace-pre-wrap break-words':'home-chat-assistant')}>
             {m.role==='user'?m.content:<><div className="home-chat-byline">{L('总 Agent','Supervisor')}</div><AgentMessageMarkdown text={m.content} tables/></>}
           </article>
-        </div>)}
+        </div>{(groupedNotices.get(i+1)??[]).map(n=><NoticeBubble key={n.id} notice={n}/>)}</Fragment>)}
         {pendingVisible&&<div className="flex justify-end"><div className="home-chat-bubble home-chat-user whitespace-pre-wrap break-words">{wb.pendingMessage!.text}<span className="block text-[10px] opacity-80">{L('正在提交请求','Submitting request')}</span></div></div>}
-        {wb.pending&&!wb.result&&!wb.isArchive&&<div className="flex justify-start" data-testid="home-reply-pending" role="status" aria-live="polite">
+        {(wb.session?.notices??[]).filter(n=>n.afterMessages>(wb.session?.messages.length??0)).map(n=><NoticeBubble key={n.id} notice={n}/>)}
+        {wb.session?.noticeStorageWarning&&<div role="alert" className="text-[12px] text-left" style={{color:'var(--text-dim)'}}>{L('部分消息通知无法保存或历史已达上限；现有记录保留，实际任务请在活动中核查。','Some notifications could not be saved or history is full. Existing records remain; check Activity for actual task status.')}</div>}
+        {showMascotRow&&<div className="flex justify-start" data-testid={pendingReply?'home-reply-pending':'home-mascot-result'} role="status" aria-live="polite">
           <div className="home-chat-bubble home-chat-assistant home-chat-pending">
-            <span>{wb.active?L('等待本轮回复','Waiting for reply'):L('正在提交请求','Submitting request')}</span>
-            <span aria-hidden="true" className="home-chat-pending-dots"><i/><i/><i/></span>
+            <MascotStatus visual={mascot} scope={'home:'+wb.composerKey} size={36}/>
+            <span>{L(...mascot.label)}</span>
+            {pendingReply&&mascot.pose!=='review'&&<span aria-hidden="true" className="home-chat-pending-dots"><i/><i/><i/></span>}
           </div>
         </div>}
         {wb.result&&wb.result.summary!==wb.session?.messages.at(-1)?.content&&<section data-testid="home-turn-notification" aria-label={L('本轮结果','Turn result')} role="status" className="rounded-xl px-4 py-3 text-[12px]" style={{background:'var(--panel)',border:'1px solid var(--stroke)'}}>
-          <strong>{L(resultLabels[wb.result.state][0],resultLabels[wb.result.state][1])}</strong>
+          <strong>{resultLabel(wb.result,L)}</strong>
           <div className="mt-1"><AgentMessageMarkdown text={wb.result.summary} tables/></div>
         </section>}
         {reviewing&&<button type="button" className="vt-hover rounded-lg px-3 py-2 text-left" onClick={()=>setActivityOpen(true)} style={{border:'1px solid var(--stroke)'}}>{L('真实草稿待审阅 · 打开活动','Draft awaits review · Open activity')}</button>}
@@ -365,6 +436,10 @@ export function HomeWorkbench({controller:wb,status,cards,onSettings,onOpenProje
           <button type="button" className="vt-hover rounded px-2 py-1" aria-label={L('收起活动','Collapse activity')} onClick={()=>{activityToggle.current?.focus();setActivityOpen(false);}}><PanelRightClose size={16}/></button>
         </div>
         {!wb.isArchive&&workMemoryPanel}
+        {!wb.isArchive&&wb.session&&<section className="my-2 space-y-1.5">
+          <button type="button" disabled={peeking} data-testid="home-task-status-peek" onClick={()=>void queryTaskStatus()} className="vt-hover rounded px-2 py-1.5 w-full text-left text-[12px]" style={{border:'1px solid var(--stroke)'}}>{peeking?L('正在读取…','Reading…'):L('查看实际任务进度','Check current task progress')}</button>
+          {peek?.homeId===wb.session.id&&<div data-testid="home-task-status-peek-result" role="status" className="rounded-md p-2 text-[12px] break-words" style={{background:'var(--raised)',color:peek.error?'var(--accent)':'var(--text)'}}><span>{peek.summary}</span><div className="text-[10px]" style={{color:'var(--text-dim)'}}>{L('查询时点','Checked at')} {new Date(peek.at).toLocaleTimeString()}</div></div>}
+        </section>}
         {statusCard}
         {!wb.busy&&linkedProjects.length>0&&<section aria-label={L('关联项目导演会话','Linked project director sessions')} className="space-y-2">
           <div className="text-[11px]" style={{color:'var(--text-dim)'}}>{L('关联项目','Linked projects')}</div>

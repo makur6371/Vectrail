@@ -108,7 +108,7 @@ async function withMock(fn){
    emit({role:'assistant',content:'Synthetic NSIS local session ready.'});emit({},'stop');res.end('data: [DONE]\n\n')
   }catch{unexpected=true;res.writeHead(400).end()}});
  await new Promise((r,j)=>{server.once('error',j);server.listen(state.mockPort,'127.0.0.1',r)});
- try{await fn();assert(calls>0&&authorized===calls&&!unexpected,'Real loopback model authentication was not verified');console.log('PASS synthetic loopback model Authorization matched (value not logged)')}
+ try{await fn(()=>calls);assert(calls>0&&authorized===calls&&!unexpected,'Real loopback model authentication was not verified');console.log('PASS synthetic loopback model Authorization matched (value not logged)')}
  finally{server.closeAllConnections();await new Promise(r=>server.close(r))}
 }
 function oldFacts(s){assert(s.project.assets.some(a=>samePath(a.path,state.media)),'Imported original reference lost');assert(s.project.clips.some(c=>c.kind==='text'&&(c.text?.string===legacyTitle||c.text===legacyTitle)),'Legacy title lost');assert(s.project.magicHistory?.some(x=>x.text===legacyPrompt),'Old persisted Magic history lost')}
@@ -159,7 +159,7 @@ async function run(){
  }else if(phase==='verify-default-uninstall-preservation'){
   assert(!fs.existsSync(exe),'Actual installed executable still present');projectPreserved();checkDurable();assertAdmissionEmpty();console.log('PASS actual default uninstall leaves project, media and durable profile byte-for-byte intact')
  }else if(phase==='verify-reinstalled'){
-  projectPreserved();checkDurable();await withMock(async()=>app(false,async c=>{
+  projectPreserved();checkDurable();await withMock(async modelCount=>app(false,async c=>{
    await checkLegacy(c);const {call,rpc,snapshot,preview}=c;
    const directory=await call('listProviders'),p=directory.profiles.find(x=>x.id===state.providerId);assert(p?.credentialStatus==='configured'&&directory.secureStorageAvailable===true&&directory.selected?.providerId===state.providerId&&!JSON.stringify(directory).includes(state.key),'Reinstalled DPAPI account missing or exposed');
    const old=await call('agentGetSession',state.sessionId);assert(old?.items.some(i=>i.kind==='user'&&i.text==='Synthetic actual native DPAPI history marker'),'Reinstalled native conversation missing');
@@ -183,11 +183,43 @@ async function run(){
    await until(async()=>evaluate('!!document.querySelector("[data-testid=workbench-model-menu] [role=option]")'),15000,'Native provider option unavailable');
    const expectedModel='vp:'+encodeURIComponent(state.providerId)+':'+encodeURIComponent(modernModel);
    assert(await evaluate('Array.from(document.querySelectorAll("[data-model-option]")).some(x=>x.dataset.modelOption==='+JSON.stringify(expectedModel)+')'),'Reinstalled configured model missing from new picker');
-   await evaluate('document.querySelector("[data-testid=workbench-model]").click();true');
+   assert(await evaluate('(()=>{const b=Array.from(document.querySelectorAll("[data-model-option]")).find(x=>x.dataset.modelOption===' + JSON.stringify(expectedModel) + ');if(!b||b.disabled)return false;b.click();return true})()'));
    await evaluate('document.querySelector("[data-testid=workbench-actions]").click();true');
    await until(async()=>evaluate('document.querySelector("[data-testid=workbench-mode]")?.value==="auto"'),15000,'Default Auto mode unavailable');
    await evaluate('document.querySelector("[data-testid=workbench-actions]").click();true');
    console.log('PASS actual installed new supervisor homepage, Auto default, configured provider picker and compact composer on native default profile');
+   const uiClick=async id=>{await until(async()=>evaluate('(()=>{const b=document.querySelector('+JSON.stringify('[data-testid='+id+']')+');if(!b||b.disabled)return false;b.click();return true})()'),15000,'Native UI click '+id);await wait(200);};
+   const sendText=async text=>{
+      assert(await evaluate('(()=>{const e=document.querySelector("[data-testid=home-task-input]");if(!e)return false;Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,"value").set.call(e,'+JSON.stringify(text)+');e.dispatchEvent(new Event("input",{bubbles:true}));return true})()'));
+      await uiClick('btn-home-start-agent');
+   };
+   await until(()=>evaluate('!!document.querySelector("[data-testid=home-role-avatar] [data-testid=mascot-status] img")?.naturalWidth'),15000,'Actual decoded installed supervisor role avatar');
+   const countBefore=modelCount(),projectsBefore=await call('listProjectWorkspaces'),savedBeforeAuto=hash(state.project);
+   const noticeIds=()=>evaluate('Array.from(document.querySelectorAll("[data-testid=home-host-notice]")).map(x=>x.dataset.noticeId)');
+   const beforeNotices=await noticeIds();
+   await sendText('Describe a safe read-only planning approach. Do not create or change anything.');
+   await until(()=>evaluate('document.querySelector("[data-testid=workbench-conversation]")?.textContent.includes("Synthetic NSIS local session ready.")&&!document.querySelector("[data-testid=home-reply-pending]")'),60000,'Actual installed Home Auto read-only reply');
+   assert.equal(modelCount(),countBefore+1,'Home Auto ordinary turn should make exactly one local inference');
+   assert.deepEqual((await call('listProjectWorkspaces')).map(r=>[r.workspaceId,r.filePath,r.title]).sort(),projectsBefore.map(r=>[r.workspaceId,r.filePath,r.title]).sort(),'Read-only Home conversation modified workspace identity');assert.equal(hash(state.project),savedBeforeAuto,'Read-only Home changed saved project bytes');
+   await until(async()=>{const rows=await noticeIds();return rows.length>beforeNotices.length&&new Set(rows).size===rows.length},15000,'Actual independent host notification');
+   assert(await evaluate('!!document.querySelector("[data-testid=home-host-notice][data-kind=received]")'),'Missing true received host notice');
+   const directCount=modelCount(),name='Native Review Empty '+crypto.randomUUID().slice(0,8);
+   const context=await call('getProjectWorkspaceContext'),relative=path.relative(process.env.USERPROFILE,context.defaultParent);
+   assert(relative&&!relative.startsWith('..'+path.sep)&&relative!=='..'&&!path.isAbsolute(relative),'Refusing fixture create outside hosted runner profile');
+   await sendText('Create a new empty project named '+name);
+   let direct;await until(async()=>{const refs=await call('listProjectWorkspaces');direct=refs.find(x=>x.title===name);return !!direct?.filePath},30000,'Real installed direct project creation');
+   const loc=path.relative(context.defaultParent,direct.filePath);assert(loc&&!loc.startsWith('..'+path.sep)&&loc!=='..'&&!path.isAbsolute(loc));
+   const bytes=fs.readFileSync(direct.filePath),empty=JSON.parse(bytes.toString());assert.deepEqual(empty.clips,[]);assert.deepEqual(empty.assets,[]);
+   await until(()=>evaluate('document.querySelector("[data-testid=workbench-conversation]")?.textContent.includes("No model was called.")&&!document.querySelector("[data-testid=home-reply-pending]")'),15000,'Real saved direct creation receipt');
+   assert.equal(modelCount(),directCount);assert.equal((await call('listProjectWorkspaces')).length,projectsBefore.length+1);
+   await sendText('Create a new empty project named '+name);
+   await until(()=>evaluate('document.querySelector("[data-testid=workbench-conversation]")?.textContent.includes("Could not confirm creation of the empty project:")&&!document.querySelector("[data-testid=home-reply-pending]")'),15000,'Real installed duplicate refuses');
+   assert.equal(modelCount(),directCount);assert.equal((await call('listProjectWorkspaces')).length,projectsBefore.length+1);assert.deepEqual(fs.readFileSync(direct.filePath),bytes);
+   await uiClick('home-nav-settings');await uiClick('settings-nav-general');await uiClick('settings-theme-light');
+   await until(()=>evaluate('getComputedStyle(document.documentElement).colorScheme==="light"'),15000,'Actual installed light theme');
+   await uiClick('settings-theme-dark');await until(()=>evaluate('getComputedStyle(document.documentElement).colorScheme==="dark"'),15000,'Actual installed dark theme');
+   assert(await evaluate('!!document.querySelector("[data-testid=settings-theme-light]")&&!!document.querySelector("[data-testid=settings-theme-dark]")'),'Two theme choices absent');
+   console.log('PASS actual installed Home role art, Auto read-only localhost reply and received notice, local direct create and duplicate safeguards with zero model calls, real dual themes');
 
   }));
   sameFile(state.media,state.mediaHash,'Original media');console.log('PASS Windows default AppData actual 1.3.2→2.0→uninstall→reinstall including DPAPI and real project');

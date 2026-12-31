@@ -49,10 +49,8 @@ import { TemplateStudio } from './TemplateStudio';
 import { ModelsProvidersPanel } from './ModelsProvidersPanel';
 
 const THEME_LABELS_ZH: Record<AppThemeName, string> = {
-  dark: '深黑',
-  grey: '深灰',
-  amber: '琥珀',
-  light: '浅白',
+  dark: '深色',
+  light: '浅色',
 };
 
 const SHORTCUT_LABELS_ZH: Record<ShortcutActionId, string> = {
@@ -1776,7 +1774,7 @@ export const SettingsModal: React.FC<{
                           style={chipStyle(selected)}
                         >
                           {selected && <Check size={11} />}
-                          {locale === 'zh' ? THEME_LABELS_ZH[name] : name}
+                          {locale === 'zh' ? THEME_LABELS_ZH[name] : name==='dark'?'Dark':'Light'}
                         </button>
                       );
                     })}

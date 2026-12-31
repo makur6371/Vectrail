@@ -371,3 +371,24 @@ input[type="checkbox"] {
 @media(prefers-reduced-motion:reduce){.home-chat-pending-dots i{animation:none;opacity:.8;}}
 
 .home-chat-assistant:has(.home-markdown-table-scroll),.home-chat-assistant:has(pre){width:100%;max-width:96%;}
+
+/* Director composer mirrors the Home composite focus treatment. Keep
+ * accessible keyboard outlines for its actual buttons and model selector. */
+.director-chat-composer {
+  border-radius: 14px;
+  background: var(--sheet-field);
+  border: 1px solid var(--sheet-field-stroke);
+}
+.director-chat-composer:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+.director-chat-composer textarea[data-testid="agent-prompt-input"]:focus,
+.director-chat-composer textarea[data-testid="agent-prompt-input"]:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
+/* Compact fixed identity, outside the independently scrolling conversation. */
+@media(max-width:920px){.home-conversation-header{column-gap:6px;padding-inline:12px;min-height:58px}.home-role-avatar-text{max-width:84px}}
+@media(max-width:620px){.home-role-avatar-text{display:none}}

@@ -104,7 +104,7 @@ describe('reinstall simulation and preference origin migration',()=>{
    const owned=path.join(root,'owned-project');fs.mkdirSync(owned);fs.writeFileSync(path.join(owned,'video.mp4'),'synthetic original');
    // Fake removal only, explicitly created install dir. Never execute NSIS.
    fs.rmSync(install,{recursive:true,force:true});fs.mkdirSync(reinstall);fs.writeFileSync(path.join(reinstall,'app.exe'),'new test application');
-   expect(readUiPreferences()).toEqual({ok:true,values:{'vectrail.locale.v1':'zh','vectrail.theme.v1':'grey'}});
+   expect(readUiPreferences()).toEqual({ok:true,values:{'vectrail.locale.v1':'zh','vectrail.theme.v1':'dark'}});
    expect(fs.readFileSync(generated,'utf8')).toBe('test original');expect(fs.readFileSync(path.join(owned,'video.mp4'),'utf8')).toBe('synthetic original');
  });
  it('legacy browser preference migrates to fixed profile, then another origin sees same data; raw conversation excluded',async()=>{
@@ -119,12 +119,12 @@ describe('reinstall simulation and preference origin migration',()=>{
    },setTimeout,clearTimeout,addEventListener:(key:string,fn:()=>void)=>{listeners.set(key,fn);},dispatchEvent:()=>true});
    try{
      bind(first);vi.resetModules();const a=await import('../src/renderer/uiPreferences');
-     expect(a.durableLocalStorage.getItem('vectrail.theme.v1')).toBe('amber');
+     expect(a.durableLocalStorage.getItem('vectrail.theme.v1')).toBe('dark');
      expect(a.durableLocalStorage.getItem('vectrail.magicRecords.v1')).toBe('private history');
      listeners.get('beforeunload')?.(); // simulate closing old portable origin
-     expect(readUiPreferences()).toEqual({ok:true,values:{'vectrail.theme.v1':'amber'}});
+     expect(readUiPreferences()).toEqual({ok:true,values:{'vectrail.theme.v1':'dark'}});
      const next=makeLegacy({});bind(next);vi.resetModules();const b=await import('../src/renderer/uiPreferences');
-     expect(b.durableLocalStorage.getItem('vectrail.theme.v1')).toBe('amber');
+     expect(b.durableLocalStorage.getItem('vectrail.theme.v1')).toBe('dark');
      expect(b.durableLocalStorage.getItem('vectrail.magicRecords.v1')).toBeNull();
      b.durableLocalStorage.removeItem('vectrail.theme.v1');listeners.get('beforeunload')?.();
      expect(readUiPreferences()).toEqual({ok:true,values:{'vectrail.theme.v1':null}});

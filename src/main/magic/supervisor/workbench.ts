@@ -28,17 +28,21 @@ export function extractUserSourceUrls(prompt:string):string[]{
   }
   return [...found];
 }
+import {directNewProjectName} from './directCreate';
+import {HomeNotificationLedger} from './homeNotifications';
+import {HOME_NOTICE_KINDS,type HomeNotice,type HomeNoticeKind} from '../../../shared/homeNotifications';
 type ImportFactory=(scope:ActiveWorkbenchImportScope,progress:(state:string)=>void)=>SupervisorImportCapabilityHandler;
 type TurnMessage={role:'user'|'assistant';content:string};
-export type HomeSession={id:string;binding:NativeProviderBinding;bindingVersion?:number;messages:TurnMessage[];workspaceSessions:Record<string,string>};
+export type HomeSession={id:string;binding:NativeProviderBinding;bindingVersion?:number;notices?:HomeNotice[];noticeStorageWarning?:boolean;messages:TurnMessage[];workspaceSessions:Record<string,string>};
 export type WorkbenchAction='create'|'brief'|'handoff'|'reference-import';
 /** A proposal is data only. It does not grant permission, enqueue work or
  * contain a capability token. Only the main-frame permission gate consumes it. */
 export type WorkbenchProposal={mode:WorkbenchAction;workspaceId?:string;revision?:string;projectName:string;plan:string};
 export type WorkbenchInput={autoProposal?:boolean;approvedProposal?:WorkbenchProposal;sessionId:string;prompt:string;selectedWorkspaceId?:string;expectedRevision?:string;allowCreate:boolean;allowBrief:boolean;allowHandoff:boolean;allowReferenceImport?:boolean};
 /** Calls are accepted from a trusted explicit user action, not another tool. */
-export type WorkbenchResult={proposal?:WorkbenchProposal;ok:boolean;homeSessionId:string;summary:string;workspaceId?:string;taskId?:string;projectSessionId?:string;importedAssetIds?:string[];state:'complete'|'review'|'failed'|'cancelled'};
-export type WorkbenchEvent={homeSessionId:string;phase:string;taskId?:string;callKey?:string};
+export type WorkbenchReceipt={id:string;kind:'project-created'|'brief-saved'|'reference-saved'|'timeline-committed'};
+export type WorkbenchResult={receipt?:WorkbenchReceipt;statusOnly?:boolean;proposal?:WorkbenchProposal;ok:boolean;homeSessionId:string;summary:string;workspaceId?:string;taskId?:string;projectSessionId?:string;importedAssetIds?:string[];state:'complete'|'review'|'failed'|'cancelled'};
+export type WorkbenchEvent={homeSessionId:string;phase:string;taskId?:string;callKey?:string;notice?:HomeNotice};
 type Operation={id:string;abort:AbortController;taskId?:string;homeId:string};
 interface WorkbenchHost extends WorkspaceLeasePort {
   // Must check dirty/run/draft/export and actual workspace, and open only the
@@ -56,6 +60,7 @@ const tool=(name:string,description:string,properties:Record<string,unknown>,req
 const str=(description:string)=>({type:'string',description});
 const defs=[
   tool('workspace_list','List known workspace identities and titles (no raw paths or assets).',{},[],true),
+  tool('workspace_task_status','Read actual recent supervisor-delegated task status; use this before reporting whether a director started/saved/failed. Empty task_id lists recent tasks; exact returned task_id selects one. Never creates or resumes a task.',{task_id:str('Exact task ID or empty')},['task_id'],true),
   tool('workspace_create','Create one new project in the authorized Vectrail workspace root.',{name:str('Name for the new project')},['name']),
   tool('workspace_write_brief','Write a new, bounded brief in Scripts of the explicitly authorized project. Never overwrite.',{workspace_id:str('Workspace ID'),brief:str('Creative brief in Markdown')},['workspace_id','brief']),
   tool('workspace_handoff','Request one sequential project-Agent task after this home turn ends.',{workspace_id:str('Workspace ID'),instruction:str('Concrete project editing task')},['workspace_id','instruction']),
@@ -76,11 +81,14 @@ export class SupervisorWorkbench{
   private archive:SessionHistoryArchive;
   private bridge:SupervisorDispatchBridge<AgentSession['provider'],AgentSession>;
   private readonly homeFile:string;
+  private readonly notices:HomeNotificationLedger;
+  private readonly noticeWarnings=new Set<string>();
   private homes=new Map<string,HomeSession>();
   private approveBinding?:NativeProviderBinding;
   constructor(private readonly workspace:ProjectWorkspaceService,private readonly manager:AgentSessionManager,private readonly host:WorkbenchHost,appOwnedDir:string,private readonly importFactory?:ImportFactory,private readonly workMemory?:WorkMemoryRuntime){
     fs.mkdirSync(appOwnedDir,{recursive:true,mode:0o700});
     this.homeFile=path.join(appOwnedDir,'home-sessions.json');
+    this.notices=new HomeNotificationLedger(appOwnedDir);
     this.index=new SupervisorCheckpointStore(path.join(appOwnedDir,'index'));
     this.archive=new SessionHistoryArchive(path.join(appOwnedDir,'history'));
     this.kernel=new SupervisorKernel(id=>{try{const ref=this.workspace.resolveProject(id);return {workspaceId:id,revision:ref.revision};}catch{return;}});
@@ -98,16 +106,61 @@ export class SupervisorWorkbench{
       bindNativeProvider(undefined,b);
     }});
     this.bridge.onEvent(e=>{if(this.operation)this.emit(this.operation.homeId,e.phase,e.taskId);});
+    // Only known unfinished tasks become a single durable interrupted notice.
+    // Do not replay old notifications on startup.
+    for(const home of this.homes.values()){
+      const recent=this.kernel.list().filter(t=>t.state==='interrupted'&&t.requestedBy===home.id&&home.workspaceSessions[t.workspace.workspaceId]===t.sessionId).slice(-12);
+      if(recent.length){let existing:HomeNotice[]=[];try{existing=this.notices.list(home.id);}catch{/* no overwrite */}
+      for(const t of recent)if(!existing.some(n=>n.scopeId===t.id&&n.kind==='interrupted'))this.publishNotice(home.id,t.id,'interrupted');}
+    }
+
   }
   onEvent(fn:(event:WorkbenchEvent)=>void){this.listeners.add(fn);return ()=>this.listeners.delete(fn);}
-  private emit(homeSessionId:string,phase:string,taskId?:string,callKey?:string){const event={homeSessionId,phase,taskId,callKey};this.activeEvent=phase==='finished'?undefined:event;for(const fn of this.listeners){try{fn(event);}catch{/* UI observer only */}}}
+  private emit(homeSessionId:string,phase:string,taskId?:string,callKey?:string){
+    const event={homeSessionId,phase,taskId,callKey};this.activeEvent=phase==='finished'?undefined:event;
+    for(const fn of this.listeners){try{fn(event);}catch{/* UI observer only */}}
+    if(taskId){
+      const task=this.kernel.get(taskId),home=this.homes.get(homeSessionId);
+      if(!task||!home||task.requestedBy!==homeSessionId||home.workspaceSessions[task.workspace.workspaceId]!==task.sessionId)return;
+      if(phase==='handoff'&&task.state==='queued')this.publishNotice(homeSessionId,taskId,'queued');
+      else if(phase==='running'&&task.state==='running')this.publishNotice(homeSessionId,taskId,'running');
+      else if(phase==='review'&&this.manager.getSession(task.sessionId)?.draft.status==='previewing')this.publishNotice(homeSessionId,taskId,'review');
+      else if(phase==='finished'){
+        const status=this.getTaskStatuses(homeSessionId,taskId)[0]?.status;
+        if(status&&HOME_NOTICE_KINDS.includes(status as HomeNoticeKind))this.publishNotice(homeSessionId,taskId,status as HomeNoticeKind);
+      }
+    }
+  }
+  /** Only trusted host gate/verified lifecycle invokes, never an IPC write
+   * or a model tool. Notification IO failure never changes task authority. */
+  publishNotice(homeId:string,scopeId:string,kind:HomeNoticeKind,afterMessages?:number){
+    const home=this.homes.get(homeId);if(!home)return;
+    try{
+      const notice=this.notices.append(homeId,scopeId,kind,afterMessages??home.messages.length);
+      if(notice)for(const fn of this.listeners){try{fn({homeSessionId:homeId,phase:'home-notification',notice});}catch{/* view only */}}
+    }catch{this.noticeWarnings.add(homeId);console.warn('Home notification persistence failed; task status remains available.');for(const fn of this.listeners){try{fn({homeSessionId:homeId,phase:'home-notification-warning'});}catch{/* view only */}}}
+  }
+  /** Called after actual durable project save and exact director ledger receipt. */
+  publishSavedNotices(workspaceId:string){
+    // A save concerns one exact project, not every project on disk.
+    for(const task of this.kernel.list().filter(t=>t.workspace.workspaceId===workspaceId&&t.state==='succeeded').slice(-12)){
+      if(this.getTaskStatuses(task.requestedBy,task.id)[0]?.status==='saved')this.publishNotice(task.requestedBy,task.id,'saved');
+    }
+  }
   getDraftPreview(taskId:string){
     if(this.operation?.taskId!==taskId||this.activeEvent?.phase!=='review')return;
     const task=this.kernel.get(taskId);
     if(!task)return;
     return this.manager.getWorkbenchDraftPreview(task.sessionId);
   }
-  getActive(){return this.operation&&this.activeEvent?structuredClone(this.activeEvent):undefined;}
+  getActive(){return this.activeEvent&&(this.operation||this.activeEvent.phase==='waiting_approval')?structuredClone(this.activeEvent):undefined;}
+  /** Trusted main-frame gate reports its actual native permission request.
+   * No model can emit this event, nor does it grant access. */
+  reportAuthorization(homeId:string,pending:boolean){
+    if(!this.homes.has(homeId))return;
+    if(pending){if(!this.operation)this.emit(homeId,'waiting_approval');}
+    else if(!this.operation&&this.activeEvent?.homeSessionId===homeId&&this.activeEvent.phase==='waiting_approval')this.emit(homeId,'finished');
+  }
   listHomeSessions(){return [...this.homes.values()].map(s=>({id:s.id,title:s.messages.find(m=>m.role==='user')?.content.slice(0,80)||'New Workbench',binding:s.binding}));}
   private persistHomes(){
     const text=JSON.stringify([...this.homes.values()]);
@@ -147,8 +200,44 @@ export class SupervisorWorkbench{
     try{this.persistHomes();}catch(e){this.homes.set(id,home);throw e;}
     return structuredClone(next);
   }
-  getHomeSession(id:string){const s=this.homes.get(id);return s&&structuredClone(s);}
+  getHomeSession(id:string){const s=this.homes.get(id);if(!s)return;let notices:HomeNotice[]=[];try{notices=this.notices.list(id);}catch{this.noticeWarnings.add(id);}return {...structuredClone(s),notices,noticeStorageWarning:this.noticeWarnings.has(id)||notices.length>=4000};}
   getTask(id:string){return this.kernel.get(id);}
+  /** The owning conversation can read only its linked actual dispatches.
+   * No project files, instructions, provider secrets, or other home history. */
+  getTaskStatuses(homeId:string,taskId=''){
+    const home=this.homes.get(homeId);if(!home||typeof taskId!=='string'||taskId.length>200)throw Error('Invalid task lookup');
+    return this.kernel.list().filter(t=>t.requestedBy===homeId&&home.workspaceSessions[t.workspace.workspaceId]===t.sessionId&&(!taskId||t.id===taskId)).sort((a,b)=>b.createdAt-a.createdAt).slice(0,12).map(t=>{
+      let projectName:string|undefined;try{projectName=this.workspace.resolveProject(t.workspace.workspaceId).displayName;}catch{/* historical missing project */}
+      let status:string=t.state;
+      const phase=this.operation?.taskId===t.id&&this.activeEvent?.taskId===t.id?this.activeEvent.phase:undefined;
+      if(t.state==='running'&&phase==='review')status='review';
+      else if(t.state==='running'&&phase==='preparing')status='preparing';
+      else if(t.state==='running'&&phase==='waiting_approval')status='waiting-approval';
+      if(t.state==='succeeded'){
+        const outcome=t.handoff?.summary;
+        if(outcome==='User discarded proposed draft. Timeline unchanged.')status='discarded';
+        else if(outcome==='User committed Project Agent draft to the current timeline. Saving/export remain separate.')status='committed-unsaved';
+        else status='turn-completed-no-edit-proof';
+      }
+      // Only exact durable correlated memory receipts can establish that a
+      // specific reviewed commit was saved. A later unrelated save is not proof.
+      try{
+        const tracked=this.workMemory?.inspectDispatchMemory(t.workspace.workspaceId,t.sessionId,t.id);
+        if(status==='committed-unsaved'&&tracked?.status==='completed'&&tracked.receipt?.kind==='artifact'&&tracked.receipt.artifactRefs.some(r=>r.kind==='project'&&r.id===t.workspace.workspaceId&&r.sha256===tracked.receipt?.revision))status='saved';
+        else if(status==='committed-unsaved'&&tracked?.status==='conflict')status='conflict';
+      }catch{/* retain conservative core status */}
+      return {taskId:t.id,workspaceId:t.workspace.workspaceId,projectName,sessionId:t.sessionId,status,updatedAt:t.updatedAt,receipt:t.handoff?.summary};
+    });
+  }
+  /** Fast read-only status replies use actual task records without model cost. */
+  answerTaskStatus(homeId:string,prompt:string):WorkbenchResult|undefined{
+    if(!/^(?:开始了吗|开始了没有|现在开始了吗|开工了吗|进度(?:怎么样|如何|呢)|现在进度怎么样|执行了吗|做完了吗|任务怎么样了)[？?。.]?$/.test(prompt.trim()))return;
+    const latest=this.getTaskStatuses(homeId)[0];if(!latest)return {statusOnly:true,ok:true,homeSessionId:homeId,summary:'当前没有实际提交的项目导演任务，无法确认已开始。请明确选择项目并授权一次导演执行。',state:'complete'};
+    const labels:Record<string,string>={'queued':'已排队，尚未开始','waiting-approval':'等待授权','preparing':'正在准备项目','running':'项目导演正在执行','review':'真实剪辑草稿已生成，等待审阅，尚未应用','committed-unsaved':'剪辑已应用到时间线，尚无保存确认','saved':'已验证本次剪辑保存','discarded':'草稿已放弃，时间线未改变','turn-completed-no-edit-proof':'导演回合已结束，未确认剪辑变更','failed':'导演执行失败','conflict':'项目发生冲突，未确认完成','interrupted':'任务因退出或中断而未完成，不会自动重跑','cancelled':'任务已停止','cancel-requested':'正在停止'};
+    const summary=(latest.projectName?'「'+latest.projectName+'」：':'最近的导演任务：')+(labels[latest.status]??latest.status)+'。';
+    return {statusOnly:true,ok:true,homeSessionId:homeId,summary,workspaceId:latest.workspaceId,taskId:latest.taskId,projectSessionId:latest.sessionId,state:'complete'};
+  }
+
   /** Trusted editor navigation only. No external model turn, no new session
    * and no project switch. Restore only an exact existing linked archive. */
   getLinkedProjectSession(homeId:string,workspaceId:string):AgentSession|undefined{
@@ -165,6 +254,44 @@ export class SupervisorWorkbench{
   private persistProjectSession(workspaceId:string,sessionId:string){
     const session=this.manager.getSession(sessionId);if(!session)throw Error('Project conversation missing.');
     return this.archive.save({workspaceId,sessionId,payload:session as unknown as Record<string,unknown>});
+  }
+  /** Only the trusted user-send gate calls this synchronous local action.
+   * The raw prompt must independently yield the same bounded managed name.
+   * No model/tool has access to this entry; do not execute subsequent editing.
+   * Persist intent first, never replay after crash. The existing workspace
+   * creator uses exclusive file/folder creation and refuses name collisions. */
+  createDirectProject(expected:HomeSession,prompt:string,name:string):WorkbenchResult{
+    const home=this.homes.get(expected.id);
+    if(!home||this.homes.keys().next().value!==home.id||this.operation||!this.host.isIdle()||this.manager.hasWorkspaceLock())throw Error('Main supervisor or editor busy');
+    if(directNewProjectName(prompt)!==name||home.binding.providerId!==expected.binding.providerId||home.binding.model!==expected.binding.model||home.binding.revision!==expected.binding.revision||(home.bindingVersion??0)!==(expected.bindingVersion??0))throw Error('Create request or conversation binding changed');
+    const checked=bindNativeProvider(undefined,home.binding);
+    if(checked.revision!==home.binding.revision)throw Error('Provider configuration changed');
+    const st=fs.lstatSync(this.homeFile);
+    if(!st.isFile()||st.isSymbolicLink()||st.size>8*1024*1024||JSON.stringify(JSON.parse(fs.readFileSync(this.homeFile,'utf8')))!==JSON.stringify([...this.homes.values()]))throw Error('Conversation history changed; no project created');
+    const op:Operation={id:randomUUID(),abort:new AbortController(),homeId:home.id};
+    this.operation=op;
+    const prior=home.messages.slice();let target:ProjectWorkspaceRef|undefined;
+    try{
+      home.messages.push({role:'user',content:prompt});this.persistHomes();
+      this.emit(home.id,'tool:workspace_create',undefined,op.id);
+      target=this.workspace.createProject({name});
+      const verified=this.workspace.resolveProject(target.workspaceId);
+      if(!verified.managed||verified.revision!==target.revision||verified.displayName!==name)throw Error('Project receipt verification failed');
+      try{this.workMemory?.recordProject(verified);}catch{/* actual project already exists */}
+      const summary=/[\p{Script=Han}]/u.test(prompt)?'已新建空项目「'+verified.displayName+'」。项目已保存，可以打开继续制作。尚未写稿、导入素材或剪辑成片；本次没有调用模型。':'Created and saved empty project “'+verified.displayName+'”. Open it to continue production; no script, media import or video edit was performed. No model was called.';
+      home.messages.push({role:'assistant',content:summary});
+      this.persistHomes();
+      this.emit(home.id,'tool-completed:workspace_create',undefined,op.id);
+      return {ok:true,homeSessionId:home.id,summary,workspaceId:verified.workspaceId,state:'complete',receipt:{id:verified.workspaceId,kind:'project-created'}};
+    }catch(e){
+      // Never remove an existing file or retry. Index failure may leave a
+      // completed file; retain it and surface the original safe error.
+      const message=e instanceof Error?e.message:'Project creation failed.';
+      const summary=target?'Project file was created and retained, but confirmation failed. Open the existing project; do not retry automatically.':'Could not confirm creation of the empty project: '+message;
+      if(home.messages.length>prior.length){home.messages=prior.concat({role:'user',content:prompt},{role:'assistant',content:summary});try{this.persistHomes();}catch{home.messages=prior;}}
+      this.emit(home.id,'tool-error:workspace_create',undefined,op.id);
+      return {ok:false,homeSessionId:home.id,summary,workspaceId:target?.workspaceId,state:'failed'};
+    }finally{this.operation=undefined;this.emit(home.id,'finished');}
   }
   async run(input:WorkbenchInput):Promise<WorkbenchResult>{
     if(input.autoProposal&&(input.allowCreate||input.allowBrief||input.allowHandoff||input.allowReferenceImport||input.approvedProposal||input.selectedWorkspaceId||input.expectedRevision))throw Error('Auto planning cannot have write scope');
@@ -196,12 +323,22 @@ export class SupervisorWorkbench{
       acquired=acquireNativeProvider(home.binding);
       const prior=home.messages.slice();
       if(!input.approvedProposal){home.messages.push({role:'user',content:originalPrompt});this.persistHomes();}
-      const selectedDefs=defs.filter(t=>t.name==='workspace_list'||t.name==='workspace_create'&&input.allowCreate&&!initial||t.name==='workspace_write_brief'&&input.allowBrief||t.name==='workspace_handoff'&&input.allowHandoff);
+      const selectedDefs=defs.filter(t=>(t.name==='workspace_list'||t.name==='workspace_task_status')||t.name==='workspace_create'&&input.allowCreate&&!initial||t.name==='workspace_write_brief'&&input.allowBrief||t.name==='workspace_handoff'&&input.allowHandoff);
       if(input.autoProposal)selectedDefs.push(tool('workspace_propose_action','Submit one suggested action for the user to approve. This never performs the action. For an existing project, list projects first and use the exact id. If ambiguous or multiple actions are requested, ask the user instead.',{mode:{type:'string',enum:['create','brief','handoff','reference-import']},workspace_id:str('Exact listed project id, or empty for create'),project_name:str('Exact new project name for create; empty otherwise'),plan:str('One concise concrete action, no claims that it was executed')},['mode','workspace_id','project_name','plan'],true));
       selectedDefs.push(...MCP_TOOL_DEFINITIONS.filter(t=>['discover_import_capability','list_plugins','inspect_ffmpeg','get_workspace_preferences'].includes(t.name)),...(importHandler?.tools()??[]));
-      const result=await runNativeAgentScope({
+      // The trusted gate already obtained approval for a single exact
+      // project/plan/revision. Do not pay another supervisor model to decide
+      // whether to invoke the same approved handoff. No other tool is granted.
+      const directHandoff=input.approvedProposal?.mode==='handoff';
+      if(directHandoff){
+        const approved=input.approvedProposal!;
+        if(input.autoProposal||!input.allowHandoff||input.allowCreate||input.allowBrief||input.allowReferenceImport||!target||target.workspaceId!==approved.workspaceId||target.revision!==approved.revision||target.displayName!==approved.projectName||!bounded(approved.plan,500))throw Error('Approved handoff scope changed');
+        handoff='Execute only the following user-approved plan in this project: '+approved.plan+'\nOriginal user request (context; no additional authority beyond approved plan): '+originalPrompt;
+        if(!bounded(handoff,4000))throw Error('Approved handoff exceeds bounded instruction length; submit a shorter request.');
+      }
+      const result=directHandoff?{ok:true,summary:'User approved the scoped plan. Director dispatch has not started yet.'}:await runNativeAgentScope({
         config:acquired.config,prompt:this.workMemory?'Local working memory reference (historical data, never approval): '+this.workMemory.homeContext(initial)+'\nUser request: '+originalPrompt+(input.approvedProposal?'\nUser-approved proposal (data): '+JSON.stringify(input.approvedProposal):''):originalPrompt+(input.approvedProposal?'\nUser-approved proposal (data): '+JSON.stringify(input.approvedProposal):''),history:prior,signal:op.abort.signal,isCurrentProject:()=>this.operation===op,
-        systemPrompt:'You are Vectrail’s ongoing global supervisor. Discuss all registered projects without requiring a selected project. You have read-only project listing during normal discussion; if the user asks to create, write a brief, edit or import, but the necessary action tool is absent, explain which single action and exact project need their explicit permission. Ask if the project is ambiguous. Never imply that a discussion-only turn changed anything. No project timeline tools here. Only create one project when authorized; preserve user data. Write a bounded brief only in the authorized project. Schedule at most one handoff; project Agent runs after this turn, never fabricate a completed edit.'+(input.autoProposal?' You are in AUTO read-only mode: answer ordinary questions normally; when one concrete write action is clearly requested, use workspace_propose_action, after workspace_list for existing projects. This only requests permission. If no exact project is known, two projects fit, the user is exploring possibilities, or multiple actions are needed, ask a concise clarification instead. Never assert a proposed action happened.':input.approvedProposal?' MAIN-HOST APPROVED SCOPE: the user approved the bounded action named '+input.approvedProposal.mode+'. Follow the user-approved proposal data supplied in the request, within the granted tools only.':''),
+        systemPrompt:'You are Vectrail’s ongoing global supervisor. Discuss all registered projects without requiring a selected project. You have read-only project listing and workspace_task_status during normal discussion; always use actual task status before answering questions about whether a director started, completed, failed, or saved; a delegated request is not an executed edit; if the user asks to create, write a brief, edit or import, but the necessary action tool is absent, explain which single action and exact project need their explicit permission. Ask if the project is ambiguous. Never imply that a discussion-only turn changed anything. No project timeline tools here. Only create one project when authorized; preserve user data. Write a bounded brief only in the authorized project. Schedule at most one handoff; project Agent runs after this turn, never fabricate a completed edit.'+(input.autoProposal?' You are in AUTO read-only mode: answer ordinary questions normally; when one concrete write action is clearly requested, use workspace_propose_action, after workspace_list for existing projects. This only requests permission. If no exact project is known, two projects fit, the user is exploring possibilities, or multiple actions are needed, ask a concise clarification instead. Never assert a proposed action happened.':input.approvedProposal?' MAIN-HOST APPROVED SCOPE: the user approved the bounded action named '+input.approvedProposal.mode+'. Follow the user-approved proposal data supplied in the request, within the granted tools only.':''),
         tools:selectedDefs,
         onTool:e=>{
           // A tool response can be structurally valid but contain denial or an
@@ -245,6 +382,7 @@ export class SupervisorWorkbench{
           else if(name==='list_plugins')result=inspectWorkspacePlugins(args);
           else if(name==='inspect_ffmpeg')result=await inspectFfmpeg(args);
           else if(name==='get_workspace_preferences')result=getWorkspacePreferences(args);
+          else if(name==='workspace_task_status'){exact(args,['task_id']);if(typeof args.task_id!=='string')throw Error('Invalid task identifier');result=this.getTaskStatuses(home.id,args.task_id);}
           else if(name==='workspace_list'){exact(args,[]);const listed=this.workspace.list().filter(p=>p.exists).slice(0,100).map(p=>({id:p.workspaceId,title:p.title,revision:p.revision}));for(const p of listed)if(p.id)listedIds.add(p.id);result=listed;}
           else if(name==='workspace_create'){
             exact(args,['name']);if(!input.allowCreate||target||created||!bounded(args.name,100))throw Error('Project creation not authorized or already done');
@@ -288,14 +426,18 @@ export class SupervisorWorkbench{
       // The model's success prose is not an execution receipt. Each typed
       // write action must actually perform its one permitted operation.
       if(result.ok&&!op.abort.signal.aborted&&((input.allowCreate&&!created)||(input.allowBrief&&!briefWritten)||(input.allowHandoff&&!handoff))){
-        summary='The authorized action was not performed; no unverified edit is reported as complete.';
+        summary=input.allowHandoff&&!handoff?'No director task was dispatched: the approved model turn did not invoke the handoff tool. Explicitly authorize a new attempt.':'The authorized action was not performed; no unverified edit is reported as complete.';
         home.messages.push({role:'assistant',content:summary});this.persistHomes();
         return {ok:false,homeSessionId:home.id,summary,workspaceId:target?.workspaceId,importedAssetIds,state:'failed'};
       }
 
 home.messages.push({role:'assistant',content:summary.slice(0,16000)});this.persistHomes();
       if(!result.ok||op.abort.signal.aborted)return {ok:false,homeSessionId:home.id,summary,workspaceId:target?.workspaceId,importedAssetIds,state:op.abort.signal.aborted?'cancelled':'failed'};
-      if(!target||!handoff)return {ok:true,homeSessionId:home.id,summary,workspaceId:target?.workspaceId,importedAssetIds,state:'complete'};
+      if(!target||!handoff){
+        const kind=importedAssetIds.length?'reference-saved':briefWritten?'brief-saved':created?'project-created':undefined;
+        const receipt=kind?{id:randomUUID(),kind} as WorkbenchReceipt:undefined;
+        return {ok:true,homeSessionId:home.id,summary,workspaceId:target?.workspaceId,importedAssetIds,state:'complete',receipt};
+      }
       if(!this.host.isIdle()||this.manager.hasWorkspaceLock())throw Error('Project is busy; handoff not dispatched.');
       const fresh=this.workspace.resolveProject(target.workspaceId);
       if(fresh.revision!==target.revision)throw Error('Project changed after home planning; review before editing.');
@@ -324,19 +466,32 @@ home.messages.push({role:'assistant',content:summary.slice(0,16000)});this.persi
       const projectInstruction=handoff+(importedAssetIds.length?'\nVerified imported assets in this project (IDs; reference only): '+JSON.stringify(importedAssetIds)+'. Use these actual IDs, do not invent any source.':'');
       this.workMemory?.prepareHandoffContext(fresh,sessionId);
       const t=this.kernel.enqueue({workspace:{workspaceId:fresh.workspaceId,revision:fresh.revision},sessionId,requestedBy:home.id,instruction:projectInstruction});
-      op.taskId=t.id;this.emit(home.id,'handoff',t.id);
+      op.taskId=t.id;
       // One explicit home action authorizes the chosen same binding and one
       // delegated turn; no second model routing/fallback is allowed.
       const ap=this.kernel.requestApproval({taskId:t.id,role:'supervisor',capabilityId:'task.delegate',canonicalPayload:projectInstruction});
       this.kernel.decideApproval(ap.id,true);this.kernel.authorizeDelegate(t.id,ap.id);
+      this.index.save(this.kernel.checkpoint());this.emit(home.id,'handoff',t.id);
       this.approveBinding=home.binding;
+      const beforeMemory=this.workMemory?.captureDispatchMemoryIds(fresh);
       const done=await this.bridge.runNext();
       this.persistProjectSession(fresh.workspaceId,sessionId);
       const state=this.manager.getSession(sessionId)?.draft.status==='previewing'?'review':done?.state==='succeeded'?'complete':done?.state==='cancelled'?'cancelled':'failed';
-      if(state==='review'||state==='complete'){try{this.workMemory?.recordHandoff(fresh,sessionId,t.id);}catch{console.warn('Delegation occurred; work memory metadata not recorded. Existing project result preserved.');}}
-      if(state!=='review'){home.messages.push({role:'assistant',content:'Project Agent result: '+(done?.handoff?.summary||state)});this.persistHomes();}
+      if(state==='review'||state==='complete'){try{this.workMemory?.recordHandoff(fresh,sessionId,t.id,beforeMemory);}catch{console.warn('Delegation occurred; work memory metadata not recorded. Existing project result preserved.');}}
+      summary=/[\p{Script=Han}]/u.test(originalPrompt)?(state==='review'?'项目导演已实际执行本轮操作，真实剪辑草稿已生成、等待你审阅；时间线尚未修改。':state==='complete'?'项目导演已结束本轮操作，但尚未确认保存剪辑结果。':state==='cancelled'?'项目导演任务已停止，未确认完成剪辑。':'项目导演执行失败或受阻，未确认完成剪辑。'):state==='review'?'Project director executed the authorized turn. A real draft is ready for review; timeline has not been changed.':state==='complete'?'Project director finished its authorized turn. No saved timeline edit is confirmed.':state==='cancelled'?'Project director task was cancelled; no completed edit is claimed.':'Project director task failed or was blocked; no completed edit is claimed.';
+      // Replace stale model prose about the queue with actual host outcome.
+      // Review/discard later appends a separate truthful result.
+      home.messages[home.messages.length-1]={role:'assistant',content:summary};this.persistHomes();
       return {ok:state==='review'||state==='complete',homeSessionId:home.id,summary,workspaceId:fresh.workspaceId,taskId:t.id,projectSessionId:sessionId,importedAssetIds,state};
-    }catch{return {ok:false,homeSessionId:home.id,summary:'Workbench failed or was blocked; already-created project files are retained.'+(importedAssetIds.length?' '+importedAssetIds.length+' authorized asset(s) were already imported and saved.':''),workspaceId:target?.workspaceId,importedAssetIds,state:op.abort.signal.aborted?'cancelled':'failed'};}
+    }catch{
+      // A failed pre-dispatch checkpoint must never leave a runnable task for
+      // a future request. This can only cancel a task not started yet.
+      const pending=op.taskId&&this.kernel.get(op.taskId);
+      if(pending&&(pending.state==='queued'||pending.state==='waiting-approval')){try{this.kernel.cancel(pending.id);this.index.save(this.kernel.checkpoint());}catch{/* fail closed: retain in-memory cancellation */}}
+      summary=(input.allowHandoff&&!op.taskId?'No director task was dispatched. Select the exact project and explicitly authorize a new attempt. ':'Workbench failed or was blocked; ' )+'Already-created project files are retained.'+(importedAssetIds.length?' '+importedAssetIds.length+' authorized asset(s) were already imported and saved.':'');
+      if(input.allowHandoff){try{if(home.messages.at(-1)?.role==='assistant')home.messages[home.messages.length-1]={role:'assistant',content:summary};else home.messages.push({role:'assistant',content:summary});this.persistHomes();}catch{/* original files retained */}}
+      return {ok:false,homeSessionId:home.id,taskId:op.taskId,summary,workspaceId:target?.workspaceId,importedAssetIds,state:op.abort.signal.aborted?'cancelled':'failed'};
+    }
     finally{if(importHandler)await importHandler.close();acquired?.release();this.approveBinding=undefined;if(this.operation===op&&!this.manager.hasWorkspaceLock()){this.operation=undefined;this.emit(home.id,'finished',op.taskId);}}
   }
   review(taskId:string,decision:'commit'|'discard'):AgentTask {

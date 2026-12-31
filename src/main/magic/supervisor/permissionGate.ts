@@ -5,6 +5,8 @@ import {randomUUID} from 'node:crypto';
 import type {NativeProviderBinding} from '../../../shared/providerProfiles';
 import {providerModelOptionId} from '../../../shared/providerProfiles';
 import type {ProjectWorkspaceRef} from '../../../shared/projectWorkspace';
+import type {HomeNoticeKind} from '../../../shared/homeNotifications';
+import {directNewProjectName} from './directCreate';
 import type {HomeSession,WorkbenchInput,WorkbenchResult,WorkbenchProposal} from './workbench';
 export type WorkbenchMode='auto'|'discuss'|'create'|'brief'|'handoff'|'reference-import';
 export interface WorkbenchRequest {sessionId:string;prompt:string;mode:WorkbenchMode;modelSelection:string;selectedWorkspaceId?:string;expectedRevision?:string}
@@ -15,7 +17,12 @@ export interface PermissionHost {
  resolveWorkspace:(id:string)=>ProjectWorkspaceRef;
  isIdle:()=>boolean;
  approve:(card:Readonly<WorkbenchApprovalCard>)=>Promise<boolean>;
+ reportAuthorization?:(homeId:string,pending:boolean)=>void;
  run:(input:WorkbenchInput)=>Promise<WorkbenchResult>;
+ /** Local, synchronous, one-shot host action. No model or external service. */
+ createDirect?:(home:HomeSession,prompt:string,name:string)=>WorkbenchResult;
+ statusReply?:(homeId:string,prompt:string)=>WorkbenchResult|undefined;
+ notify?:(homeId:string,requestId:string,kind:HomeNoticeKind,afterMessages:number)=>void;
 }
 const modes=new Set<WorkbenchMode>(['auto','discuss','create','brief','handoff','reference-import']);
 const fields=new Set(['sessionId','prompt','mode','modelSelection','selectedWorkspaceId','expectedRevision']);
@@ -30,6 +37,7 @@ export class WorkbenchPermissionGate {
   // Snapshot fields now, not a mutable caller object after an approval dialog.
   const input=structuredClone(raw);const home=this.host.getHome(input.sessionId);
   if(!home||providerModelOptionId(home.binding.providerId,home.binding.model)!==input.modelSelection)throw Error('Reload the conversation’s current selected provider/model');
+  if((input.mode==='auto'||input.mode==='discuss')&&!input.selectedWorkspaceId&&!input.expectedRevision){const status=this.host.statusReply?.(home.id,input.prompt);if(status)return status;}
   if(this.active||!this.host.isIdle())throw Error('Workbench busy');
   this.host.assertBinding(home.binding);
   const writeTarget=['brief','handoff','reference-import'].includes(input.mode);
@@ -40,20 +48,35 @@ export class WorkbenchPermissionGate {
   if(target&&input.expectedRevision!==target.revision)throw Error('Project revision changed; refresh and choose again');
   if(input.mode==='reference-import'&&(!target?.managed||!(/https:\/\//.test(input.prompt))))throw Error('Choose a managed project and literal HTTPS reference');
   const grant={id:randomUUID(),sessionId:home.id,expires:this.now()+120000,cancelled:false,consumed:false};this.active=grant;
-  let planned=false;
-  const denied=():WorkbenchResult=>({ok:false,homeSessionId:home.id,summary:planned?'Action proposal not authorized. The read-only planning turn ran, but no write turn or project edit was started.':'Cancelled or authorization expired; no model was called.',state:'cancelled'});
+  let planned=false,received=false;
+  const notify=(kind:HomeNoticeKind)=>{if(kind==='received')received=true;try{this.host.notify?.(home.id,grant.id,kind,home.messages.length+1);}catch{/* not permission */}};
+  const complete=(result:WorkbenchResult)=>{if(!result.taskId&&(result.state==='failed'||result.state==='cancelled'))notify(result.state);return result;};
+  const denied=():WorkbenchResult=>{notify('not-authorized');return {ok:false,homeSessionId:home.id,summary:planned?'Action proposal not authorized. The read-only planning turn ran, but no write turn or project edit was started.':'Cancelled or authorization expired; no model was called.',state:'cancelled'};};
   const assertSameBinding=()=>{
     const fresh=this.host.getHome(home.id);
     if(!fresh||fresh.binding.providerId!==home.binding.providerId||fresh.binding.model!==home.binding.model||fresh.binding.revision!==home.binding.revision||(fresh.bindingVersion??0)!==(home.bindingVersion??0))throw Error('Conversation model binding changed');
     this.host.assertBinding(fresh.binding);
   };
+  const approve=async(card:WorkbenchApprovalCard)=>{
+    this.host.reportAuthorization?.(home.id,true);
+    try{return await this.host.approve(Object.freeze(card));}
+    finally{this.host.reportAuthorization?.(home.id,false);}
+  };
   try{
+   if((input.mode==='auto'||input.mode==='create')&&this.host.createDirect){
+    const name=directNewProjectName(input.prompt);
+    if(name){
+     if(this.active!==grant||grant.cancelled||grant.consumed||this.now()>=grant.expires)return denied();
+     assertSameBinding();if(!this.host.isIdle())throw Error('Workbench became busy');
+     grant.consumed=true;return this.host.createDirect(home,input.prompt,name);
+    }
+   }
    if(input.mode==='auto'){
     // One explicit Send authorizes only a read/plan turn. A model may suggest
     // scope but cannot grant it; the separate native confirmation owns that.
-    grant.consumed=true;
+    grant.consumed=true;notify('received');
     const plan=await this.host.run({sessionId:home.id,prompt:input.prompt,autoProposal:true,allowCreate:false,allowBrief:false,allowHandoff:false,allowReferenceImport:false});
-    if(!plan.ok||!plan.proposal||plan.state!=='complete')return plan;
+    if(!plan.ok||!plan.proposal||plan.state!=='complete')return complete(plan);
     planned=true;
     const p=plan.proposal;
     if(plan.homeSessionId!==home.id||!['create','brief','handoff','reference-import'].includes(p.mode)||!bounded(p.plan,500)||!bounded(p.projectName,100))throw Error('Invalid action proposal');
@@ -74,28 +97,28 @@ export class WorkbenchPermissionGate {
     // No second-model request without native user acceptance.
     grant.consumed=false;grant.expires=this.now()+120000;
     const card:WorkbenchApprovalCard={scope:proposed.mode,providerId:home.binding.providerId,model:home.binding.model,
-      projectName:proposed.projectName,workspaceId:proposed.workspaceId,revision:proposed.revision,maxTurns:proposed.mode==='handoff'?2:1,prompt:input.prompt.slice(0,500),proposal:proposed.plan};
-    if(!await this.host.approve(Object.freeze(card)))return denied();
+      projectName:proposed.projectName,workspaceId:proposed.workspaceId,revision:proposed.revision,maxTurns:1,prompt:input.prompt.slice(0,500),proposal:proposed.plan};
+    if(!await approve(card))return denied();
     if(this.active!==grant||grant.cancelled||grant.consumed||this.now()>=grant.expires)return denied();
     assertSameBinding();
     if(!this.host.isIdle())throw Error('Workbench became busy');
     if(proposed.workspaceId&&this.host.resolveWorkspace(proposed.workspaceId).revision!==proposed.revision)throw Error('Proposed project changed before authorization completed');
-    grant.consumed=true;
-    return await this.host.run({sessionId:home.id,prompt:input.prompt,approvedProposal:proposed,selectedWorkspaceId:proposed.workspaceId,expectedRevision:proposed.revision,
-      allowCreate:proposed.mode==='create',allowBrief:proposed.mode==='brief',allowHandoff:proposed.mode==='handoff',allowReferenceImport:proposed.mode==='reference-import'});
+    grant.consumed=true;notify('approved');
+    return complete(await this.host.run({sessionId:home.id,prompt:input.prompt,approvedProposal:proposed,selectedWorkspaceId:proposed.workspaceId,expectedRevision:proposed.revision,
+      allowCreate:proposed.mode==='create',allowBrief:proposed.mode==='brief',allowHandoff:proposed.mode==='handoff',allowReferenceImport:proposed.mode==='reference-import'}));
    }
    if(input.mode!=='discuss'){
     const card:WorkbenchApprovalCard={scope:input.mode,providerId:home.binding.providerId,model:home.binding.model,projectName:target?.displayName,workspaceId:target?.workspaceId,revision:target?.revision,maxTurns:input.mode==='handoff'?2:1,prompt:input.prompt.slice(0,500)};
-    if(!await this.host.approve(Object.freeze(card)))return denied();
+    if(!await approve(card))return denied();
    }
    // Explicit user Send with visible selected model is a one-use read grant.
    // No modal repeated for read-only chat. No auto renew, retry or fallback.
    if(this.active!==grant||grant.cancelled||grant.consumed||this.now()>=grant.expires)return denied();
    assertSameBinding();if(!this.host.isIdle())throw Error('Workbench became busy');
    if(target&&this.host.resolveWorkspace(target.workspaceId).revision!==target.revision)throw Error('Project changed before authorization completed');
-   grant.consumed=true;
-   return await this.host.run({sessionId:home.id,prompt:input.prompt,selectedWorkspaceId:target?.workspaceId,expectedRevision:target?.revision,
-    allowCreate:input.mode==='create',allowBrief:input.mode==='brief',allowHandoff:input.mode==='handoff',allowReferenceImport:input.mode==='reference-import'});
-  }finally{if(this.active===grant)this.active=undefined;}
+   grant.consumed=true;if(input.mode!=='discuss')notify('approved');else notify('received');
+   return complete(await this.host.run({sessionId:home.id,prompt:input.prompt,selectedWorkspaceId:target?.workspaceId,expectedRevision:target?.revision,
+    allowCreate:input.mode==='create',allowBrief:input.mode==='brief',allowHandoff:input.mode==='handoff',allowReferenceImport:input.mode==='reference-import'}));
+  }catch(e){if(received)notify('failed');throw e;}finally{if(this.active===grant)this.active=undefined;}
  }
 }

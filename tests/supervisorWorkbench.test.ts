@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import {describe,it,expect} from 'vitest';
+import {WorkMemoryRuntime} from '../src/main/magic/workMemoryRuntime';
 import {SupervisorWorkbench} from '../src/main/magic/supervisor/workbench';
 import {ProjectWorkspaceService} from '../src/main/projectWorkspace';
 import {ProjectStore} from '../src/main/state';
@@ -18,7 +19,7 @@ describe('Real Pi worker + project workspace + manager workbench, loopback mock 
     const old=process.env.VECTRAIL_CACHE_DIR;process.env.VECTRAIL_CACHE_DIR=path.join(tmp,'cache');
     const workspace=new ProjectWorkspaceService(path.join(tmp,'projects'));
     const store=new ProjectStore();
-    let manager=new AgentSessionManager(store);
+    let manager=new AgentSessionManager(store);const memory=new WorkMemoryRuntime(store,workspace);manager.setWorkMemory(memory);store.onProjectPersisted(()=>memory.reconcileSaved());
     let locked=false;
     const host={
       isIdle:()=>!locked&&!store.isDirty&&!manager.hasWorkspaceLock(),
@@ -73,22 +74,24 @@ describe('Real Pi worker + project workspace + manager workbench, loopback mock 
       const url='http://127.0.0.1:'+(server.address() as {port:number}).port+'/v1';
       saveCloudAiConfig({baseUrl:url,model:'mock-model',apiKey:'fake-local-test-only'});
       const durable=path.join(tmp,'workbench');
-      let wb=new SupervisorWorkbench(workspace,manager,host,durable);
+      let wb=new SupervisorWorkbench(workspace,manager,host,durable,undefined,memory);
+      store.onProjectPersisted(()=>{if(store.filePath)wb.publishSavedNotices(workspace.resolveProject(store.filePath).workspaceId);});
       const home=wb.createHomeSession('mock-model');expect(store.filePath).toBeFalsy();
+      const notices:string[]=[],persistedBeforePublish:boolean[]=[];let settled=false,runningBeforeSettled=false;wb.onEvent(e=>{if(e.notice){notices.push(e.notice.kind);persistedBeforePublish.push(!!wb.getHomeSession(home.id)?.notices?.some(n=>n.id===e.notice?.id));if(e.notice.kind==='running')runningBeforeSettled=!settled;}});
       const result=await wb.run({sessionId:home.id,prompt:'Create a technology vlog project, brief and title',allowCreate:true,allowBrief:true,allowHandoff:true});
-      expect(result.state,JSON.stringify(result)).toBe('review');
+      settled=true;expect(result.state,JSON.stringify(result)).toBe('review');expect(notices).toEqual(['queued','running','review']);expect(runningBeforeSettled).toBe(true);expect(persistedBeforePublish.every(Boolean)).toBe(true);
       expect(homeCalls).toBe(4);expect(projectCalls).toBe(2);expect(locked).toBe(true);
       expect(store.project.clips).toHaveLength(0);
-      expect(wb.getActive()?.phase).toBe('review');expect(wb.getDraftPreview(result.taskId!)?.clips[0].text?.string).toBe('Episode 01');expect(wb.getDraftPreview('wrong-task')).toBeUndefined();
+      expect(wb.getTaskStatuses(home.id,result.taskId!)[0]?.status).toBe('review');expect(wb.answerTaskStatus(home.id,'开始了吗')?.summary).toContain('等待审阅');expect(()=>wb.getTaskStatuses('other-home',result.taskId!)).toThrow();expect(wb.getActive()?.phase).toBe('review');expect(wb.getDraftPreview(result.taskId!)?.clips[0].text?.string).toBe('Episode 01');expect(wb.getDraftPreview('wrong-task')).toBeUndefined();
       expect(workspace.listProjectArtifacts(result.workspaceId!).files.some(f=>f.kind==='scripts'&&f.path.includes('Brief-'))).toBe(true);
-      expect(wb.review(result.taskId!,'commit').state).toBe('succeeded');
-      expect(locked).toBe(false);expect(wb.getActive()).toBeUndefined();expect(wb.getDraftPreview(result.taskId!)).toBeUndefined();expect(store.project.clips[0].text?.string).toBe('Episode 01');store.saveToFile();
+      expect(wb.review(result.taskId!,'commit').state).toBe('succeeded');expect(wb.getTaskStatuses(home.id,result.taskId!)[0]?.status).toBe('committed-unsaved');expect(notices).toContain('committed-unsaved');
+      expect(locked).toBe(false);expect(wb.getActive()).toBeUndefined();expect(wb.getDraftPreview(result.taskId!)).toBeUndefined();expect(store.project.clips[0].text?.string).toBe('Episode 01');store.saveToFile();expect(wb.getTaskStatuses(home.id,result.taskId!)[0]?.status).toBe('saved');expect(notices.filter(n=>n==='saved')).toHaveLength(1);wb.publishSavedNotices(result.workspaceId!);wb.publishSavedNotices(result.workspaceId!);expect(notices.filter(n=>n==='saved')).toHaveLength(1);
       const firstId=result.projectSessionId;
       // Legacy index changes do not erase new authoritative session pages.
       const legacy=path.join(tmp,'cache','AgentSessions','sessions.json');
-      fs.writeFileSync(legacy,'[]');manager=new AgentSessionManager(store);
+      fs.writeFileSync(legacy,'[]');manager=new AgentSessionManager(store);manager.setWorkMemory(memory);
       expect(manager.getSession(firstId!)?.id).toBe(firstId);
-      wb=new SupervisorWorkbench(workspace,manager,host,durable);turn=2;
+      wb=new SupervisorWorkbench(workspace,manager,host,durable,undefined,memory);expect(wb.getTaskStatuses(home.id,result.taskId!)[0]?.status).toBe('saved');expect(wb.getHomeSession(home.id)?.notices?.filter(n=>n.kind==='saved')).toHaveLength(1);turn=2;
       const second=await wb.run({sessionId:home.id,prompt:'Continue same project, edit the title',selectedWorkspaceId:result.workspaceId,allowCreate:false,allowBrief:false,allowHandoff:true});
       expect(second.state,JSON.stringify(second)).toBe('review');expect(second.projectSessionId).toBe(firstId);
       expect(historySeen).toBe(true);expect(badScope).toBe(false);

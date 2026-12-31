@@ -116,10 +116,24 @@ export class WorkMemoryRuntime {
   if(goal)this.fact(projectScope(ref.workspaceId),'supervisor-goal-reference','Supervisor-confirmed goal (historical context, not a new project permission): '+goal.value);
   this.fact(projectScope(ref.workspaceId),'director-session','Existing director session '+sessionId);
  }
- recordHandoff(ref:ProjectWorkspaceRef,sessionId:string,dispatchId:string){
+ /** Capture only IDs before the single approved director dispatch. */
+ captureDispatchMemoryIds(ref:ProjectWorkspaceRef):string[]{return this.ledger.read(projectScope(ref.workspaceId)).tasks.map(t=>t.id);}
+ recordHandoff(ref:ProjectWorkspaceRef,sessionId:string,dispatchId:string,beforeIds?:string[]){
   const scope=supervisorMemoryScope,id=randomUUID();this.addTask(scope,id,'Delegated one project-director turn: '+ref.displayName,null,sessionId,'home',ref,24);
   this.update(scope,id,'running',null);
-  this.update(scope,id,'completed',null,'Delegation recorded; actual edit outcome is in the project director ledger.',[{kind:'tool-result',id:dispatchId}]);
+  const matches=beforeIds?this.ledger.read(projectScope(ref.workspaceId)).tasks.filter(t=>!beforeIds.includes(t.id)&&t.baseRevision===ref.revision&&t.handoff?.sessionId===sessionId&&t.handoff.workspaceId===ref.workspaceId):[];
+  const refs:WorkMemoryArtifactRef[]=[{kind:'tool-result',id:dispatchId}];
+  if(matches.length===1)refs.push({kind:'tool-result',id:matches[0].id});
+  this.update(scope,id,'completed',null,'Delegation recorded; actual edit outcome is in the project director ledger.',refs);
+ }
+ /** Exact persisted dispatch→director ledger linkage, never infer from latest
+  * project task, model text, or a changed revision. No recovery or writes. */
+ inspectDispatchMemory(workspaceId:string,sessionId:string,dispatchId:string):WorkMemoryTask|undefined{
+  const matches=this.ledger.read(supervisorMemoryScope).tasks.filter(t=>t.handoff?.workspaceId===workspaceId&&t.handoff.sessionId===sessionId&&t.receipt?.artifactRefs[0]?.kind==='tool-result'&&t.receipt.artifactRefs[0].id===dispatchId);
+  if(matches.length!==1)return;
+  const link=matches[0].receipt?.artifactRefs[1];if(link?.kind!=='tool-result')return;
+  const task=this.ledger.read(projectScope(workspaceId)).tasks.find(t=>t.id===link.id&&t.handoff?.sessionId===sessionId&&t.handoff.workspaceId===workspaceId);
+  return task;
  }
  beginProject(input:AgentSendTurnInput,session:AgentSession|undefined):ActiveTask|undefined{
   if(input.provider!=='cloud'||!session||!this.store.filePath)return;
