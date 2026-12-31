@@ -110,14 +110,6 @@ jobs:
           fi
           node --test --test-concurrency=1 scripts/test-native-agent-license-hook.cjs src/main/backup/userDataBackup.test.mjs tests/backupWriteLease.node.mjs tests/profile-integrity.test.mjs
           npx vitest run --no-file-parallelism tests/v20-*.test.ts tests/specialistCollaboration.test.ts tests/durable-agent-sessions.test.ts tests/upgrade-user-data.test.ts tests/restored-profile-activation.test.ts tests/workbenchPermissionGate.test.ts tests/supervisor*.test.ts tests/workbenchReferenceImportE2E.test.ts tests/resource-agent-contract.test.ts tests/resource-mcp.test.ts tests/scrub-cache-idle.test.ts tests/v14-agent-connector-plugin.test.ts tests/v14-agent-registry.test.ts tests/v14-agent-session.test.ts tests/v14-desktop-safety-and-deps.test.ts tests/core-safety-p0-p1.test.ts tests/dji-idle-monitor.test.ts tests/magic-overlay-activity.test.ts tests/dji-plugin-and-templates.test.ts tests/ios-import-qa.test.ts tests/ios-import-ui.test.ts tests/ios-usb-service.test.ts tests/ios-wireless.test.ts tests/rembg-matting.test.ts tests/media-import-plugin.test.ts tests/speech-nle-highlights.test.ts tests/cli-daemon.test.ts tests/cli-json-flags.test.ts tests/cli-sequence-lock.test.ts tests/workContext.test.ts
-      - name: macOS actual native source backup and restore
-        if: runner.os == 'macOS' && success()
-        shell: bash
-        run: node scripts/qa-native-data-source.mjs
-      - name: macOS actual native source longline workbench
-        if: runner.os == 'macOS' && success()
-        shell: bash
-        run: node scripts/qa-native-longline-source.mjs
       - name: Independent CLI distribution and real installed bin
         if: success()
         run: npm run pack:cli && npm run qa:cli-package
@@ -216,7 +208,7 @@ jobs:
           cd "$stage"
           shasum -a 256 *.dmg *.tgz > SHA256SUMS.txt
           cat SHA256SUMS.txt
-      - name: Temporary validated Mac distributions (not Release)
+      - name: Temporary Mac package-validated artifact (source GUI gate follows; not Release)
         if: ${{ success() && runner.os == 'macOS' }}
         uses: actions/upload-artifact@v4
         with:
@@ -227,6 +219,15 @@ jobs:
             qa-cache/mac-review/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 1
+
+      - name: macOS actual native source backup and restore
+        if: runner.os == 'macOS' && success()
+        shell: bash
+        run: node scripts/qa-native-data-source.mjs
+      - name: macOS actual native source longline workbench
+        if: runner.os == 'macOS' && success()
+        shell: bash
+        run: node scripts/qa-native-longline-source.mjs
 
       - name: Upload synthetic visual evidence only
         if: always()
