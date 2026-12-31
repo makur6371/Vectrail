@@ -1,5 +1,6 @@
 /** Actual sequential/parallel scoped Pi worker orchestration. No project writes. */
 import {randomUUID,createHash} from 'node:crypto';
+import {configuredFullPiScope} from '../fullPiSession';
 import { runNativeAgentScope } from '../nativeAgent';
 import { acquireNativeProvider,bindNativeProvider } from '../../providerProfiles';
 import type {NativeProviderBinding} from '../../../shared/providerProfiles';
@@ -88,7 +89,7 @@ export class SpecialistCoordinator {
   try{
    provider=acquireNativeProvider(binding);
    const skill=ROLE_SKILLS[a.role];
-   const result=await runNativeAgentScope({config:provider.config,prompt:'Read your assigned facts, then submit one structured proposal. If inputs are missing, submit an empty operations array with an honest diagnosis.'+(this.snapshot.userBrief?'\nUser creative request (apply only within your existing role, authorized facts and tools): '+this.snapshot.userBrief:''),
+   const result=await runNativeAgentScope({config:provider.config,fullSession:configuredFullPiScope('specialist',a.sessionId,binding),prompt:'Read your assigned facts, then submit one structured proposal. If inputs are missing, submit an empty operations array with an honest diagnosis.'+(this.snapshot.userBrief?'\nUser creative request (apply only within your existing role, authorized facts and tools): '+this.snapshot.userBrief:''),
     systemPrompt:'Specialist identity: '+skill.label+'; role '+skill.role+'; skill version '+skill.version+'. '+skill.system,
     history:[],signal,isCurrentProject:()=>this.isCurrent()&&!signal.aborted,tools:toolsFor(a.role),
     onTool:e=>this.publish(a,'running',e.name+':'+e.status),

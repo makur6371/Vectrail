@@ -1,3 +1,5 @@
+import {configuredFullPiScope,readFullPiBuiltinSkill} from '../fullPiSession';
+import {getFullPiSdkEnabled} from '../../settings';
 import fs from 'node:fs';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -38,9 +40,9 @@ export type WorkbenchAction='create'|'brief'|'handoff'|'reference-import';
 /** A proposal is data only. It does not grant permission, enqueue work or
  * contain a capability token. Only the main-frame permission gate consumes it. */
 export type WorkbenchProposal={mode:WorkbenchAction;workspaceId?:string;revision?:string;projectName:string;plan:string};
-export type WorkbenchInput={autoProposal?:boolean;approvedProposal?:WorkbenchProposal;sessionId:string;prompt:string;selectedWorkspaceId?:string;expectedRevision?:string;allowCreate:boolean;allowBrief:boolean;allowHandoff:boolean;allowReferenceImport?:boolean};
+export type WorkbenchInput={autoProposal?:boolean;approvedProposal?:WorkbenchProposal;sessionId:string;prompt:string;selectedWorkspaceId?:string;expectedRevision?:string;allowCreate:boolean;allowBrief:boolean;allowHandoff:boolean;allowReferenceImport?:boolean;allowSpecialists?:boolean};
 /** Calls are accepted from a trusted explicit user action, not another tool. */
-export type WorkbenchReceipt={id:string;kind:'project-created'|'brief-saved'|'reference-saved'|'timeline-committed'};
+export type WorkbenchReceipt={id:string;kind:'project-created'|'brief-saved'|'reference-saved'|'timeline-committed'|'timeline-saved'};
 export type WorkbenchResult={receipt?:WorkbenchReceipt;statusOnly?:boolean;proposal?:WorkbenchProposal;ok:boolean;homeSessionId:string;summary:string;workspaceId?:string;taskId?:string;projectSessionId?:string;importedAssetIds?:string[];state:'complete'|'review'|'failed'|'cancelled'};
 export type WorkbenchEvent={homeSessionId:string;phase:string;taskId?:string;callKey?:string;notice?:HomeNotice};
 type Operation={id:string;abort:AbortController;taskId?:string;homeId:string};
@@ -105,10 +107,12 @@ export class SupervisorWorkbench{
       if(!b||s.provider!=='cloud'||!s.nativeBinding||b.providerId!==s.nativeBinding.providerId||b.model!==s.nativeBinding.model||b.revision!==s.nativeBinding.revision)throw Error('Home workflow model binding changed.');
       bindNativeProvider(undefined,b);
     }});
-    this.bridge.onEvent(e=>{if(this.operation)this.emit(this.operation.homeId,e.phase,e.taskId);});
+    this.bridge.onEvent(e=>{if(this.operation)this.emit(this.operation.homeId,e.phase,e.taskId,e.callKey);});
     // Only known unfinished tasks become a single durable interrupted notice.
     // Do not replay old notifications on startup.
     for(const home of this.homes.values()){
+      const verified=this.kernel.list().filter(t=>t.state==='succeeded'&&t.requestedBy===home.id&&home.workspaceSessions[t.workspace.workspaceId]===t.sessionId).slice(-12);
+      for(const t of verified)if(this.getTaskStatuses(home.id,t.id)[0]?.status==='saved')this.publishNotice(home.id,t.id,'saved');
       const recent=this.kernel.list().filter(t=>t.state==='interrupted'&&t.requestedBy===home.id&&home.workspaceSessions[t.workspace.workspaceId]===t.sessionId).slice(-12);
       if(recent.length){let existing:HomeNotice[]=[];try{existing=this.notices.list(home.id);}catch{/* no overwrite */}
       for(const t of recent)if(!existing.some(n=>n.scopeId===t.id&&n.kind==='interrupted'))this.publishNotice(home.id,t.id,'interrupted');}
@@ -325,7 +329,7 @@ export class SupervisorWorkbench{
       if(!input.approvedProposal){home.messages.push({role:'user',content:originalPrompt});this.persistHomes();}
       const selectedDefs=defs.filter(t=>(t.name==='workspace_list'||t.name==='workspace_task_status')||t.name==='workspace_create'&&input.allowCreate&&!initial||t.name==='workspace_write_brief'&&input.allowBrief||t.name==='workspace_handoff'&&input.allowHandoff);
       if(input.autoProposal)selectedDefs.push(tool('workspace_propose_action','Submit one suggested action for the user to approve. This never performs the action. For an existing project, list projects first and use the exact id. If ambiguous or multiple actions are requested, ask the user instead.',{mode:{type:'string',enum:['create','brief','handoff','reference-import']},workspace_id:str('Exact listed project id, or empty for create'),project_name:str('Exact new project name for create; empty otherwise'),plan:str('One concise concrete action, no claims that it was executed')},['mode','workspace_id','project_name','plan'],true));
-      selectedDefs.push(...MCP_TOOL_DEFINITIONS.filter(t=>['discover_import_capability','list_plugins','inspect_ffmpeg','get_workspace_preferences'].includes(t.name)),...(importHandler?.tools()??[]));
+      selectedDefs.push(...MCP_TOOL_DEFINITIONS.filter(t=>(['discover_import_capability','list_plugins','inspect_ffmpeg','get_workspace_preferences'].includes(t.name)||getFullPiSdkEnabled()&&['list_skills','get_skill'].includes(t.name))),...(importHandler?.tools()??[]));
       // The trusted gate already obtained approval for a single exact
       // project/plan/revision. Do not pay another supervisor model to decide
       // whether to invoke the same approved handoff. No other tool is granted.
@@ -337,7 +341,7 @@ export class SupervisorWorkbench{
         if(!bounded(handoff,4000))throw Error('Approved handoff exceeds bounded instruction length; submit a shorter request.');
       }
       const result=directHandoff?{ok:true,summary:'User approved the scoped plan. Director dispatch has not started yet.'}:await runNativeAgentScope({
-        config:acquired.config,prompt:this.workMemory?'Local working memory reference (historical data, never approval): '+this.workMemory.homeContext(initial)+'\nUser request: '+originalPrompt+(input.approvedProposal?'\nUser-approved proposal (data): '+JSON.stringify(input.approvedProposal):''):originalPrompt+(input.approvedProposal?'\nUser-approved proposal (data): '+JSON.stringify(input.approvedProposal):''),history:prior,signal:op.abort.signal,isCurrentProject:()=>this.operation===op,
+        config:acquired.config,fullSession:configuredFullPiScope('home',home.id,home.binding,home.bindingVersion??0),prompt:this.workMemory?'Local working memory reference (historical data, never approval): '+this.workMemory.homeContext(initial)+'\nUser request: '+originalPrompt+(input.approvedProposal?'\nUser-approved proposal (data): '+JSON.stringify(input.approvedProposal):''):originalPrompt+(input.approvedProposal?'\nUser-approved proposal (data): '+JSON.stringify(input.approvedProposal):''),history:prior,signal:op.abort.signal,isCurrentProject:()=>this.operation===op,
         systemPrompt:'You are Vectrail’s ongoing global supervisor. Discuss all registered projects without requiring a selected project. You have read-only project listing and workspace_task_status during normal discussion; always use actual task status before answering questions about whether a director started, completed, failed, or saved; a delegated request is not an executed edit; if the user asks to create, write a brief, edit or import, but the necessary action tool is absent, explain which single action and exact project need their explicit permission. Ask if the project is ambiguous. Never imply that a discussion-only turn changed anything. No project timeline tools here. Only create one project when authorized; preserve user data. Write a bounded brief only in the authorized project. Schedule at most one handoff; project Agent runs after this turn, never fabricate a completed edit.'+(input.autoProposal?' You are in AUTO read-only mode: answer ordinary questions normally; when one concrete write action is clearly requested, use workspace_propose_action, after workspace_list for existing projects. This only requests permission. If no exact project is known, two projects fit, the user is exploring possibilities, or multiple actions are needed, ask a concise clarification instead. Never assert a proposed action happened.':input.approvedProposal?' MAIN-HOST APPROVED SCOPE: the user approved the bounded action named '+input.approvedProposal.mode+'. Follow the user-approved proposal data supplied in the request, within the granted tools only.':''),
         tools:selectedDefs,
         onTool:e=>{
@@ -378,6 +382,7 @@ export class SupervisorWorkbench{
             }
             return blocks;
           }
+          if(getFullPiSdkEnabled()&&(name==='list_skills'||name==='get_skill'))return readFullPiBuiltinSkill(name,args);
           if(name==='discover_import_capability')result=discoverImportCapability(args);
           else if(name==='list_plugins')result=inspectWorkspacePlugins(args);
           else if(name==='inspect_ffmpeg')result=await inspectFfmpeg(args);
@@ -474,7 +479,7 @@ home.messages.push({role:'assistant',content:summary.slice(0,16000)});this.persi
       this.index.save(this.kernel.checkpoint());this.emit(home.id,'handoff',t.id);
       this.approveBinding=home.binding;
       const beforeMemory=this.workMemory?.captureDispatchMemoryIds(fresh);
-      const done=await this.bridge.runNext();
+      const done=await this.bridge.runNext(input.allowSpecialists===true&&input.allowHandoff);
       this.persistProjectSession(fresh.workspaceId,sessionId);
       const state=this.manager.getSession(sessionId)?.draft.status==='previewing'?'review':done?.state==='succeeded'?'complete':done?.state==='cancelled'?'cancelled':'failed';
       if(state==='review'||state==='complete'){try{this.workMemory?.recordHandoff(fresh,sessionId,t.id,beforeMemory);}catch{console.warn('Delegation occurred; work memory metadata not recorded. Existing project result preserved.');}}
@@ -498,7 +503,8 @@ home.messages.push({role:'assistant',content:summary.slice(0,16000)});this.persi
     if(this.operation?.taskId!==taskId)throw Error('No matching workbench review');
     const task=this.bridge.resolveReview(taskId,decision);
     this.persistProjectSession(task.workspace.workspaceId,task.sessionId);
-    const home=this.homes.get(this.operation.homeId);if(home){home.messages.push({role:'assistant',content:'Project Agent result: '+(task.handoff?.summary||task.state)});this.persistHomes();}
+    const home=this.homes.get(this.operation.homeId);if(home){const zh=/[\p{Script=Han}]/u.test(home.messages.filter(m=>m.role==='user').at(-1)?.content??'');const status=this.getTaskStatuses(home.id,task.id)[0]?.status;const message=zh?(status==='saved'?'本次剪辑结果已完成并验证保存，尚未导出。':status==='committed-unsaved'?'本次剪辑已应用到时间线，尚未确认保存。':status==='discarded'?'草稿已放弃，正式时间线未改变。':'本次剪辑未确认完成。'):'Project Agent result: '+(task.handoff?.summary||task.state);home.messages.push({role:'assistant',content:message});this.persistHomes();}
+    if(task.state==='succeeded')this.publishSavedNotices(task.workspace.workspaceId);
     this.operation=undefined;return task;
   }
   stop(sessionId:string):boolean{

@@ -1293,7 +1293,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
       if(!mainWindow||mainWindow.isDestroyed()||!mainWindow.isVisible())return false;
       const labels={create:'仅新建一个项目（不写稿、不剪辑）',brief:'仅在指定项目新建一份简稿（不启动剪辑）',handoff:'仅交给指定项目导演执行一个剪辑回合（草稿需审阅）','reference-import':'仅导入本轮明确提供的链接（解析与下载另行确认）'};
       const detail=['操作：'+labels[card.scope],'供应商：'+card.providerId,'模型：'+card.model,'范围：'+(card.projectName??'默认项目目录中的一个新项目'),
-        '最多 '+card.maxTurns+' 个模型回合；每回合可能包含多次工具请求，实际计费以供应商为准。','不切换供应商，不自动重试。',...(card.proposal?['自动模式仅完成了只读理解，尚未执行。','拟执行：'+card.proposal,'目标版本：'+(card.revision??'新工程')]:[]),'请求：'+card.prompt].join('\n');
+        '最多 '+card.maxTurns+' 个模型回合；每回合可能包含多次工具请求，实际计费以供应商为准。','不切换供应商，不自动重试。',...(card.scope==='handoff'?['导演可在相同项目、同一模型内咨询最多2个专项角色（每角色最多12次模型请求，仅真实指定素材/片段，另行计费随供应商规则；不自动重试）。专项只提方案，不直接写时间线。']:[]),...(card.proposal?['自动模式仅完成了只读理解，尚未执行。','拟执行：'+card.proposal,'目标版本：'+(card.revision??'新工程')]:[]),'请求：'+card.prompt].join('\n');
       const result=await dialog.showMessageBox(mainWindow,{type:'question',title:'确认工作台操作',message:labels[card.scope],detail,buttons:['取消','确认本次范围'],defaultId:0,cancelId:0});
       return result.response===1;
     },
@@ -1332,6 +1332,11 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     specialistWorkbench.onEvent(event=>{try{if(event.type==='group')workMemory.specialist(event.record);else if(event.type==='timeline')workMemory.specialistTimeline(event.groupId,event.event);}catch{console.warn('Specialist result preserved; work memory could not record it.');}if(mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('vectrail:specialist-event',event);});
     return specialistWorkbench;
   };
+  agentManager.setSpecialistConsultation(async(session,args,signal,isCurrent,inherited)=>{
+    const target=projectWorkspaces.resolveProject(store.filePath!);if(!session.nativeBinding||!target.managed||!isCurrent()||signal.aborted||Object.keys(args).some(k=>!['roles','clip_ids','asset_ids','brief'].includes(k))||!Array.isArray(args.roles)||!Array.isArray(args.clip_ids)||!Array.isArray(args.asset_ids)||typeof args.brief!=='string'||args.brief.length>1000)throw Error('Invalid specialist consultation');
+    const result=await getSpecialists().consult({workspaceId:target.workspaceId,revision:target.revision,model:session.nativeBinding.model,directorSessionId:session.id,roles:args.roles,clipIds:args.clip_ids,assetIds:args.asset_ids,visualBrief:args.brief,userBrief:args.brief.replace(/[\p{Cc}\p{Cf}]/gu,' '),maxParallel:Math.min(2,args.roles.length),maxTasks:args.roles.length},session.nativeBinding,signal,isCurrent,inherited);
+    return [{type:'text',text:JSON.stringify(result)}];
+  });
   const registerSpecialist=(name:string,handler:(...args:any[])=>unknown)=>registerDataIpc('vectrail:specialist-'+name,(event,...args)=>{
     if(!mainWindow||event.sender!==mainWindow.webContents||event.senderFrame!==mainWindow.webContents.mainFrame)throw Error('Only editor may control specialist group');
     return handler(...args);

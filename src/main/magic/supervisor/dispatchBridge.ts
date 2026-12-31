@@ -15,11 +15,12 @@ export interface WorkspaceLeasePort {
 export interface ManagerSession<P extends string> {
   id:string;provider:P;projectKey:string;model?:string;effort?:string;
   status:'idle'|'running'|'waiting_approval'|'error';
+  items?:readonly {kind:string;id:string;toolName?:string;status?:string}[];
   draft:{status:'none'|'previewing'|'committed'|'discarded';summary?:string};
 }
 export interface ManagerPort<P extends string,S extends ManagerSession<P>> {
   getSession(id:string):S|undefined;
-  sendTurn(input:{sessionId:string;provider:P;prompt:string;selectedClipIds:string[];reviewBeforeCommit:true;autoApprove:false}):Promise<S>;
+  sendTurn(input:{sessionId:string;provider:P;prompt:string;selectedClipIds:string[];reviewBeforeCommit:true;autoApprove:false},specialistGrant?:boolean):Promise<S>;
   cancelActiveRun(id:string):boolean;
   commitDraft(id:string):{ok:boolean;message:string};
   discardDraft(id:string):{ok:boolean;message:string};
@@ -31,7 +32,7 @@ export interface DispatchAuthorizationPort<P extends string,S extends ManagerSes
   // prompt/task approval alone is not permission to charge an arbitrary route.
   assertApproved(task:AgentTask,session:S):void;
 }
-export type DispatchEvent={taskId:string;phase:'preparing'|'running'|'waiting_approval'|'review'|'stopping'|'finished'|'blocked';state?:AgentTask['state']};
+export type DispatchEvent={taskId:string;phase:'preparing'|'running'|'waiting_approval'|'review'|'stopping'|'finished'|'blocked'|`tool-running:${string}`|`tool-completed:${string}`|`tool-error:${string}`;callKey?:string;state?:AgentTask['state']};
 const safeSummary='Project Agent completed its turn; open the existing project conversation for details.';
 type Active={lease:Lease;task:AgentTask;guard?:WorkspaceGuard;unsubscribe?:()=>void;preview:boolean;running:boolean;stopped:boolean};
 
@@ -55,7 +56,7 @@ export class SupervisorDispatchBridge<P extends string,S extends ManagerSession<
   }
   /** Main host calls after a user-authorized delegate was enqueued and approved.
    * No new session is created implicitly; missing/retired existing session fails. */
-  async runNext():Promise<AgentTask|undefined>{
+  async runNext(specialistGrant=false):Promise<AgentTask|undefined>{
     if(this.active)return;
     const lease=this.kernel.startNext();
     if(!lease){this.save();return;}
@@ -73,13 +74,14 @@ export class SupervisorDispatchBridge<P extends string,S extends ManagerSession<
       if(!session||session.projectKey!==target.canonicalProjectPath||session.status!=='idle'||session.draft.status==='previewing'||String(session.provider)==='local')
         throw Error('Existing project session is missing, belongs to another project, or is not idle');
       this.authorization.assertApproved(task,session);
+      const priorTools=new Set((session.items??[]).filter(i=>i.kind==='tool').map(i=>i.id));const seen=new Map<string,string>();
       a.unsubscribe=this.manager.onEvent(e=>{
         if(e.type!=='session_updated'||e.session?.id!==task.sessionId||this.active!==a||a.stopped)return;
         if(e.session.status==='waiting_approval')this.emit({taskId:task.id,phase:'waiting_approval'});
-        else if(e.session.status==='running')this.emit({taskId:task.id,phase:'running'});
+        else if(e.session.status==='running'){const item=e.session.items?.filter(i=>i.kind==='tool'&&!priorTools.has(i.id)).at(-1);if(item&&item.toolName&&/^[a-z_]{1,80}$/.test(item.toolName)&&['running','done','error'].includes(item.status??'')&&seen.get(item.id)!==item.status){seen.set(item.id,item.status!);const phase=item.status==='done'?'tool-completed':item.status==='error'?'tool-error':'tool-running';this.emit({taskId:task.id,phase:`${phase}:${item.toolName}`,callKey:item.id});}}
       });
       a.guard.assertCurrent();a.running=true;this.emit({taskId:task.id,phase:'running'});
-      const result=await this.manager.sendTurn({sessionId:session.id,provider:session.provider,prompt:task.instruction,selectedClipIds:[],reviewBeforeCommit:true,autoApprove:false});
+      const result=await this.manager.sendTurn({sessionId:session.id,provider:session.provider,prompt:task.instruction,selectedClipIds:[],reviewBeforeCommit:true,autoApprove:false},specialistGrant);
       a.running=false;
       if(result.id!==session.id||result.projectKey!==target.canonicalProjectPath||result.provider!==session.provider){
         if(result.draft.status==='previewing')this.manager.discardDraft(session.id);

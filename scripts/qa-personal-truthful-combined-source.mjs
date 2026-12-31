@@ -16,7 +16,7 @@ fs.writeFileSync(path.join(home,'.config/user-dirs.dirs'),'XDG_DOCUMENTS_DIR="$H
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
 const getPort=()=>new Promise((r,j)=>{const s=http.createServer();s.on('error',j);s.listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p));});});
 const checks=[];const pass=name=>{checks.push(name);console.log('PASS '+name);};
-const observations=[];let handoffTarget='';
+const observations=[];let handoffTarget='',consultAsset='',consultClip='';
 const server=http.createServer(async(req,res)=>{
  if(req.method!=='POST'||!['/v1/chat/completions','/v2/chat/completions'].includes(req.url)){res.writeHead(404).end();return;}
  let raw='';for await(const c of req)raw+=c;const body=JSON.parse(raw),names=(body.tools??[]).map(t=>t.function.name);
@@ -46,8 +46,10 @@ const server=http.createServer(async(req,res)=>{
  if(scenario==='MASCOT_HANDOFF'&&names.includes('workspace_handoff')){
   if(last!=='tool')return tool('workspace_handoff',{workspace_id:handoffTarget,instruction:'MASCOT_HANDOFF add one subtitle title'});return answer('Handoff request recorded.');
  }
+ if(scenario==='MASCOT_HANDOFF'&&names.includes('read_material_facts')){if(last!=='tool')return tool('read_material_facts',{});if(previous==='read_material_facts'){const f=JSON.parse(body.messages.at(-1).content);assert(f.assets.some(a=>a.assetId===consultAsset));return tool('propose_material_plan',{summary:'Actual approved synthetic video referenced',operations:[{assetId:consultAsset,start:0,end:0.5,sourceStart:0}]});}return answer('Proposal only, not edited');}
  if(scenario==='MASCOT_HANDOFF'&&names.includes('add_title')&&!names.includes('workspace_list')){
-  if(last!=='tool'){await pause(900);return tool('add_title',{text:'Synthetic mascot title',start:0,duration:1,track:'V1'});}return answer('Draft prepared only.');
+  if(last!=='tool'){await pause(500);return tool('consult_specialists',{roles:['material'],clip_ids:[consultClip],asset_ids:[consultAsset],brief:'MASCOT_HANDOFF material consultation of selected synthetic video'});}
+  if(previous==='consult_specialists'){assert(JSON.stringify(body.messages.at(-1)).includes('Actual approved synthetic video referenced'));return tool('add_title',{text:'Synthetic mascot title',start:0,duration:1,track:'V1'});}return answer('I saved the project (intentionally unsupported model prose).');
  }
  if(names.includes('workspace_propose_action')&&last!=='tool')return tool('workspace_list',{});
  return answer('Synthetic global discussion '+observations.length+'\n\n| Project | Status | Size |\n| :--- | --- | ---: |\n| Example \\| item | **Ready** | 7 |\n| <img src=x onerror=alert(1)> | literal | 8 |\n\n'+('Long discussion line without fabricated tasks.\n\n'.repeat(36)));
@@ -307,6 +309,7 @@ try{
  assert.equal(await ev('window.vectrail.listProjectWorkspaces().then(x=>x.length)'),projectCount+2);
  pass('verified host approval/denial/cancel and real saved creation success animation; reduced-motion static and no replay');
  handoffTarget=(await ev('window.vectrail.listProjectWorkspaces()')).find(x=>x.filePath===projects[1]).workspaceId;
+ const selectedSaved=JSON.parse(fs.readFileSync(projects[1],'utf8'));consultAsset=selectedSaved.assets[0].id;consultClip=selectedSaved.clips[0].id;
  const beforeHandoff=observations.length;
  await sendFixture('MASCOT_HANDOFF');await find(()=>pose('handoff'),'actual task handoff pose');
  await find(async()=> (await noticeKinds()).includes('queued'),'durable queue notice before result');
@@ -315,16 +318,17 @@ try{
  await find(async()=> (await noticeKinds()).includes('review'),'actual review independent bubble');
  await shot('notification-review');
  assert(await pose('review'));assert(!(await pose('success')));
- assert(observations.slice(beforeHandoff).some(o=>o.names.includes('add_title')));
+ assert(observations.slice(beforeHandoff).some(o=>o.names.includes('add_title')));assert(observations.slice(beforeHandoff).some(o=>o.names.includes('read_material_facts')));
+ const consultGroups=await ev('window.vectrail.specialistList('+JSON.stringify(handoffTarget)+')');assert.equal(consultGroups[0].status,'proposed-only');assert.equal(consultGroups[0].attempts[0].artifact.operations[0].assetId,consultAsset);
  assert(!observations.slice(beforeHandoff).some(o=>o.names.includes('workspace_handoff')));
  const inReview=await ev('window.vectrail.workbenchGetActive()'),historyBeforePeek=await ev('window.vectrail.workbenchGetSession('+JSON.stringify(main)+')'),requestsBeforePeek=observations.length;
  await click('home-task-status-peek');await find(()=>ev('document.querySelector("[data-testid=home-task-status-peek-result]")?.textContent.includes("等待审阅")'),'actual read-only status during active review');
  assert.equal(observations.length,requestsBeforePeek);assert.deepEqual(await ev('window.vectrail.workbenchGetSession('+JSON.stringify(main)+')'),historyBeforePeek);assert.equal((await ev('window.vectrail.workbenchGetActive()')).taskId,inReview.taskId);
  await shot('mascot-truthful-review-status');
- await shot('mascot-handoff-review');
+ await shot('mascot-handoff-review');await shot('actual-specialist-handoff-status');
  await click('workbench-preview-draft');await find(()=>exists('agent-studio-panel'),'actual director opens');
  await find(()=>ev('!!document.querySelector("[data-testid=agent-studio-panel] [data-pose=review]")'),'actual director draft mascot');
- await shot('mascot-director-review');
+ await shot('mascot-director-review');await shot('actual-specialist-role-pane');if(await exists('specialist-close'))await click('specialist-close');await find(()=>ev('document.querySelector("[data-testid=agent-studio-panel]")?.textContent.includes("尚未应用正式时间线或保存")'),'actual director host draft truth after returning from team pane');
  const directorFocus=()=>ev(`(()=>{const t=document.querySelector('[data-testid=agent-prompt-input]'),c=document.querySelector('[data-testid=director-chat-composer]'),a=document.activeElement,cs=getComputedStyle(c),ts=getComputedStyle(t),as=getComputedStyle(a);return {active:a?.dataset?.testid||'',within:c.matches(':focus-within'),outline:ts.outlineStyle,innerShadow:ts.boxShadow,border:cs.borderColor,radius:cs.borderTopLeftRadius,shadow:cs.boxShadow,activeOutline:as.outlineStyle,activeOutlineWidth:as.outlineWidth,rect:c.getBoundingClientRect().toJSON()}})()`);
  const tab=async(reverse=false)=>{for(const type of ['keyDown','keyUp'])await cmd('Input.dispatchKeyEvent',{type,key:'Tab',code:'Tab',windowsVirtualKeyCode:9,modifiers:reverse?8:0});await pause(100);};
  for(const theme of ['dark','light']){
@@ -357,7 +361,7 @@ try{
  // actual save linked by the verified memory receipt can be called saved.
  const secondHandoffCalls=observations.length;await sendFixture('MASCOT_HANDOFF commit verified');await find(()=>exists('workbench-preview-draft'),'second real director draft',30000);
  assert(!observations.slice(secondHandoffCalls).some(o=>o.names.includes('workspace_handoff')));
- await click('workbench-preview-draft');await find(()=>exists('btn-agent-commit-draft'),'second director review UI');
+ await click('workbench-preview-draft');if(await exists('specialist-close'))await click('specialist-close');await find(()=>exists('btn-agent-commit-draft'),'second director review UI');
  await click('btn-agent-commit-draft');await find(()=>ev('window.vectrail.getSnapshot().then(s=>s.isDirty&&s.project.clips.some(c=>c.text?.string==="Synthetic mascot title"))'),'real timeline committed, unsaved');
  await click('btn-mode-home');await find(()=>exists('home-workbench'),'home after commit');
  await find(()=>exists('home-task-status-peek'),'read-only progress button');
@@ -365,7 +369,7 @@ try{
  await find(()=>ev('document.querySelector("[data-testid=home-task-status-peek-result]")?.textContent.includes("尚无保存确认")'),'actual unsaved status, not delivery');
  assert.equal(observations.length,countStatus);assert(!(await pose('success')));await find(async()=> (await noticeKinds()).includes('committed-unsaved'),'real unsaved notice');assert(!(await noticeKinds()).includes('saved'));await shot('truthful-committed-unsaved');
  await ev('window.vectrail.saveProjectDialog()');await find(()=>ev('window.vectrail.getSnapshot().then(s=>!s.isDirty)'),'real saved project');
- await find(async()=> (await noticeKinds()).includes('saved'),'actual saved notice without asking another question');await shot('notification-saved-before-question');
+ await find(async()=> (await noticeKinds()).includes('saved'),'actual saved notice without asking another question');await find(()=>ev('!!document.querySelector("[data-testid=home-role-avatar] [data-pose=success]")'),'saved receipt changes live avatar');await shot('notification-saved-before-question');
  await click('home-task-status-peek');await find(()=>ev('document.querySelector("[data-testid=home-task-status-peek-result]")?.textContent.includes("已验证本次剪辑保存")'),'exact verified save receipt status');
  assert.equal(observations.length,countStatus);await shot('truthful-saved-status');
  pass('actual authorized director direct dispatch, commit-unsaved vs saved receipt truth and untouched model counter');

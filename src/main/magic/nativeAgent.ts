@@ -1,3 +1,4 @@
+import {resolveFullPiWorker,fullPiInput,readFullPiBuiltinSkill,type FullPiSessionScope} from './fullPiSession';
 import { providerConnection } from '../providerConnection';
 import { boundedWorkHistory } from './workContext';
 import { spawn } from 'node:child_process';
@@ -32,7 +33,10 @@ export interface NativeAgentTurn {
   prompt: string;
   systemPrompt: string;
   allowedNames?: readonly string[];
+  consultation?: (args:Record<string,unknown>)=>Promise<MCPContentBlock[]>;
   history?: Array<{ role: 'user' | 'assistant'; content: string }>;
+  /** Internal host-only opt-in session contract. No renderer/model supplies it. */
+  fullSession?: FullPiSessionScope;
   draft: ProjectStore;
   signal: AbortSignal;
   isCurrentProject: () => boolean;
@@ -62,8 +66,13 @@ export function nativeAgentRuntime(): { node: string; worker: string } | undefin
 
 /** Start an isolated official Pi Agent Core runtime on the bundled Node. */
 export async function runNativeAgent(input: NativeAgentTurn): Promise<NativeAgentOutcome> {
-  const tools=nativeAgentTools().filter(tool => !input.allowedNames || input.allowedNames.includes(tool.name));
+  const visual=!!input.fullSession?.vision?.toolImageGrant;
+  const palette=visual?[...nativeAgentTools(),...MCP_TOOL_DEFINITIONS.filter(t=>['look_at_media','get_frame'].includes(t.name)&&isToolAvailable(t.name))]:nativeAgentTools();
+  const tools=palette.filter(tool => !input.allowedNames || input.allowedNames.includes(tool.name));
+  if(input.consultation)tools.push({name:'consult_specialists',title:'Consult specialist team',description:'Request at most two read-only specialist analyses of actual selected IDs. Proposals are not timeline edits or generated media. One bounded consultation per director turn. Use proposals only after verifying facts.',inputSchema:{type:'object',properties:{roles:{type:'array',items:{type:'string',enum:['subtitle','motion','audio','material']},minItems:1,maxItems:2,uniqueItems:true},clip_ids:{type:'array',items:{type:'string'},maxItems:100},asset_ids:{type:'array',items:{type:'string'},maxItems:100},brief:{type:'string',maxLength:1000}},required:['roles','clip_ids','asset_ids','brief'],additionalProperties:false},annotations:{readOnlyHint:true,destructiveHint:false,openWorldHint:false}});
   return runNativeAgentScope({...input,tools,callTool:async(name,args)=>{
+    if(name==='consult_specialists'&&input.consultation)return input.consultation(args);
+    if(input.fullSession&&(name==='get_skill'||name==='list_skills'))return readFullPiBuiltinSkill(name,args);
     if(name==='audit_cuts'&&(args.auto_fix||args.auto_fix_fades))throw Error('Automatic cut-wide repair is not allowed; edit the requested clips explicitly.');
     return await callMCPTool(name,name==='list_editing_resources'?{...args,for_agent:true}:args,input.draft,'Vectrail Agent');
   }});
@@ -75,6 +84,7 @@ export interface NativeAgentScope extends Omit<NativeAgentTurn,'draft'|'allowedN
   callTool:(name:string,args:Record<string,unknown>)=>Promise<MCPContentBlock[]>;
 }
 export async function runNativeAgentScope(input: NativeAgentScope): Promise<NativeAgentOutcome> {
+  if(input.fullSession)return runFullPiScope(input,input.fullSession);
   const runtime = nativeAgentRuntime();
   if (!runtime) return { ok: false, summary: 'The embedded Agent runtime is missing or built for a different platform. Reinstall the correct Vectrail package.' };
   const key = input.config.apiKey.trim();
@@ -188,4 +198,92 @@ export async function runNativeAgentScope(input: NativeAgentScope): Promise<Nati
     });
     write({ type: 'run', config: { ...connection, apiKey:key, model: input.config.model }, tools, prompt: input.prompt, history: boundedWorkHistory(input.history ?? []), systemPrompt: input.systemPrompt });
   });
+}
+
+/** Complete SDK route stays separate from the minimal worker's lifecycle.
+ * Wait for the actual child to finish persistence/intent cleanup before the
+ * caller releases its project lease. A missing experimental package is a
+ * truthful unavailable error, not an automatic fallback or paid retry. */
+async function runFullPiScope(input:NativeAgentScope,scope:FullPiSessionScope):Promise<NativeAgentOutcome>{
+ const original=nativeAgentRuntime(),runtime=original&&resolveFullPiWorker(original.node);
+ if(!runtime)return {ok:false,summary:'Full Pi SDK runtime unavailable or failed integrity validation. The current task was not started. Select the verified minimal runtime or install a validated full SDK package.'};
+ let connection:ReturnType<typeof providerConnection>,invocation:ReturnType<typeof fullPiInput>;
+ const key=input.config.apiKey.trim();
+ try{connection=providerConnection(input.config.baseUrl,input.config.protocol,input.config.authKind);invocation=fullPiInput(scope,input.config);
+ if((!key&&connection.authKind!=='none-loopback')||(key&&connection.authKind==='none-loopback')||key.length>8192||/[\x00-\x1f\x7f]/.test(key))throw Error('Invalid provider credential.');
+ if(input.signal.aborted)return {ok:false,cancelled:true,summary:'Stopped.'};
+ }catch(e){return {ok:false,summary:e instanceof Error?e.message:'Invalid full SDK scope.'};}
+ const tools=invocation.action==='compact'?[]:input.tools,allowed=new Set(tools.map(t=>t.name));
+ const redact=(x:unknown)=>{const text=key?String(x??'').split(key).join('[REDACTED]'):String(x??'');return text.slice(0,16000);};
+ return await new Promise<NativeAgentOutcome>(resolve=>{
+  const env:NodeJS.ProcessEnv={};
+  for(const n of ['SystemRoot','SYSTEMROOT','WINDIR','TEMP','TMP','TMPDIR','SSL_CERT_FILE','SSL_CERT_DIR','NODE_EXTRA_CA_CERTS','HTTP_PROXY','HTTPS_PROXY','NO_PROXY'])if(process.env[n])env[n]=process.env[n];
+  env.PATH='';
+  const privateHome=path.join(scope.root,scope.id,'sandbox-home');
+  try{fs.mkdirSync(privateHome,{recursive:true,mode:0o700});if(fs.realpathSync(privateHome)!==privateHome||!fs.lstatSync(privateHome).isDirectory())throw Error('Unsafe full SDK sandbox home.');}
+  catch{return resolve({ok:false,summary:'Full SDK private session directory unavailable.'});}
+  for(const n of ['HOME','USERPROFILE','XDG_CONFIG_HOME','XDG_CACHE_HOME','PI_CODING_AGENT_DIR'])env[n]=privateHome;
+  const child=spawn(runtime.node,[runtime.worker],{cwd:path.dirname(runtime.worker),windowsHide:true,env,stdio:['pipe','pipe','pipe']});
+  const lines=readline.createInterface({input:child.stdout});
+  let done:NativeAgentOutcome|undefined,forced:NativeAgentOutcome|undefined,finished=false,processing=false,previousFailure:string|undefined,resultChars=0,toolImageBytes=0,pendingDelta='';
+  let timer:NodeJS.Timeout,stopTimer:NodeJS.Timeout|undefined;
+  const consumeDelta=(chunk:string)=>{
+   if(!key){input.onDelta?.(redact(chunk));return;}
+   const safe=(pendingDelta+chunk).split(key).join('[REDACTED]');let keep=Math.min(key.length-1,safe.length);
+   while(keep>0&&!key.startsWith(safe.slice(-keep)))keep--;
+   pendingDelta=keep?safe.slice(-keep):'';const visible=keep?safe.slice(0,-keep):safe;if(visible)input.onDelta?.(redact(visible));
+  };
+  const write=(v:unknown)=>{if(!finished&&!child.stdin.destroyed&&!child.stdin.writableEnded)child.stdin.write(JSON.stringify(v)+'\n');};
+  const settle=(out:NativeAgentOutcome)=>{if(finished)return;finished=true;if(pendingDelta){input.onDelta?.(redact(pendingDelta));pendingDelta='';}clearTimeout(timer);if(stopTimer)clearTimeout(stopTimer);input.signal.removeEventListener('abort',abort);lines.close();resolve(out);};
+  const requestStop=(out:NativeAgentOutcome)=>{
+   if(forced||finished)return;forced=out;write({type:'cancel'});stopTimer=setTimeout(()=>{if(!finished)child.kill();},6000);
+  };
+  const abort=()=>requestStop({ok:false,cancelled:true,summary:'Stopped. No unverified edit committed.'});
+  timer=setTimeout(()=>requestStop({ok:false,summary:'Full SDK turn timed out. No unverified edit committed.'}),5*60*1000);
+  input.signal.addEventListener('abort',abort,{once:true});
+  child.stderr.resume();
+  child.on('error',()=>settle({ok:false,summary:'Full SDK process could not start.'}));
+  child.stdin.on('error',()=>requestStop({ok:false,summary:'Full SDK worker connection failed.'}));
+  child.on('close',(code)=>settle(forced??(code===0&&done?done:{ok:false,summary:'Full SDK process exited before clean session persistence. Review the interrupted task; no automatic replay.'})));
+  lines.on('line',line=>{
+   if(finished||forced)return;
+   if(line.length>28*1024*1024){requestStop({ok:false,summary:'Full SDK response exceeds bounds.'});return;}
+   let msg:{type?:string;id?:string;name?:string;args?:Record<string,unknown>;text?:string;ok?:boolean;summary?:string;cancelled?:boolean};
+   try{msg=JSON.parse(line);}catch{requestStop({ok:false,summary:'Invalid full SDK worker response.'});return;}
+   if(msg.type==='delta'&&typeof msg.text==='string')consumeDelta(msg.text);
+   else if(msg.type==='tool_error'){previousFailure??=redact(msg.text||'Full SDK tool failed');input.onTool?.({id:redact(msg.id),name:redact(msg.name),args:{},status:'error',text:previousFailure});}
+   else if(msg.type==='done'){
+    done=processing||!input.isCurrentProject()?{ok:false,summary:'Workspace changed or pending tool; no edit committed.'}:{ok:msg.ok===true&&!previousFailure,summary:previousFailure??redact(msg.summary),cancelled:msg.cancelled};
+    // A successful SDK worker emits done before disposing SessionManager;
+    // keep lease until its real process exit, never kill a healthy done worker.
+    child.stdin.end();stopTimer=setTimeout(()=>requestStop({ok:false,summary:'Full SDK session cleanup did not settle.'}),6000);
+   }else if(msg.type==='tool'){
+    const id=String(msg.id??''),name=String(msg.name??''),args=msg.args??{};
+    if(processing||!allowed.has(name)||!args||typeof args!=='object'||Array.isArray(args)||JSON.stringify(args).length>65536||(key&&(id.includes(key)||name.includes(key)||JSON.stringify(args).includes(key)))){
+     previousFailure??='Unavailable or invalid full SDK tool call.';write({type:'result',id,ok:false,text:previousFailure});return;
+    }
+    processing=true;void(async()=>{
+     let text='',ok=false,blocks:MCPContentBlock[]|undefined;
+     input.onTool?.({id,name,args,status:'running'});
+     try{
+      if(previousFailure||input.signal.aborted||!input.isCurrentProject())throw Error('Project changed or turn stopped.');
+      const result=await input.callTool(name,args);
+      if(input.signal.aborted||!input.isCurrentProject())throw Error('Project changed or turn stopped.');
+      text=result.filter(b=>b.type==='text').map(b=>b.text).join('\n');
+      let report:{ok?:boolean;error?:unknown}|undefined;try{report=JSON.parse(text);}catch{}if(report?.ok===false)throw Error(String(report.error||'Tool failed.'));
+      resultChars+=Math.min(text.length,16000);if(resultChars>64000)throw Error('Tool result budget exceeded.');
+      const imgs=result.filter((b):b is Extract<MCPContentBlock,{type:'image'}>=>b.type==='image');
+      if(imgs.length){
+       if(!invocation.toolImageGrant)throw Error('Current model has no approved tool image transfer. Image not sent.');
+       for(const b of imgs){toolImageBytes+=Math.ceil(b.data.length*3/4);if(toolImageBytes>12*1024*1024)throw Error('Image result budget exceeded.');}
+      }
+      blocks=[{type:'text',text:redact(text)},...imgs];ok=true;
+     }catch(e){text=redact(e instanceof Error?e.message:e);previousFailure??=text;}
+     finally{processing=false;}
+     if(!finished&&!forced){input.onTool?.({id,name,args,text:redact(text),status:ok?'done':'error'});write({type:'result',id,ok,text:redact(text),...(ok?{blocks}: {})});}
+    })();
+   }
+  });
+  write({type:'run',scope:invocation.scope,config:{...connection,apiKey:key,model:scope.model,providerKey:invocation.providerKey,revision:invocation.revision,bindingVersion:invocation.bindingVersion,imageCapability:invocation.imageCapability},tools,prompt:input.prompt,history:(input.history??[]).filter(m=>typeof m.content==='string'&&m.content.trim()&&m.content.length<=16000).slice(-500),systemPrompt:input.systemPrompt,skills:scope.skills??[],images:invocation.images,imageGrant:invocation.imageGrant,toolImageGrant:invocation.toolImageGrant,expectedPreviousBinding:invocation.expectedPreviousBinding,action:invocation.action,compactionGrant:invocation.compactionGrant});
+ });
 }

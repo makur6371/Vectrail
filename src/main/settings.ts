@@ -12,6 +12,7 @@ import type { ProviderStorage } from './providerProfiles';
 
 interface PersistedSettings {
   providerDirectory?: ProviderStorage;
+  nativeAgentRuntime?: 'minimal'|'full-sdk';
   cloudAi?: Partial<CloudAiConfig>;
   autoSave?: boolean;
   magicAnimated?: boolean;
@@ -190,6 +191,14 @@ export function resolveCloudAsrConfig(cfg = getCloudAiConfig()): {
     .replace(/\/+$/, '');
   const model = (cfg.asrModel || (provider === 'elevenlabs' ? 'scribe_v1' : 'whisper-1')).trim();
   return { provider, baseUrl, apiKey, model };
+}
+
+// Experimental full SDK requires explicit host opt-in; no silent migration
+// of user profiles, and missing runtime reports unavailable rather than fallback.
+export function getFullPiSdkEnabled(): boolean{return readSettingsFile().nativeAgentRuntime==='full-sdk'&&!settingsReadFailed;}
+export function setFullPiSdkEnabled(enabled:boolean):boolean{
+ if(typeof enabled!=='boolean')throw Error('Invalid runtime selection.');
+ return withSettingsLock(()=>{const current=readSettingsFile(true);writeSettingsFile({...current,nativeAgentRuntime:enabled?'full-sdk':'minimal'});return enabled;});
 }
 
 export function getAutoSaveEnabled(): boolean {

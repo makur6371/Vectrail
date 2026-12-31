@@ -46,17 +46,39 @@ class GroupHistory{
  recover(){for(const f of fs.readdirSync(this.dir).filter(f=>/^[0-9a-f-]{36}\.json$/.test(f))){const r=this.read(f.slice(0,-5));if(['running','review','committing'].includes(r.status)){r.status='interrupted';r.attempts=r.attempts.map(a=>['queued','running'].includes(a.status)?{...a,status:'cancelled',progress:'Interrupted by restart; no automatic retry'}:a);r.updatedAt=Date.now();this.save(r);}}}
 }
 export class SpecialistWorkbench {
- private history:GroupHistory;private active?:{record:GroupRecord;coordinator:SpecialistCoordinator;director:SpecialistDirector;release:()=>void;stop:boolean;preview?:Project};private pending=false;
+ private history:GroupHistory;private active?:{record:GroupRecord;coordinator:SpecialistCoordinator;director:SpecialistDirector;release:()=>void;stop:boolean;preview?:Project};private pending=false;private consultation?:{record:GroupRecord;coordinator:SpecialistCoordinator};
  private listeners=new Set<(e:GroupEvent)=>void>();
  constructor(private store:ProjectStore,private workspaces:ProjectWorkspaceService,private manager:Pick<AgentSessionManager,'hasWorkspaceLock'|'getSession'>,private host:SpecialistHost,directory:string){this.history=new GroupHistory(directory);this.history.recover();}
  onEvent(fn:(e:GroupEvent)=>void){this.listeners.add(fn);return()=>this.listeners.delete(fn);}
  private emit(e:GroupEvent){for(const fn of this.listeners)try{fn(structuredClone(e));}catch{}}
  private persist(record:GroupRecord){record.updatedAt=Date.now();this.history.save(record);this.emit({type:'group',record});}
- isBusy(){return this.pending||!!this.active;}
+ isBusy(){return this.pending||!!this.active||!!this.consultation;}
  private ensureScope(input:SpecialistRequest){const ref=this.workspaces.resolveProject(input.workspaceId);if(!ref.managed||ref.revision!==input.revision||this.store.project.workspace?.id!==input.workspaceId||this.store.filePath!==ref.canonicalProjectPath||this.store.isDirty||this.store.isDraft||this.manager.hasWorkspaceLock()||!this.host.isIdle())throw Error('Select current clean managed saved workspace; finish other jobs first');return ref;}
  list(workspaceId:string){this.workspaces.resolveProject(workspaceId);return this.history.list(workspaceId);}
- getActive(){return this.active?structuredClone(this.active.record):undefined;}
+ getActive(){const r=this.active?.record??this.consultation?.record;return r?structuredClone(r):undefined;}
  getPreview(groupId:string){return this.active?.record.groupId===groupId&&this.active.record.status==='review'?structuredClone(this.active.preview):undefined;}
+ /** Trusted director's in-turn consultation; the director remains the only
+  * draft writer. No renderer or model can provide inherited authority. */
+ async consult(raw:SpecialistRequest,binding:NativeProviderBinding,signal:AbortSignal,isCurrent:()=>boolean,inherited=false){
+  const input=validate(raw);if(this.isBusy()||!input.directorSessionId||input.roles.length>2||input.previousGroupId||signal.aborted)throw Error('Specialist consultation unavailable');
+  const check=()=>{const ref=this.workspaces.resolveProject(input.workspaceId),s=this.manager.getSession(input.directorSessionId!);
+   if(!ref.managed||ref.revision!==input.revision||this.store.filePath!==ref.canonicalProjectPath||this.store.project.workspace?.id!==input.workspaceId||this.store.isDirty||this.store.isDraft||!s||s.status!=='running'||s.projectKey!==ref.canonicalProjectPath||s.provider!=='cloud'||s.nativeBinding?.providerId!==binding.providerId||s.nativeBinding?.model!==binding.model||s.nativeBinding?.revision!==binding.revision||signal.aborted||!isCurrent())throw Error('Director consultation scope changed');
+   bindNativeProvider(undefined,binding);return ref;};
+  check();this.pending=true;
+  try{
+   if(!inherited&&!await this.host.approve(Object.freeze(structuredClone(input)),Object.freeze({...binding})))return {status:'not-authorized',attempts:[]};
+   check();const snapshot=captureSpecialistSnapshot(this.store,input),current=()=>{try{check();return projectSignature(this.store)===snapshot.projectSignature;}catch{return false;}};
+   const coordinator=new SpecialistCoordinator(snapshot,current),record:GroupRecord={groupId:coordinator.groupId,workspaceId:input.workspaceId,revision:input.revision,request:input,binding,status:'running',attempts:[],updatedAt:Date.now()};
+   this.consultation={record,coordinator};this.persist(record);
+   const stop=()=>coordinator.stop();signal.addEventListener('abort',stop,{once:true});
+   try{
+    coordinator.onEvent(event=>{record.attempts=coordinator.list();this.persist(record);this.emit({type:'attempt',event});});
+    record.attempts=await coordinator.run(input.roles,{binding,roles:input.roles,maxTasks:input.roles.length,maxParallel:Math.min(2,input.roles.length),approvalId:randomUUID()});
+    record.status=signal.aborted?'cancelled':!current()?'blocked':record.attempts.every(a=>a.status==='proposed')?'proposed-only':'failed';
+    this.persist(record);return {groupId:record.groupId,status:record.status,attempts:record.attempts.map(a=>({role:a.role,sessionId:a.sessionId,attemptId:a.attemptId,status:a.status,artifact:a.artifact}))};
+   }catch(e){record.status='failed';this.persist(record);throw e;}finally{signal.removeEventListener('abort',stop);this.consultation=undefined;}
+  }finally{this.pending=false;}
+ }
  async start(raw:SpecialistRequest){
   const input=validate(raw);if(this.isBusy())throw Error('Specialist workbench busy');
   this.ensureScope(input);
@@ -92,7 +114,7 @@ export class SpecialistWorkbench {
    }catch(e){if(active){active.record.status='failed';active.director.cancel();this.persist(active.record);}else release();throw e;}
   }finally{this.pending=false;if(active&&active.record.status!=='review'){active.release();this.active=undefined;}}
  }
- stop(groupId:string){const a=this.active;if(!a||a.record.groupId!==groupId)return false;a.stop=true;a.coordinator.stop();if(a.record.status==='review'){a.director.cancel();a.record.status='cancelled';try{this.persist(a.record);}finally{a.release();this.active=undefined;}}return true;}
+ stop(groupId:string){if(this.consultation?.record.groupId===groupId)return this.consultation.coordinator.stop();const a=this.active;if(!a||a.record.groupId!==groupId)return false;a.stop=true;a.coordinator.stop();if(a.record.status==='review'){a.director.cancel();a.record.status='cancelled';try{this.persist(a.record);}finally{a.release();this.active=undefined;}}return true;}
  review(groupId:string,planId:string,revision:string,decision:'commit'|'discard'){
   const a=this.active;if(!a||a.record.groupId!==groupId||a.record.status!=='review'||a.record.plan?.planId!==planId||a.record.revision!==revision||!['commit','discard'].includes(decision))throw Error('No matching active specialist review');
   try{

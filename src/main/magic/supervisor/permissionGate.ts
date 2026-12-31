@@ -105,7 +105,7 @@ export class WorkbenchPermissionGate {
     if(proposed.workspaceId&&this.host.resolveWorkspace(proposed.workspaceId).revision!==proposed.revision)throw Error('Proposed project changed before authorization completed');
     grant.consumed=true;notify('approved');
     return complete(await this.host.run({sessionId:home.id,prompt:input.prompt,approvedProposal:proposed,selectedWorkspaceId:proposed.workspaceId,expectedRevision:proposed.revision,
-      allowCreate:proposed.mode==='create',allowBrief:proposed.mode==='brief',allowHandoff:proposed.mode==='handoff',allowReferenceImport:proposed.mode==='reference-import'}));
+      allowCreate:proposed.mode==='create',allowBrief:proposed.mode==='brief',allowHandoff:proposed.mode==='handoff',allowSpecialists:proposed.mode==='handoff',allowReferenceImport:proposed.mode==='reference-import'}));
    }
    if(input.mode!=='discuss'){
     const card:WorkbenchApprovalCard={scope:input.mode,providerId:home.binding.providerId,model:home.binding.model,projectName:target?.displayName,workspaceId:target?.workspaceId,revision:target?.revision,maxTurns:input.mode==='handoff'?2:1,prompt:input.prompt.slice(0,500)};
@@ -118,7 +118,7 @@ export class WorkbenchPermissionGate {
    if(target&&this.host.resolveWorkspace(target.workspaceId).revision!==target.revision)throw Error('Project changed before authorization completed');
    grant.consumed=true;if(input.mode!=='discuss')notify('approved');else notify('received');
    return complete(await this.host.run({sessionId:home.id,prompt:input.prompt,selectedWorkspaceId:target?.workspaceId,expectedRevision:target?.revision,
-    allowCreate:input.mode==='create',allowBrief:input.mode==='brief',allowHandoff:input.mode==='handoff',allowReferenceImport:input.mode==='reference-import'}));
+    allowCreate:input.mode==='create',allowBrief:input.mode==='brief',allowHandoff:input.mode==='handoff',allowSpecialists:input.mode==='handoff',allowReferenceImport:input.mode==='reference-import'}));
   }catch(e){if(received)notify('failed');throw e;}finally{if(this.active===grant)this.active=undefined;}
  }
 }

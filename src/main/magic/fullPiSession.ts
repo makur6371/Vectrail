@@ -1,0 +1,94 @@
+/** Main-owned optional full SDK scope. Never directly exposed as an IPC
+ * argument or a model tool. Product default remains the verified small worker.
+ * Packaging of the complete SDK (WASM and license inventory) is separately
+ * gated; only a validated, app-owned runtime can enable this path. */
+import fs from 'node:fs';
+import path from 'node:path';
+import {createHash} from 'node:crypto';
+import {getDurableDataDir} from '../engine/ffmpeg';
+import {getFullPiSdkEnabled} from '../settings';
+import type {NativeProviderBinding} from '../../shared/providerProfiles';
+import {listBuiltinSkills,findBuiltinSkill} from '../../shared/skillsRegistry';
+import type {CloudAiConfig} from '../../shared/types';
+const sha=(v:string|Buffer)=>createHash('sha256').update(v).digest('hex');
+export type FullPiImage={mimeType:'image/png'|'image/jpeg'|'image/webp';data:string};
+export type FullPiSessionScope={
+ root:string;id:string;providerKey:string;model:string;revision:number;bindingVersion:number;
+ vision?:{providerKey:string;model:string;revision:number;bindingVersion:number;verified:true;images?:FullPiImage[];imageGrant?:true;toolImageGrant?:true};
+ compactionGrant?:true;
+ skills?:{id:string;description:string}[];
+};
+export type FullPiWorker={node:string;worker:string};
+let testingWorker:FullPiWorker|undefined;
+/** Test runner only; no production UI, IPC or environment path override. */
+export function setFullPiWorkerForTest(value?:FullPiWorker){if(process.env.VITEST!=='true')throw Error('Test-only runtime injection');testingWorker=value;}
+export function configuredFullPiScope(role:'home'|'director'|'specialist',owner:string,binding:NativeProviderBinding,bindingVersion=0):FullPiSessionScope|undefined{
+ if(!getFullPiSdkEnabled())return;
+ if(!owner||!binding?.providerId||!binding.model||!Number.isSafeInteger(binding.revision)||binding.revision<1||!Number.isSafeInteger(bindingVersion)||bindingVersion<0)throw Error('Invalid trusted full SDK session scope');
+ const root=getDurableDataDir('FullPiSessions');
+ return {root,id:role+'-'+sha(owner).slice(0,40),providerKey:'provider-'+sha(binding.providerId).slice(0,32),model:binding.model,revision:binding.revision,bindingVersion,skills:listBuiltinSkills().filter(s=>/^[-A-Za-z0-9_]{1,150}$/.test(s.id)).slice(0,32).map(s=>({id:s.id,description:s.summary.slice(0,500)}))};
+}
+/** Full SDK resource loader uses approved builtin metadata only. Bodies are
+ * read through the host, not a filesystem/CLI tool. User custom skills need
+ * separate explicit review/permission before this experimental route. */
+export function readFullPiBuiltinSkill(name:string,args:Record<string,unknown>){
+ if(name==='list_skills'){
+  const category=typeof args.category==='string'?args.category.trim().toLowerCase():'';
+  const matches=listBuiltinSkills().filter(s=>!category||s.category===category);
+  const skills=matches.slice(0,32).map(s=>({id:s.id,title:s.title,category:s.category,summary:s.summary.slice(0,200),source:'builtin'}));
+  while(JSON.stringify(skills).length>12000)skills.pop();
+  return [{type:'text' as const,text:JSON.stringify({skills,total:matches.length,truncated:skills.length<matches.length})}];
+ }
+ if(name!=='get_skill'||typeof args.id!=='string'||!/^[-A-Za-z0-9_]{1,150}$/.test(args.id))throw Error('Choose an approved skill ID.');
+ const skill=findBuiltinSkill(args.id);if(!skill)throw Error('Skill not reviewed for full SDK use.');
+ if(skill.content.length>12000)throw Error('Skill body exceeds current bounded output; choose a focused skill.');
+ return [{type:'text' as const,text:JSON.stringify({...skill,source:'builtin'})}];
+}
+/** Validation runs only when an opted-in full SDK turn is requested. No
+ * startup/background scanning. A missing or modified runtime never falls back. */
+export function resolveFullPiWorker(node:string):FullPiWorker|undefined{
+ if(testingWorker)return testingWorker;
+ const packaged=(process as NodeJS.Process&{resourcesPath?:string}).resourcesPath;
+ const dir=packaged?path.join(packaged,'native-agent-full'):path.resolve(__dirname,'../../../resources/native-agent-full');
+ const worker=validateFullPiRuntimeDirectory(dir);
+ return worker?{node,worker}:undefined;
+}
+/** Explicit validation with no cache, shared by packaging checks and tests. */
+export function validateFullPiRuntimeDirectory(dir:string):string|undefined{
+ try{
+  if(fs.realpathSync(dir)!==dir||!fs.lstatSync(dir).isDirectory())return;
+  const manifestPath=path.join(dir,'runtime.json'),metaStat=fs.lstatSync(manifestPath);if(!metaStat.isFile()||metaStat.isSymbolicLink()||metaStat.size>4*1024*1024)return;
+  const raw=fs.readFileSync(manifestPath);
+  const meta=JSON.parse(raw.toString('utf8'));
+  if(meta.sdkVersion!=='1.12.0'||meta.platform!==process.platform||meta.arch!==process.arch||!Array.isArray(meta.files)||meta.files.length>22000)return;
+  const expected=new Map<string,string>();for(const row of meta.files){
+   if(!row||typeof row.path!=='string'||row.path.length>500||row.path.startsWith('/')||row.path.includes('\\')||row.path.split('/').some((p:string)=>!p||p==='.'||p==='..')||!/^([a-f0-9]{64})$/.test(String(row.sha256))||expected.has(row.path))return;
+   expected.set(row.path,row.sha256);
+  }
+  for(const name of ['full-session-worker.mjs','package-lock.json','THIRD_PARTY_NOTICES.txt'])if(!expected.has(name))return;
+  let bytes=0,count=0;const walk=(folder:string)=>{
+    for(const name of fs.readdirSync(folder)){const fp=path.join(folder,name),relative=path.relative(dir,fp).split(path.sep).join('/');if(relative==='runtime.json')continue;
+     const st=fs.lstatSync(fp);if(st.isSymbolicLink())throw Error('Unsafe runtime link');
+     if(st.isDirectory()){walk(fp);continue;}
+     if(!st.isFile()||++count>expected.size||(bytes+=st.size)>350*1024*1024||expected.get(relative)!==sha(fs.readFileSync(fp)))throw Error('Runtime file failed integrity check');
+    }
+  };walk(dir);if(count!==expected.size)return;
+  return path.join(dir,'full-session-worker.mjs');
+ }catch{return;}
+}
+export function fullPiInput(scope:FullPiSessionScope,config:CloudAiConfig){
+ if(scope.root!==getDurableDataDir('FullPiSessions')||!/^[-A-Za-z0-9_]{1,150}$/.test(scope.id))throw Error('Full SDK scope not in current durable profile');
+ if(scope.model!==config.model)throw Error('Full SDK model changed from user-approved binding');
+ const vision=scope.vision?.providerKey===scope.providerKey&&scope.vision.model===scope.model&&scope.vision.revision===scope.revision&&scope.vision.bindingVersion===scope.bindingVersion&&scope.vision.verified===true?scope.vision:undefined;
+ const file=path.join(scope.root,scope.id,'session-binding.json');
+ let expectedPreviousBinding:unknown;
+ try{
+  const st=fs.lstatSync(file);if(!st.isFile()||st.isSymbolicLink()||st.size>65536)throw Error('Unsafe full SDK binding record');
+  const prior=JSON.parse(fs.readFileSync(file,'utf8'));
+  if(prior.scopeId!==scope.id||!prior.binding||!Number.isSafeInteger(prior.binding.bindingVersion))throw Error('Invalid full SDK binding record');
+  // Only the main-owned canonical home binding supplies a newer accepted
+  // version. Multiple idle rebinds since the last SDK turn are supported.
+  if(scope.bindingVersion>prior.binding.bindingVersion)expectedPreviousBinding=prior.binding;
+ }catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e;}
+ return {scope:{root:scope.root,id:scope.id},providerKey:scope.providerKey,revision:scope.revision,bindingVersion:scope.bindingVersion,imageCapability:vision?'verified':'unknown',images:vision?.images,imageGrant:vision?.imageGrant===true,toolImageGrant:vision?.toolImageGrant===true,expectedPreviousBinding,action:scope.compactionGrant?'compact':'turn',compactionGrant:scope.compactionGrant===true};
+}
