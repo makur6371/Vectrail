@@ -191,6 +191,32 @@ jobs:
           hdiutil detach "$mount"
           trap - EXIT
           echo 'PASS actual mounted DMG and native restart'
+      - name: Stage verified Mac desktop and independent CLI distributions
+        if: ${{ success() && runner.os == 'macOS' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          dmg="release/Vectrail-macOS-2.0.0-${{ matrix.arch }}.dmg"
+          cli="qa-cache/cli-release/makur-vectrail-cli-2.0.0.tgz"
+          test -f "$dmg" && test -f "$cli"
+          stage="$PWD/qa-cache/mac-review"
+          mkdir "$stage"
+          cp "$dmg" "$cli" "$stage/"
+          cd "$stage"
+          shasum -a 256 *.dmg *.tgz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Temporary validated Mac distributions (not Release)
+        if: ${{ success() && runner.os == 'macOS' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: vectrail-macos-${{ matrix.arch }}-review-distributions
+          path: |
+            qa-cache/mac-review/*.dmg
+            qa-cache/mac-review/*.tgz
+            qa-cache/mac-review/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Upload synthetic visual evidence only
         if: always()
         uses: actions/upload-artifact@v4
