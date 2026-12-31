@@ -1,4 +1,6 @@
-import { app, BrowserWindow, dialog, ipcMain, protocol, shell } from 'electron';
+import { listProviders, saveProvider, deleteProvider, selectProvider, bindNativeProvider, acquireNativeProvider, markProviderVerification, setProviderSecretStorage } from './providerProfiles';
+import { providerModelOptionId, type ProviderDraft } from '../shared/providerProfiles';
+import { app, BrowserWindow, dialog, ipcMain, protocol, shell, safeStorage } from 'electron';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1115,9 +1117,32 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     saveShortcutsConfig(map);
     return loadSavedShortcuts();
   });
-  ipcMain.handle('vectrail:get-cloud-ai', () => getCloudAiConfig());
-  ipcMain.handle('vectrail:save-cloud-ai', (_e, cfg: Partial<CloudAiConfig>) => saveCloudAiConfig(cfg));
-  ipcMain.handle('vectrail:test-cloud-ai', (_e, cfg: CloudAiConfig) => testCloudAiConnection(cfg));
+  setProviderSecretStorage({
+    available: () => safeStorage.isEncryptionAvailable() && (process.platform !== 'linux' || safeStorage.getSelectedStorageBackend() !== 'basic_text'),
+    encrypt: value => safeStorage.encryptString(value).toString('base64'),
+    decrypt: value => safeStorage.decryptString(Buffer.from(value, 'base64')),
+  });
+  const redactCloud = (cfg: CloudAiConfig) => ({
+    ...cfg, apiKeyConfigured: Boolean(cfg.apiKey), asrApiKeyConfigured: Boolean(cfg.asrApiKey),
+    apiKey: '', asrApiKey: '',
+  });
+  ipcMain.handle('vectrail:get-cloud-ai', () => redactCloud(getCloudAiConfig()));
+  ipcMain.handle('vectrail:provider-list', () => listProviders());
+  ipcMain.handle('vectrail:provider-save', (_e, draft: ProviderDraft) => saveProvider(draft));
+  ipcMain.handle('vectrail:provider-delete', (_e, id: string) => deleteProvider(id));
+  ipcMain.handle('vectrail:provider-select', (_e, id: string, model: string) => selectProvider(id, model));
+  ipcMain.handle('vectrail:provider-test', async (_e, id: string, model: string) => {
+    const binding = bindNativeProvider(providerModelOptionId(id, model));
+    const lease = acquireNativeProvider(binding);
+    try {
+      const result = await testCloudAiConnection(lease.config);
+      markProviderVerification(binding, result.ok);
+      // Model/server-controlled errors can contain private request material.
+      return { ok: result.ok, message: result.ok ? 'Native function calling verified.' : 'Connection or function-calling test failed.' };
+    } finally { lease.release(); }
+  });
+  ipcMain.handle('vectrail:save-cloud-ai', (_e, cfg: Partial<CloudAiConfig>) => redactCloud(saveCloudAiConfig({ asrProvider: cfg.asrProvider, asrModel: cfg.asrModel, asrBaseUrl: cfg.asrBaseUrl, asrApiKey: cfg.asrApiKey })));
+  ipcMain.handle('vectrail:test-cloud-ai', () => { throw new Error('Use the explicit Native Agent provider connection test.'); });
   ipcMain.handle('vectrail:get-auto-save', () => getAutoSaveEnabled());
   ipcMain.handle('vectrail:set-auto-save', (_e, enabled: boolean) => setAutoSaveEnabled(enabled));
   ipcMain.handle('vectrail:check-updates', () => checkForAppUpdates(app.getVersion()));

@@ -9,7 +9,7 @@ import { ProjectStore } from '../src/main/state';
 import { MCPServer } from '../src/main/mcp/server';
 import { MCP_TOOL_DEFINITIONS } from '../src/main/mcp/tools';
 import { ensurePlayableProxy } from '../src/main/engine/ffmpeg';
-import { runMagicPrompt } from '../src/main/magic/agentConnect';
+
 
 const execFileAsync = promisify(execFile);
 
@@ -234,17 +234,13 @@ describe('MCP Server + Real FFmpeg Pipeline', () => {
     expect(proxy).toBeDefined();
     expect(fs.existsSync(proxy!)).toBe(true);
 
-    const magicRes = await runMagicPrompt(
-      'Apply warm film grade and dissolve transitions and title "Final" at @playhead',
-      'local',
-      store,
-      []
-    );
-    expect(magicRes.ok).toBe(true);
-    expect(magicRes.summary).toContain('Warm film');
-    expect(magicRes.backend).toBe('local');
-    expect(magicRes.processSteps?.length).toBeGreaterThanOrEqual(3);
-    expect(magicRes.processSteps?.every((s) => s.status === 'done')).toBe(true);
+    // The removed Local chat planner was not an AI. Exercise the actual
+    // offline MCP title operation directly instead.
+    const titleResult = await mcp.handleRpc({
+      jsonrpc: '2.0', id: 24, method: 'tools/call',
+      params: { name: 'add_title', arguments: { text: 'Final', start: 0, duration: 2, track: 'V2' } },
+    });
+    expect((titleResult?.result as { isError: boolean }).isError).toBe(false);
 
     const textClip = store.project.clips.find((c) => c.kind === 'text');
     expect(textClip).toBeDefined();
@@ -263,18 +259,6 @@ describe('MCP Server + Real FFmpeg Pipeline', () => {
       expect(styledContent[0].type).toBe('image');
       expect(styledContent[0].data!.length).toBeGreaterThan(5000);
     }
-
-    const progressSteps: string[] = [];
-    const zoomMagicRes = await runMagicPrompt('zoom in', 'local', store, [], {
-      runId: 'test-zoom',
-      onProgress: (ev) => {
-        if (ev.step) progressSteps.push(ev.step.id);
-      },
-    });
-    expect(zoomMagicRes.ok).toBe(true);
-    expect(zoomMagicRes.summary).toContain('zoom in');
-    expect(progressSteps).toContain('scan-media');
-    expect(progressSteps).toContain('local-plan');
 
     const externalEvents: string[] = [];
     mcp.setExternalToolListener((ev) => externalEvents.push(`${ev.clientName}:${ev.toolName}:${ev.status}`));

@@ -1,3 +1,4 @@
+import type { NativeProviderBinding } from './providerProfiles';
 import type { MagicStage, Project } from './types';
 
 /** A local CLI/runtime that can drive an editing agent loop. Kept separate from
@@ -12,7 +13,7 @@ export type AgentRuntimeId =
   | 'antigravity'
   | 'opencode';
 
-/** The selector surfaced in the UI: concrete runtimes plus the non-CLI built-ins. */
+/** Concrete runtimes plus the native Agent; local is a retired history ID only. */
 export type AgentProviderId = AgentRuntimeId | 'cloud' | 'local';
 
 /** How Vectrail talks to a runtime process. */
@@ -33,6 +34,7 @@ export type WorkspaceMode = 'home' | 'edit' | 'agent';
 export interface AgentModelOption {
   id: string;
   displayName: string;
+  group?: string;
   description?: string;
   isDefault?: boolean;
   supportedEfforts?: string[];
@@ -183,6 +185,7 @@ export interface AgentSession {
   title: string;
   provider: AgentProviderId;
   externalSessionId?: string;
+  nativeBinding?: NativeProviderBinding;
   projectKey: string;
   model?: string;
   effort?: string;

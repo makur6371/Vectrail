@@ -8,7 +8,10 @@ import type { DjiPluginSettings } from '../shared/djiTypes';
 import type { MediaImportPluginSettings } from '../shared/mediaImportTypes';
 import { getCacheDir } from './engine/ffmpeg';
 
+import type { ProviderStorage } from './providerProfiles';
+
 interface PersistedSettings {
+  providerDirectory?: ProviderStorage;
   cloudAi?: Partial<CloudAiConfig>;
   autoSave?: boolean;
   magicAnimated?: boolean;
@@ -104,6 +107,18 @@ function withSettingsLock<T>(run: () => T): T {
     fs.closeSync(fd);
     fs.unlinkSync(lock);
   }
+}
+
+export function readProviderStorage(): ProviderStorage | undefined {
+  return readSettingsFile().providerDirectory;
+}
+export function updateProviderStorage(update: (state?: ProviderStorage) => ProviderStorage): ProviderStorage {
+  return withSettingsLock(() => {
+    const current = readSettingsFile();
+    const next = update(current.providerDirectory);
+    writeSettingsFile({ ...current, providerDirectory: next });
+    return next;
+  });
 }
 
 export function getCloudAiConfig(): CloudAiConfig {

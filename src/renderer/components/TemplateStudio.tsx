@@ -703,7 +703,7 @@ export const TemplateStudio: React.FC<{
                         </button>
                         <button
                           type="button"
-                          disabled={isRunning}
+                          disabled={isRunning || backend === 'local'}
                           data-testid={`template-apply-${tpl.id}`}
                           onClick={() =>
                             onSubmitTemplate(targetPrompt, backend, {

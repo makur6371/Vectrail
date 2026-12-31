@@ -1,0 +1,72 @@
+Vectrail: external Agent identification icons
+
+Icons identify the named third-party products in a settings or Agent-selection row only. Their names and marks are owned by the respective trademark holders; their display does not indicate sponsorship, endorsement, or official partnership with Vectrail. Do not use these marks as Vectrail branding. Codex, Claude Code, OpenCode, Antigravity and WorkBuddy assets are unmodified static SVGs from the MIT-licensed Lobe Icons project; OpenCode/Antigravity/WorkBuddy are presented with their intended currentColor silhouette for contrast. Pi favicon is the unmodified official Earendil pi.dev website SVG (MIT). MiniMax Code and Cortex use a neutral terminal glyph because a precise, licensed product icon was not verified.
+
+Source files:
+codex.svg: https://github.com/lobehub/lobe-icons/blob/master/packages/static-svg/icons/codex-color.svg (Git blob c77ccfdd9073d71cfbc3521dd7f31efb2455d916)
+claude.svg: https://github.com/lobehub/lobe-icons/blob/master/packages/static-svg/icons/claudecode-color.svg (Git blob ed1293c473d1b6fca5403f7abddaa9147fa46d72)
+opencode.svg: https://github.com/lobehub/lobe-icons/blob/master/packages/static-svg/icons/opencode.svg (Git blob 9c4cb89eacc6245956599b957c170810677b967b)
+antigravity.svg: https://github.com/lobehub/lobe-icons/blob/master/packages/static-svg/icons/antigravity.svg (Git blob 784fc63dbedff371173225c050cabdd72aae2762)
+workbuddy.svg: https://github.com/lobehub/lobe-icons/blob/master/packages/static-svg/icons/workbuddy.svg (Git blob 265c38651188ab97ceef610a6c0e83dee596630b)
+pi.svg: https://github.com/earendil-works/pi-website/blob/main/src/favicon.svg (Git blob c28d6242332dcb8dce3802cbc8cc8334ec69e245)
+OpenAI brand usage guidelines: https://openai.com/brand/ (third-party identification only)
+
+Lobe Icons license (https://github.com/lobehub/lobe-icons/blob/master/LICENSE, Git blob 1dd53d2a9d99e5f91113831a850276ef530cb9d2):
+MIT License
+
+Copyright (c) 2023 LobeHub
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+Pi website license (https://github.com/earendil-works/pi-website/blob/main/LICENSE, Git blob 6992f5f729d871478da8b4678be1abaaee0f5f20):
+MIT License
+
+Copyright (c) 2026 Earendil Inc. and contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+Model family marks (same MIT Lobe Icons source, nominative identification, no endorsement):
+model-deepseek.svg: https://github.com/lobehub/lobe-icons/blob/master/packages/static-svg/icons/deepseek-color.svg (Git blob 3fc2302406e22f064f3efda71d8a7bcf0fc1dd41)
+model-qwen.svg: https://github.com/lobehub/lobe-icons/blob/master/packages/static-svg/icons/qwen-color.svg (Git blob 93d3311ac9caa6ab8d1887921922e0883daeec1c)
+model-glm.svg: https://github.com/lobehub/lobe-icons/blob/master/packages/static-svg/icons/zhipu-color.svg (Git blob 0c6e61cea8afc110c0bfcb63894b584a9e1e4df1)
+model-kimi.svg: https://github.com/lobehub/lobe-icons/blob/master/packages/static-svg/icons/kimi-color.svg (Git blob 01cd62f2b3bdc74c5175ddbfbddff922109f988e)
+model-moonshot.svg: https://github.com/lobehub/lobe-icons/blob/master/packages/static-svg/icons/moonshot.svg (Git blob fb56ac106c470648e6669f9d12375dbeb5647991)
+model-claude.svg: https://github.com/lobehub/lobe-icons/blob/master/packages/static-svg/icons/claude-color.svg (Git blob 62dc0db12dafd49c6232d9275c671237dea6a10a)
+model-openai.svg: https://github.com/lobehub/lobe-icons/blob/master/packages/static-svg/icons/openai.svg (Git blob 78caf4fa20ffb0ae8ebefd74408871c11c1c7fd2)
+model-gemini.svg: https://github.com/lobehub/lobe-icons/blob/master/packages/static-svg/icons/gemini-color.svg (Git blob 62681dfa7cf3db2940b527ed3cbcee7bacbb1b9b)
+model-grok.svg: https://github.com/lobehub/lobe-icons/blob/master/packages/static-svg/icons/grok.svg (Git blob efb1a6183cbd9d1b68471805dc6c663e2a6fd7ff)
+model-minimax.svg: https://github.com/lobehub/lobe-icons/blob/master/packages/static-svg/icons/minimax-color.svg (Git blob beb7adb86ec70eb994e17e95fbae1a08ef70c31d)

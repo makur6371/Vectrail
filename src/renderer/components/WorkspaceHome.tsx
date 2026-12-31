@@ -1,7 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
   Blocks,
-  ChevronDown,
   Clapperboard,
   Compass,
   Film,
@@ -26,7 +25,7 @@ import type {
 import { pluginStateLabel } from '../../shared/pluginLifecycle';
 import type { PluginSummary } from '../../shared/djiTypes';
 import { EDITING_TEMPLATES } from '../../shared/editingTemplates';
-import { allProviderMeta } from '../../shared/agentRuntimes';
+import { AgentConnectionPicker, agentSelectionReady } from './AgentConnectionPicker';
 import { formatTimecode, projectDuration } from '../../shared/project';
 import type { Project } from '../../shared/types';
 import { useI18n } from '../i18n';
@@ -67,6 +66,7 @@ interface WorkspaceHomeProps {
   onOpenPluginAction?: (pluginId: string) => void;
   onOpenMarketplace: () => void;
   onOpenSettings: () => void;
+  onRefreshProvider?: (p: AgentProviderId) => void;
   onApplyTemplatePrompt: (prompt: string) => void;
   onPreviewResource?: (preset: ResourcePreset) => void;
 }
@@ -110,6 +110,7 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
   onOpenPluginAction,
   onOpenMarketplace,
   onOpenSettings,
+  onRefreshProvider,
   onApplyTemplatePrompt,
   onPreviewResource,
 }) => {
@@ -119,7 +120,6 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
   const [targetProject, setTargetProject] = useState<'current' | 'new' | string>('current');
   const [attachments, setAttachments] = useState<AgentAttachment[]>([]);
   const [attachOpen, setAttachOpen] = useState(false);
-  const [modelConfigOpen, setModelConfigOpen] = useState(false);
   const [resourceLimit, setResourceLimit] = useState(24);
   const [resCategory, setResCategory] = useState<ResourceCategory | 'all'>('all');
   const [resQuery, setResQuery] = useState('');
@@ -130,12 +130,8 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
   );
 
   const curDuration = useMemo(() => projectDuration(project), [project]);
-  const status = providerStatuses[provider];
-  const models = status?.models ?? [];
-  const providerLabel = provider === 'cloud' ? L('内置 Agent（API）','Built-in Agent (API)') : allProviderMeta().find((p) => p.id === provider)?.label ?? provider;
-  const modelLabel = models.find((m) => m.id === selectedModel)?.displayName ?? (selectedModel || status?.currentModel || L('默认模型', 'Default model'));
   const incompatibleAttachments = targetProject !== 'current' && attachments.length > 0;
-  const canStartTask = !incompatibleAttachments && Boolean(taskPrompt.trim() || attachments.length);
+  const canStartTask = agentSelectionReady(provider, providerStatuses, selectedModel, connectorEnabled) && !incompatibleAttachments && Boolean(taskPrompt.trim() || attachments.length);
 
   const navItems: Array<{ id: HomeSection; label: string; icon: React.ReactNode }> = [
     { id: 'home', label: L('首页', 'Home'), icon: <Home size={16} /> },
@@ -468,14 +464,9 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
                         )}
                       </div>
 
-                      <button type="button" onClick={() => setModelConfigOpen((v) => !v)}
-                        aria-expanded={modelConfigOpen}
-                        className="vt-hover inline-flex items-center gap-1.5 px-2 py-1.5 min-h-[32px] rounded-lg text-[12px] min-w-0 max-w-full"
-                        style={{color:'var(--text-dim)'}}
-                        title={L('选择供应商、模型与思考深度','Choose provider, model and effort')}>
-                        <span className="truncate max-w-[220px]">{providerLabel} · {modelLabel}</span>
-                        <ChevronDown size={14} className="shrink-0"/>
-                      </button>
+                      <AgentConnectionPicker home provider={provider} providerStatuses={providerStatuses} selectedModel={selectedModel} selectedEffort={selectedEffort}
+                        connectorEnabled={connectorEnabled} onChangeProvider={onChangeProvider} onChangeModel={onChangeModel} onChangeEffort={onChangeEffort}
+                        onOpenSettings={onOpenSettings} onOpenPluginCenter={onOpenPluginCenter} onRefreshProvider={onRefreshProvider}/>
                     </div>
                     <button type="button" onClick={handleLaunchTask}
                       disabled={!canStartTask} data-testid="btn-home-start-agent"
@@ -484,76 +475,6 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
                       <Send size={14}/><span>{L('开始剪辑','Start Editing')}</span>
                     </button>
                   </div>
-                  {modelConfigOpen && (
-                    <div className="flex flex-wrap items-center gap-2 pt-3" style={{borderTop:'1px solid var(--stroke)'}}>
-                      <select
-                        aria-label={L('模型供应商','Model provider')}
-                        value={provider}
-                        onChange={(e) => onChangeProvider(e.target.value as AgentProviderId)}
-                        className="px-2 py-1 rounded-lg text-[11px] outline-none"
-                        style={{ background: 'var(--field)', color: 'var(--text)', border: '1px solid var(--stroke)' }}
-                      >
-                        {(connectorEnabled ? allProviderMeta() : allProviderMeta().filter((p) => p.id === 'cloud' || p.id === 'local')).map((p) => {
-                          const avail = providerStatuses[p.id]?.availability;
-                          const suffix =
-                            avail === 'missing' ? L(' (未安装)', ' (not installed)') : avail === 'installed' ? L(' (已安装)', ' (installed)') : avail === 'available' ? ' ✓' : '';
-                          return (
-                            <option key={p.id} value={p.id}>
-                              {p.id === 'cloud' ? L('内置 Agent（API）','Built-in Agent (API)') : p.label}
-                              {suffix}
-                            </option>
-                          );
-                        })}
-                      </select>
-
-                      {!connectorEnabled && onOpenPluginCenter && (
-                        <button
-                          type="button"
-                          onClick={onOpenPluginCenter}
-                          data-testid="home-enable-agent-connector"
-                          className="px-2 py-1 rounded-lg text-[10.5px] font-semibold shrink-0"
-                          style={{ background: 'var(--accent)', color: '#FFFFFF' }}
-                        >
-                          {L('启用 Agent 插件', 'Enable Agent plugin')}
-                        </button>
-                      )}
-
-                      <select
-                        aria-label={L('模型','Model')}
-                        value={selectedModel}
-                        onChange={(e) => onChangeModel(e.target.value)}
-                        className="px-2 py-1 rounded-lg text-[11px] outline-none max-w-[120px]"
-                        style={{ background: 'var(--field)', color: 'var(--text)', border: '1px solid var(--stroke)' }}
-                      >
-                        <option value="">
-                          {status?.currentModel
-                            ? `${L('默认', 'Default')} (${status.currentModel})`
-                            : L('默认模型', 'Default model')}
-                        </option>
-                        {models
-                          .filter((m) => m.id)
-                          .map((m) => (
-                            <option key={m.id} value={m.id}>
-                              {m.displayName}
-                            </option>
-                          ))}
-                      </select>
-
-                      {allProviderMeta().find((p) => p.id === provider)?.turnSupport === 'native' && (
-                        <select
-                          value={selectedEffort}
-                          onChange={(e) => onChangeEffort(e.target.value)}
-                          className="px-2 py-1 rounded-lg text-[11px] outline-none"
-                          style={{ background: 'var(--field)', color: 'var(--text)', border: '1px solid var(--stroke)' }}
-                        >
-                          <option value="">{L('默认思考', 'Default Effort')}</option>
-                          <option value="low">{L('低', 'Low')}</option>
-                          <option value="medium">{L('中', 'Medium')}</option>
-                          <option value="high">{L('高', 'High')}</option>
-                        </select>
-                      )}
-                    </div>
-                  )}
                 </div>
               </section>
 

@@ -402,6 +402,7 @@ export interface AgentCursorState {
 }
 
 export type MagicStage = 'looking' | 'analyzing' | 'thinking' | 'editing';
+/** local is preserved only for historical records; it cannot be executed. */
 export type MagicBackend = 'cloud' | 'local' | 'codex' | 'claude';
 
 export interface MagicProcessStep {
@@ -486,6 +487,8 @@ export interface ExportSettings {
 }
 
 export interface CloudAiConfig {
+  apiKeyConfigured?: boolean;
+  asrApiKeyConfigured?: boolean;
   baseUrl: string;
   apiKey: string;
   model: string;

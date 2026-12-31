@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   acceptance:
-    if: github.ref == 'refs/heads/qa/v20-final-native-20261231' && (github.event_name == 'workflow_dispatch' || !contains(github.event.head_commit.message, '[compat-only]'))
+    if: github.ref == 'refs/heads/qa/v20-final-native-20261231' && (github.event_name == 'workflow_dispatch' || !contains(github.event.head_commit.message, '[compat-only]') && !contains(github.event.head_commit.message, '[next-review]'))
     strategy:
       fail-fast: false
       matrix:
@@ -224,3 +224,107 @@ jobs:
       - name: Windows native fixture / tar safety / rembg synthetic real subprocess
         shell: bash
         run: npx vitest run --no-file-parallelism tests/v20-linux-ffmpeg-candidate.test.ts tests/v20-rembg-explicit-jobs.test.ts
+
+  windows-next-review:
+    if: github.ref == 'refs/heads/qa/v20-final-native-20261231' && github.event_name == 'push' && contains(github.event.head_commit.message, '[next-review]')
+    runs-on: windows-2025
+    timeout-minutes: 35
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      VECTRAIL_CDP_PORT: '47786'
+      VECTRAIL_MCP_PORT: '47886'
+      VECTRAIL_SKIP_CLOSE_PROMPT: '1'
+      VECTRAIL_DISABLE_A11Y: '1'
+      VECTRAIL_CACHE_DIR: ${{ github.workspace }}/qa-cache/desktop-qa-cache2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.15.0
+          architecture: x64
+      - name: Verify native Windows and pinned FFmpeg
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node -e 'if(process.platform!=="win32"||process.arch!=="x64"||process.version!=="v24.15.0")process.exit(1);console.log(process.platform,process.arch,process.version)'
+          if ($LASTEXITCODE -ne 0) { throw 'Unexpected Node host' }
+          $dir=Join-Path $PWD 'qa-cache/ffmpeg-win'; New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          $zip=Join-Path $dir 'ffmpeg.zip'
+          curl.exe -fL --retry 2 --max-time 240 https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip -o $zip
+          if ($LASTEXITCODE -ne 0) { throw 'FFmpeg download failed' }
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd') { throw 'Unverified FFmpeg archive' }
+          Expand-Archive $zip -DestinationPath $dir
+          $bin=(Get-ChildItem $dir -Recurse -Filter ffmpeg.exe | Select-Object -First 1).Directory.FullName
+          if (-not (Test-Path "$bin/ffprobe.exe")) { throw 'FFprobe missing' }
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          if (-not (& "$bin/ffmpeg.exe" -hide_banner -filters 2>&1 | Select-String 'drawtext')) { throw 'drawtext missing' }
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - name: Native provider / retired local / brand / safety / actual FFmpeg scoped regression
+        shell: bash
+        run: |
+          npx vitest run --no-file-parallelism tests/v20-model-brand.test.ts tests/v20-native-provider-directory.test.ts tests/v20-retired-local-agent.test.ts tests/v20-native-agent.test.ts tests/v14-agent-session.test.ts tests/v14-agent-registry.test.ts tests/v20-linux-ffmpeg-candidate.test.ts tests/v20-rembg-explicit-jobs.test.ts tests/v20-plugin-gate-server.test.ts tests/mcp-and-ffmpeg.test.ts
+      - name: Independent CLI creates synthetic project
+        run: npm run pack:cli && npm run qa:cli-package
+      - name: Select synthetic project
+        shell: bash
+        run: |
+          node --input-type=module -e 'import fs from "node:fs"; import path from "node:path";const root=path.resolve("qa-cache/cli-release");const matches=fs.readdirSync(root).filter(x=>x.startsWith("install-")).map(x=>path.join(root,x,"sample work","demo.vectrail")).filter(x=>fs.existsSync(x));if(matches.length!==1)throw Error("Expected one synthetic project");fs.appendFileSync(process.env.GITHUB_ENV,"VECTRAIL_QA_PROJECT="+matches[0]+"\n")'
+      - name: Native Windows NSIS and portable build
+        shell: pwsh
+        run: |
+          npx electron-builder --win nsis portable --x64 --publish never
+          if ($LASTEXITCODE -ne 0) { throw 'Windows package failed' }
+          & (Join-Path $PWD 'release/win-unpacked/resources/native-agent/node.exe') --version
+          if ($LASTEXITCODE -ne 0) { throw 'Native runtime failed' }
+      - name: Real installed NSIS and provider UI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup=(Get-ChildItem release -Filter 'Vectrail-Setup-*.exe' | Select-Object -First 1).FullName
+          if (-not $setup) { throw 'NSIS package missing' }
+          $dest=Join-Path $PWD 'qa-cache/nsis-installed'
+          $result=Start-Process -FilePath $setup -ArgumentList '/S',"/D=$dest" -Wait -PassThru
+          if ($result.ExitCode -ne 0) {throw "Installer exited $($result.ExitCode)"}
+          $env:VECTRAIL_QA_EXE=Join-Path $dest 'Vectrail.exe'
+          if (-not (Test-Path $env:VECTRAIL_QA_EXE)) {throw 'Installed executable missing'}
+          node scripts/qa-review-native-desktop.mjs
+          if ($LASTEXITCODE -ne 0) {throw 'Installed GUI failed'}
+          $env:VECTRAIL_CDP_PORT='47789'; $env:VECTRAIL_MCP_PORT='47889'
+          node scripts/qa-review-native-restart.mjs
+          if ($LASTEXITCODE -ne 0) {throw 'Native restart failed'}
+          $env:VECTRAIL_UI_QA_CONFIRM='1'
+          node scripts/qa-review-native-provider-ui.mjs
+          if ($LASTEXITCODE -ne 0) {throw 'Native provider UI failed'}
+      - name: Real portable GUI / Pi session / export
+        shell: pwsh
+        run: |
+          $env:VECTRAIL_QA_EXE=(Get-ChildItem release -Filter 'Vectrail-Windows-Portable-*.exe' | Select-Object -First 1).FullName
+          if (-not $env:VECTRAIL_QA_EXE) {throw 'Portable package missing'}
+          $env:VECTRAIL_CACHE_DIR=Join-Path $PWD 'qa-cache/portable-profile'
+          node scripts/qa-review-native-desktop.mjs
+          if ($LASTEXITCODE -ne 0) {throw 'Portable actual GUI failed'}
+      - name: Prepare only reviewed portable EXE and SHA256
+        shell: pwsh
+        run: |
+          $portable=Get-ChildItem release -Filter 'Vectrail-Windows-Portable-*.exe'
+          if ($portable.Count -ne 1) {throw 'Expected exactly one portable EXE'}
+          $dir=Join-Path $PWD 'qa-cache/review-artifact'
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          $name='Vectrail-Windows-x64-Review.exe'
+          Copy-Item -LiteralPath $portable.FullName -Destination (Join-Path $dir $name)
+          $hash=(Get-FileHash (Join-Path $dir $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $name" | Set-Content (Join-Path $dir 'SHA256SUMS.txt') -Encoding ascii
+          Write-Host "REVIEW artifact: $name bytes=$($portable.Length) sha256=$hash"
+      - name: Temporary Windows candidate artifact (not Release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: vectrail-windows-x64-review
+          path: |
+            qa-cache/review-artifact/Vectrail-Windows-x64-Review.exe
+            qa-cache/review-artifact/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 1

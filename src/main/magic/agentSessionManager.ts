@@ -16,18 +16,18 @@ import { cloneProject, projectDuration } from '../../shared/project';
 import { Project } from '../../shared/types';
 import { getCacheDir } from '../engine/ffmpeg';
 import { MCPServer, type McpDraftCapability } from '../mcp/server';
-import { getCloudAiConfig } from '../settings';
+import { bindNativeProvider, acquireNativeProvider, listProviders } from '../providerProfiles';
+import { providerModelOptionId, providerDisplayName, LEGACY_PROFILE_ID } from '../../shared/providerProfiles';
 import { ProjectStore } from '../state';
 import {
   buildCompactProjectContext,
   resolveMagicMentions,
-  runMagicPrompt,
   summarizeToolArgs,
   summarizeToolResult,
 } from './agentConnect';
 import { CliRuntimeAdapter } from './cliAdapters';
 import { AgentConnector, DisabledAgentConnector, disabledProviderStatus } from './agentConnector';
-import { getRuntimeDescriptor, isRuntimeId } from '../../shared/agentRuntimes';
+import { RETIRED_LOCAL_AGENT_MESSAGE, getRuntimeDescriptor, isRuntimeId } from '../../shared/agentRuntimes';
 import { nativeAgentRuntime, runNativeAgent } from './nativeAgent';
 
 const LEGACY_PI_HEADER = 'You are editing inside Vectrail for Windows via the vectrail MCP server.\n' +
@@ -250,7 +250,9 @@ export class AgentSessionManager {
           ...s,
           status: s.status === 'running' || s.status === 'waiting_approval' ? 'idle' : s.status,
           activeRunId: undefined,
-          draft: s.draft?.status === 'previewing' ? emptyDraft() : s.draft ?? emptyDraft(),
+          draft: s.draft?.status === 'previewing'
+            ? s.provider === 'local' ? { ...s.draft, status: 'discarded' } : emptyDraft()
+            : s.draft ?? emptyDraft(),
           items,
         };
         this.sessions.set(cleaned.id, cleaned);
@@ -315,14 +317,17 @@ export class AgentSessionManager {
   }
 
   createSession(provider: AgentProviderId, model?: string, effort?: string): AgentSession {
+    if (provider === 'local') throw new Error(RETIRED_LOCAL_AGENT_MESSAGE);
     this.ensureLoaded();
     const now = Date.now();
+    const nativeBinding = provider === 'cloud' ? bindNativeProvider(model) : undefined;
     const session: AgentSession = {
       id: `sess-${now}-${Math.random().toString(36).slice(2, 7)}`,
       title: 'New Agent Session',
       provider,
       projectKey: this.currentProjectKey(),
-      model: model || undefined,
+      model: nativeBinding?.model || model || undefined,
+      nativeBinding,
       effort: effort || undefined,
       status: 'idle',
       createdAt: now,
@@ -350,30 +355,28 @@ export class AgentSessionManager {
 
   async discoverProvider(provider: AgentProviderId, forceRefresh = false): Promise<AgentProviderStatus> {
     if(isRuntimeId(provider)&&!this.connector.isEnabled())return disabledProviderStatus(provider,'Agent Connector plugin is disabled. Enable it in Plugin Center.');
-    if (!forceRefresh && this.providerStatusCache.has(provider)) {
+    if (provider !== 'cloud' && !forceRefresh && this.providerStatusCache.has(provider)) {
       return this.providerStatusCache.get(provider)!;
     }
     const checkedAt = Date.now();
     let status: AgentProviderStatus;
     try {
       if (provider === 'cloud') {
-        const cfg = getCloudAiConfig();
+        const directory = listProviders();
         const runtimeAvailable = Boolean(nativeAgentRuntime());
-        const configured = Boolean(cfg.apiKey.trim()) && runtimeAvailable;
+        const models = directory.profiles.filter(p => p.enabled && p.credentialStatus !== 'missing').flatMap(p => p.models.map(model => ({
+          id: providerModelOptionId(p.id, model), displayName: `${providerDisplayName(p)} / ${model}`,
+          source: 'manual' as const, group: providerDisplayName(p),
+          isDefault: directory.selected?.providerId === p.id && directory.selected.model === model,
+        })));
+        const configured = models.length > 0 && runtimeAvailable;
         status = {
           provider: 'cloud',
           installed: true,
           loggedIn: configured,
-          authSummary: configured ? cfg.baseUrl : runtimeAvailable ? 'API Key required' : 'Embedded Agent runtime missing',
-          currentModel: cfg.model || 'gpt-4o-mini',
-          models: [
-            {
-              id: cfg.model || 'gpt-4o-mini',
-              displayName: cfg.model || 'gpt-4o-mini',
-              isDefault: true,
-              source: 'cli-config',
-            },
-          ],
+          authSummary: configured ? 'Configured native API providers' : runtimeAvailable ? 'API Key required' : 'Embedded Agent runtime missing',
+          currentModel: models.find(m => m.isDefault)?.id,
+          models,
           discoveryStatus: configured ? 'ready' : 'error',
           discoveryError: configured ? undefined : runtimeAvailable ? 'Configure the API Key in Settings.' : 'Embedded Agent runtime missing or incompatible.',
           checkedAt,
@@ -384,28 +387,7 @@ export class AgentSessionManager {
           turnSupported: runtimeAvailable,
         };
       } else if (provider === 'local') {
-        status = {
-          provider: 'local',
-          installed: true,
-          loggedIn: true,
-          authSummary: 'On this PC',
-          currentModel: 'local-beat-planner',
-          models: [
-            {
-              id: 'local-beat-planner',
-              displayName: 'Local Rule & Beat Planner',
-              isDefault: true,
-              source: 'cli-config',
-            },
-          ],
-          discoveryStatus: 'ready',
-          checkedAt,
-          protocol: 'builtin',
-          availability: 'available',
-          modelProvider: 'On-device',
-          modelSource: 'cli-config',
-          turnSupported: true,
-        };
+        status = disabledProviderStatus(provider, RETIRED_LOCAL_AGENT_MESSAGE);
       } else if (isRuntimeId(provider)) {
         // External runtimes are fully owned by the Agent Connector plugin.
         status = await this.connector.discover(provider, forceRefresh);
@@ -423,7 +405,6 @@ export class AgentSessionManager {
   async discoverAllProviders(forceRefresh = false): Promise<Record<AgentProviderId, AgentProviderStatus>> {
     const out: Partial<Record<AgentProviderId, AgentProviderStatus>> = {};
     out.cloud = await this.discoverProvider('cloud', forceRefresh);
-    out.local = await this.discoverProvider('local', forceRefresh);
     if (this.connector.isEnabled()) {
       // Only probe runtimes when the plugin is actually enabled.
       Object.assign(out, await this.connector.discoverAll(forceRefresh));
@@ -532,6 +513,11 @@ export class AgentSessionManager {
 
   async sendTurn(input: AgentSendTurnInput): Promise<AgentSession> {
     this.ensureLoaded();
+    // Retained legacy sessions are read-only. Never reinterpret a local turn
+    // as a paid provider or external runtime, even if a caller changes provider.
+    if (input.provider === 'local' || (input.sessionId && this.sessions.get(input.sessionId)?.provider === 'local')) {
+      throw new Error(RETIRED_LOCAL_AGENT_MESSAGE);
+    }
     if (this.activeRun) {
       throw new Error('Another Agent run is currently editing this project. Finish or stop it before starting a new turn.');
     }
@@ -561,6 +547,20 @@ export class AgentSessionManager {
     }
 
     if (session.projectKey !== this.currentProjectKey()) throw new Error('This Agent session belongs to a different project.');
+    if (session.provider === 'cloud' && input.provider !== 'cloud') throw new Error('Start a new session to switch away from the bound native provider.');
+    if (session.provider !== 'cloud' && input.provider === 'cloud') throw new Error('Start a new native Agent session before changing runtimes.');
+    if (input.provider === 'cloud') {
+      // Old persisted sessions were all legacy. Never reinterpret their model against the newly selected account.
+      if (!session.nativeBinding) {
+        const legacy = listProviders().profiles.find(p => p.id === LEGACY_PROFILE_ID);
+        if (!legacy) throw new Error('The original legacy provider is no longer available.');
+        session.nativeBinding = bindNativeProvider(providerModelOptionId(LEGACY_PROFILE_ID, session.model || legacy.models[0]));
+      }
+      const binding = bindNativeProvider(input.model, session.nativeBinding);
+      session.nativeBinding = binding;
+      session.model = binding.model;
+    }
+
     const liveProject = cloneProject(this.store.project);
     const projectKey = this.currentProjectKey();
     const isCurrentProject = () => this.currentProjectKey() === projectKey && JSON.stringify(this.store.project) === JSON.stringify(liveProject);
@@ -606,7 +606,7 @@ export class AgentSessionManager {
       session.effort = undefined;
     }
     session.provider = input.provider;
-    if (input.model !== undefined) session.model = input.model || undefined;
+    if (input.provider !== 'cloud' && input.model !== undefined) session.model = input.model || undefined;
     if (input.effort !== undefined) session.effort = input.effort || undefined;
     if (input.reviewBeforeCommit !== undefined) session.reviewBeforeCommit = input.reviewBeforeCommit;
     session.status = 'running';
@@ -703,10 +703,12 @@ export class AgentSessionManager {
       emitUpdate();
     };
 
+    let releaseProvider: (() => void) | undefined;
     try {
       if (input.provider === 'cloud') {
-        const cfg = getCloudAiConfig();
-        cfg.model = input.model || session.model || cfg.model;
+        const lease = acquireNativeProvider(session.nativeBinding!);
+        releaseProvider = lease.release;
+        const cfg = lease.config;
         const { matchedAssets, targetClipIds, usesPlayhead, usesRange, markerNotes } = resolveMagicMentions(effectivePrompt, baseStore, input.selectedClipIds);
         const compactState = buildCompactProjectContext(baseStore, matchedAssets, targetClipIds, usesPlayhead);
         updateProgress('thinking', `Vectrail Native Agent (${cfg.model})`);
@@ -739,54 +741,6 @@ export class AgentSessionManager {
         updateProgress('editing', 'Completed', true);
         return this.finalizeTurnEdits(session, runId, effectivePrompt, input.provider, beforeProject, baseStore.project);
       }
-      if (input.provider === 'local') {
-        const legacyRes = await runMagicPrompt(effectivePrompt, input.provider, baseStore, input.selectedClipIds, {
-          runId,
-          mcpServer: this.mcpServer,
-          model: input.model,
-          effort: input.effort,
-          onProgress: (ev) => {
-            if (ev.stage && ev.status) updateProgress(ev.stage, ev.status, false);
-            if (ev.draftProject) {
-              this.emit({ type: 'draft_preview', draftProject: ev.draftProject, focusAssetId: ev.focusAssetId });
-            }
-            if (ev.step?.toolName) {
-              upsertToolItem(ev.step.id, {
-                toolName: ev.step.toolName,
-                argsSummary: ev.step.detail,
-                status: ev.step.status,
-              });
-            }
-          },
-        });
-        if (legacyRes.cancelled || abort.signal.aborted) {
-          updateProgress('thinking', 'Cancelled', true);
-          session.status = 'idle';
-          session.activeRunId = undefined;
-          session.items.push({ id: `item-${Date.now()}-c`, kind: 'cancelled', timestamp: Date.now(), message: 'Turn stopped by user. Project unchanged.' });
-          this.emit({ type: 'draft_preview', draftProject: undefined });
-          this.persist();
-          this.emit({ type: 'session_updated', session: structuredClone(session) });
-          return structuredClone(session);
-        }
-        if (!legacyRes.ok) {
-          updateProgress('thinking', 'Failed', true);
-          session.status = 'error';
-          session.activeRunId = undefined;
-          session.items.push({ id: `item-${Date.now()}-e`, kind: 'error', timestamp: Date.now(), message: legacyRes.summary });
-          this.emit({ type: 'draft_preview', draftProject: undefined });
-          this.persist();
-          this.emit({ type: 'session_updated', session: structuredClone(session) });
-          return structuredClone(session);
-        }
-        if (!isCurrentProject()) throw new Error('Project changed during Agent turn. Nothing committed.');
-        updateProgress('editing', 'Completed', true);
-        appendAssistantDelta(legacyRes.summary);
-        const target = session.items.find((it) => it.id === assistantItemId);
-        if (target && target.kind === 'assistant') target.streaming = false;
-        return this.finalizeTurnEdits(session, runId, effectivePrompt, input.provider, beforeProject, legacyRes.afterProject ?? baseStore.project);
-      }
-
       const { matchedAssets, targetClipIds, usesPlayhead, usesRange, markerNotes } = resolveMagicMentions(
         effectivePrompt,
         baseStore,
@@ -965,6 +919,7 @@ export class AgentSessionManager {
       this.emit({ type: 'session_updated', session: structuredClone(session) });
       return structuredClone(session);
     } finally {
+      releaseProvider?.();
       revokeMcpDraft();
       abort.signal.removeEventListener('abort', revokeMcpDraft);
       baseStore.dispose();

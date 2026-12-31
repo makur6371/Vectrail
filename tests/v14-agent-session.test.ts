@@ -320,7 +320,8 @@ describe('Vectrail v1.4 Native Agent Session Manager', () => {
 
     const agentPanelSrc = fs.readFileSync(path.join(root, 'src/renderer/components/AgentStudioPanel.tsx'), 'utf8');
     expect(agentPanelSrc).toContain('data-testid="agent-studio-panel"');
-    expect(agentPanelSrc).toContain('data-testid="agent-model-select"');
+    expect(agentPanelSrc).toContain('<AgentConnectionPicker');
+    expect(fs.readFileSync(path.join(root, 'src/renderer/components/AgentConnectionPicker.tsx'), 'utf8')).toContain('data-testid="agent-model-select"');
     expect(agentPanelSrc).toContain('data-testid="btn-agent-commit-draft"');
 
     const homeSrc = fs.readFileSync(path.join(root, 'src/renderer/components/WorkspaceHome.tsx'), 'utf8');

@@ -1,3 +1,4 @@
+import type { ProviderDirectory, ProviderDraft, ProviderProfile } from '../shared/providerProfiles';
 import type { IosImportState } from '../shared/iosImportTypes';
 import { contextBridge, ipcRenderer } from 'electron';
 import type {
@@ -202,6 +203,11 @@ export interface VectrailBridgeAPI {
   onDepsProgress: (cb: (ev: DependencyInstallProgress) => void) => () => void;
   getShortcuts: () => Promise<Record<string, string>>;
   saveShortcuts: (map: Record<string, string>) => Promise<Record<string, string>>;
+  listProviders: () => Promise<ProviderDirectory>;
+  saveProvider: (draft: ProviderDraft) => Promise<ProviderProfile>;
+  deleteProvider: (id: string) => Promise<ProviderDirectory>;
+  selectProvider: (id: string, model: string) => Promise<ProviderDirectory>;
+  testProvider: (id: string, model: string) => Promise<{ ok: boolean; message: string }>;
   getCloudAiConfig: () => Promise<CloudAiConfig>;
   saveCloudAiConfig: (cfg: Partial<CloudAiConfig>) => Promise<CloudAiConfig>;
   testCloudAiConnection: (cfg: CloudAiConfig) => Promise<{ ok: boolean; message: string }>;
@@ -437,6 +443,11 @@ const api: VectrailBridgeAPI = {
   },
   getShortcuts: () => ipcRenderer.invoke('vectrail:get-shortcuts'),
   saveShortcuts: (map) => ipcRenderer.invoke('vectrail:save-shortcuts', map),
+  listProviders: () => ipcRenderer.invoke('vectrail:provider-list'),
+  saveProvider: draft => ipcRenderer.invoke('vectrail:provider-save', draft),
+  deleteProvider: id => ipcRenderer.invoke('vectrail:provider-delete', id),
+  selectProvider: (id, model) => ipcRenderer.invoke('vectrail:provider-select', id, model),
+  testProvider: (id, model) => ipcRenderer.invoke('vectrail:provider-test', id, model),
   getCloudAiConfig: () => ipcRenderer.invoke('vectrail:get-cloud-ai'),
   saveCloudAiConfig: (cfg) => ipcRenderer.invoke('vectrail:save-cloud-ai', cfg),
   testCloudAiConnection: (cfg) => ipcRenderer.invoke('vectrail:test-cloud-ai', cfg),

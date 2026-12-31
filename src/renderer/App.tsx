@@ -1,3 +1,4 @@
+import { providerModelOptionId, decodeProviderModelOptionId } from '../shared/providerProfiles';
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Clip,
@@ -61,6 +62,7 @@ import { AudioMixer } from './engine/audioMixer';
 import { useI18n } from './i18n';
 import { TitleBar } from './components/TitleBar';
 import { AgentStudioPanel } from './components/AgentStudioPanel';
+import { agentSelectionReady } from './components/AgentConnectionPicker';
 import { WorkspaceHome } from './components/WorkspaceHome';
 import { LibraryView } from './components/LibraryView';
 import { applyResourcePreset, createResourceValues, EditingResourceBrowser, EditingResourceSettings, EditingResourceStage, type AppliedResource, type ResourceValues } from './components/EditingResourceLibrary';
@@ -268,6 +270,7 @@ export const App: React.FC = () => {
   const [agentConnectorEnabled, setAgentConnectorEnabled] = useState(false);
   const [agentSessions, setAgentSessions] = useState<AgentSession[]>([]);
   const [activeAgentSessionId, setActiveAgentSessionId] = useState<string | null>(null);
+  const [agentSuggestion, setAgentSuggestion] = useState('');
   const [agentModel, setAgentModel] = useState('');
   const [agentEffort, setAgentEffort] = useState('');
   const [agentReviewBeforeCommit, setAgentReviewBeforeCommit] = useState(false);
@@ -1071,6 +1074,22 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('keydown', onKey);
   });
 
+  const activeAgentSession =
+    agentSessions.find((s) => s.id === activeAgentSessionId) ?? agentSessions[0] ?? null;
+
+  // Preserve a resumed session's actual provider/model rather than silently using the newest account.
+  useEffect(() => {
+    if (!activeAgentSession) return;
+    setAgentProvider(activeAgentSession.provider);
+    const binding = activeAgentSession.nativeBinding;
+    setAgentModel(binding ? providerModelOptionId(binding.providerId, binding.model) : activeAgentSession.model || '');
+    setAgentEffort(activeAgentSession.effort || '');
+    if (activeAgentSession.provider === 'cloud') {
+      setDiscoveringProvider('cloud');
+      void window.vectrail.agentDiscoverProvider('cloud', true).then(st => setAgentProviderStatuses(prev => ({...prev, cloud:st}))).catch(() => undefined).finally(() => setDiscoveringProvider(cur=>cur==='cloud'?null:cur));
+    }
+  }, [activeAgentSession?.id]);
+
   if (!snap) {
     return (
       <div
@@ -1096,6 +1115,8 @@ export const App: React.FC = () => {
       void window.vectrail.getRecentProjectCards().then(setRecentCards);
     }
   };
+
+  const prepareAutoEdit = () => {setAgentSuggestion('Make a beat-synced highlight cut.'); changeWorkspaceMode('agent');};
 
   const refreshAgentProvider = (prov: AgentProviderId) => {
     setDiscoveringProvider(prov);
@@ -1123,6 +1144,7 @@ export const App: React.FC = () => {
   };
 
   const selectAgentProvider = (p: AgentProviderId) => {
+    if (p === 'local') return;
     setAgentProvider(p);
     let savedModel = '';
     let savedEffort = '';
@@ -1142,22 +1164,26 @@ export const App: React.FC = () => {
     if (!agentProviderStatuses[p]) refreshAgentProvider(p);
   };
 
-  const activeAgentSession =
-    agentSessions.find((s) => s.id === activeAgentSessionId) ?? agentSessions[0] ?? null;
-
   const handleAgentNewSession = async () => {
-    const created = await window.vectrail.agentCreateSession(agentProvider, agentModel || undefined, agentEffort || undefined);
-    setActiveAgentSessionId(created.id);
+    if (!agentSelectionReady(agentProvider, agentProviderStatuses, agentModel, agentConnectorEnabled)) { showToast(L('请先选择可用模型。','Choose an available model first.'), 'info'); return; }
+    try {
+      const created = await window.vectrail.agentCreateSession(agentProvider, agentModel || undefined, agentEffort || undefined);
+      setActiveAgentSessionId(created.id);
+    } catch(err) { showToast(err instanceof Error ? err.message : String(err), 'error'); }
   };
 
   const handleAgentSendTurn = async (promptText: string, attachments: AgentAttachment[]) => {
-    let sid = activeAgentSession?.id;
-    if (!sid) {
-      const created = await window.vectrail.agentCreateSession(agentProvider, agentModel || undefined, agentEffort || undefined);
-      sid = created.id;
-      setActiveAgentSessionId(created.id);
-    }
+    if (agentProvider === 'local' || activeAgentSession?.provider === 'local') { showToast(L('旧本地会话仅供查看，请选择模型后新建会话。','Choose a model and start a new chat; retired Local history is read-only.'), 'info'); return; }
     try {
+      let sid = activeAgentSession?.id;
+      const binding = activeAgentSession?.nativeBinding;
+      const explicit = decodeProviderModelOptionId(agentProvider === 'cloud' ? agentModel : undefined);
+      const differentNative = !!explicit && activeAgentSession?.provider === 'cloud' && (binding ? binding.providerId !== explicit.providerId || binding.model !== explicit.model : explicit.providerId !== 'legacy-default' || explicit.model !== activeAgentSession.model);
+      if (!sid || (activeAgentSession && activeAgentSession.provider !== agentProvider) || differentNative) {
+        const created = await window.vectrail.agentCreateSession(agentProvider, agentModel || undefined, agentEffort || undefined);
+        sid = created.id;
+        setActiveAgentSessionId(created.id);
+      }
       await window.vectrail.agentSendTurn({
         sessionId: sid,
         provider: agentProvider,
@@ -1257,6 +1283,7 @@ export const App: React.FC = () => {
     backend: MagicBackend,
     options?: { model?: string; effort?: string }
   ) => {
+    if (backend === 'local') { changeWorkspaceMode('agent'); return; }
     const runId = `magic-${Date.now()}`;
     const startedAt = Date.now();
     activeMagicRunIdRef.current = runId;
@@ -1952,6 +1979,7 @@ export const App: React.FC = () => {
           onChangeProvider={selectAgentProvider}
           onChangeModel={setAgentModel}
           onChangeEffort={setAgentEffort}
+          onRefreshProvider={refreshAgentProvider}
           onStartAgentTask={(promptText, target, attachments) => {
             void (async () => {
               if (target === 'new') {
@@ -2047,6 +2075,8 @@ export const App: React.FC = () => {
             onOpenPluginCenter={() => setModal('marketplace')}
             sessions={agentSessions}
             activeSession={activeAgentSession}
+            suggestedPrompt={agentSuggestion}
+            onConsumeSuggestion={() => setAgentSuggestion('')}
             selectedModel={agentModel}
             selectedEffort={agentEffort}
             reviewBeforeCommit={agentReviewBeforeCommit}
@@ -2255,7 +2285,7 @@ export const App: React.FC = () => {
                         onAddSolid={handleAddSolid}
                         onHoverPreview={setSourcePreview}
                         onSelectSource={(asset) => setPinnedSource({ asset, time: 0 })}
-                        onAutoEdit={() => void handleAgentSendTurn('Make a beat-synced highlight cut.', [])}
+                        onAutoEdit={prepareAutoEdit}
                         onTranscribeAsset={(id) => void handleTranscribeAsset(id)}
                       />
                     </div>
@@ -2415,7 +2445,7 @@ export const App: React.FC = () => {
                       p.markers.push({ id: newId(), time: activePlayhead(), name: 'Marker', color: 'orange' });
                     })
                   }
-                  onAutoEdit={() => void handleAgentSendTurn('Make a beat-synced highlight cut.', [])}
+                  onAutoEdit={prepareAutoEdit}
                   onCloseAllGaps={() => mutate((p) => closeAllGaps(p))}
                   onEvenLevels={() => mutate((p) => evenOutAudioLevels(p))}
                   onDropAsset={handleDropAssetOnTimeline}
@@ -2485,7 +2515,7 @@ export const App: React.FC = () => {
           }}
           onHoverPreview={setSourcePreview}
           onSelectSource={(asset) => setPinnedSource({ asset, time: 0 })}
-          onAutoEdit={() => void handleRunMagic('Make a beat-synced highlight cut.', 'local')}
+          onAutoEdit={prepareAutoEdit}
           onTranscribeAsset={(id) => void handleTranscribeAsset(id)}
         /></div>}
         </div>
@@ -2688,7 +2718,7 @@ export const App: React.FC = () => {
             p.markers.push({ id: newId(), time: activePlayhead(), name: 'Marker', color: 'orange' });
           })
         }
-        onAutoEdit={() => void handleRunMagic('Make a beat-synced highlight cut.', 'local')}
+        onAutoEdit={prepareAutoEdit}
         onCloseAllGaps={() => mutate((p) => closeAllGaps(p))}
         onEvenLevels={() => mutate((p) => evenOutAudioLevels(p))}
         onDropAsset={handleDropAssetOnTimeline}
@@ -2842,8 +2872,10 @@ export const App: React.FC = () => {
             setModal('marketplace');
           }}
           onUseAgentModel={(provider, model, effort) => {
+            if (provider === 'local') return;
             setAgentProvider(provider);
             setAgentModel(model || '');
+            if(provider === 'cloud') refreshAgentProvider('cloud');
             setAgentEffort(effort || '');
             try {
               localStorage.setItem('vectrail.agentProvider.v1', provider);

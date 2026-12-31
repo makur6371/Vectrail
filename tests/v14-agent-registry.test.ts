@@ -85,8 +85,9 @@ describe('Vectrail v2.0 Agent Runtime Registry', () => {
     }
     const meta = allProviderMeta();
     expect(meta.map((m) => m.id)).toEqual(
-      expect.arrayContaining(['codex', 'claude', 'pi', 'workbuddy', 'minimax', 'cortex', 'antigravity', 'opencode', 'cloud', 'local'])
+      expect.arrayContaining(['codex', 'claude', 'pi', 'workbuddy', 'minimax', 'cortex', 'antigravity', 'opencode', 'cloud'])
     );
+    expect(meta.map((m) => m.id)).not.toContain('local');
     // Native turn adapters exist for Codex/Claude/OpenCode/Pi; the remaining
     // runtimes are honestly discovery-only.
     expect(getRuntimeDescriptor('codex')!.turnSupport).toBe('native');
@@ -195,6 +196,7 @@ describe('Vectrail v2.0 Agent Runtime Registry', () => {
 
       const all = (await manager.discoverAllProviders(true)) as Record<string, AgentProviderStatus>;
 
+      expect(all.local).toBeUndefined();
       // Every advertised provider is present, no matter what one runtime does.
       for (const meta of allProviderMeta()) {
         expect(all[meta.id]).toBeTruthy();

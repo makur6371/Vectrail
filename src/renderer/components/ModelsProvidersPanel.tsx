@@ -2,8 +2,9 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { CheckCircle2, ChevronDown, ChevronRight, Loader2, PlugZap, RefreshCw, XCircle } from 'lucide-react';
 import type { AgentProviderId, AgentProviderStatus } from '../../shared/agentTypes';
 import { AGENT_RUNTIMES } from '../../shared/agentRuntimes';
-import type { CloudAiConfig } from '../../shared/types';
-import type { AgentModelCatalog, AgentModelTestResult } from '../../main/magic/agentConnector';
+import { NativeProvidersPanel } from './NativeProvidersPanel';
+import { AgentBrandIcon } from './AgentBrandIcon';
+import type { AgentModelTestResult } from '../../main/magic/agentConnector';
 import { useI18n } from '../i18n';
 
 const EFFORTS = ['', 'low', 'medium', 'high', 'xhigh', 'max'];
@@ -24,18 +25,7 @@ function writeStore(key: string, value: Record<string, string>): void {
 }
 
 function RuntimeBadge({ id, size = 26 }: { id: string; size?: number }) {
-  const desc = AGENT_RUNTIMES.find((r) => r.id === id);
-  const label = desc?.label ?? id;
-  const color = desc?.color ?? 'var(--text-dim)';
-  return (
-    <div
-      className="rounded-lg flex items-center justify-center font-bold shrink-0"
-      style={{ width: size, height: size, background: `${color}22`, color, border: `1px solid ${color}55`, fontSize: size * 0.42 }}
-      title={label}
-    >
-      {label.slice(0, 2).toUpperCase()}
-    </div>
-  );
+  return <AgentBrandIcon id={id} size={size} />;
 }
 
 interface Props {
@@ -47,20 +37,14 @@ export const ModelsProvidersPanel: React.FC<Props> = ({ onOpenPluginCenter, onUs
   const { L } = useI18n();
   const [enabled, setEnabled] = useState<boolean | null>(null);
   const [statuses, setStatuses] = useState<Record<string, AgentProviderStatus>>({});
-  const [catalog, setCatalog] = useState<AgentModelCatalog | null>(null);
   const [loading, setLoading] = useState(false);
-  const [subTab, setSubTab] = useState<'cli' | 'api'>('cli');
+  const [subTab, setSubTab] = useState<'cli' | 'api'>('api');
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [models, setModels] = useState<Record<string, string>>(() => readStore('vectrail.agentModel.byProvider'));
   const [efforts, setEfforts] = useState<Record<string, string>>(() => readStore('vectrail.agentEffort.byProvider'));
   const [tests, setTests] = useState<Record<string, { busy: boolean; res?: AgentModelTestResult }>>({});
 
-  const [cloudAi, setCloudAi] = useState<CloudAiConfig | null>(null);
-  // Saving is only allowed once the real configuration has been loaded, so a
-  // slow load cannot be overwritten by a default-valued snapshot.
-  const [cloudLoaded, setCloudLoaded] = useState(false);
-  const [cloudStatus, setCloudStatus] = useState('');
-  const [cloudBusy, setCloudBusy] = useState(false);
+  const [scanned, setScanned] = useState(false);
 
   const loadAll = async () => {
     setLoading(true);
@@ -68,12 +52,9 @@ export const ModelsProvidersPanel: React.FC<Props> = ({ onOpenPluginCenter, onUs
       const state = await window.vectrail.agentGetConnectorState();
       setEnabled(state.enabled);
       if (state.enabled) {
-        const [all, cat] = await Promise.all([
-          window.vectrail.agentDiscoverAll(true),
-          window.vectrail.agentGetModelCatalog().catch(() => null),
-        ]);
+        const all = await window.vectrail.agentDiscoverAll(true);
         setStatuses(all as Record<string, AgentProviderStatus>);
-        setCatalog(cat);
+        setScanned(true);
       }
     } finally {
       setLoading(false);
@@ -81,15 +62,8 @@ export const ModelsProvidersPanel: React.FC<Props> = ({ onOpenPluginCenter, onUs
   };
 
   useEffect(() => {
-    void loadAll();
-    void window.vectrail
-      .getCloudAiConfig()
-      .then((cfg) => {
-        setCloudAi(cfg);
-        setCloudLoaded(true);
-      })
-      .catch(() => undefined);
-  }, []);
+    if (subTab === 'cli') void window.vectrail.agentGetConnectorState().then(state=>setEnabled(state.enabled)).catch(()=>setEnabled(false));
+  }, [subTab]);
 
   const setModel = (provider: AgentProviderId, value: string) => {
     setModels((prev) => {
@@ -119,43 +93,6 @@ export const ModelsProvidersPanel: React.FC<Props> = ({ onOpenPluginCenter, onUs
     }
   };
 
-  const saveCloud = async () => {
-    if (!cloudAi || !cloudLoaded) return;
-    setCloudBusy(true);
-    try {
-      // Save only the fields this panel owns. A whole-object save would write
-      // a stale snapshot of the ASR fields and silently undo a change made in
-      // the Audio & Subtitles page.
-      const saved = await window.vectrail.saveCloudAiConfig({
-        baseUrl: cloudAi.baseUrl,
-        apiKey: cloudAi.apiKey,
-        model: cloudAi.model,
-      });
-      setCloudAi(saved);
-      setCloudStatus(L('已保存', 'Saved'));
-    } finally {
-      setCloudBusy(false);
-    }
-  };
-  const testCloud = async () => {
-    if (!cloudAi || !cloudLoaded) return;
-    setCloudBusy(true);
-    try {
-      const saved = await window.vectrail.saveCloudAiConfig({
-        baseUrl: cloudAi.baseUrl,
-        apiKey: cloudAi.apiKey,
-        model: cloudAi.model,
-      });
-      setCloudAi(saved);
-      const res = await window.vectrail.testCloudAiConnection(saved);
-      setCloudStatus(res.ok ? `✓ ${res.message}` : `✗ ${res.message}`);
-    } catch (err) {
-      setCloudStatus(`✗ ${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      setCloudBusy(false);
-    }
-  };
-
   const runtimeMetas = useMemo(() => AGENT_RUNTIMES.map((r) => ({ id: r.id, label: r.label, color: r.color })), []);
   const installed = runtimeMetas.filter((r) => statuses[r.id]?.installed);
   const missing = runtimeMetas.filter((r) => !statuses[r.id]?.installed);
@@ -163,7 +100,7 @@ export const ModelsProvidersPanel: React.FC<Props> = ({ onOpenPluginCenter, onUs
   return (
     <div className="space-y-3" data-testid="models-providers-panel">
       <div className="flex items-center gap-1">
-        {(['cli', 'api'] as const).map((t) => (
+        {(['api', 'cli'] as const).map((t) => (
           <button
             key={t}
             onClick={() => setSubTab(t)}
@@ -175,22 +112,22 @@ export const ModelsProvidersPanel: React.FC<Props> = ({ onOpenPluginCenter, onUs
               border: subTab === t ? '1px solid var(--stroke)' : '1px solid transparent',
             }}
           >
-            {t === 'cli' ? L('本机 CLI', 'Local CLI') : L('API 提供商', 'API Providers')}
+            {t === 'cli' ? L('外部 Agent', 'External Agents') : L('API 提供商', 'API Providers')}
           </button>
         ))}
-        <button
+        {subTab==='cli' && <button
           onClick={() => void loadAll()}
           disabled={loading}
           className="ml-auto vt-hover p-1 rounded disabled:opacity-40"
           style={{ color: 'var(--text-dim)' }}
-          title={L('重新扫描本机 CLI 与模型', 'Rescan local CLIs & models')}
+          title={L('检测外部 Agent', 'Detect external Agents')}
         >
           <RefreshCw size={12} className={loading ? 'animate-spin' : ''} />
-        </button>
+        </button>}
       </div>
 
       {subTab === 'cli' ? (
-        enabled === false ? (
+        enabled === null ? (<p className="text-xs" style={{color:'var(--text-dim)'}}>{L('读取插件状态…','Checking plugin status…')}</p>) : enabled === false ? (
           <div className="p-3 rounded-xl space-y-2" style={{ background: 'var(--sheet-field)', border: '1px dashed var(--stroke)' }}>
             <div className="text-[12px] font-semibold" style={{ color: 'var(--text)' }}>
               {L('启用「Agent 连接器」以扫描本机 CLI', 'Enable the “Agent Connector” to scan local CLIs')}
@@ -212,7 +149,7 @@ export const ModelsProvidersPanel: React.FC<Props> = ({ onOpenPluginCenter, onUs
               </button>
             )}
           </div>
-        ) : (
+        ) : !scanned ? ( <div className="space-y-3 py-3"><p className="text-xs" style={{color:'var(--text-dim)'}}>{L('外部 Agent 使用本机运行时。按需检测，不会导入订阅或 API 密钥。','External Agents use the installed runtime. Detect on demand; subscriptions and API keys are not imported.')}</p><button type="button" onClick={()=>void loadAll()} disabled={loading} className="px-3 py-2 rounded" style={{background:'var(--raised)',color:'var(--text)'}}>{L('检测本机 Agent','Detect local Agents')}</button></div> ) : (
           <div className="space-y-2">
             {installed.length === 0 && !loading && (
               <div className="text-[11px] px-1" style={{ color: 'var(--text-dim)' }}>
@@ -336,54 +273,7 @@ export const ModelsProvidersPanel: React.FC<Props> = ({ onOpenPluginCenter, onUs
         )
       ) : (
         <div className="space-y-3">
-          <div className="text-[10.5px] leading-relaxed px-1" style={{ color: 'var(--text-dim)' }}>
-            {L(
-              'API 提供商 = 云端 / 第三方接口；与上方“本机 CLI”区分。这里复用已有 Cloud AI（OpenAI 兼容）配置，密钥不会上传或泄露。',
-              'API Providers = cloud / third-party endpoints, distinct from local CLIs above. Reuses your existing Cloud AI (OpenAI-compatible) config; keys are never uploaded or leaked.'
-            )}
-          </div>
-          {cloudAi && (
-            <div className="p-2.5 rounded space-y-2" style={{ background: 'var(--sheet-field)', border: '1px solid var(--sheet-field-stroke)' }}>
-              <div className="grid grid-cols-2 gap-2 text-[11px]">
-                <label>
-                  {L('接口地址', 'Base URL')}
-                  <input value={cloudAi.baseUrl} onChange={(e) => setCloudAi({ ...cloudAi, baseUrl: e.target.value })}
-                    className="mono-num mt-1 w-full px-2 py-1 rounded outline-none" style={{ background: 'var(--field)', border: '1px solid var(--stroke)', color: 'var(--text)' }} />
-                </label>
-                <label>
-                  {L('模型', 'Model')}
-                  <input value={cloudAi.model} onChange={(e) => setCloudAi({ ...cloudAi, model: e.target.value })}
-                    className="mono-num mt-1 w-full px-2 py-1 rounded outline-none" style={{ background: 'var(--field)', border: '1px solid var(--stroke)', color: 'var(--text)' }} />
-                </label>
-              </div>
-              <label className="block text-[11px]">
-                {L('API 密钥', 'API Key')}
-                <input type="password" value={cloudAi.apiKey} onChange={(e) => setCloudAi({ ...cloudAi, apiKey: e.target.value })}
-                  placeholder="sk-..." className="mono-num mt-1 w-full px-2 py-1 rounded outline-none" style={{ background: 'var(--field)', border: '1px solid var(--stroke)', color: 'var(--text)' }} />
-              </label>
-              <div className="flex items-center gap-2">
-                <button onClick={() => void saveCloud()} disabled={cloudBusy || !cloudLoaded} data-testid="api-cloud-save" className="px-2 py-1 rounded text-[10.5px] font-semibold" style={{ background: 'var(--button)', color: 'var(--text)' }}>{L('保存', 'Save')}</button>
-                <button onClick={() => void testCloud()} disabled={cloudBusy || !cloudLoaded} data-testid="api-cloud-test" className="px-2 py-1 rounded text-[10.5px] font-semibold" style={{ background: 'var(--button)', color: 'var(--text)' }}>{L('测试连接', 'Test')}</button>
-                {cloudStatus && <span className="text-[10px]" style={{ color: 'var(--text-dim)' }}>{cloudStatus}</span>}
-              </div>
-            </div>
-          )}
-          <div>
-            <div className="text-[10px] font-semibold mb-1" style={{ color: 'var(--text-dim)' }}>{L('已连接供应商 / 第三方模型（经 Magpie 网关，只读）', 'Connected providers / third-party models (via Magpie, read-only)')}</div>
-            {catalog?.entries?.length ? (
-              <div className="space-y-1">
-                {catalog.entries.slice(0, 16).map((e, i) => (
-                  <div key={`${e.modelId}-${i}`} className="flex items-center gap-2 px-2 py-1 rounded text-[10.5px]" style={{ background: 'var(--sheet-field)', border: '1px solid var(--stroke)' }}>
-                    <span className="mono-num truncate flex-1" style={{ color: 'var(--text)' }}>{e.modelId}</span>
-                    <span className="truncate" style={{ color: 'var(--text-faint)' }}>{e.agent}</span>
-                    {e.free && <span className="px-1 rounded text-[9px]" style={{ background: 'rgba(48,209,88,0.14)', color: '#30D158' }}>{L('免费', 'free')}</span>}
-                  </div>
-                ))}
-              </div>
-            ) : (
-              <div className="text-[10.5px] px-1" style={{ color: 'var(--text-faint)' }}>{catalog?.error || L('暂无第三方模型目录。', 'No third-party model catalog.')}</div>
-            )}
-          </div>
+          <NativeProvidersPanel onUseModel={onUseModel} onOpenPluginCenter={onOpenPluginCenter} />
         </div>
       )}
     </div>

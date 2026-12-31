@@ -505,7 +505,7 @@ const MAGIC_TAB_STORAGE_KEY = 'vectrail.magicTab.v1';
 export function loadSavedMagicTab(): MagicBackend {
   try {
     const v = localStorage.getItem(MAGIC_TAB_STORAGE_KEY);
-    if (v === 'claude' || v === 'codex' || v === 'cloud' || v === 'local') return v;
+    if (v === 'claude' || v === 'codex' || v === 'cloud') return v;
   } catch {
     // ignore storage errors
   }
@@ -513,6 +513,7 @@ export function loadSavedMagicTab(): MagicBackend {
 }
 
 export function saveMagicTab(next: MagicBackend): void {
+  if (next === 'local') return;
   try {
     localStorage.setItem(MAGIC_TAB_STORAGE_KEY, next);
   } catch {
@@ -616,10 +617,11 @@ export const MagicPopover: React.FC<{
   const [cliDiscovery, setCliDiscovery] = useState<Partial<Record<'claude' | 'codex', AgentProviderStatus>>>({});
 
   useEffect(() => {
-    void window.vectrail.getCloudAiConfig().then((cfg) => {
-      const ready = Boolean(cfg.apiKey.trim());
-      setCloudReady(ready);
-      setCloudModel(cfg.model || 'gpt-4o-mini');
+    void window.vectrail.listProviders().then((directory) => {
+      const selection = directory.selected;
+      const profile = directory.profiles.find(p => p.id === selection?.providerId);
+      setCloudReady(Boolean(profile?.enabled && profile.credentialStatus !== 'missing'));
+      setCloudModel(profile && selection ? profile.name + ' / ' + selection.model : '');
     });
   }, []);
 
@@ -639,6 +641,7 @@ export const MagicPopover: React.FC<{
   }, [records, isRunning, expandedRunId]);
 
   const selectTab = (next: MagicBackend) => {
+    if (next === 'local') return;
     onChangeBackend(next);
     saveMagicTab(next);
     setIdeasOpen(false);
@@ -683,7 +686,6 @@ export const MagicPopover: React.FC<{
     { id: 'claude', label: 'Claude', dot: '#D97757' },
     { id: 'codex', label: 'Codex', dot: '#10A37F' },
     { id: 'cloud', label: L('云端 AI', 'Cloud AI'), dot: '#FF6B35' },
-    { id: 'local', label: L('本地引擎', 'Local'), dot: 'var(--text)' },
   ];
 
   const placeholder = (() => {
@@ -711,7 +713,7 @@ export const MagicPopover: React.FC<{
   })();
 
   const submitWithOptions = () => {
-    if (isRunning) return;
+    if (isRunning || backend === 'local') return;
     if (backend === 'claude' || backend === 'codex') {
       onSubmit(prompt, backend, { model: cliModels[backend], effort: cliEffort });
     } else {
@@ -980,6 +982,7 @@ export const MagicPopover: React.FC<{
                   >
                     {history.map((h, i) => (
                       <button
+                        disabled={h.tab === 'local'}
                         key={`${h.timestamp}-${i}`}
                         onClick={() => {
                           onChangePrompt(h.text);
@@ -994,7 +997,7 @@ export const MagicPopover: React.FC<{
                           className="shrink-0 px-1.5 py-0.5 rounded-full text-[9px] font-semibold capitalize"
                           style={{ background: 'var(--raised)', color: 'var(--text-dim)' }}
                         >
-                          {h.tab}
+                          {h.tab === 'local' ? L('旧本地（已停用）','Retired Local') : h.tab}
                         </span>
                       </button>
                     ))}
@@ -1216,7 +1219,7 @@ export const MagicPopover: React.FC<{
                     { id: 'claude', label: 'Claude' },
                     { id: 'codex', label: 'Codex' },
                     { id: 'cloud', label: L('云端', 'Cloud') },
-                    { id: 'local', label: L('本地', 'Local') },
+                    { id: 'local', label: L('旧本地（已停用）', 'Retired Local') },
                     { id: 'external', label: 'MCP' },
                   ] as const
                 ).map((f) => {
@@ -1598,6 +1601,7 @@ export const SettingsModal: React.FC<{
   const [cloudLoaded, setCloudLoaded] = useState(false);
   const [cloudStatus, setCloudStatus] = useState('');
   const [asrBusy, setAsrBusy] = useState(false);
+  const [clearAsrKey, setClearAsrKey] = useState(false);
   const [asrExpanded, setAsrExpanded] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
   const [updateBusy, setUpdateBusy] = useState(false);
@@ -1652,9 +1656,10 @@ export const SettingsModal: React.FC<{
         asrProvider: cloudAi.asrProvider,
         asrModel: cloudAi.asrModel,
         asrBaseUrl: cloudAi.asrBaseUrl,
-        asrApiKey: cloudAi.asrApiKey,
+        asrApiKey: clearAsrKey ? '' : cloudAi.asrApiKey || undefined,
       });
       setCloudAi(saved);
+      setClearAsrKey(false);
       setWhisper(await window.vectrail.getWhisperStatus());
       setCloudStatus(L('已保存', 'Saved'));
     } catch (err) {
@@ -1925,11 +1930,12 @@ export const SettingsModal: React.FC<{
                           <input
                             type="password"
                             value={cloudAi.asrApiKey ?? ''}
-                            onChange={(e) => setCloudAi({ ...cloudAi, asrApiKey: e.target.value })}
-                            placeholder={L('留空复用 API Key', 'Reuse API Key')}
+                            onChange={(e) => {setClearAsrKey(false); setCloudAi({ ...cloudAi, asrApiKey: e.target.value });}}
+                            placeholder={clearAsrKey ? L('保存后清除', 'Cleared on save') : cloudAi.asrApiKeyConfigured ? L('已配置，留空保留', 'Configured; leave blank to keep') : L('留空复用 API Key', 'Reuse API Key')}
                             className="mono-num mt-1 w-full px-2 py-1 rounded outline-none"
                             style={{ background: 'var(--field)', border: '1px solid var(--stroke)', color: 'var(--text)' }}
                           />
+                          {cloudAi.asrApiKeyConfigured && <button type="button" onClick={() => {setClearAsrKey(true); setCloudAi({...cloudAi,asrApiKey:''});}} className="text-[10px] underline">{clearAsrKey ? L('待保存清除', 'Clear pending save') : L('清除独立密钥', 'Clear independent key')}</button>}
                         </label>
                       </div>
                     )}

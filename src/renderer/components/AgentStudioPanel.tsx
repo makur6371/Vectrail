@@ -12,7 +12,6 @@ import {
   Loader2,
   Paperclip,
   Plus,
-  RefreshCw,
   RotateCcw,
   Send,
   ShieldAlert,
@@ -32,8 +31,9 @@ import type {
 } from '../../shared/agentTypes';
 import { buildClipLabels, buildMarkerLabels } from '../../shared/magicMentions';
 import { formatTimecode } from '../../shared/project';
-import { allProviderMeta } from '../../shared/agentRuntimes';
+import { AgentBrandIcon } from './AgentBrandIcon';
 import type { MediaAsset, Project } from '../../shared/types';
+import { AgentConnectionPicker, agentSelectionReady } from './AgentConnectionPicker';
 import { useI18n } from '../i18n';
 
 interface AgentStudioPanelProps {
@@ -76,20 +76,9 @@ interface AgentStudioPanelProps {
   onToggleSide?: () => void;
   onToggleCollapse?: () => void;
   onClose?: () => void;
+  suggestedPrompt?: string;
+  onConsumeSuggestion?: () => void;
 }
-
-const PROVIDER_META: Array<{ id: AgentProviderId; label: string; dot: string; turnSupport: 'native' | 'discovery' | 'builtin' }> =
-  allProviderMeta().map((p) => ({ id: p.id, label: p.label, dot: p.color, turnSupport: p.turnSupport }));
-
-const DEFAULT_EFFORTS = [
-  { id: '', label: 'Default', labelZh: '默认思考' },
-  { id: 'low', label: 'Low', labelZh: '低' },
-  { id: 'medium', label: 'Medium', labelZh: '中' },
-  { id: 'high', label: 'High', labelZh: '高' },
-  { id: 'xhigh', label: 'Extra high', labelZh: '极高' },
-  { id: 'max', label: 'Max', labelZh: '极限' },
-  { id: 'ultra', label: 'Ultra', labelZh: '超高' },
-];
 
 export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
   project,
@@ -100,7 +89,6 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
   collapsed = false,
   provider,
   providerStatuses,
-  discoveringProvider,
   sessions,
   activeSession,
   selectedModel,
@@ -129,14 +117,15 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
   onToggleSide,
   onToggleCollapse,
   onClose,
+  suggestedPrompt, onConsumeSuggestion,
 }) => {
-  const { locale, L } = useI18n();
+  const { L } = useI18n();
   const [prompt, setPrompt] = useState('');
+  useEffect(() => { if (suggestedPrompt) { setPrompt(prev => prev || suggestedPrompt); onConsumeSuggestion?.(); } }, [suggestedPrompt, onConsumeSuggestion]);
   const [attachments, setAttachments] = useState<AgentAttachment[]>([]);
   const [attachMenuOpen, setAttachMenuOpen] = useState(false);
   const [sessionsOpen, setSessionsOpen] = useState(false);
   const [agentOptionsOpen, setAgentOptionsOpen] = useState(false);
-  const [modelConfigOpen, setModelConfigOpen] = useState(false);
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [expandedReasoning, setExpandedReasoning] = useState<Record<string, boolean>>({});
   const [mentionIndex, setMentionIndex] = useState(0);
@@ -176,8 +165,8 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
   }, [sessionsOpen, agentOptionsOpen]);
 
   const isRunning = activeSession?.status === 'running' || activeSession?.status === 'waiting_approval';
-  const status = providerStatuses[provider];
-  const isDiscovering = discoveringProvider === provider;
+  const historicLocal = activeSession?.provider === 'local';
+  const providerReady = agentSelectionReady(provider, providerStatuses, selectedModel, connectorEnabled);
 
   useEffect(() => {
     const update = `${activeSession?.id ?? ''}:${activeSession?.items.length ?? 0}:${activeSession?.updatedAt ?? 0}`;
@@ -235,7 +224,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
   };
 
   const handleSubmit = () => {
-    if (isRunning) return;
+    if (isRunning || !providerReady || historicLocal) return;
     if (!prompt.trim() && attachments.length === 0) {
       return;
     }
@@ -246,25 +235,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
     onSendTurn(text, atts);
   };
 
-  const availableModels = status?.models ?? [];
-  const providerOptions = connectorEnabled
-    ? PROVIDER_META
-    : PROVIDER_META.filter((p) => p.id === 'cloud' || p.id === 'local');
-  const selectedModelMeta = availableModels.find((m) => m.id === selectedModel);
-  const providerLabel = provider === 'cloud' ? L('内置 Agent（API）','Built-in Agent (API)') : PROVIDER_META.find((p) => p.id === provider)?.label ?? provider;
-  const modelLabel = selectedModelMeta?.displayName ?? (selectedModel || status?.currentModel || L('默认模型','Default model'));
-  const providerReady = status?.discoveryStatus === 'ready' && status.loggedIn;
-  const canSend = Boolean(prompt.trim() || attachments.length);
-  const effortOptions = useMemo(() => {
-    const supported = selectedModelMeta?.supportedEfforts;
-    if (!supported?.length) return DEFAULT_EFFORTS;
-    const known = DEFAULT_EFFORTS.filter((e) => !e.id || supported.includes(e.id));
-    const extra = supported
-      .filter((id) => !DEFAULT_EFFORTS.some((e) => e.id === id))
-      .map((id) => ({ id, label: id, labelZh: id }));
-    return [...known, ...extra];
-  }, [selectedModelMeta]);
-
+  const canSend = providerReady && !historicLocal && Boolean(prompt.trim() || attachments.length);
   const items = activeSession?.items ?? [];
   const widthValue = typeof width === 'number' ? `${width}px` : width;
 
@@ -368,7 +339,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
           <div className="absolute right-2 top-10 z-50 w-56 rounded-lg p-1.5 shadow-xl"
                style={{background:'var(--sheet)',border:'1px solid var(--sheet-field-stroke)'}}>
             <button type="button" onClick={() => {setAgentOptionsOpen(false);onNewSession();}}
-                    disabled={isRunning} data-testid="btn-agent-new-session"
+                    disabled={isRunning || !providerReady} data-testid="btn-agent-new-session"
                     className="w-full flex items-center gap-2 px-2 py-2 rounded text-[12px] vt-hover disabled:opacity-40">
               <Plus size={13}/>{L('新建对话','New chat')}
             </button>
@@ -398,6 +369,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
               <span>{L('会话历史（可恢复）', 'Sessions (Resumable)')}</span>
               <button
                 type="button"
+                disabled={isRunning || !providerReady}
                 onClick={() => {
                   setSessionsOpen(false);
                   onNewSession();
@@ -415,7 +387,6 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
             ) : (
               sessions.map((s) => {
                 const isActive = s.id === activeSession?.id;
-                const dot = PROVIDER_META.find((p) => p.id === s.provider)?.dot ?? 'var(--text-dim)';
                 return (
                   <div
                     key={s.id}
@@ -433,13 +404,13 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
                       }}
                       className="flex items-center gap-2 min-w-0 flex-1 text-left"
                     >
-                      <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ background: dot }} />
+                      <AgentBrandIcon id={s.provider} size={15}/>
                       <div className="min-w-0 flex-1">
                         <div className="truncate font-medium" style={{ color: 'var(--text)' }}>
                           {s.title}
                         </div>
                         <div className="text-[9.5px] truncate" style={{ color: 'var(--text-faint)' }}>
-                          {s.provider} · {s.items.filter((i) => i.kind === 'user').length} {L('轮', 'turn(s)')}
+                          {s.provider === 'local' ? L('旧本地（已停用）','Retired Local') : s.provider} · {s.items.filter((i) => i.kind === 'user').length} {L('轮', 'turn(s)')}
                           {s.externalSessionId ? ` · #${s.externalSessionId.slice(0, 6)}` : ''}
                         </div>
                       </div>
@@ -864,6 +835,10 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
           className="rounded-xl p-2 space-y-2"
           style={{ background: 'var(--sheet-field)', border: '1px solid var(--sheet-field-stroke)' }}
         >
+          {historicLocal && <div className="text-[11px] leading-relaxed py-2" style={{color:'var(--text-dim)'}}>
+            {L('旧 Local 会话仅供查看。未提交草稿已失效，原工程不变。选择可用模型后新建会话。','Retired Local history is read-only. Uncommitted drafts were discarded; your project is unchanged. Choose a model and start a new chat.')}
+            <button disabled={!providerReady} className="ml-2 underline disabled:opacity-50" onClick={onNewSession}>{L('新建会话','New chat')}</button>
+          </div>}
           <textarea
             rows={3}
             value={prompt}
@@ -904,7 +879,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
           />
 
           <div className="flex items-end justify-between gap-1.5">
-            <div className="flex items-center gap-1 flex-wrap min-w-0 flex-1">
+            <div className="flex items-center gap-1 min-w-0 flex-1">
               <div className="relative">
                 <button
                   type="button"
@@ -914,7 +889,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
                   title={L('引用素材、播放头或选区', 'Attach media, playhead, or selection')}
                 >
                   <Paperclip size={11} />
-                  <span>{L('引用', 'Attach')}</span>
+                  
                 </button>
                 {attachMenuOpen && (
                   <div
@@ -982,16 +957,10 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
                 )}
               </div>
 
-              <button type="button"
-                      onClick={() => setModelConfigOpen((v) => !v)} aria-expanded={modelConfigOpen}
-                      data-testid="btn-agent-model-config"
-                      className="vt-hover rounded-md inline-flex items-center min-w-0 gap-1 px-2 py-1 text-[11px]"
-                      style={{color:'var(--text-dim)'}} title={L('模型及连接设置','Model and connection settings')}>
-                {!providerReady && <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{background:'var(--accent)'}}
-                    aria-label={isDiscovering ? L('检测中','Checking') : L('需要配置连接','Needs configuration')}/>}
-                <span className="truncate">{providerReady ? modelLabel : isDiscovering ? L('检测连接…','Checking…') : L('配置模型','Configure model')}</span>
-                <ChevronDown size={12} className="shrink-0"/>
-              </button>
+              <AgentConnectionPicker provider={provider} providerStatuses={providerStatuses} selectedModel={selectedModel} selectedEffort={selectedEffort}
+                connectorEnabled={connectorEnabled} onChangeProvider={onChangeProvider} onChangeModel={onChangeModel} onChangeEffort={onChangeEffort}
+                onOpenSettings={onOpenSettings} onOpenPluginCenter={onOpenPluginCenter} onRefreshProvider={onRefreshProvider}
+                disabled={isRunning} collapsed={collapsed}/>
             </div>
 
             {isRunning ? (
@@ -1019,155 +988,6 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
               </button>
             )}
           </div>
-          {modelConfigOpen && (
-            <div className="flex items-center flex-wrap gap-1.5 pt-2" style={{borderTop:'1px solid var(--stroke)'}}>
-              <div className="w-full text-[11px] font-medium" style={{color:'var(--text-dim)'}}>{providerLabel}</div>
-      <div
-        className="w-full flex items-center justify-between gap-2 text-[11px] shrink-0 px-1 py-1"
-        style={{ color: 'var(--text-dim)' }}
-      >
-        <div className="flex items-center gap-1.5 min-w-0">
-          <span
-            className="w-1.5 h-1.5 rounded-full shrink-0"
-            style={{
-              background: isDiscovering
-                ? 'var(--accent)'
-                : status?.discoveryStatus === 'ready' && status.loggedIn
-                ? '#10B981'
-                : '#EF4444',
-            }}
-          />
-          <span className="font-medium truncate" style={{ color: 'var(--text-dim)' }}>
-            {isDiscovering
-              ? L('正在检测连接与模型…','Checking connection and models…')
-              : status
-              ? status.discoveryStatus === 'ready' && status.loggedIn
-                ? `${PROVIDER_META.find((p) => p.id === provider)?.label} · ${status.authSummary || 'Ready'}${status.currentModel ? ` · ${status.currentModel}` : ''}`
-                : status.discoveryError || L('未登录或不可用', 'Unavailable')
-              : L('尚未检测连接','Connection not checked')}
-          </span>
-        </div>
-        <div className="flex items-center gap-1 shrink-0">
-          {provider === 'cloud' && !status?.loggedIn && (
-            <button
-              type="button"
-              onClick={onOpenSettings}
-              className="underline text-[10px]"
-              style={{ color: 'var(--accent)' }}
-            >
-              {L('配置', 'Settings')}
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={() => onRefreshProvider(provider)}
-            disabled={isDiscovering}
-            className="vt-hover p-1 rounded disabled:opacity-40"
-            style={{ color: 'var(--text-dim)' }}
-            title={L('刷新连接与模型','Refresh connection and models')}
-          >
-            <RefreshCw size={11} className={isDiscovering ? 'animate-spin' : ''} />
-          </button>
-        </div>
-      </div>
-
-        {!connectorEnabled && (
-          <div
-            className="w-full px-2 py-2 rounded-lg space-y-1.5"
-            data-testid="agent-connector-disabled-banner"
-            style={{ background: 'var(--raised)', border: '1px dashed var(--stroke)' }}
-          >
-            <div className="text-[12px] font-semibold" style={{ color: 'var(--text)' }}>
-              {L('可选：连接本机 Agent','Optional: Connect local agents')}
-            </div>
-            <div className="text-[11px] leading-relaxed" style={{ color: 'var(--text-dim)' }}>
-              {L(
-                '如需复用本机 Codex、Claude 等 Agent，可在插件中心启用连接器。',
-                'Enable Agent Connector in Plugins if you want to reuse installed Codex, Claude or other supported agents.'
-              )}
-            </div>
-            {onOpenPluginCenter && (
-              <button
-                type="button"
-                onClick={onOpenPluginCenter}
-                data-testid="btn-enable-agent-connector"
-                className="px-3 py-1.5 rounded-lg text-[11px] font-semibold"
-                style={{ background: 'var(--accent)', color: '#FFFFFF' }}
-              >
-                {L('打开插件中心启用', 'Open Plugin Center to enable')}
-              </button>
-            )}
-          </div>
-        )}
-              <select
-                value={provider}
-                onChange={(e) => onChangeProvider(e.target.value as AgentProviderId)}
-                data-testid="agent-provider-select"
-                className="px-1.5 py-1 rounded-md text-[10px] outline-none"
-                style={{ background: 'var(--button)', color: 'var(--text)', border: '1px solid var(--stroke)' }}
-              >
-                {providerOptions.map((p) => {
-                  const avail = providerStatuses[p.id]?.availability;
-                  const suffix =
-                    avail === 'missing'
-                      ? L(' (未安装)', ' (not installed)')
-                      : avail === 'installed'
-                      ? L(' (已安装)', ' (installed)')
-                      : avail === 'available'
-                      ? ' ✓'
-                      : '';
-                  return (
-                    <option key={p.id} value={p.id} style={{ background: 'var(--panel)', color: 'var(--text)' }}>
-                      {p.id === 'cloud' ? L('内置 Agent（API）','Built-in Agent (API)') : p.label}
-                      {suffix}
-                    </option>
-                  );
-                })}
-              </select>
-
-              <select
-                value={selectedModel}
-                onChange={(e) => onChangeModel(e.target.value)}
-                data-testid="agent-model-select"
-                className="px-1.5 py-1 rounded-md text-[10px] outline-none max-w-[105px]"
-                style={{ background: 'var(--button)', color: 'var(--text)', border: '1px solid var(--stroke)' }}
-                title={
-                  status?.discoveryError
-                    ? status.discoveryError
-                    : L('选择模型','Select model')
-                }
-              >
-                <option value="" style={{ background: 'var(--panel)', color: 'var(--text)' }}>
-                  {status?.currentModel
-                    ? `${L('默认','Default')} (${status.currentModel})`
-                    : L('默认模型','Default model')}
-                </option>
-                {availableModels
-                  .filter((m) => m.id)
-                  .map((m) => (
-                    <option key={m.id} value={m.id} style={{ background: 'var(--panel)', color: 'var(--text)' }}>
-                      {m.displayName}
-                    </option>
-                  ))}
-              </select>
-
-              {PROVIDER_META.find((p) => p.id === provider)?.turnSupport === 'native' && (
-                <select
-                  value={selectedEffort}
-                  onChange={(e) => onChangeEffort(e.target.value)}
-                  data-testid="agent-effort-select"
-                  className="px-1.5 py-1 rounded-md text-[10px] outline-none"
-                  style={{ background: 'var(--button)', color: 'var(--text)', border: '1px solid var(--stroke)' }}
-                >
-                  {effortOptions.map((ef) => (
-                    <option key={ef.id || 'default'} value={ef.id} style={{ background: 'var(--panel)', color: 'var(--text)' }}>
-                      {locale === 'zh' ? ef.labelZh : ef.label}
-                    </option>
-                  ))}
-                </select>
-              )}
-            </div>
-          )}
         </div>
       </div>
       </aside>

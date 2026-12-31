@@ -245,7 +245,6 @@ export interface AgentProviderMeta {
 
 export const BUILTIN_PROVIDER_META: AgentProviderMeta[] = [
   { id: 'cloud', label: 'Cloud AI', color: '#FF6B35', kind: 'builtin', turnSupport: 'builtin' },
-  { id: 'local', label: 'Local', color: 'var(--text-dim)', kind: 'builtin', turnSupport: 'builtin' },
 ];
 
 export function getRuntimeDescriptor(id: string | undefined): AgentRuntimeDescriptor | undefined {
@@ -272,6 +271,9 @@ export function isRuntimeId(id: string): id is AgentRuntimeId {
   return AGENT_RUNTIMES.some((r) => r.id === id);
 }
 
+export const RETIRED_LOCAL_AGENT_MESSAGE = 'Local Rule Planner was retired. Existing history is read-only; choose an Agent and explicitly start a new session. No API request was sent.';
+
 export function providerLabel(id: AgentProviderId | string): string {
+  if (id === 'local') return 'Local (retired)';
   return allProviderMeta().find((p) => p.id === id)?.label ?? String(id);
 }
