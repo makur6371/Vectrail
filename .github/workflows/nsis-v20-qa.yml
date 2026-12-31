@@ -9,13 +9,13 @@ concurrency:
   cancel-in-progress: false
 jobs:
   nsis-native:
-    if: github.ref == 'refs/heads/qa/v20-new-home-review-20261231' && github.event_name == 'push' && (contains(github.event.head_commit.message, '[v20-new-home-review]') || contains(github.event.head_commit.message, '[v20-final-unified]'))
+    if: github.ref == 'refs/heads/qa/v20-new-home-review-20261231' && github.event_name == 'push' && (contains(github.event.head_commit.message, '[v20-new-home-review]') || (contains(github.event.head_commit.message, '[v20-final-unified]') || contains(github.event.head_commit.message, '[v20-final-win-linux-retest]')))
     runs-on: windows-2025
     timeout-minutes: 65
     env:
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
       VECTRAIL_NSIS_QA: '1'
-      VECTRAIL_FINAL_MATRIX: ${{ contains(github.event.head_commit.message, '[v20-final-unified]') && '1' || '0' }}
+      VECTRAIL_FINAL_MATRIX: ${{ (contains(github.event.head_commit.message, '[v20-final-unified]') || contains(github.event.head_commit.message, '[v20-final-win-linux-retest]')) && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
         with:

@@ -9,8 +9,8 @@ concurrency:
   cancel-in-progress: false
 jobs:
   linux-x64:
-    if: github.repository == 'makur6371/Vectrail' && github.ref == 'refs/heads/qa/v20-new-home-review-20261231' && contains(github.event.head_commit.message, '[v20-final-unified]')
-    runs-on: ubuntu-24.04
+    if: github.repository == 'makur6371/Vectrail' && github.ref == 'refs/heads/qa/v20-new-home-review-20261231' && (contains(github.event.head_commit.message, '[v20-final-unified]') || contains(github.event.head_commit.message, '[v20-final-win-linux-retest]'))
+    runs-on: ubuntu-22.04
     timeout-minutes: 65
     env:
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
@@ -40,6 +40,8 @@ jobs:
           test "$(node -p 'require("./package.json").version')" = '2.0.0'
           test "$(node -p 'require("./package-lock.json").packages[""].version')" = '2.0.0'
           command -v xvfb-run
+          # Real user-namespace preflight without changing host policy.
+          unshare -Ur true
           mkdir -p qa-cache
           git rev-parse HEAD HEAD^{tree} | tee qa-cache/exact-source.txt
       - name: Exact verified BtbN FFmpeg Linux x64 (real drawtext)
@@ -59,6 +61,23 @@ jobs:
           "$bin/ffmpeg" -hide_banner -filters 2>/dev/null | grep drawtext
           echo "$bin" >> "$GITHUB_PATH"
       - run: npm ci
+      - name: Native Chromium sandbox selfcheck (no security bypass)
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > qa-cache/sandbox-check.cjs <<'JS'
+          const {app,BrowserWindow}=require('electron');
+          app.whenReady().then(async()=>{
+            const w=new BrowserWindow({show:false,webPreferences:{sandbox:true,contextIsolation:true,nodeIntegration:false}});
+            await w.loadURL('data:text/html,<title>Vectrail isolated sandbox proof</title>');
+            const actual=await w.webContents.executeJavaScript('({title:document.title,node:typeof process})');
+            if(actual.title!=='Vectrail isolated sandbox proof'||actual.node!=='undefined')throw Error('Renderer sandbox expectation failed');
+            console.log('PASS actual Chromium sandboxed renderer, Node integration unavailable');
+            w.destroy();app.quit();
+          }).catch(error=>{console.error(error);app.exit(1)});
+          JS
+          timeout 45s xvfb-run -a node_modules/electron/dist/electron --ozone-platform=headless --headless "$PWD/qa-cache/sandbox-check.cjs"
       - run: npm run typecheck
       - id: build
         run: npm run build
