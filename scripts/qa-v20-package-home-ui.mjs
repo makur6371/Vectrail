@@ -148,8 +148,9 @@ try{
  const native=await ev("window.vectrail.agentDiscoverProvider('cloud',true)");const option=native.models.find(m=>m.id==='vp:'+encodeURIComponent(saved.id)+':'+encodeURIComponent('qa-home-local'));assert(option,'Exact namespaced no-key model missing');
  const beforeDiscussion=JSON.stringify((await snap()).project);
  const beforeSessions=await ev('window.vectrail.workbenchListSessions()');
- await mustWait(()=>ev(`Array.from(document.querySelector('[data-testid=workbench-model]').options).some(o=>o.value===${JSON.stringify(option.id)})`),'actual Home model option');
- await ev(`(()=>{const e=document.querySelector('[data-testid=workbench-model]');Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,'value').set.call(e,${JSON.stringify(option.id)});e.dispatchEvent(new Event('change',{bubbles:true}));return true})()`);
+ await click(q('workbench-model'));
+ await mustWait(()=>ev(`Array.from(document.querySelectorAll('[data-model-option]')).some(o=>o.dataset.modelOption===${JSON.stringify(option.id)})`),'actual Home model option');
+ await ev(`Array.from(document.querySelectorAll('[data-model-option]')).find(o=>o.dataset.modelOption===${JSON.stringify(option.id)}).click();true`);
  await ev(`(()=>{const e=document.querySelector('[data-testid=home-task-input]');Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(e,'Discuss synthetic workspace only');e.dispatchEvent(new Event('input',{bubbles:true}));return true})()`);
  await mustWait(()=>ev('!document.querySelector("[data-testid=btn-home-start-agent]").disabled'),'actual ordinary discussion enabled');
  await click(q('btn-home-start-agent'));

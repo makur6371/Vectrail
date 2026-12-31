@@ -395,7 +395,7 @@ export class AgentSessionManager {
         const runtimeAvailable = Boolean(nativeAgentRuntime());
         const models = directory.profiles.filter(p => p.enabled && p.credentialStatus !== 'missing').flatMap(p => p.models.map(model => ({
           id: providerModelOptionId(p.id, model), displayName: `${providerDisplayName(p)} / ${model}`,
-          source: 'manual' as const, group: providerDisplayName(p),
+          source: 'manual' as const, group: providerDisplayName(p), providerRevision:p.revision,
           isDefault: directory.selected?.providerId === p.id && directory.selected.model === model,
         })));
         const configured = models.length > 0 && runtimeAvailable;

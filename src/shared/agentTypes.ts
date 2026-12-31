@@ -35,6 +35,8 @@ export interface AgentModelOption {
   id: string;
   displayName: string;
   group?: string;
+  /** Exact configured native account revision for safe explicit rebinding. */
+  providerRevision?: number;
   description?: string;
   isDefault?: boolean;
   supportedEfforts?: string[];

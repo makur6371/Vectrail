@@ -175,8 +175,9 @@ if (process.argv.includes('--mcp')) {
   const assertNoWorkbench=()=>{if(workbenchLease||workbench?.isBusy()||specialistWorkbench?.isBusy()||workbenchPermissions?.isPending()||dataWriteLease.busy||dataWriteLease.writesSealed)throw Error('Finish or stop the Workbench task before changing this project.');};
   const workbenchHostIdle=()=>!workbenchLease&&!store.isDirty&&!agentManager.hasWorkspaceLock()&&!hasActiveMagicRun()&&!store.replayCapture.active&&!store.exports.list().some(x=>x.status==='waiting'||x.status==='running');
   const getWorkbench=()=>{if(workbench)return workbench;
-  const host:{isIdle:()=>boolean;isCurrentWorkspace:(target:import('../shared/projectWorkspace').ProjectWorkspaceRef)=>boolean;prepareForSession:(target:import('../shared/projectWorkspace').ProjectWorkspaceRef)=>void;acquire:(target:import('./magic/supervisor/dispatchBridge').WorkspaceTarget)=>import('./magic/supervisor/dispatchBridge').WorkspaceGuard}={
+  const host:{isIdle:()=>boolean;canRebind:()=>boolean;isCurrentWorkspace:(target:import('../shared/projectWorkspace').ProjectWorkspaceRef)=>boolean;prepareForSession:(target:import('../shared/projectWorkspace').ProjectWorkspaceRef)=>void;acquire:(target:import('./magic/supervisor/dispatchBridge').WorkspaceTarget)=>import('./magic/supervisor/dispatchBridge').WorkspaceGuard}={
     isIdle:workbenchHostIdle,
+    canRebind:()=>!workbenchPermissions?.isPending()&&!specialistWorkbench?.isBusy(),
     isCurrentWorkspace:target=>store.filePath===target.canonicalProjectPath,
     prepareForSession(target){
       if(!workbenchHostIdle())throw Error('Project is busy or unsaved.');
@@ -1269,6 +1270,10 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     finally{workMemory.cancelReservation();}
   });
   registerWorkbench('create-session',(model:string)=>getWorkbench().createHomeSession(model));
+  registerWorkbench('rebind-session',(id:string,modelSelection:string,expectedVersion:number,expectedTargetRevision:number)=>{
+    // Includes an in-flight approval gate, specialist turn, draft and backup.
+    assertNoWorkbench();return getWorkbench().rebindHomeSession(id,modelSelection,expectedVersion,expectedTargetRevision);
+  });
   registerWorkbench('list-sessions',()=>getWorkbench().listHomeSessions());
   registerWorkbench('get-session',(id:string)=>getWorkbench().getHomeSession(id));
   registerWorkbench('get-active',()=>getWorkbench().getActive());
@@ -1284,7 +1289,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
       if(!mainWindow||mainWindow.isDestroyed()||!mainWindow.isVisible())return false;
       const labels={create:'仅新建一个项目（不写稿、不剪辑）',brief:'仅在指定项目新建一份简稿（不启动剪辑）',handoff:'仅交给指定项目导演执行一个剪辑回合（草稿需审阅）','reference-import':'仅导入本轮明确提供的链接（解析与下载另行确认）'};
       const detail=['操作：'+labels[card.scope],'供应商：'+card.providerId,'模型：'+card.model,'范围：'+(card.projectName??'默认项目目录中的一个新项目'),
-        '最多 '+card.maxTurns+' 个模型回合；每回合可能包含多次工具请求，实际计费以供应商为准。','不切换供应商，不自动重试。','请求：'+card.prompt].join('\n');
+        '最多 '+card.maxTurns+' 个模型回合；每回合可能包含多次工具请求，实际计费以供应商为准。','不切换供应商，不自动重试。',...(card.proposal?['自动模式仅完成了只读理解，尚未执行。','拟执行：'+card.proposal,'目标版本：'+(card.revision??'新工程')]:[]),'请求：'+card.prompt].join('\n');
       const result=await dialog.showMessageBox(mainWindow,{type:'question',title:'确认工作台操作',message:labels[card.scope],detail,buttons:['取消','确认本次范围'],defaultId:0,cancelId:0});
       return result.response===1;
     },

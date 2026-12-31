@@ -56,7 +56,7 @@ jobs:
         run: npx vitest run --no-file-parallelism tests/v20-mcp-copied-bridge.test.ts tests/v20-mcp-draft-capability.test.ts tests/v20-backup-admission.test.ts tests/v20-close-readiness.test.ts
       - name: New home, project cover and Workbench regression
         shell: bash
-        run: npx vitest run --no-file-parallelism tests/workMemoryCompactHome.test.ts tests/v20-project-cover-cache.test.ts tests/workbenchPermissionGate.test.ts
+        run: npx vitest run --no-file-parallelism tests/workMemoryCompactHome.test.ts tests/v20-project-cover-cache.test.ts tests/workbenchPermissionGate.test.ts tests/v20-home-model-picker-label.test.ts tests/v20-supervisor-model-rebind.test.ts tests/workbenchAutoProposal.test.ts
       - name: Build actual 2.0 NSIS (no publish)
         shell: pwsh
         run: |

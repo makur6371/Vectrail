@@ -58,8 +58,9 @@ try{
  const saved=await ev('window.vectrail.saveProvider('+JSON.stringify({name:'Synthetic local',baseUrl:endpoint,protocol:'openai-chat',models:['canonical-test'],authKind:'none-loopback',source:'manual',enabled:true})+')');
  const option='vp:'+encodeURIComponent(saved.id)+':canonical-test';
  await ev("window.vectrail.agentDiscoverProvider('cloud',true)");
- await find(()=>ev('Array.from(document.querySelector("[data-testid=workbench-model]").options).some(o=>o.value==='+JSON.stringify(option)+')'),'model discovery');
- await value('workbench-model',option);
+ await click('workbench-model');
+ await find(()=>ev('Array.from(document.querySelectorAll("[data-model-option]")).some(o=>o.dataset.modelOption==='+JSON.stringify(option)+')'),'model discovery');
+ await ev('Array.from(document.querySelectorAll("[data-model-option]")).find(o=>o.dataset.modelOption==='+JSON.stringify(option)+').click();true');
  await find(()=>ev('document.querySelector("[data-testid=work-memory-panel]")?.dataset.variant==="compact"'),'quiet goal entry');
  assert(!(await exists('work-memory-details')));assert(!(await exists('workbench-action-scope')));
  const viewport=(width,height)=>cmd('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:false});

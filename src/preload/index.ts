@@ -236,6 +236,7 @@ export interface VectrailBridgeAPI {
   workMemoryContinue:(scope:WorkMemoryScope,taskId:string,expectedVersion:number)=>Promise<AgentSession|undefined>;
   onWorkMemoryEvent:(cb:(scope:WorkMemoryScope)=>void)=>()=>void;
   workbenchCreateSession: (modelSelection:string)=>Promise<HomeSession>;
+  workbenchRebindSession:(id:string,modelSelection:string,expectedVersion:number,expectedTargetRevision:number)=>Promise<HomeSession>;
   workbenchListSessions:()=>Promise<Array<{id:string;title:string;binding:HomeSession['binding']}>>;
   onWorkbenchEvent:(cb:(event:WorkbenchEvent)=>void)=>()=>void;
   workbenchGetSession: (id:string)=>Promise<HomeSession|undefined>;
@@ -527,6 +528,7 @@ const api: VectrailBridgeAPI = {
   workMemoryContinue:(scope,id,version)=>ipcRenderer.invoke('vectrail:workbench-memory-continue',scope,id,version),
   onWorkMemoryEvent:cb=>{const listener=(_e:Electron.IpcRendererEvent,scope:WorkMemoryScope)=>cb(scope);ipcRenderer.on('vectrail:work-memory-event',listener);return()=>ipcRenderer.removeListener('vectrail:work-memory-event',listener);},
   workbenchCreateSession:model=>ipcRenderer.invoke('vectrail:workbench-create-session',model),
+  workbenchRebindSession:(id,model,version,revision)=>ipcRenderer.invoke('vectrail:workbench-rebind-session',id,model,version,revision),
   workbenchListSessions:()=>ipcRenderer.invoke('vectrail:workbench-list-sessions'),
   onWorkbenchEvent:cb=>{const listener=(_e:Electron.IpcRendererEvent,event:WorkbenchEvent)=>cb(event);ipcRenderer.on('vectrail:workbench-event',listener);return()=>ipcRenderer.removeListener('vectrail:workbench-event',listener);},
   workbenchGetSession:id=>ipcRenderer.invoke('vectrail:workbench-get-session',id),

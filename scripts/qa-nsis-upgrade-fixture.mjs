@@ -178,7 +178,16 @@ async function run(){
    }
    await until(async()=>evaluate('!!document.querySelector("[data-testid=workspace-home]")&&!!document.querySelector("[data-testid=home-task-input]")&&!!document.querySelector("[data-testid=home-nav-home]")'),30000,'Installed new supervisor homepage unavailable');
    assert(await evaluate('!document.querySelector("[data-testid=workbench-new-chat]")&&!document.querySelector("[data-testid=workbench-project]")'),'New compact supervisor controls not loaded');
-   console.log('PASS actual installed new supervisor homepage and compact composer on native default profile');
+   assert(await evaluate('document.querySelector("[data-testid=workbench-model]")?.tagName==="BUTTON"&&!document.querySelector("[data-testid=workbench-model-menu]")&&!document.querySelector("[data-testid=workbench-mode]")'),'Custom picker/closed scope controls unavailable');
+   await until(async()=>evaluate('(()=>{const b=document.querySelector("[data-testid=workbench-model]");if(!b||b.disabled)return false;b.click();return true})()'),15000,'Native picker unavailable');
+   await until(async()=>evaluate('!!document.querySelector("[data-testid=workbench-model-menu] [role=option]")'),15000,'Native provider option unavailable');
+   const expectedModel='vp:'+encodeURIComponent(state.providerId)+':'+encodeURIComponent(modernModel);
+   assert(await evaluate('Array.from(document.querySelectorAll("[data-model-option]")).some(x=>x.dataset.modelOption==='+JSON.stringify(expectedModel)+')'),'Reinstalled configured model missing from new picker');
+   await evaluate('document.querySelector("[data-testid=workbench-model]").click();true');
+   await evaluate('document.querySelector("[data-testid=workbench-actions]").click();true');
+   await until(async()=>evaluate('document.querySelector("[data-testid=workbench-mode]")?.value==="auto"'),15000,'Default Auto mode unavailable');
+   await evaluate('document.querySelector("[data-testid=workbench-actions]").click();true');
+   console.log('PASS actual installed new supervisor homepage, Auto default, configured provider picker and compact composer on native default profile');
 
   }));
   sameFile(state.media,state.mediaHash,'Original media');console.log('PASS Windows default AppData actual 1.3.2→2.0→uninstall→reinstall including DPAPI and real project');
