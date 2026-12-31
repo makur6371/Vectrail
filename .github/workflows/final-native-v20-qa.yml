@@ -3,6 +3,12 @@ on:
   push:
     branches: ['qa/v20-final-native-20261231']
   workflow_dispatch:
+    inputs:
+      target:
+        description: Native QA runners (Intel only after 22:32 CST)
+        type: choice
+        options: [win-arm, arm, intel, all]
+        default: win-arm
 permissions:
   contents: read
 concurrency:
@@ -10,20 +16,11 @@ concurrency:
   cancel-in-progress: true
 jobs:
   acceptance:
-    if: github.ref == 'refs/heads/qa/v20-final-native-20261231' && (github.event_name == 'workflow_dispatch' || !contains(github.event.head_commit.message, '[compat-only]') && !contains(github.event.head_commit.message, '[next-review]'))
+    if: github.ref == 'refs/heads/qa/v20-final-native-20261231' && (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[v20-final]') || contains(github.event.head_commit.message, '[v20-final-intel]') || contains(github.event.head_commit.message, '[v20-final-arm]') || contains(github.event.head_commit.message, '[v20-final-all]'))
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: windows-2025
-            arch: x64
-            machine: x86_64
-          - runner: macos-15-intel
-            arch: x64
-            machine: x86_64
-          - runner: macos-15
-            arch: arm64
-            machine: arm64
+        include: ${{ fromJSON((contains(github.event.head_commit.message, '[v20-final-intel]') || inputs.target == 'intel') && '[{"runner":"macos-15-intel","arch":"x64","machine":"x86_64"}]' || (contains(github.event.head_commit.message, '[v20-final-arm]') || inputs.target == 'arm') && '[{"runner":"macos-15","arch":"arm64","machine":"arm64"}]' || (contains(github.event.head_commit.message, '[v20-final-all]') || inputs.target == 'all') && '[{"runner":"windows-2025","arch":"x64","machine":"x86_64"},{"runner":"macos-15","arch":"arm64","machine":"arm64"},{"runner":"macos-15-intel","arch":"x64","machine":"x86_64"}]' || '[{"runner":"windows-2025","arch":"x64","machine":"x86_64"},{"runner":"macos-15","arch":"arm64","machine":"arm64"}]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     env:
@@ -66,36 +63,32 @@ jobs:
           $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           & "$bin/ffmpeg.exe" -version
           if (-not (& "$bin/ffmpeg.exe" -hide_banner -filters 2>&1 | Select-String 'drawtext')) { throw 'drawtext missing' }
-      - name: macOS FFmpeg with drawtext
-        if: runner.os == 'macOS'
+      - name: Restore exact signed Intel FFmpeg archives
+        if: runner.os == 'macOS' && matrix.arch == 'x64'
+        id: intel-ffmpeg-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: qa-cache/intel-ffmpeg-downloads
+          key: evermeet-macos-x64-ffmpeg-9.1-signed-9962f7b3-fe81b028-v1
+      - name: Verify signed Intel FFmpeg 9.1 (bounded, cooldown enforced)
+        if: runner.os == 'macOS' && matrix.arch == 'x64'
+        timeout-minutes: 7
+        run: bash scripts/qa-intel-ffmpeg.sh
+      - name: Save verified exact Intel FFmpeg archives
+        if: runner.os == 'macOS' && matrix.arch == 'x64' && steps.intel-ffmpeg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: qa-cache/intel-ffmpeg-downloads
+          key: evermeet-macos-x64-ffmpeg-9.1-signed-9962f7b3-fe81b028-v1
+      - name: Apple Silicon FFmpeg with drawtext
+        if: runner.os == 'macOS' && matrix.arch == 'arm64'
+        timeout-minutes: 12
         run: |
-          if [ "$(uname -m)" = x86_64 ]; then
-            # FFmpeg's download page links the Evermeet Intel distribution.
-            # Pin release 9.1 and verify both signed archives against the published key.
-            dir="$PWD/qa-cache/ffmpeg-intel"
-            mkdir -p "$dir/gnupg"
-            chmod 700 "$dir/gnupg"
-            export GNUPGHOME="$dir/gnupg"
-            curl -fL --retry 2 --max-time 150 https://evermeet.cx/ffmpeg/0x1A660874.asc -o "$dir/key.asc"
-            gpg --batch --import "$dir/key.asc"
-            gpg --batch --with-colons --fingerprint | grep -q '20F6EA3E0CFD6B4C53447A73476C4B611A660874'
-            for bin in ffmpeg ffprobe; do
-              curl -fL --retry 2 --max-time 180 "https://evermeet.cx/ffmpeg/$bin-9.1.zip" -o "$dir/$bin.zip"
-              curl -fL --retry 2 --max-time 60 "https://evermeet.cx/ffmpeg/$bin-9.1.zip.sig" -o "$dir/$bin.zip.sig"
-              gpg --batch --status-fd 1 --verify "$dir/$bin.zip.sig" "$dir/$bin.zip" | grep 'VALIDSIG.*20F6EA3E0CFD6B4C53447A73476C4B611A660874'
-              shasum -a 256 "$dir/$bin.zip"
-              unzip -q "$dir/$bin.zip" -d "$dir"
-              chmod +x "$dir/$bin"
-            done
-            echo "$dir" >> "$GITHUB_PATH"
-            export PATH="$dir:$PATH"
-          else
-            command -v ffmpeg || brew install ffmpeg
-            if ! ffmpeg -hide_banner -filters 2>/dev/null | grep -q drawtext; then
-              brew install ffmpeg-full
-              echo "$(brew --prefix ffmpeg-full)/bin" >> "$GITHUB_PATH"
-              export PATH="$(brew --prefix ffmpeg-full)/bin:$PATH"
-            fi
+          command -v ffmpeg || brew install ffmpeg
+          if ! ffmpeg -hide_banner -filters 2>/dev/null | grep -q drawtext; then
+            brew install ffmpeg-full
+            echo "$(brew --prefix ffmpeg-full)/bin" >> "$GITHUB_PATH"
+            export PATH="$(brew --prefix ffmpeg-full)/bin:$PATH"
           fi
           ffprobe -version | head -1
           ffmpeg -version | head -3
@@ -112,17 +105,18 @@ jobs:
       - name: Native targeted regression (no external model)
         shell: bash
         run: |
-          npx vitest run --no-file-parallelism tests/v20-*.test.ts tests/v14-agent-connector-plugin.test.ts tests/v14-agent-registry.test.ts tests/v14-agent-session.test.ts tests/v14-desktop-safety-and-deps.test.ts tests/core-safety-p0-p1.test.ts tests/dji-idle-monitor.test.ts tests/magic-overlay-activity.test.ts tests/dji-plugin-and-templates.test.ts tests/ios-import-qa.test.ts tests/ios-import-ui.test.ts tests/ios-usb-service.test.ts tests/ios-wireless.test.ts tests/rembg-matting.test.ts tests/media-import-plugin.test.ts tests/speech-nle-highlights.test.ts tests/cli-daemon.test.ts tests/cli-json-flags.test.ts tests/cli-sequence-lock.test.ts
+          node --test scripts/test-native-agent-license-hook.cjs
+          npx vitest run --no-file-parallelism tests/v20-*.test.ts tests/supervisor*.test.ts tests/workbenchReferenceImportE2E.test.ts tests/resource-agent-contract.test.ts tests/resource-mcp.test.ts tests/scrub-cache-idle.test.ts tests/v14-agent-connector-plugin.test.ts tests/v14-agent-registry.test.ts tests/v14-agent-session.test.ts tests/v14-desktop-safety-and-deps.test.ts tests/core-safety-p0-p1.test.ts tests/dji-idle-monitor.test.ts tests/magic-overlay-activity.test.ts tests/dji-plugin-and-templates.test.ts tests/ios-import-qa.test.ts tests/ios-import-ui.test.ts tests/ios-usb-service.test.ts tests/ios-wireless.test.ts tests/rembg-matting.test.ts tests/media-import-plugin.test.ts tests/speech-nle-highlights.test.ts tests/cli-daemon.test.ts tests/cli-json-flags.test.ts tests/cli-sequence-lock.test.ts
       - name: Independent CLI distribution and real installed bin
-        if: ${{ !cancelled() }}
+        if: success()
         run: npm run pack:cli && npm run qa:cli-package
       - name: Select synthetic project created by installed CLI
-        if: ${{ !cancelled() }}
+        if: success()
         shell: bash
         run: |
           node --input-type=module -e 'import fs from "node:fs"; import path from "node:path";const root=path.resolve("qa-cache/cli-release");const matches=fs.readdirSync(root).filter(x=>x.startsWith("install-")).map(x=>path.join(root,x,"sample work","demo.vectrail")).filter(x=>fs.existsSync(x));if(matches.length!==1)throw Error("Expected one synthetic project");fs.appendFileSync(process.env.GITHUB_ENV,"VECTRAIL_QA_PROJECT="+matches[0]+"\n")'
       - name: Windows native package NSIS and portable
-        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        if: ${{ success() && runner.os == 'Windows' }}
         shell: pwsh
         run: |
           npx electron-builder --win nsis portable --x64 --publish never
@@ -132,7 +126,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Package native runtime failed' }
           Get-ChildItem release -File -Filter '*.exe' | ForEach-Object { Get-FileHash $_.FullName -Algorithm SHA256; Write-Host $_.Name $_.Length }
       - name: Windows actual NSIS installation and packaged GUI
-        if: ${{ !cancelled() && runner.os == 'Windows' && env.VECTRAIL_QA_PROJECT != null }}
+        if: ${{ success() && runner.os == 'Windows' && env.VECTRAIL_QA_PROJECT != null }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -144,22 +138,28 @@ jobs:
           $env:VECTRAIL_QA_EXE = Join-Path $dest 'Vectrail.exe'
           if (-not (Test-Path $env:VECTRAIL_QA_EXE)) { throw 'NSIS actual executable missing' }
           $env:VECTRAIL_QA_EXE | ForEach-Object { Write-Host "Native NSIS executable present" }
-          node scripts/qa-final-native-desktop.mjs
+          node scripts/qa-review-native-desktop.mjs
           if ($LASTEXITCODE -ne 0) { throw 'Actual NSIS desktop acceptance failed' }
           $env:VECTRAIL_CDP_PORT = '47789'; $env:VECTRAIL_MCP_PORT = '47889'
-          node scripts/qa-final-native-restart.mjs
+          node scripts/qa-review-native-restart.mjs
           if ($LASTEXITCODE -ne 0) { throw 'Actual NSIS restart acceptance failed' }
+          $env:VECTRAIL_UI_QA_CONFIRM='1'
+          node scripts/qa-review-native-provider-ui.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Actual native provider UI failed' }
+          $env:VECTRAIL_NATIVE_QA_ALLOWED='1'
+          node scripts/qa-v20-package-home-ui.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Actual packaged Home/workspace/gallery UI failed' }
       - name: Windows portable real packaged GUI
-        if: ${{ !cancelled() && runner.os == 'Windows' && env.VECTRAIL_QA_PROJECT != null }}
+        if: ${{ success() && runner.os == 'Windows' && env.VECTRAIL_QA_PROJECT != null }}
         shell: pwsh
         run: |
           $env:VECTRAIL_QA_EXE = (Get-ChildItem release -Filter 'Vectrail-Windows-Portable-*.exe' | Select-Object -First 1).FullName
           if (-not $env:VECTRAIL_QA_EXE) { throw 'Portable package missing' }
           $env:VECTRAIL_CACHE_DIR = Join-Path $PWD 'qa-cache/portable-profile'
-          node scripts/qa-final-native-desktop.mjs
+          node scripts/qa-review-native-desktop.mjs
           if ($LASTEXITCODE -ne 0) { throw 'Portable desktop acceptance failed' }
       - name: macOS package and actual distributable DMG
-        if: ${{ !cancelled() && runner.os == 'macOS' && env.VECTRAIL_QA_PROJECT != null }}
+        if: ${{ success() && runner.os == 'macOS' && env.VECTRAIL_QA_PROJECT != null }}
         shell: bash
         run: |
           npx electron-builder --mac dmg --${{ matrix.arch }} --publish never --config.mac.identity=null
@@ -184,8 +184,10 @@ jobs:
             shasum -a 256 "$contents/$rel"
           done
           export VECTRAIL_QA_EXE="$contents/MacOS/Vectrail"
-          node scripts/qa-final-native-desktop.mjs
-          VECTRAIL_CDP_PORT=47789 VECTRAIL_MCP_PORT=47889 node scripts/qa-final-native-restart.mjs
+          node scripts/qa-review-native-desktop.mjs
+          VECTRAIL_CDP_PORT=47789 VECTRAIL_MCP_PORT=47889 node scripts/qa-review-native-restart.mjs
+          VECTRAIL_UI_QA_CONFIRM=1 node scripts/qa-review-native-provider-ui.mjs
+          VECTRAIL_NATIVE_QA_ALLOWED=1 node scripts/qa-v20-package-home-ui.mjs
           hdiutil detach "$mount"
           trap - EXIT
           echo 'PASS actual mounted DMG and native restart'
@@ -196,6 +198,8 @@ jobs:
           name: native-${{ matrix.runner }}-synthetic-qa
           path: |
             qa-cache/desktop-qa-*/*.png
+            qa-cache/home-package-qa-*/*.png
+            qa-cache/home-package-qa-*/result.json
             qa-cache/cli-release/install-*/smoke-evidence.json
           if-no-files-found: ignore
           retention-days: 3
@@ -226,7 +230,7 @@ jobs:
         run: npx vitest run --no-file-parallelism tests/v20-linux-ffmpeg-candidate.test.ts tests/v20-rembg-explicit-jobs.test.ts
 
   windows-next-review:
-    if: github.ref == 'refs/heads/qa/v20-final-native-20261231' && github.event_name == 'push' && contains(github.event.head_commit.message, '[next-review]')
+    if: github.ref == 'refs/heads/qa/v20-final-native-20261231' && github.event_name == 'push' && (contains(github.event.head_commit.message, '[next-review]') || contains(github.event.head_commit.message, '[v20-final-review]'))
     runs-on: windows-2025
     timeout-minutes: 35
     env:
@@ -267,6 +271,11 @@ jobs:
         shell: bash
         run: |
           npx vitest run --no-file-parallelism tests/v20-model-brand.test.ts tests/v20-native-provider-directory.test.ts tests/v20-retired-local-agent.test.ts tests/v20-native-agent.test.ts tests/v14-agent-session.test.ts tests/v14-agent-registry.test.ts tests/v20-linux-ffmpeg-candidate.test.ts tests/v20-rembg-explicit-jobs.test.ts tests/v20-plugin-gate-server.test.ts tests/mcp-and-ffmpeg.test.ts
+      - name: Final 2.0 scoped workbench, project, material and resource lifecycle regression
+        shell: bash
+        run: |
+          node --test scripts/test-native-agent-license-hook.cjs
+          npx vitest run --no-file-parallelism tests/v20-provider-protocols.test.ts tests/v20-opencode-transcript.test.ts tests/v20-antigravity-discovery.test.ts tests/v20-agent-resolver.test.ts tests/supervisor*.test.ts tests/workbenchReferenceImportE2E.test.ts tests/resource-agent-contract.test.ts tests/v20-import-capability-bridge.test.ts tests/v20-project-workspaces.test.ts tests/v20-workspace-capability-tools.test.ts tests/v20-scoped-link-import.test.ts tests/v20-warmup-lifecycle.test.ts tests/ios-import-ui.test.ts tests/v20-runtime-project-scope.test.ts tests/v20-export-cancel-before-encoder.test.ts tests/v20-ffmpeg-warmup-cancel.test.ts tests/scrub-cache-idle.test.ts
       - name: Independent CLI creates synthetic project
         run: npm run pack:cli && npm run qa:cli-package
       - name: Select synthetic project
@@ -299,6 +308,9 @@ jobs:
           $env:VECTRAIL_UI_QA_CONFIRM='1'
           node scripts/qa-review-native-provider-ui.mjs
           if ($LASTEXITCODE -ne 0) {throw 'Native provider UI failed'}
+          $env:VECTRAIL_NATIVE_QA_ALLOWED='1'
+          node scripts/qa-v20-package-home-ui.mjs
+          if ($LASTEXITCODE -ne 0) {throw 'Actual packaged Home/workspace/gallery UI failed'}
       - name: Real portable GUI / Pi session / export
         shell: pwsh
         run: |

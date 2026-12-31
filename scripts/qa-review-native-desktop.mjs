@@ -2,7 +2,7 @@ import http from 'node:http';
 import fs from 'node:fs'; import path from 'node:path';import {spawn,execFile} from 'node:child_process'; import {promisify} from 'node:util'; import assert from 'node:assert/strict';
 const exec=promisify(execFile),root=process.cwd(),rundir=fs.mkdtempSync(path.join(root,'qa-cache','desktop-qa-'));console.log('Evidence directory',rundir);
 const orig=path.resolve(process.env.VECTRAIL_QA_PROJECT),project=path.join(rundir,'Desktop-QA.vectrail');fs.copyFileSync(orig,project);
-const bin=path.resolve(process.env.VECTRAIL_QA_EXE), log=fs.createWriteStream(path.join(rundir,'electron.log'));const child=spawn(bin,[project],{stdio:['ignore','pipe','pipe']});child.stdout.pipe(log);child.stderr.pipe(log);
+const bin=path.resolve(process.env.VECTRAIL_QA_EXE), log=fs.createWriteStream(path.join(rundir,'electron.log'));const child=spawn(bin,[...(process.platform==="linux"&&process.env.VECTRAIL_QA_HEADLESS==="1"?["--ozone-platform=headless","--headless"]:[]),project],{stdio:['ignore','pipe','pipe']});child.stdout.pipe(log);child.stderr.pipe(log);
 const wait=ms=>new Promise(r=>setTimeout(r,ms));let ws, mock;
 try{
  let targets;for(let i=0;i<300;i++){try{targets=await (await fetch('http://127.0.0.1:47786/json/list',{signal:AbortSignal.timeout(1000)})).json();if(targets.some(t=>t.type==='page'))break}catch{}await wait(200)};assert(targets?.length,'CDP not available');

@@ -34,7 +34,7 @@ const step=name=>{evidence.steps.push(name);console.log(name);};
 const argFile=(file,args)=>{fs.writeFileSync(path.join(work,file),JSON.stringify(args));return file;};
 let started=false,sse;
 try{
- assert.equal(cli('--help').name,'vectrail');step('Installed bin help');
+ const help=cli('--help');assert.equal(help.name,'vectrail');assert.equal(help.version,pack.version);step('Installed bin help and package version');
  const runtime=cli('env');
  assert.ok(runtime.codeMotion.ready,JSON.stringify(runtime.codeMotion));assert.ok(runtime.reviewWebUi.ready);
  assert.ok(runtime.codeMotion.electronBinary.startsWith(install));assert.ok(runtime.reviewWebUi.distDir.startsWith(install));
@@ -71,7 +71,7 @@ try{
  cli('export','result.mp4','--height','360','--quality','web');
  assert.ok(fs.existsSync(path.join(work,'demo.vectrail')));
  const output=JSON.parse(run(runtime.ffprobePath,['-v','error','-show_entries','stream=codec_name,width,height:format=duration','-of','json','result.mp4']));
- const video=output.streams.find(s=>s.codec_name==='h264');assert.equal(video?.height,360);assert.ok(Number(output.format.duration)>2);
+ const video=output.streams.find(s=>s.codec_name==='h264');assert.equal(video?.height,360);assert.ok(output.streams.some(s=>s.codec_name==='aac'));assert.ok(Number(output.format.duration)>2);
  evidence.output=output;step('Undo / add title / save / actual H264 export / ffprobe');
  await sse.cancel();sse=undefined;cli('stop');started=false;assert.ok(!fs.existsSync(path.join(work,'demo.vectrail.lock')));
  step('Daemon shutdown / lock release');evidence.ok=true;

@@ -35,7 +35,7 @@ async function stop(){
   child=undefined;ws=undefined;await sleep(350);
 }
 async function start(){
-  child=spawn(path.resolve(process.env.VECTRAIL_QA_EXE),[],{env:{...process.env,VECTRAIL_CACHE_DIR:cache,VECTRAIL_CDP_PORT:String(cdpPort),VECTRAIL_MCP_PORT:String(mcpPort),VECTRAIL_DISABLE_A11Y:'1'},stdio:['ignore','pipe','pipe']});
+  child=spawn(path.resolve(process.env.VECTRAIL_QA_EXE),process.platform==="linux"&&process.env.VECTRAIL_QA_HEADLESS==="1"?["--ozone-platform=headless","--headless"]:[],{env:{...process.env,VECTRAIL_CACHE_DIR:cache,VECTRAIL_CDP_PORT:String(cdpPort),VECTRAIL_MCP_PORT:String(mcpPort),VECTRAIL_DISABLE_A11Y:'1'},stdio:['ignore','pipe','pipe']});
   child.stdout.pipe(log,{end:false});child.stderr.pipe(log,{end:false});
   let page;
   for(let i=0;i<300;i++){try{const list=await (await fetch('http://127.0.0.1:'+cdpPort+'/json/list',{signal:AbortSignal.timeout(500)})).json();page=list.find(t=>t.type==='page'&&t.url.includes('/dist/index.html'));if(page)break;}catch{}await sleep(200)}

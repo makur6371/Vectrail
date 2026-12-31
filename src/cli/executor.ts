@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { ProjectStore } from '../main/state';
+import { getVectrailVersion } from '../main/version';
 import { callMCPTool, MCPContentBlock, MCP_TOOL_DEFINITIONS } from '../main/mcp/tools';
 import { isToolAvailable } from '../main/mcp/pluginToolGate';
 import { discoverEditingResources, getEditingResource } from '../main/mcp/resourceTools';
@@ -141,7 +142,7 @@ function clampNum(v: number, lo: number, hi: number): number {
 export function buildCliHelpData(): Record<string, unknown> {
   return {
     name: 'vectrail',
-    version: '1.4.0-cli',
+    version: getVectrailVersion(),
     description: 'Vectrail headless CLI + loopback live-review daemon for AI agents',
     reviewWorkflow: [
       '1. vectrail serve --create demo.vectrail   (starts local daemon + prints localhost reviewUrl)',
