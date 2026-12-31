@@ -62,7 +62,23 @@ test('remote pointer explicit and never auto-fetched; signed links fail',async t
 });
 test('actual destination permissions failure leaves no backup',async t=>{
  const f=await fixture(t);if(process.getuid?.()===0)return t.skip('requires non-root');
- await fs.chmod(f.dest,0o500);try{await assert.rejects(f.service.planBackup(f.args),/EACCES|permission/i)}finally{await fs.chmod(f.dest,0o700)}
+ if(process.platform==='win32'){
+  // Windows chmod/W_OK cannot model NTFS ACLs. Preview while writable, then
+  // revoke creation only inside this unique synthetic fixture. No system ACLs.
+  const {execFileSync}=await import('node:child_process');
+  const sid=execFileSync('whoami.exe',['/user','/fo','csv','/nh'],{encoding:'utf8',windowsHide:true}).match(/S-1-(?:\d+-)+\d+/)?.[0];assert(sid,'current Windows SID unavailable');
+  assert.equal(path.dirname(f.dest),f.root);assert(path.basename(f.root).startsWith('vt-data-proof-'));assert.equal(path.basename(f.dest),'destination');
+  const plan=await f.service.planBackup(f.args);const probe=path.join(f.dest,'acl-probe-');
+  const denied=e=>['EACCES','EPERM'].includes(e?.code)||/EACCES|EPERM|permission|access is denied/i.test(String(e));
+  try{
+   execFileSync('icacls.exe',[f.dest,'/deny',`*${sid}:(WD,AD)`],{windowsHide:true,stdio:'pipe'});
+   // Without this actual filesystem rejection, do NOT claim ACL coverage.
+   await assert.rejects(fs.mkdtemp(probe),denied);
+   await assert.rejects(f.service.runBackup(plan.planId),denied);
+  }finally{execFileSync('icacls.exe',[f.dest,'/remove:d',`*${sid}`],{windowsHide:true,stdio:'pipe'})}
+ }else{
+  await fs.chmod(f.dest,0o500);try{await assert.rejects(f.service.planBackup(f.args),/EACCES|permission/i)}finally{await fs.chmod(f.dest,0o700)}
+ }
  assert.deepEqual(await fs.readdir(f.dest),[])
 });
 test('bounded data overview and actual read-only restored history',async t=>{
