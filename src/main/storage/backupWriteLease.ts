@@ -30,6 +30,7 @@ export class BackupWriteLease {
   private readonly ownRecord:string;
   private readonly exclusiveRecord:string;
   private active=0;
+  private closeWaitable=0;
   private exclusive=false;
   private closed=false;
   private sealed=false;
@@ -64,13 +65,17 @@ export class BackupWriteLease {
     if(this.closed||!sameOwner(readRecord(this.ownRecord),this.owner))throw blocked('Writer admission is not owned by this instance.');
   }
   // Synchronous admission before the invoked operation has any opportunity to await.
-  enter():()=>void {
+  enter():()=>void { return this.enterClassified(false); }
+  private enterClassified(waitable:boolean):()=>void {
     if(this.closed||this.exclusive||this.sealed)throw blocked('Finish backup/restore before writing.');
-    this.active++;
-    let done=false; return()=>{if(!done){done=true;this.active--;}};
+    this.active++;if(waitable)this.closeWaitable++;
+    let done=false; return()=>{if(!done){done=true;this.active--;if(waitable)this.closeWaitable--;}};
   }
-  run<T>(operation:()=>T):T {
-    const release=this.enter();
+  run<T>(operation:()=>T):T {return this.runClassified(operation,false);}
+  /** Explicitly called only for the bounded startup/status check, never for task writes. */
+  runCloseWaitableProbe<T>(operation:()=>T):T {return this.runClassified(operation,true);}
+  private runClassified<T>(operation:()=>T,waitable:boolean):T {
+    const release=this.enterClassified(waitable);
     try {
       const result=operation();
       if(result!==null&&result!==undefined&&typeof (result as {then?:unknown}).then==='function')return Promise.resolve(result).finally(release) as T;
@@ -81,6 +86,7 @@ export class BackupWriteLease {
   get writesSealed():boolean {return this.sealed;}
   sealWrites():()=>void {if(this.active!==0||this.sealed)throw blocked('Operations still running or already sealed.');this.sealed=true;let done=false;return()=>{if(!done&&!this.closed){done=true;this.sealed=false;}};}
   get inFlight():number {return this.active;}
+  get closeWaitableInFlight():number {return this.closeWaitable;}
   // Host must audit ALL background writers, including pending timers, startup,
   // imports/listeners, detached jobs, native dialogs and exit. Default no proof.
   acquireExclusive(proveIdle:IdleProof):()=>void {

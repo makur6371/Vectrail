@@ -3,6 +3,7 @@ import {ProfilePointerStore,ProfileActivationService} from './storage/profileAct
 import {registerProfileActivationIpc} from './storage/profileActivationIpc';
 import {WorkbenchPermissionGate,type WorkbenchRequest} from './magic/supervisor/permissionGate';
 import {openProfileWriter,runGuardedIpc} from './storage/profileWriterAdmission';
+import { classifyCloseReadiness, waitForCloseReadiness } from './storage/closeReadiness';
 import { readUiPreferences,patchUiPreferences } from './storage/uiPreferencesStore';
 import { SpecialistWorkbench,type SpecialistRequest } from './magic/specialists/workbench';
 import { listProviderModels, cancelProviderModels } from './providerCatalog';
@@ -103,7 +104,10 @@ if (process.argv.includes('--mcp')) {
 } else {
   const dataWriteLease=(()=>{try{return openProfileWriter('desktop');}catch(e){const reason=e instanceof Error?e.message:String(e);dialog.showErrorBox('Vectrail 数据保护 / Data protected',reason+'\n\n若另一个备份或资料切换正在运行，请先等待完成。若系统曾异常退出，请先核实所有 Vectrail、CLI 及后台写入进程均停止，保留原资料及写锁记录，再进行人工诊断恢复。软件不会自动删除任何锁、工程或资料。');app.exit(1);throw e;}})();
   // Every existing renderer command is covered, including future channels by default.
-  const registerDataIpc:typeof ipcMain.handle=(channel,handler)=>ipcMain.handle(channel,(event,...args)=>runGuardedIpc(dataWriteLease,channel,()=>handler(event,...args)));
+  const registerDataIpc:typeof ipcMain.handle=(channel,handler)=>ipcMain.handle(channel,(event,...args)=>{
+    // The one waitable status IPC still takes the same real admission lease.
+    return channel==='vectrail:ffmpeg-status'?dataWriteLease.runCloseWaitableProbe(()=>handler(event,...args)):runGuardedIpc(dataWriteLease,channel,()=>handler(event,...args));
+  });
   const registerDataEvent=(channel:string,handler:(event:Electron.IpcMainEvent,...args:any[])=>void)=>ipcMain.on(channel,(event,...args)=>{
     try{runGuardedIpc(dataWriteLease,channel,()=>handler(event,...args));}
     catch(e){event.returnValue={ok:false,message:e instanceof Error?e.message:String(e)};}
@@ -408,11 +412,40 @@ if (process.argv.includes('--mcp')) {
     mainWindow.webContents.on('console-message', (_e, level, message) => {
       if (level >= 2) console.error('[Renderer]', message);
     });
+    const closeState=()=>classifyCloseReadiness(dataWriteLease.inFlight,dataWriteLease.closeWaitableInFlight,Boolean(dataWriteLease.busy||dataWriteLease.writesSealed||store.exports.hasPendingWrites()||mediaImportPlugin.hasPendingWrites()||djiPlugin.hasPendingWrites()||iosImport.hasPendingWrites()||agentManager.hasWorkspaceLock()||hasActiveMagicRun()||workbench?.isBusy()||specialistWorkbench?.isBusy()||workbenchPermissions?.isPending()||replayRecorder.isActive()||hasPendingMcpDataWrites()||voiceDubbingPlugin.getHealth().state==='busy'||highlightClipperPlugin.getHealth().state==='busy'||rembgPlugin.getHealth().state==='busy'));
+    let pendingClose:AbortController|undefined,closeNotice=false;
+    const blockedClose=(win:BrowserWindow,message:string)=>{
+      if(closeNotice||win.isDestroyed())return;closeNotice=true;
+      console.info('[Close] blocked:',message);
+      void dialog.showMessageBox(win,{type:'info',title:'Vectrail',message}).catch(()=>undefined).finally(()=>{closeNotice=false;});
+    };
     mainWindow.on('close', (e) => {
       if (!mainWindow || mainWindow.isDestroyed()) return;
-      if(dataWriteLease.busy||dataWriteLease.inFlight||dataWriteLease.writesSealed||store.exports.hasPendingWrites()||mediaImportPlugin.hasPendingWrites()||djiPlugin.hasPendingWrites()||iosImport.hasPendingWrites()||agentManager.hasWorkspaceLock()||hasActiveMagicRun()||workbench?.isBusy()||specialistWorkbench?.isBusy()||workbenchPermissions?.isPending()||replayRecorder.isActive()){
-        e.preventDefault();
-        dialog.showMessageBoxSync(mainWindow,{type:'info',title:'Vectrail',message:'Finish the active backup, import, Agent or export before closing.'});return;
+      if(pendingClose){e.preventDefault();pendingClose.abort();return;}
+      const state=closeState();
+      if(state==='blocked'){
+        e.preventDefault();blockedClose(mainWindow,'Finish the active backup, import, Agent or export before closing.');return;
+      }
+      if(state==='waiting'){
+        e.preventDefault();const win=mainWindow,controller=new AbortController();pendingClose=controller;
+        const prompt=new AbortController();
+        console.info('[Close] waiting for startup or FFmpeg checks');
+        // A cancellable notice. Never approve closing a dirty project or interrupt a write.
+        void (async()=>{
+          const answer=dialog.showMessageBox(win,{type:'info',title:'Vectrail',message:'Waiting for startup or FFmpeg checks to finish before closing.',detail:'The window will close when the checks finish. You can cancel closing.',buttons:['Cancel closing'],cancelId:0,signal:prompt.signal});
+          void answer.then(()=>{if(!prompt.signal.aborted)controller.abort();},()=>controller.abort());
+          const result=await waitForCloseReadiness(closeState,controller.signal);
+          prompt.abort();
+          const dismissed=await Promise.race([answer.then(()=>true,()=>false),new Promise<boolean>(resolve=>setTimeout(()=>resolve(false),2000))]);
+          if(pendingClose===controller)pendingClose=undefined;
+          if(!dismissed){console.info('[Close] waiting dialog did not settle; close cancelled');return;}
+          console.info('[Close] readiness:',result);
+          if(win.isDestroyed()||controller.signal.aborted)return;
+          if(result==='ready'){win.close();return;}
+          if(result==='blocked')blockedClose(win,'A backup, import, Agent or export is active. Finish the task and close again.');
+          else if(result==='timeout')blockedClose(win,'Startup or FFmpeg checks are still running. Closing was cancelled; try again when they finish.');
+        })().catch(error=>{prompt.abort();if(pendingClose===controller)pendingClose=undefined;console.error('[Close] wait failed:',error);});
+        return;
       }
       if (process.env.VECTRAIL_CDP_PORT || process.env.VECTRAIL_SKIP_CLOSE_PROMPT === '1') return;
       if (!store.isDirty) return;
@@ -633,7 +666,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     const parsedMcpPort = rawMcpPort !== undefined ? Number.parseInt(rawMcpPort, 10) : Number.NaN;
     const startupMcpPort = Number.isFinite(parsedMcpPort) && parsedMcpPort >= 0 ? parsedMcpPort : MCP_DEFAULT_PORT;
     mcpServer.start(startupMcpPort);
-    void dataWriteLease.run(()=>pluginManager.initAll()).then(()=>{pluginInitializationComplete=true;}).catch(()=>{pluginInitializationComplete=false;});
+    void dataWriteLease.runCloseWaitableProbe(()=>pluginManager.initAll()).then(()=>{pluginInitializationComplete=true;}).catch(()=>{pluginInitializationComplete=false;});
     if (process.env.VECTRAIL_DISABLE_A11Y !== '1') {
       app.setAccessibilitySupportEnabled(true);
     }
@@ -709,7 +742,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
       mcpServer.stop();store.dispose();await store.waitForIdle();await pluginManager.disposeAll();
       // A detached worker that cannot prove settlement retains the writer marker.
       if(store.hasPendingStorageWrites()||hasPendingMcpDataWrites()||mediaImportPlugin.hasPendingWrites()||djiPlugin.hasPendingWrites()||iosImport.hasPendingWrites()||agentManager.hasWorkspaceLock()||hasActiveMagicRun()||workbench?.isBusy()||specialistWorkbench?.isBusy()||workbenchPermissions?.isPending()||replayRecorder.isActive())throw Error('A background writer has not settled.');
-      dataWriteLease.close();shutdownComplete=true;app.quit();
+      dataWriteLease.close();shutdownComplete=true;console.info('[Close] writer released; exiting');app.quit();
     })().catch(e=>{shuttingDown=false;unseal?.();console.error('Data writer shutdown blocked:',e);});
   });
 

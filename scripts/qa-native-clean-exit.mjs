@@ -48,13 +48,20 @@ export async function closeNativeQaApp({child,cache,evaluate,exe,projects=[],tim
    assert.equal(typeof evaluate,'function','Actual renderer close IPC required');
    // The renderer may disappear before CDP sends its response. Only real
    // app exit + writer release can certify success; a swallowed error cannot.
-   await Promise.race([Promise.resolve().then(()=>evaluate('window.vectrail.closeWindow();true')).catch(()=>{}),pause(3000)]);
+   const response=await Promise.race([Promise.resolve().then(()=>evaluate('window.vectrail.closeWindow();true')).then(()=> 'acknowledged',()=> 'renderer disconnected or IPC error'),pause(3000).then(()=> 'response pending')]);
+   console.log('QA close request:',response,'launcher PID',child.pid,'writer PID',owner.pid);
  }
- await until(()=>exited(child),deadline,'Normal QA application exit timed out');
- assert.equal(child.exitCode,0,'Application did not exit normally');assert.equal(child.signalCode,null,'App was terminated by a signal');
- await until(()=>!alive(owner.pid),deadline,'Desktop writer process did not exit');
- await until(()=>{const current=readAdmission(cache);return current.exists&&current.entries.length===0},deadline,'Writer admission did not naturally release');
- assertQaProfileReady(cache,projects);
+ try{
+   await until(()=>exited(child),deadline,'Normal QA application exit timed out');
+   assert.equal(child.exitCode,0,'Application did not exit normally');assert.equal(child.signalCode,null,'App was terminated by a signal');
+   await until(()=>!alive(owner.pid),deadline,'Desktop writer process did not exit');
+   await until(()=>{const current=readAdmission(cache);return current.exists&&current.entries.length===0},deadline,'Writer admission did not naturally release');
+   assertQaProfileReady(cache,projects);
+ }catch(error){
+   const current=readAdmission(cache);
+   console.error('QA close observation:',JSON.stringify({launcherPid:child.pid,launcherExited:exited(child),exitCode:child.exitCode,signalCode:child.signalCode,writerPid:owner.pid,writerAlive:alive(owner.pid),admissionExists:current.exists,admissionCount:current.entries.length,ownedRecordPresent:current.entries.includes(name),projectLocks:projects.map(file=>fs.existsSync(file+'.lock'))}));
+   throw error;
+ }
  console.log('PASS actual normal application exit, writer admission and project locks naturally released');
 }
 // Failure cleanup only. Never convert an abnormal quit to a successful test.
