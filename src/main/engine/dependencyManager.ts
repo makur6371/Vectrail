@@ -483,7 +483,11 @@ export async function extractFfmpegBinariesFromTarXz(
   const archivePath = path.join(staging, 'archive.tar.xz');
   try {
     fs.writeFileSync(archivePath, archiveBuffer);
-    await execFileAsync('tar', ['-xf', archivePath, '-C', staging], {
+    // A Windows drive-qualified path can be parsed as a remote archive by GNU tar.
+    // The filename is fixed and cwd is the freshly-created private staging directory.
+    // Do not enable absolute names or other options that relax tar's extraction safety.
+    await execFileAsync('tar', ['-xf', path.basename(archivePath)], {
+      cwd: staging,
       windowsHide: true,
       timeout: 180000,
       maxBuffer: 1024 * 1024,

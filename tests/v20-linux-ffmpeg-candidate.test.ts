@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -46,7 +47,8 @@ describe('Vectrail 2.0 Linux FFmpeg candidate with drawtext/ass', () => {
     fs.writeFileSync(path.join(bin, 'ffmpeg'), 'fake-elf-ffmpeg');
     fs.writeFileSync(path.join(bin, 'ffprobe'), 'fake-elf-ffprobe');
     const archive = path.join(tmpDir, 'build.tar.xz');
-    await execFileAsync('tar', ['-cJf', archive, '-C', tmpDir, 'ffmpeg-n9.1-amd64-static'], {
+    await execFileAsync('tar', ['-cJf', path.basename(archive), 'ffmpeg-n9.1-amd64-static'], {
+      cwd: tmpDir,
       windowsHide: true,
       timeout: 60000,
     });
@@ -66,7 +68,8 @@ describe('Vectrail 2.0 Linux FFmpeg candidate with drawtext/ass', () => {
     fs.mkdirSync(src, { recursive: true });
     fs.writeFileSync(path.join(src, 'README'), 'nothing useful');
     const archive = path.join(tmpDir, 'empty.tar.xz');
-    await execFileAsync('tar', ['-cJf', archive, '-C', tmpDir, 'empty-build'], {
+    await execFileAsync('tar', ['-cJf', path.basename(archive), 'empty-build'], {
+      cwd: tmpDir,
       windowsHide: true,
       timeout: 60000,
     });
@@ -76,4 +79,34 @@ describe('Vectrail 2.0 Linux FFmpeg candidate with drawtext/ass', () => {
       extractFfmpegBinariesFromTarXz(fs.readFileSync(archive), dest)
     ).rejects.toThrow(/did not contain an ffmpeg binary/i);
   }, 60000);
+  it('never writes a traversal entry outside the fresh extraction directory', async () => {
+    // A hand-built valid ustar avoids platform-specific tar creation flags.
+    const victim = 'vectrail-traversal-' + crypto.randomUUID();
+    const outside = path.join(os.tmpdir(), victim);
+    const header = Buffer.alloc(512);
+    header.write('../' + victim, 0, 100, 'ascii');
+    header.write('0000644\0', 100, 8, 'ascii');
+    header.write('0000000\0', 108, 8, 'ascii');
+    header.write('0000000\0', 116, 8, 'ascii');
+    header.write('00000000001\0', 124, 12, 'ascii');
+    header.write('00000000000\0', 136, 12, 'ascii');
+    header.fill(32, 148, 156);
+    header.write('0', 156, 1, 'ascii');
+    header.write('ustar\0', 257, 6, 'ascii');
+    header.write('00', 263, 2, 'ascii');
+    const sum = header.reduce((total, byte) => total + byte, 0);
+    header.write(sum.toString(8).padStart(6,'0') + '\0 ', 148, 8, 'ascii');
+    const data = Buffer.alloc(512); data[0] = 42;
+    const archive = Buffer.concat([header, data, Buffer.alloc(1024)]);
+    const dest = path.join(tmpDir, 'out-traversal'); fs.mkdirSync(dest, { recursive: true });
+    expect(fs.existsSync(outside)).toBe(false);
+    try {
+      await expect(extractFfmpegBinariesFromTarXz(archive, dest)).rejects.toThrow();
+      expect(fs.existsSync(outside)).toBe(false);
+      expect(fs.readdirSync(dest)).toEqual([]);
+    } finally {
+      if (fs.existsSync(outside)) fs.unlinkSync(outside);
+    }
+  }, 60000);
+
 });

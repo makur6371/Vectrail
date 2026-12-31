@@ -27,10 +27,17 @@ describe('rembg explicit preparation and cancellation',()=>{
  it('runs an already cached model path with synthetic worker and no model install',async()=>{
   const {store,svc}=fixture();
   fs.mkdirSync(process.env.U2NET_HOME!,{recursive:true});fs.writeFileSync(path.join(process.env.U2NET_HOME!,'u2net_human_seg.onnx'),'synthetic weights');
-  // Fake executable writes the requested PNG path; no Python package/model/network.
-  const worker=path.join(root,'worker.js');
-  fs.writeFileSync(worker,'#!/usr/bin/env node\nconst fs=require("fs");const c=JSON.parse(fs.readFileSync(process.argv[3],"utf8"));fs.writeFileSync(c.output_path,Buffer.alloc(200,1));\n',{mode:0o755});
-  vi.spyOn(svc,'resolvePythonPath').mockResolvedValue(worker);
+  // Invoke the native Node executable on every host; replace only the generated
+  // worker file with deterministic fixture code. This tests the real subprocess,
+  // config argument, atomic result promotion and cancellation without ONNX.
+  const writeFileSync=fs.writeFileSync.bind(fs);
+  vi.spyOn(fs,'writeFileSync').mockImplementation((file,data,options)=>{
+    if(typeof file==='string'&&path.basename(file)==='rembg_worker.py'){
+      return writeFileSync(file,'const fs=require("fs");const c=JSON.parse(fs.readFileSync(process.argv[2],"utf8"));fs.writeFileSync(c.output_path,Buffer.alloc(200,1));\n','utf8');
+    }
+    return writeFileSync(file,data,options);
+  });
+  vi.spyOn(svc,'resolvePythonPath').mockResolvedValue(process.execPath);
   vi.spyOn(store,'importFiles').mockImplementation(async files=>[{id:'output',kind:'image',name:'output',path:files[0],duration:4,width:64,height:64}] as any);
   const result=await svc.removeBackground({assetId:'source'});
   expect(fs.existsSync(result.outputPath)).toBe(true);

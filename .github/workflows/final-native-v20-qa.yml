@@ -6,11 +6,11 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: vectrail-final-native-qa
+  group: vectrail-final-native-qa-${{ github.sha }}
   cancel-in-progress: true
 jobs:
   acceptance:
-    if: github.ref == 'refs/heads/qa/v20-final-native-20261231'
+    if: github.ref == 'refs/heads/qa/v20-final-native-20261231' && (github.event_name == 'workflow_dispatch' || !contains(github.event.head_commit.message, '[compat-only]'))
     strategy:
       fail-fast: false
       matrix:
@@ -199,3 +199,28 @@ jobs:
             qa-cache/cli-release/install-*/smoke-evidence.json
           if-no-files-found: ignore
           retention-days: 3
+
+  windows-compatibility:
+    if: github.ref == 'refs/heads/qa/v20-final-native-20261231' && github.event_name == 'push' && contains(github.event.head_commit.message, '[compat-only]')
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      VECTRAIL_CACHE_DIR: ${{ github.workspace }}/qa-cache/compat-profile
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.15.0
+          architecture: x64
+      - name: Native architecture
+        shell: pwsh
+        run: node -e 'if(process.platform!=="win32"||process.arch!=="x64"||process.version!=="v24.15.0")process.exit(1);console.log(process.platform,process.arch,process.version)'
+      - run: npm ci
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Windows native fixture / tar safety / rembg synthetic real subprocess
+        shell: bash
+        run: npx vitest run --no-file-parallelism tests/v20-linux-ffmpeg-candidate.test.ts tests/v20-rembg-explicit-jobs.test.ts
