@@ -2197,6 +2197,7 @@ export const App: React.FC = () => {
             onResolveApproval={(sid, reqId, dec: AgentApprovalDecision) =>
               void window.vectrail.agentResolveApproval(sid, reqId, dec)
             }
+            onRestorePartial={sid=>{if(homeWorkbench.busy){showToast(L('请先处理工作台任务。','Resolve the Workbench task first.'),'info');return;}void window.vectrail.agentRestorePartial(sid).then(r=>showToast(r.message)).catch(projectError);}}
             onCommitDraft={(sid)=>void resolveWorkbenchDraft(sid,'commit').catch(projectError)}
             onDiscardDraft={(sid)=>void resolveWorkbenchDraft(sid,'discard').catch(projectError)}
             onUndoLast={() => void window.vectrail.undo()}

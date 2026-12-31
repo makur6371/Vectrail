@@ -27,18 +27,18 @@ export function parseCheckpoint(input:unknown):Snapshot{
   const sessionIds=new Map(sessions.map(s=>[s.sessionId,s.workspaceId]));
   if(sessionIds.size!==sessions.length)throw Error('Duplicate session identity');
   const tasks:AgentTask[]=root.tasks.map(x=>{
-    const t=obj(x,['id','sessionId','previousTaskId','workspace','requestedBy','instruction','state','createdAt','updatedAt','handoff','reviewOutcome']);
+    const t=obj(x,['id','sessionId','previousTaskId','workspace','requestedBy','instruction','state','createdAt','updatedAt','handoff','reviewOutcome','partial']);
     const w=obj(t.workspace,['workspaceId','revision']),workspace={workspaceId:str(w.workspaceId,200),revision:str(w.revision,200)};
     const sessionId=str(t.sessionId,200),state=str(t.state,50);
     const review=t.reviewOutcome;
-    if(sessionIds.get(sessionId)!==workspace.workspaceId||!STATES.has(state)||(review!==undefined&&!REVIEW_OUTCOMES.has(String(review)))||
+    if((t.partial!==undefined&&typeof t.partial!=='boolean')||sessionIds.get(sessionId)!==workspace.workspaceId||!STATES.has(state)||(review!==undefined&&!REVIEW_OUTCOMES.has(String(review)))||
      (review==='pending-review'&&!['running','cancel-requested'].includes(state))||
      (['committed-unsaved','saved','not-required'].includes(String(review))&&state!=='succeeded')||
      (review==='discarded'&&!['succeeded','cancelled'].includes(state))||
      (review==='interrupted'&&!['failed','conflict','cancelled','interrupted'].includes(state)))throw Error('Invalid task scope or review state');
     return {id:str(t.id,200),sessionId,workspace,requestedBy:str(t.requestedBy,200),instruction:str(t.instruction,8000),
       state:state as AgentTask['state'],createdAt:stamp(t.createdAt),updatedAt:stamp(t.updatedAt),
-      ...(t.previousTaskId?{previousTaskId:str(t.previousTaskId,200)}:{}),...(t.handoff?{handoff:handoff(t.handoff)}:{}),...(t.reviewOutcome!==undefined?{reviewOutcome:t.reviewOutcome as AgentTask['reviewOutcome']}: {})};
+      ...(t.partial===true?{partial:true}:{}),...(t.previousTaskId?{previousTaskId:str(t.previousTaskId,200)}:{}),...(t.handoff?{handoff:handoff(t.handoff)}:{}),...(t.reviewOutcome!==undefined?{reviewOutcome:t.reviewOutcome as AgentTask['reviewOutcome']}: {})};
   });
   const byId=new Map(tasks.map(t=>[t.id,t]));
   if(byId.size!==tasks.length||tasks.some(t=>t.previousTaskId&&(t.previousTaskId===t.id||byId.get(t.previousTaskId)?.sessionId!==t.sessionId)))throw Error('Invalid task chain');

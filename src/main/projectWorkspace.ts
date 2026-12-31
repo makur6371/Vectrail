@@ -207,7 +207,7 @@ export class ProjectWorkspaceService {
       const directory=fs.opendirSync(dir);
       try{let entry:fs.Dirent|null;while((entry=directory.readSync())!==null){
         if(++visited>=2000||files.length>=1000){truncated=true;return;}
-        if(entry.isSymbolicLink())continue;
+        if(entry.isSymbolicLink()||kind==='assets'&&depth===0&&entry.name==='.media-staging')continue;
         const child=path.join(dir,entry.name);assertSafePath(child);
         if(entry.isDirectory())walk(child,kind,depth+1);
         else if(entry.isFile()){const stat=fs.lstatSync(child);files.push({path:path.relative(ref.rootPath,child).split(path.sep).join('/'),kind,source:'workspace-local',size:stat.size,updatedAt:stat.mtimeMs,regenerable:kind==='cache'||kind==='temp'});}

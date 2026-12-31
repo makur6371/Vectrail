@@ -1,0 +1,2 @@
+# Audited runtime plan bytes must not be line-ending converted by Windows checkout.
+resources/full-pi-plan/* -text

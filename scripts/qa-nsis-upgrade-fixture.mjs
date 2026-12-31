@@ -250,6 +250,9 @@ async function run(){
    assert.equal(configured[0].verification,'configured');assert.equal(configured[0].binding.providerId,state.providerId);assert.deepEqual(configured[0].sizes,['32x24']);assert.equal(configured[0].operation,'image.generate');assert.equal(modelCount(),beforeDraft,'Configuring a capability must not send an inference request');
    await call('removeMediaCapability',configured[0].id);assert.deepEqual(await call('listMediaCapabilities'),[]);assert.equal(modelCount(),beforeDraft,'Removing a capability must not send an inference request');
    console.log('PASS actual installed media capability picker, explicit configuration and removal, no inference or paid media request');
+   await until(()=>evaluate('!!document.querySelector("[data-testid=full-pi-runtime-settings]")'),15000,'Actual installed optional full runtime settings');
+   const fullRuntime=await call('getFullPiRuntimeStatus');assert.equal(fullRuntime.selected,'minimal');assert.equal(fullRuntime.downloadAllowed,false);assert.equal(fullRuntime.activationAllowed,false);assert.equal(fullRuntime.canDownload,false);assert.equal(fullRuntime.canActivate,false);assert.equal(modelCount(),beforeDraft);
+   console.log('PASS actual installed optional full runtime remains unapproved; lightweight default, no automatic installation');
    await uiClick('settings-nav-general');await uiClick('settings-theme-light');
    await until(()=>evaluate('getComputedStyle(document.documentElement).colorScheme==="light"'),15000,'Actual installed light theme');
    await uiClick('settings-theme-dark');await until(()=>evaluate('getComputedStyle(document.documentElement).colorScheme==="dark"'),15000,'Actual installed dark theme');

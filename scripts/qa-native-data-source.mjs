@@ -1,9 +1,9 @@
 import fs from 'node:fs';import path from 'node:path';import http from 'node:http';import {spawn,execFileSync} from 'node:child_process';import assert from 'node:assert/strict';
 // Source-level native Electron data integration; package tests remain separate.
 // Hosted macOS or explicitly isolated Dot Linux only. No Vectrail user directory.
-const onMac=process.platform==='darwin'&&process.env.GITHUB_ACTIONS==='true'&&process.env.RUNNER_ENVIRONMENT==='github-hosted'&&process.env.GITHUB_REF==='refs/heads/qa/v20-final-native-20261231';
+const onHosted=(process.platform==='darwin'||process.platform==='linux')&&process.env.GITHUB_ACTIONS==='true'&&process.env.RUNNER_ENVIRONMENT==='github-hosted'&&process.env.GITHUB_REF==='refs/heads/qa/v20-new-home-review-20261231';
 const onDot=process.platform==='linux'&&process.env.VECTRAIL_DOT_LINUX_QA==='1';
-assert(onMac||onDot,'Requires hosted Mac QA or explicitly scoped Dot Linux fixture');
+assert(onHosted||onDot,'Requires hosted Mac QA or explicitly scoped Dot Linux fixture');
 const root=fs.realpathSync(process.cwd()),out=path.join(root,'qa-cache');fs.mkdirSync(out,{recursive:true});const run=fs.mkdtempSync(path.join(fs.realpathSync(out),'data-ui-'));
 const home=path.join(run,'home'),documents=path.join(run,'docs'),backup=path.join(run,'backups'),restores=path.join(run,'restores'),data=process.platform==='darwin'?path.join(home,'Library','Application Support'):path.join(home,'data'),original=path.join(data,'Vectrail'),electronDefault=path.join(run,'electron-default');
 for(const dir of [home,documents,backup,restores,data,path.join(home,'Videos'),path.join(home,'config'),path.join(home,'cache'),electronDefault])fs.mkdirSync(dir,{recursive:true});

@@ -44,7 +44,7 @@ export type WorkbenchProposal={mode:WorkbenchAction;workspaceId?:string;revision
 export type WorkbenchInput={manualHandoffGrant?:string;attachmentContext?:string;autoProposal?:boolean;approvedProposal?:WorkbenchProposal;sessionId:string;prompt:string;selectedWorkspaceId?:string;expectedRevision?:string;allowCreate:boolean;allowBrief:boolean;allowHandoff:boolean;allowReferenceImport?:boolean;allowSpecialists?:boolean};
 /** Calls are accepted from a trusted explicit user action, not another tool. */
 export type WorkbenchReceipt={id:string;kind:'project-created'|'brief-saved'|'reference-saved'|'timeline-committed'|'timeline-saved'};
-export type WorkbenchResult={receipt?:WorkbenchReceipt;statusOnly?:boolean;proposal?:WorkbenchProposal;ok:boolean;homeSessionId:string;summary:string;workspaceId?:string;taskId?:string;projectSessionId?:string;importedAssetIds?:string[];state:'complete'|'review'|'failed'|'cancelled'};
+export type WorkbenchResult={partial?:boolean;receipt?:WorkbenchReceipt;statusOnly?:boolean;proposal?:WorkbenchProposal;ok:boolean;homeSessionId:string;summary:string;workspaceId?:string;taskId?:string;projectSessionId?:string;importedAssetIds?:string[];state:'complete'|'review'|'failed'|'cancelled'};
 export type WorkbenchEvent={homeSessionId:string;phase:string;taskId?:string;callKey?:string;notice?:HomeNotice};
 type Operation={id:string;abort:AbortController;taskId?:string;homeId:string};
 interface WorkbenchHost extends WorkspaceLeasePort {
@@ -114,7 +114,7 @@ export class SupervisorWorkbench{
     // Do not replay old notifications on startup.
     for(const home of this.homes.values()){
       const verified=this.kernel.list().filter(t=>t.state==='succeeded'&&t.requestedBy===home.id&&home.workspaceSessions[t.workspace.workspaceId]===t.sessionId).slice(-12);
-      for(const t of verified)if(this.getTaskStatuses(home.id,t.id)[0]?.status==='saved')this.publishNotice(home.id,t.id,'saved');
+      for(const t of verified)if(this.getTaskStatuses(home.id,t.id)[0]?.status==='saved')this.publishNotice(home.id,t.id,t.partial?'partial-saved':'saved');
       const recent=this.kernel.list().filter(t=>t.state==='interrupted'&&t.requestedBy===home.id&&home.workspaceSessions[t.workspace.workspaceId]===t.sessionId).slice(-12);
       if(recent.length){let existing:HomeNotice[]=[];try{existing=this.notices.list(home.id);}catch{/* no overwrite */}
       for(const t of recent)if(!existing.some(n=>n.scopeId===t.id&&n.kind==='interrupted'))this.publishNotice(home.id,t.id,'interrupted');}
@@ -130,10 +130,10 @@ export class SupervisorWorkbench{
       if(!task||!home||task.requestedBy!==homeSessionId||home.workspaceSessions[task.workspace.workspaceId]!==task.sessionId)return;
       if(phase==='handoff'&&task.state==='queued')this.publishNotice(homeSessionId,taskId,'queued');
       else if(phase==='running'&&task.state==='running')this.publishNotice(homeSessionId,taskId,'running');
-      else if(phase==='review'&&this.manager.getSession(task.sessionId)?.draft.status==='previewing')this.publishNotice(homeSessionId,taskId,'review');
+      else if(phase==='review'&&this.manager.getSession(task.sessionId)?.draft.status==='previewing')this.publishNotice(homeSessionId,taskId,task.partial?'partial-review':'review');
       else if(phase==='finished'){
         const status=this.getTaskStatuses(homeSessionId,taskId)[0]?.status;
-        if(status&&HOME_NOTICE_KINDS.includes(status as HomeNoticeKind))this.publishNotice(homeSessionId,taskId,status as HomeNoticeKind);
+        if(status&&HOME_NOTICE_KINDS.includes(status as HomeNoticeKind))this.publishNotice(homeSessionId,taskId,task.partial&&['review','saved','committed-unsaved'].includes(status)?('partial-'+status) as HomeNoticeKind:status as HomeNoticeKind);
       }
     }
   }
@@ -152,7 +152,7 @@ export class SupervisorWorkbench{
     for(const task of this.kernel.list().filter(t=>t.workspace.workspaceId===workspaceId&&t.state==='succeeded').slice(-12)){
       if(this.getTaskStatuses(task.requestedBy,task.id)[0]?.status==='saved'){
         if(task.reviewOutcome==='committed-unsaved'){try{this.kernel.recordVerifiedSaved(task.id);this.index.save(this.kernel.checkpoint());}catch{console.warn('Verified historical save receipt exists; structured checkpoint write not confirmed.');}}
-        this.publishNotice(task.requestedBy,task.id,'saved');
+        this.publishNotice(task.requestedBy,task.id,task.partial?'partial-saved':'saved');
       }
     }
   }
@@ -236,7 +236,7 @@ export class SupervisorWorkbench{
         if(status==='committed-unsaved'&&tracked?.status==='completed'&&tracked.receipt?.kind==='artifact'&&tracked.receipt.artifactRefs.some(r=>r.kind==='project'&&r.id===t.workspace.workspaceId&&r.sha256===tracked.receipt?.revision))status='saved';
         else if(status==='committed-unsaved'&&tracked?.status==='conflict')status='conflict';
       }catch{/* retain conservative core status */}
-      return {taskId:t.id,workspaceId:t.workspace.workspaceId,projectName,sessionId:t.sessionId,status,reviewOutcome:t.reviewOutcome,updatedAt:t.updatedAt,receipt:t.handoff?.summary};
+      return {taskId:t.id,workspaceId:t.workspace.workspaceId,projectName,sessionId:t.sessionId,status,reviewOutcome:t.reviewOutcome,partial:t.partial,updatedAt:t.updatedAt,receipt:t.handoff?.summary};
     });
   }
   /** Fast read-only status replies use actual task records without model cost. */
@@ -244,7 +244,7 @@ export class SupervisorWorkbench{
     if(!/^(?:开始了吗|开始了没有|现在开始了吗|开工了吗|进度(?:怎么样|如何|呢)|现在进度怎么样|执行了吗|做完了吗|任务怎么样了)[？?。.]?$/.test(prompt.trim()))return;
     const latest=this.getTaskStatuses(homeId)[0];if(!latest)return {statusOnly:true,ok:true,homeSessionId:homeId,summary:'当前没有实际提交的项目导演任务，无法确认已开始。请明确选择项目并授权一次导演执行。',state:'complete'};
     const labels:Record<string,string>={'queued':'已排队，尚未开始','waiting-approval':'等待授权','preparing':'正在准备项目','running':'项目导演正在执行','review':'真实剪辑草稿已生成，等待审阅，尚未应用','committed-unsaved':'剪辑已应用到时间线，尚无保存确认','saved':'已验证本次剪辑保存','discarded':'草稿已放弃，时间线未改变','turn-completed-no-edit-proof':'导演回合已结束，未确认剪辑变更','failed':'导演执行失败','conflict':'项目发生冲突，未确认完成','interrupted':'任务因退出或中断而未完成，不会自动重跑','cancelled':'任务已停止','cancel-requested':'正在停止'};
-    const summary=(latest.projectName?'「'+latest.projectName+'」：':'最近的导演任务：')+(labels[latest.status]??latest.status)+'。';
+    const summary=(latest.projectName?'「'+latest.projectName+'」：':'最近的导演任务：')+(labels[latest.status]??latest.status)+'。'+(latest.partial?' 这是经核验的部分结果，原任务未完整交付；可继续处理。':'');
     return {statusOnly:true,ok:true,homeSessionId:homeId,summary,workspaceId:latest.workspaceId,taskId:latest.taskId,projectSessionId:latest.sessionId,state:'complete'};
   }
 
@@ -500,10 +500,11 @@ home.messages.push({role:'assistant',content:summary.slice(0,16000)});this.persi
       const state=this.manager.getSession(sessionId)?.draft.status==='previewing'?'review':done?.state==='succeeded'?'complete':done?.state==='cancelled'?'cancelled':'failed';
       if(state==='review'||state==='complete'){try{this.workMemory?.recordHandoff(fresh,sessionId,t.id,beforeMemory);}catch{console.warn('Delegation occurred; work memory metadata not recorded. Existing project result preserved.');}}
       summary=/[\p{Script=Han}]/u.test(originalPrompt)?(state==='review'?'项目导演已实际执行本轮操作，真实剪辑草稿已生成、等待你审阅；时间线尚未修改。':state==='complete'?'项目导演已结束本轮操作，但尚未确认保存剪辑结果。':state==='cancelled'?'项目导演任务已停止，未确认完成剪辑。':'项目导演执行失败或受阻，未确认完成剪辑。'):state==='review'?'Project director executed the authorized turn. A real draft is ready for review; timeline has not been changed.':state==='complete'?'Project director finished its authorized turn. No saved timeline edit is confirmed.':state==='cancelled'?'Project director task was cancelled; no completed edit is claimed.':'Project director task failed or was blocked; no completed edit is claimed.';
+      const partial=this.manager.getSession(sessionId)?.draft.partial===true&&state==='review';if(partial)summary='导演达到本轮时间预算；经核验的部分草稿已生成，任务尚未完整交付。可审阅或继续；正式时间线尚未修改或保存。';
       // Replace stale model prose about the queue with actual host outcome.
       // Review/discard later appends a separate truthful result.
       home.messages[home.messages.length-1]={role:'assistant',content:summary};this.persistHomes();
-      return {ok:state==='review'||state==='complete',homeSessionId:home.id,summary,workspaceId:fresh.workspaceId,taskId:t.id,projectSessionId:sessionId,importedAssetIds,state};
+      return {ok:state==='review'||state==='complete',homeSessionId:home.id,summary,workspaceId:fresh.workspaceId,taskId:t.id,projectSessionId:sessionId,importedAssetIds,state,partial};
     }catch{
       // A failed pre-dispatch checkpoint must never leave a runnable task for
       // a future request. This can only cancel a task not started yet.
@@ -519,7 +520,7 @@ home.messages.push({role:'assistant',content:summary.slice(0,16000)});this.persi
     if(this.operation?.taskId!==taskId)throw Error('No matching workbench review');
     const task=this.bridge.resolveReview(taskId,decision);
     this.persistProjectSession(task.workspace.workspaceId,task.sessionId);
-    const home=this.homes.get(this.operation.homeId);if(home){const zh=/[\p{Script=Han}]/u.test(home.messages.filter(m=>m.role==='user').at(-1)?.content??'');const status=this.getTaskStatuses(home.id,task.id)[0]?.status;const message=zh?(status==='saved'?'本次剪辑结果已完成并验证保存，尚未导出。':status==='committed-unsaved'?'本次剪辑已应用到时间线，尚未确认保存。':status==='discarded'?'草稿已放弃，正式时间线未改变。':'本次剪辑未确认完成。'):'Project Agent result: '+(task.handoff?.summary||task.state);home.messages.push({role:'assistant',content:message});this.persistHomes();}
+    const home=this.homes.get(this.operation.homeId);if(home){const zh=/[\p{Script=Han}]/u.test(home.messages.filter(m=>m.role==='user').at(-1)?.content??'');const status=this.getTaskStatuses(home.id,task.id)[0]?.status;const message=task.partial&&status==='saved'?'部分草稿已验证保存；原任务尚未完整交付，尚未导出。':task.partial&&status==='committed-unsaved'?'部分草稿已应用到时间线，尚未确认保存；原任务尚未完整交付。':zh?(status==='saved'?'本次剪辑结果已完成并验证保存，尚未导出。':status==='committed-unsaved'?'本次剪辑已应用到时间线，尚未确认保存。':status==='discarded'?'草稿已放弃，正式时间线未改变。':'本次剪辑未确认完成。'):'Project Agent result: '+(task.handoff?.summary||task.state);home.messages.push({role:'assistant',content:message});this.persistHomes();}
     if(task.state==='succeeded')this.publishSavedNotices(task.workspace.workspaceId);
     this.operation=undefined;return task;
   }

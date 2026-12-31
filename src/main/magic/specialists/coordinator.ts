@@ -39,7 +39,7 @@ export class SpecialistCoordinator {
  private stopped=false;
  private executing=false;
  private readonly snapshot:SpecialistSnapshot;
- constructor(snapshot:SpecialistSnapshot,private readonly isCurrent:()=>boolean){this.snapshot=structuredClone(snapshot);}
+ constructor(snapshot:SpecialistSnapshot,private readonly isCurrent:()=>boolean,private readonly roleBudgetMs=90000){this.snapshot=structuredClone(snapshot);}
  onEvent(cb:(e:SpecialistEvent)=>void){this.listeners.add(cb);return()=>this.listeners.delete(cb);}
  list(){return [...this.attempts.values()].map(a=>structuredClone(a));}
  private publish(a:SpecialistAttempt,status:AttemptStatus,progress?:string){a.status=status;a.progress=progress;for(const cb of this.listeners){try{cb({groupId:this.groupId,role:a.role,sessionId:a.sessionId,attemptId:a.attemptId,status,progress});}catch{/* observer */}}}
@@ -91,7 +91,7 @@ export class SpecialistCoordinator {
    const skill=ROLE_SKILLS[a.role];
    const result=await runNativeAgentScope({config:provider.config,fullSession:configuredFullPiScope('specialist',a.sessionId,binding),prompt:'Read your assigned facts, then submit one structured proposal. If inputs are missing, submit an empty operations array with an honest diagnosis.'+(this.snapshot.userBrief?'\nUser creative request (apply only within your existing role, authorized facts and tools): '+this.snapshot.userBrief:''),
     systemPrompt:'Specialist identity: '+skill.label+'; role '+skill.role+'; skill version '+skill.version+'. '+skill.system,
-    history:[],signal,isCurrentProject:()=>this.isCurrent()&&!signal.aborted,tools:toolsFor(a.role),
+    history:[],signal,executionBudget:{initialMs:this.roleBudgetMs,maximumMs:this.roleBudgetMs,progressExtensionMs:0},completeAfterTool:name=>name===skill.submitTool&&!!proposal,isCurrentProject:()=>this.isCurrent()&&!signal.aborted,tools:toolsFor(a.role),
     onTool:e=>this.publish(a,'running',e.name+':'+e.status),
     callTool:async(name,args)=>{
      if(signal.aborted||!this.isCurrent())throw Error('Specialist stale or cancelled');
@@ -102,7 +102,7 @@ export class SpecialistCoordinator {
    });
    if(signal.aborted||this.stopped){this.publish(a,'cancelled');return;}
    if(!this.isCurrent()){this.publish(a,'conflict');return;}
-   if(!result.ok||!proposal){this.publish(a,'failed','No verified structured artifact');return;}
+   if(!result.ok||!proposal){this.publish(a,'failed',result.timedOut?'专项达到独立时间预算，未提交有效结构化提案；未重试。':'未收到经验证的结构化提案；未重试。');return;}
    a.artifact=proposal;this.publish(a,'proposed','Verified proposal ready');
   }catch{this.publish(a,signal.aborted?'cancelled':!this.isCurrent()?'conflict':'failed','Specialist could not complete');}
   finally{provider?.release();}

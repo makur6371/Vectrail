@@ -1,0 +1,241 @@
+name: Vectrail next exact Mac candidate and native capability (not release)
+on:
+  push:
+    branches: ['qa/v20-new-home-review-20261231']
+permissions:
+  contents: read
+concurrency:
+  group: vectrail-mac-next-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  mac-candidate:
+    if: github.repository == 'makur6371/Vectrail' && github.ref == 'refs/heads/qa/v20-new-home-review-20261231' && contains(github.event.head_commit.message, '[v20-final-unified]')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+            machine: arm64
+          - runner: macos-15-intel
+            arch: x64
+            machine: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      VECTRAIL_CDP_PORT: '47786'
+      VECTRAIL_MCP_PORT: '47886'
+      VECTRAIL_SKIP_CLOSE_PROMPT: '1'
+      VECTRAIL_DISABLE_A11Y: '1'
+      VECTRAIL_CACHE_DIR: ${{ github.workspace }}/qa-cache/desktop-qa-cache2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.15.0
+          architecture: ${{ matrix.arch }}
+      - name: Assert exact immutable checkout, native platform and version
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(uname -m)" = '${{ matrix.machine }}'
+          test "$(node -p process.arch)" = '${{ matrix.arch }}'
+          test "$(node -p process.version)" = 'v24.15.0'
+          test "$(node -p 'require("./package.json").version')" = '2.0.0'
+          test "$(node -p 'require("./package-lock.json").packages[""].version')" = '2.0.0'
+          mkdir -p qa-cache
+          git rev-parse HEAD HEAD^{tree} | tee qa-cache/exact-source.txt
+      - name: Restore exact signed Intel FFmpeg archives
+        if: runner.os == 'macOS' && matrix.arch == 'x64'
+        id: intel-ffmpeg-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: qa-cache/intel-ffmpeg-downloads
+          key: evermeet-macos-x64-ffmpeg-9.1-signed-9962f7b3-fe81b028-v1
+      - name: Verify signed Intel FFmpeg 9.1 (bounded, cooldown enforced)
+        if: runner.os == 'macOS' && matrix.arch == 'x64'
+        timeout-minutes: 7
+        run: |
+          # New QA branch may not see the prior QA branch's scoped cache.
+          # Original signed/sha-pinned helper has fixed elapsed cooldown and
+          # single bounded request with no retry. No mirror or limit bypass.
+          bash scripts/qa-intel-ffmpeg.sh
+      - name: Save verified exact Intel FFmpeg archives
+        if: matrix.arch == 'x64' && steps.intel-ffmpeg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: qa-cache/intel-ffmpeg-downloads
+          key: evermeet-macos-x64-ffmpeg-9.1-signed-9962f7b3-fe81b028-v1
+      - name: Apple Silicon FFmpeg with drawtext
+        if: runner.os == 'macOS' && matrix.arch == 'arm64'
+        timeout-minutes: 12
+        run: |
+          command -v ffmpeg || brew install ffmpeg
+          if ! ffmpeg -hide_banner -filters 2>/dev/null | grep -q drawtext; then
+            brew install ffmpeg-full
+            echo "$(brew --prefix ffmpeg-full)/bin" >> "$GITHUB_PATH"
+            export PATH="$(brew --prefix ffmpeg-full)/bin:$PATH"
+          fi
+          ffprobe -version | head -1
+          ffmpeg -version | head -3
+          ffmpeg -hide_banner -filters 2>/dev/null | grep drawtext
+      - name: Verify toolchain
+        shell: bash
+        run: |
+          ffprobe -version | head -1
+          ffmpeg -version | head -3
+          ffmpeg -hide_banner -filters 2>/dev/null | grep drawtext
+      - run: npm ci
+      - run: npm run typecheck
+      - id: build
+        run: npm run build
+      - name: Native targeted regression (no external model)
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            export TMPDIR="$(node -e 'process.stdout.write(require("node:fs").realpathSync(require("node:os").tmpdir()))')"
+          fi
+          node tests/media-transport.local.mjs
+          node tests/media-archive-recovery.node.mjs
+          node --experimental-strip-types --test --test-concurrency=1 tests/local-runtime-install.test.mjs
+          node --test --test-concurrency=1 scripts/test-native-agent-license-hook.cjs src/main/backup/userDataBackup.test.mjs tests/backupWriteLease.node.mjs tests/profile-integrity.test.mjs tests/public-web.test.mjs
+          # Three test-only full-worker files are run through the real manager's verified
+          # isolated worker driver below (not counted as this minimal suite).
+          minimal_tests=()
+          for f in tests/v20-*.test.ts; do
+            case "$f" in
+              tests/v20-director-specialist-consultation.test.ts|tests/v20-full-sdk-workbench-host.test.ts|tests/v20-full-sdk-host-image-compaction.test.ts) ;;
+              *) minimal_tests+=("$f") ;;
+            esac
+          done
+          npx vitest run --no-file-parallelism "${minimal_tests[@]}" tests/publicSearchSettings.test.ts tests/composerInbox.test.ts tests/specialistCollaboration.test.ts tests/durable-agent-sessions.test.ts tests/upgrade-user-data.test.ts tests/restored-profile-activation.test.ts tests/workbenchPermissionGate.test.ts tests/supervisor*.test.ts tests/workbenchReferenceImportE2E.test.ts tests/resource-agent-contract.test.ts tests/resource-mcp.test.ts tests/scrub-cache-idle.test.ts tests/v14-agent-connector-plugin.test.ts tests/v14-agent-registry.test.ts tests/v14-agent-session.test.ts tests/v14-desktop-safety-and-deps.test.ts tests/core-safety-p0-p1.test.ts tests/dji-idle-monitor.test.ts tests/magic-overlay-activity.test.ts tests/dji-plugin-and-templates.test.ts tests/ios-import-qa.test.ts tests/ios-import-ui.test.ts tests/ios-usb-service.test.ts tests/ios-wireless.test.ts tests/rembg-matting.test.ts tests/media-import-plugin.test.ts tests/speech-nle-highlights.test.ts tests/cli-daemon.test.ts tests/cli-json-flags.test.ts tests/cli-sequence-lock.test.ts tests/workContext.test.ts
+      - name: Independent CLI distribution and real installed bin
+        if: success()
+        run: npm run pack:cli && npm run qa:cli-package
+      - name: Stage independently verified Mac CLI (candidate only)
+        if: ${{ success() && runner.os == 'macOS' }}
+        shell: bash
+        run: |
+          stage="$PWD/qa-cache/mac-cli-review"
+          mkdir "$stage"
+          cp qa-cache/cli-release/makur-vectrail-cli-2.0.0.tgz "$stage/"
+          cd "$stage"
+          shasum -a 256 *.tgz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Temporary validated independent Mac CLI only (not Release)
+        if: ${{ success() && runner.os == 'macOS' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: vectrail-macos-${{ matrix.arch }}-cli-only-reviewed
+          path: |
+            qa-cache/mac-cli-review/*.tgz
+            qa-cache/mac-cli-review/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 1
+      - name: Select synthetic project created by installed CLI
+        if: success()
+        shell: bash
+        run: |
+          node --input-type=module -e 'import fs from "node:fs"; import path from "node:path";const root=path.resolve("qa-cache/cli-release");const matches=fs.readdirSync(root).filter(x=>x.startsWith("install-")).map(x=>path.join(root,x,"sample work","demo.vectrail")).filter(x=>fs.existsSync(x));if(matches.length!==1)throw Error("Expected one synthetic project");fs.appendFileSync(process.env.GITHUB_ENV,"VECTRAIL_QA_PROJECT="+matches[0]+"\n")'
+      - name: macOS package and actual distributable DMG
+        if: ${{ success() && runner.os == 'macOS' && env.VECTRAIL_QA_PROJECT != null }}
+        shell: bash
+        run: |
+          npx electron-builder --mac dmg --${{ matrix.arch }} --publish never --config.mac.identity=null
+          app="$(find release -name Vectrail.app -type d -print -quit)"
+          dmg="$(find release -maxdepth 1 -name '*.dmg' -type f -print -quit)"
+          test -n "$app" && test -n "$dmg"
+          stat -f 'DMG bytes: %z' "$dmg"
+          shasum -a 256 "$dmg"
+          hdiutil verify "$dmg"
+          mount="$PWD/qa-cache/dmg-mount"
+          mkdir "$mount"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$dmg"
+          trap 'hdiutil detach "$mount"' EXIT
+          original="$app/Contents"
+          contents="$mount/Vectrail.app/Contents"
+          file "$contents/MacOS/Vectrail" "$contents/Resources/native-agent/node"
+          lipo -archs "$contents/MacOS/Vectrail" | grep -Fx '${{ matrix.machine }}'
+          lipo -archs "$contents/Resources/native-agent/node" | grep -Fx '${{ matrix.machine }}'
+          env PATH=/nonexistent "$contents/Resources/native-agent/node" --version | grep -Fx 'v24.15.0'
+          for rel in MacOS/Vectrail Resources/app.asar Resources/native-agent/node Resources/native-agent/worker.mjs Resources/native-agent/runtime.json Resources/native-agent/NODE-LICENSE Resources/native-agent/THIRD_PARTY_NOTICES.txt; do
+            cmp "$original/$rel" "$contents/$rel"
+            shasum -a 256 "$contents/$rel"
+          done
+          export VECTRAIL_QA_EXE="$contents/MacOS/Vectrail"
+          node scripts/qa-review-native-desktop.mjs
+          VECTRAIL_CDP_PORT=47789 VECTRAIL_MCP_PORT=47889 node scripts/qa-review-native-restart.mjs
+          VECTRAIL_UI_QA_CONFIRM=1 node scripts/qa-review-native-provider-ui.mjs
+          VECTRAIL_NATIVE_QA_ALLOWED=1 node scripts/qa-v20-package-home-ui.mjs
+          # Real target bundled Node; official pinned tarballs and manager QA-only
+          # unapproved candidate plan. No production policy or profile change.
+          targetPlan="$RUNNER_TEMP/vectrail-full-pi-candidate-${{ matrix.arch }}"
+          node scripts/generate-full-pi-candidate-plan.mjs "$PWD/resources/full-pi-plan" "$contents/Resources/native-agent/node" "darwin/${{ matrix.arch }}" "$targetPlan" "$GITHUB_SHA"
+          cp "$targetPlan/candidate-evidence.json" qa-cache/full-pi-candidate-evidence.json
+          cp "$targetPlan/plan/plan.json" qa-cache/full-pi-candidate-plan.json
+          node --experimental-strip-types scripts/qa-full-pi-local-runtime.mjs --isolated-qa --source "$PWD" --bundled-node "$contents/Resources/native-agent/node" --official-download --deep --host-integrations --ffmpeg-bin "$(dirname "$(command -v ffmpeg)")" --report "$PWD/qa-cache/full-pi-platform-report.json"
+          node -e 'const a=require("./qa-cache/full-pi-platform-report.json"); if(!a.ok||!a.deep||!a.hostIntegrations||a.actualPlatform!=="darwin"||a.arch!==process.arch||a.productionPolicy!=="candidate-unapproved"||a.planHash!==require("./qa-cache/full-pi-candidate-evidence.json").planSha256||!a.stdout.includes("ACTUAL_FULL_AND_MINIMAL_HOST_INTEGRATIONS_PASS")) throw Error("Actual deep and host-integrations proof absent")'
+          hdiutil detach "$mount"
+          trap - EXIT
+          echo 'PASS actual mounted DMG and native restart'
+      - name: Stage verified Mac desktop and independent CLI distributions
+        if: ${{ success() && runner.os == 'macOS' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          dmg="release/Vectrail-macOS-2.0.0-${{ matrix.arch }}.dmg"
+          cli="qa-cache/cli-release/makur-vectrail-cli-2.0.0.tgz"
+          test -f "$dmg" && test -f "$cli"
+          stage="$PWD/qa-cache/mac-review"
+          mkdir "$stage"
+          cp "$dmg" "$cli" "$stage/"
+          cd "$stage"
+          shasum -a 256 *.dmg *.tgz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Temporary Mac package-validated candidate (native full business gate still pending)
+        if: ${{ success() && runner.os == 'macOS' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: vectrail-macos-${{ matrix.arch }}-package-candidate-${{ github.sha }}
+          path: |
+            qa-cache/mac-review/*.dmg
+            qa-cache/mac-review/*.tgz
+            qa-cache/mac-review/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Actual default-profile DMG LaunchServices and native chooser capability
+        timeout-minutes: 6
+        shell: bash
+        run: |
+          set -euo pipefail
+          dmg="$PWD/release/Vectrail-macOS-2.0.0-${{ matrix.arch }}.dmg"
+          sha="$(shasum -a 256 "$dmg" | awk '{print $1}')"
+          env -u VECTRAIL_CACHE_DIR -u EDITROOM_CACHE_DIR -u VECTRAIL_CDP_PORT -u VECTRAIL_MCP_PORT -u VECTRAIL_DISABLE_A11Y -u VECTRAIL_SKIP_CLOSE_PROMPT VECTRAIL_NATIVE_QA_ALLOWED=1 node scripts/qa-macos-dmg-native-preflight.mjs "$dmg" "$sha" '${{ matrix.arch }}'
+      - name: Segmented actual source renderer diagnostic (not business gate)
+        if: always() && steps.build.outcome == 'success'
+        timeout-minutes: 5
+        shell: bash
+        run: node scripts/qa-segmented-source-probe.mjs
+      - name: Upload constrained native capability evidence (no whole profile)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mac-native-diagnostic-${{ matrix.arch }}-${{ github.sha }}
+          path: |
+            qa-cache/exact-source.txt
+            qa-cache/full-pi-platform-report.json
+            qa-cache/full-pi-candidate-evidence.json
+            qa-cache/full-pi-candidate-plan.json
+            qa-cache/mac-real-native-*/evidence.ndjson
+            qa-cache/mac-real-native-*/cancelled-chooser.png
+            qa-cache/probe-*/parent-events.ndjson
+            qa-cache/probe-*/child-events.ndjson
+          if-no-files-found: warn
+          retention-days: 1

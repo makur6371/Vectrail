@@ -14,6 +14,9 @@ import {idleMascot,supervisorMascot} from './mascotPose';
 import {useI18n} from '../i18n';
 
 const homeNoticeLabels:Record<HomeNoticeKind,[string,string]>={
+ 'partial-review':['运行达到预算；已核验的部分草稿待审，正式时间线未修改。','Time budget reached; verified partial draft awaits review. Live timeline unchanged.'],
+ 'partial-committed-unsaved':['部分草稿已应用，保存尚待核验；原任务未完整交付。','Partial draft applied; save unverified, original task incomplete.'],
+ 'partial-saved':['部分草稿已验证保存；原任务未完整交付。','Partial draft verified saved; original task incomplete.'],
  received:['收到，我正在理解这次请求。','Received. I am understanding your request.'],
  approved:['本次操作范围已确认，开始办理。','Scope confirmed. Proceeding with this action.'],
  'not-authorized':['本次没有获得有效授权，未执行写操作。','Not authorized. No write action started.'],
@@ -101,7 +104,7 @@ export function useHomeWorkbench(){
         // or mutate active task state because a notification arrived.
         if(sessionRef.current===event.homeSessionId&&event.notice.homeId===event.homeSessionId){
           setSession(previous=>previous?.id===event.homeSessionId?{...previous,notices:mergeNotices(previous.notices,[event.notice!])}:previous);
-          if(event.notice.kind==='saved')setResult(previous=>previous?.taskId===event.notice!.scopeId&&previous.homeSessionId===event.homeSessionId?{...previous,ok:true,state:'complete',summary:'本次剪辑结果已验证保存，导出仍是独立步骤。',receipt:{id:event.notice!.id,kind:'timeline-saved'}}:previous);
+          if(event.notice.kind==='saved'||event.notice.kind==='partial-saved')setResult(previous=>previous?.taskId===event.notice!.scopeId&&previous.homeSessionId===event.homeSessionId?{...previous,ok:true,state:'complete',partial:event.notice!.kind==='partial-saved',summary:event.notice!.kind==='partial-saved'?'部分草稿已验证保存，原任务未完整交付。':'本次剪辑结果已验证保存，导出仍是独立步骤。',receipt:{id:event.notice!.id,kind:'timeline-saved'}}:previous);
           void refreshSession(event.homeSessionId).catch(e=>setError(errorText(e)));
         }
         return;
@@ -114,7 +117,7 @@ export function useHomeWorkbench(){
       }
       const next=event.phase==='finished'?undefined:event;
       activeRef.current=next;setActive(next);
-      setEvents(prev=>[...prev.slice(-79),event]);
+      if(!event.phase.startsWith('director-budget:'))setEvents(prev=>[...prev.slice(-79),event]);
       if(event.taskId)void window.vectrail.workbenchGetTask(event.taskId).then(t=>{
         if(live&&sessionRef.current===event.homeSessionId&&t){setTask(t);}
       }).catch(e=>setError(errorText(e)));
@@ -204,7 +207,7 @@ export function useHomeWorkbench(){
       setTask(completed);
       const committed=decision==='commit'&&completed.state==='succeeded',discarded=decision==='discard'&&completed.state==='succeeded';
       setResult({ok:committed,homeSessionId:current.homeSessionId,workspaceId:completed.workspace.workspaceId,taskId:completed.id,
-        projectSessionId:completed.sessionId,summary:completed.handoff?.summary||completed.state,state:committed?'complete':discarded||completed.state==='cancelled'?'cancelled':'failed',
+        projectSessionId:completed.sessionId,partial:completed.partial,summary:completed.handoff?.summary||completed.state,state:committed?'complete':discarded||completed.state==='cancelled'?'cancelled':'failed',
         ...(committed?{receipt:{kind:'timeline-committed',id:completed.id+':commit'}}:{})});
       await refreshSession(current.homeSessionId);await refreshHistory();return true;
     }catch(e){setError(errorText(e));return false;}
@@ -224,6 +227,7 @@ const phaseLabels:Record<string,[string,string]>={
   awaiting_approval:['等待链接操作授权','Awaiting link approval'],resolving:['解析参考链接','Resolving link'],downloading:['下载已授权视频','Downloading authorized video'],verifying:['验证素材','Verifying media'],committing:['保存素材至工程','Saving asset to project'],imported:['已导入素材','Asset imported'],failed:['导入失败','Import failed'],cancelled:['导入已取消','Import cancelled'],
 };
 function phaseLabel(phase:string,L:(zh:string,en:string)=>string){
+ const budget=phase.match(/^director-budget:(\d{1,3})$/);if(budget)return L('导演执行中 · 预算约 '+budget[1]+' 秒','Director active · about '+budget[1]+'s remaining');
   const [kind,name]=phase.split(':');
   if(name){
     const label=phaseLabels[name];const desc=label?L(...label):L('工作台工具','Workbench tool');
@@ -233,6 +237,7 @@ function phaseLabel(phase:string,L:(zh:string,en:string)=>string){
 }
 const resultLabels={complete:['本轮完成','Turn completed'],review:['草稿待审阅','Draft awaiting review'],failed:['未完成／任务受阻','Failed or blocked'],cancelled:['已停止／未继续执行','Stopped or not continued']} as const;
 function resultLabel(result:WorkbenchResult,L:(zh:string,en:string)=>string){
+ if(result.partial)return result.receipt?.kind==='timeline-saved'?L('部分草稿已保存 · 原任务未完成','Partial saved · task incomplete'):result.receipt?.kind==='timeline-committed'?L('部分草稿已应用 · 保存待核验','Partial applied · save unverified'):result.state==='review'?L('部分完成 · 待审阅','Partial result · review required'):L('原任务未完整交付','Original task incomplete');
  if(result.statusOnly)return L('实际任务状态 · 只读','Actual task status · read-only');
  if(result.receipt?.kind==='timeline-saved')return L('剪辑已验证保存','Editing verified saved');
  if(result.receipt?.kind==='timeline-committed')return L('已应用时间线 · 保存待核验','Timeline applied · save not verified');
@@ -297,8 +302,8 @@ export function HomeWorkbench({controller:wb,status,cards,onSettings,onOpenProje
   const finalWorkspace=wb.task?.workspace.workspaceId||wb.result?.workspaceId;
   const finalSession=wb.task?.sessionId||wb.result?.projectSessionId;
   const label=wb.active?phaseLabel(wb.active.phase,L):wb.pending?L('正在处理这条消息','Processing your message'):null;
-  const savedNotice=wb.result?.taskId&&wb.session?.notices?.find(n=>n.scopeId===wb.result?.taskId&&n.kind==='saved');
-  const verifiedResult=savedNotice&&wb.result?{...wb.result,ok:true,state:'complete' as const,summary:L('本次剪辑结果已验证保存，导出仍是独立步骤。','Editing verified saved; export remains separate.'),receipt:{id:savedNotice.id,kind:'timeline-saved' as const}}:wb.result;
+  const savedNotice=wb.result?.taskId&&wb.session?.notices?.find(n=>n.scopeId===wb.result?.taskId&&['saved','partial-saved'].includes(n.kind));
+  const verifiedResult=savedNotice&&wb.result?{...wb.result,ok:true,state:'complete' as const,partial:savedNotice.kind==='partial-saved',summary:savedNotice.kind==='partial-saved'?L('部分草稿已验证保存，原任务未完整交付。','Partial draft verified saved; original task incomplete.'):L('本次剪辑结果已验证保存，导出仍是独立步骤。','Editing verified saved; export remains separate.'),receipt:{id:savedNotice.id,kind:'timeline-saved' as const}}:wb.result;
   const activeConversation=wb.hasConversation||wb.isArchive;
   const sessionTitle=wb.isArchive?(wb.history.find(h=>h.id===wb.session?.id)?.title||L('历史对话','Archived conversation')):L('总 Agent','Supervisor');
   const scope=modes.find(m=>m.id===mode)!;

@@ -5,7 +5,7 @@ import http from 'node:http';
 import {spawn,execFileSync} from 'node:child_process';
 import assert from 'node:assert/strict';
 // Actual native Electron source-level longline workflow, disposable fixture only.
-const hosted=(process.platform==='win32'||process.platform==='darwin')&&process.env.GITHUB_ACTIONS==='true'&&process.env.RUNNER_ENVIRONMENT==='github-hosted'&&process.env.GITHUB_REF==='refs/heads/qa/v20-final-native-20261231';
+const hosted=(process.platform==='win32'||process.platform==='darwin'||process.platform==='linux')&&process.env.GITHUB_ACTIONS==='true'&&process.env.RUNNER_ENVIRONMENT==='github-hosted'&&process.env.GITHUB_REF==='refs/heads/qa/v20-new-home-review-20261231';
 const dotLinux=process.platform==='linux'&&process.env.VECTRAIL_DOT_LINUX_QA==='1';
 assert(hosted||dotLinux,'Explicit isolated native QA only');
 const root=fs.realpathSync(process.cwd()),out=path.join(root,'qa-cache');fs.mkdirSync(out,{recursive:true});const run=fs.mkdtempSync(path.join(fs.realpathSync(out),'workbench-gui-'));

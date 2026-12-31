@@ -1,3 +1,7 @@
+import { FullPiRuntimeManager,fullPiRuntimeReleasePolicy,setOfficialLocalPiRuntimeManager } from './magic/fullPiRuntimeManager';
+import { registerFullPiRuntimeIpc } from './ipc/fullPiRuntimeIpc';
+import { nativeAgentRuntime } from './magic/nativeAgent';
+import { getFullPiSdkEnabled,setFullPiSdkEnabled } from './settings';
 import {MediaCapabilitySettings,type MediaCapabilityDraft} from './media/capabilitySettings';
 import {createDraftMediaHost} from './media/draftMediaHost';
 import {DurableMediaLedger} from './media/ledger';
@@ -198,14 +202,17 @@ if (process.argv.includes('--mcp')) {
   agentManager.setPublicWebFactory(makePublicWeb);
   const mediaSettings=new MediaCapabilitySettings();
   agentManager.setMediaFactory((session,draft,signal,isCurrent)=>{
-    if(!mediaSettings.active().length||!store.filePath||store.isDirty||!session.nativeBinding)return;
+    if(!store.filePath||store.isDirty||!session.nativeBinding)return;
     const ref=projectWorkspaces.resolveProject(store.filePath);if(!ref.managed||ref.canonicalProjectPath!==session.projectKey||draft.project.workspace?.id!==ref.workspaceId)return;
+    const ledger=new DurableMediaLedger(path.join(getDurableDataDir('MediaJobs'),'jobs.json'));
+    if(!mediaSettings.active().length&&!fs.existsSync(projectWorkspaces.resolveProjectPath(ref.workspaceId,'Assets/.media-staging/jobs.json'))&&!ledger.load().some(j=>j.scope.workspaceId===ref.workspaceId))return;
     const scope={workspaceId:ref.workspaceId,sessionId:session.id,revision:ref.revision};
     const assertScope=(s:typeof scope)=>{if(JSON.stringify(s)!==JSON.stringify(scope)||signal.aborted||!isCurrent()||store.filePath!==ref.canonicalProjectPath||store.isDirty||projectWorkspaces.resolveProject(ref.workspaceId).revision!==ref.revision||agentManager.getSession(session.id)?.status!=='running')throw Error('Media generation scope changed');};
     return createDraftMediaHost({capabilities:()=>mediaSettings.active(),acquire:acquireNativeProvider,assertScope,resolvePath:(s,relative)=>{assertScope(s);return projectWorkspaces.resolveProjectPath(ref.workspaceId,relative);},ffmpeg:FFMPEG_BIN,ffprobe:FFPROBE_BIN,
       readReference:async(s,id)=>{assertScope(s);const asset=store.project.assets.find(a=>a.id===id&&a.kind==='image');if(!asset||path.extname(asset.path).toLowerCase()!=='.png')throw Error('Choose an existing PNG image asset in this project.');const stat=fs.lstatSync(asset.path);if(!stat.isFile()||stat.isSymbolicLink()||stat.size>8*1024*1024)throw Error('Reference image exceeds approved limits');return fs.readFileSync(asset.path);},
       approve:async(s,plan,cap,reference)=>{assertScope(s);if(!mainWindow||mainWindow.isDestroyed()||!mainWindow.isVisible())return false;const profile=listProviders().profiles.find(p=>p.id===cap.binding.providerId);if(!profile)return false;const r=await dialog.showMessageBox(mainWindow,{type:'warning',title:'确认生成媒体 / Generate media',message:'是否授权向所选供应商提交一次媒体生成？',detail:['Project: '+ref.displayName,'Provider: '+profile.name,'Recipient: '+profile.baseUrl,'Model: '+cap.binding.model,'Adapter: '+cap.adapter,'Size: '+plan.size,...(plan.seconds?['Seconds: '+plan.seconds]:[]),'Prompt: '+plan.prompt,'Price: '+cap.priceLabel+' (actual provider billing; not a guaranteed cap)',...(reference?['Reference asset: '+reference.assetId,'SHA256: '+reference.sha256,'Bytes sent: '+reference.bytes]:[]),'只提交一次；生成媒体先暂存，再引用到待审草稿。不会自动保存、导出或重试。停止本地等待不代表供应商取消计费。'].join('\n'),buttons:['取消','授权一次生成'],cancelId:0,defaultId:0});return r.response===1;}
-    },new DurableMediaLedger(path.join(getDurableDataDir('MediaJobs'),'jobs.json')),scope,draft,store,signal);
+    },ledger,scope,draft,store,signal,{root:ref.rootPath,approveRecovery:async(s,receipt)=>{assertScope(s);if(!mainWindow||mainWindow.isDestroyed()||!mainWindow.isVisible())return false;const r=await dialog.showMessageBox(mainWindow,{type:'question',title:'恢复本地生成素材 / Recover generated media',message:'将之前已生成并保留的素材引用到当前待审草稿？',detail:['Project: '+ref.displayName,'Job: '+receipt.id,'Type: '+receipt.kind,'SHA256: '+receipt.sha256,'Bytes: '+receipt.bytes,'仅读取本项目已验证的本地素材；不调用外部API、不新增费用、不自动提交或保存。'].join('\n'),buttons:['取消','恢复到草稿'],cancelId:0,defaultId:0});return r.response===1;},approveCancel:async(s,id)=>{assertScope(s);if(!mainWindow||mainWindow.isDestroyed()||!mainWindow.isVisible())return false;const r=await dialog.showMessageBox(mainWindow,{type:'warning',title:'停止等待 / Stop local waiting',message:'停止此媒体任务的本地等待？',detail:'Job: '+id+'\n无法保证供应商已取消生成或退款。已验证产物和任务收据将继续保留。',buttons:['继续等待','停止本地等待'],cancelId:0,defaultId:0});return r.response===1;}});
+
   });
   const workbenchHostIdle=()=>!attachmentPending&&!workbenchLease&&!store.isDirty&&!agentManager.hasWorkspaceLock()&&!hasActiveMagicRun()&&!store.replayCapture.active&&!store.exports.list().some(x=>x.status==='waiting'||x.status==='running');
   const getWorkbench=()=>{if(workbench)return workbench;
@@ -753,6 +760,22 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   const idleForData=()=>{const proof=proveDataWritesIdle();return proof.verified&&proof.reasons.length===0;};
   const trustedDataWindow=()=>{if(!mainWindow||mainWindow.isDestroyed()||!mainWindow.isVisible())throw Error('Only the editor window may manage data');return mainWindow;};
   const trustDataSender=(event:unknown)=>{const e=event as Electron.IpcMainInvokeEvent,w=trustedDataWindow();if(e.sender!==w.webContents||e.senderFrame!==w.webContents.mainFrame)throw Error('Untrusted data IPC sender');};
+  // Main-owned optional official local full SDK route. The generic data IPC
+  // writer wrapper must not acquire a second in-flight admission around these
+  // routes; install holds a real writer admission, activation acquires exclusive.
+  const runtimeProfileRoot=resolveAppDataRoot();
+  const runtimeAgentIdle=()=>!attachmentPending&&!workbenchLease&&!workbench?.isBusy()&&!specialistWorkbench?.isBusy()&&!workbenchPermissions?.isPending()&&!agentManager.hasWorkspaceLock()&&!hasActiveMagicRun()&&!mcpServer.hasPendingDataWrites();
+  const runtimeManager=new FullPiRuntimeManager({
+    runtimeRoot:()=>path.join(runtimeProfileRoot,'Runtime','FullPiLocal'),planDirectory:()=>app.isPackaged?path.join(process.resourcesPath,'full-pi-plan'):path.resolve(__dirname,'../../resources/full-pi-plan'),
+    bundledNode:()=>nativeAgentRuntime()?.node,getSelected:()=>getFullPiSdkEnabled()?'full-sdk':'minimal',setSelected:v=>{setFullPiSdkEnabled(v==='full-sdk');},
+    isAgentIdle:runtimeAgentIdle,isProfileCurrent:()=>resolveAppDataRoot()===runtimeProfileRoot,
+    beginInstall:()=>dataWriteLease.enter(),acquireExclusive:async()=>dataWriteLease.acquireExclusive(proveDataWritesIdle),
+    policy:fullPiRuntimeReleasePolicy,
+    approveInstall:async d=>{const result=await dialog.showMessageBox(trustedDataWindow(),{type:'question',title:'可选完整版 Agent',message:d.offline?'从官方离线文件安装完整版？':'从官方 npm 下载并安装完整版？',detail:`${d.offline?'离线安装，不访问网络。':`仅官方 ${d.registry}，约 ${(d.downloadBytes/1e6).toFixed(1)} MB。`} 预留至少 ${Math.ceil(d.minimumFreeBytes/1e6)} MB 磁盘。校验后若空闲则启用；失败保留旧引擎和会话，不扣模型额度。`,buttons:['下载/安装','取消'],defaultId:1,cancelId:1});return result.response===0;},
+    selectOfflineDirectory:async()=>{const result=await dialog.showOpenDialog(trustedDataWindow(),{title:'选择官方固定离线 tarball 文件目录',properties:['openDirectory']});return result.canceled?undefined:result.filePaths[0];},
+    approveAction:async action=>{const label=action==='activate'?'启用已核验完整版':action==='rollback'?'回退至上一个已验证完整版':action==='minimal'?'切换为轻量引擎':'移除未启用的完整版候选';const result=await dialog.showMessageBox(trustedDataWindow(),{type:'question',title:'内置 Agent 引擎',message:label+'？',detail:'保留项目、用户配置及会话；不会启动其它本机 Agent。',buttons:['确认','取消'],defaultId:1,cancelId:1});return result.response===0;},
+  });setOfficialLocalPiRuntimeManager(runtimeManager);
+  registerFullPiRuntimeIpc({manager:runtimeManager,handle:(channel,handler)=>ipcMain.handle(channel,(event,...args)=>handler(event,...args)),assertTrustedSender:trustDataSender});
   registerDataManagementHost({dataRoot:resolveAppDataRoot(),window:()=>mainWindow,defaultProjectRoot:projectWorkspaces.defaultParent,electronPreferencesRoot:()=>app.getPath('userData'),
     resolveProject:id=>projectWorkspaces.resolveProject(id),registeredPlugins:()=>pluginManager.list(),isIdle:idleForData,
     recoveryAvailable:()=>dataWriteLease.run(()=>!!store.getRecoveryInfo()),
@@ -1481,6 +1504,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     (_e, sessionId: string, requestId: string, decision: AgentApprovalDecision) =>
       agentManager.resolveApproval(sessionId, requestId, decision)
   );
+  registerDataIpc('vectrail:agent-restore-partial',async(event,sessionId:string)=>{if(!mainWindow||event.sender!==mainWindow.webContents||event.senderFrame!==mainWindow.webContents.mainFrame)throw Error('Only editor may restore a local checkpoint');assertNoWorkbench();return agentManager.restorePartialDraft(sessionId);});
   registerDataIpc('vectrail:agent-commit-draft', (_e, sessionId: string) => {assertNoWorkbench();return {...agentManager.commitDraft(sessionId),snapshot:store.snapshot()};});
   registerDataIpc('vectrail:agent-discard-draft', (_e, sessionId: string) => {assertNoWorkbench();return {...agentManager.discardDraft(sessionId),snapshot:store.snapshot()};});
   registerDataIpc('vectrail:auto-edit', async () => {

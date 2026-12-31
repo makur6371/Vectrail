@@ -15,8 +15,8 @@ export interface WorkspaceLeasePort {
 export interface ManagerSession<P extends string> {
   id:string;provider:P;projectKey:string;model?:string;effort?:string;
   status:'idle'|'running'|'waiting_approval'|'error';
-  items?:readonly {kind:string;id:string;toolName?:string;status?:string}[];
-  draft:{status:'none'|'previewing'|'committed'|'discarded';summary?:string};
+  items?:readonly {kind:string;id:string;toolName?:string;status?:string;statusText?:string;done?:boolean}[];
+  draft:{status:'none'|'previewing'|'committed'|'discarded';summary?:string;partial?:boolean};
 }
 export interface ManagerPort<P extends string,S extends ManagerSession<P>> {
   getSession(id:string):S|undefined;
@@ -32,7 +32,7 @@ export interface DispatchAuthorizationPort<P extends string,S extends ManagerSes
   // prompt/task approval alone is not permission to charge an arbitrary route.
   assertApproved(task:AgentTask,session:S):void;
 }
-export type DispatchEvent={taskId:string;phase:'preparing'|'running'|'waiting_approval'|'review'|'stopping'|'finished'|'blocked'|`tool-running:${string}`|`tool-completed:${string}`|`tool-error:${string}`;callKey?:string;state?:AgentTask['state']};
+export type DispatchEvent={taskId:string;phase:'preparing'|'running'|'waiting_approval'|'review'|'stopping'|'finished'|'blocked'|`tool-running:${string}`|`tool-completed:${string}`|`tool-error:${string}`|`director-budget:${number}`;callKey?:string;state?:AgentTask['state']};
 const safeSummary='Project Agent completed its turn; open the existing project conversation for details.';
 type Active={lease:Lease;task:AgentTask;guard?:WorkspaceGuard;unsubscribe?:()=>void;preview:boolean;running:boolean;stopped:boolean};
 
@@ -74,11 +74,11 @@ export class SupervisorDispatchBridge<P extends string,S extends ManagerSession<
       if(!session||session.projectKey!==target.canonicalProjectPath||session.status!=='idle'||session.draft.status==='previewing'||String(session.provider)==='local')
         throw Error('Existing project session is missing, belongs to another project, or is not idle');
       this.authorization.assertApproved(task,session);
-      const priorTools=new Set((session.items??[]).filter(i=>i.kind==='tool').map(i=>i.id));const seen=new Map<string,string>();
+      const priorTools=new Set((session.items??[]).filter(i=>i.kind==='tool').map(i=>i.id));const seen=new Map<string,string>();let lastBudget='';
       a.unsubscribe=this.manager.onEvent(e=>{
         if(e.type!=='session_updated'||e.session?.id!==task.sessionId||this.active!==a||a.stopped)return;
         if(e.session.status==='waiting_approval')this.emit({taskId:task.id,phase:'waiting_approval'});
-        else if(e.session.status==='running'){const item=e.session.items?.filter(i=>i.kind==='tool'&&!priorTools.has(i.id)).at(-1);if(item&&item.toolName&&/^[a-z_]{1,80}$/.test(item.toolName)&&['running','done','error'].includes(item.status??'')&&seen.get(item.id)!==item.status){seen.set(item.id,item.status!);const phase=item.status==='done'?'tool-completed':item.status==='error'?'tool-error':'tool-running';this.emit({taskId:task.id,phase:`${phase}:${item.toolName}`,callKey:item.id});}}
+        else if(e.session.status==='running'){const item=e.session.items?.filter(i=>i.kind==='tool'&&!priorTools.has(i.id)).at(-1);if(item&&item.toolName&&/^[a-z_]{1,80}$/.test(item.toolName)&&['running','done','error'].includes(item.status??'')&&seen.get(item.id)!==item.status){seen.set(item.id,item.status!);const phase=item.status==='done'?'tool-completed':item.status==='error'?'tool-error':'tool-running';this.emit({taskId:task.id,phase:`${phase}:${item.toolName}`,callKey:item.id});}const progress=e.session.items?.filter(i=>i.kind==='progress'&&!i.done).at(-1),m=progress?.statusText?.match(/剩余预算约 (\d{1,3})秒/);if(m&&m[1]!==lastBudget){lastBudget=m[1];this.emit({taskId:task.id,phase:`director-budget:${Math.min(600,Number(m[1]))}`});}}
       });
       a.guard.assertCurrent();a.running=true;this.emit({taskId:task.id,phase:'running'});
       const result=await this.manager.sendTurn({sessionId:session.id,provider:session.provider,prompt:task.instruction,selectedClipIds:[],reviewBeforeCommit:true,autoApprove:false},specialistGrant);
@@ -92,7 +92,7 @@ export class SupervisorDispatchBridge<P extends string,S extends ManagerSession<
       if(result.status==='error')return this.end(a,false,'Project Agent reported an error; open its conversation for details.');
       if(result.status!=='idle')return this.end(a,false,'Project Agent returned without finishing.');
       if(result.draft.status==='previewing'){
-        a.preview=true;this.kernel.markPendingReview(a.lease);this.save();this.emit({taskId:task.id,phase:'review'});
+        a.preview=true;this.kernel.markPendingReview(a.lease,result.draft.partial===true);this.save();this.emit({taskId:task.id,phase:'review'});
         // Hold lease + host lock until explicit commit/discard. The checkpoint
         // remains unfinished; restart never resumes/commits a draft.
         return this.kernel.get(task.id);
@@ -120,9 +120,10 @@ export class SupervisorDispatchBridge<P extends string,S extends ManagerSession<
       this.manager.discardDraft(a.task.sessionId);
       return this.end(a,false,'Workspace changed before review. Uncommitted draft discarded.');
     }
+    const partial=this.manager.getSession(a.task.sessionId)?.draft.partial===true;
     const result=decision==='commit'?this.manager.commitDraft(a.task.sessionId):this.manager.discardDraft(a.task.sessionId);
     if(!result.ok)return this.end(a,false,'Project Agent could not finalize the preview.');
-    return this.end(a,true,decision==='commit'?'User committed Project Agent draft to the current timeline. Saving/export remain separate.':'User discarded proposed draft. Timeline unchanged.',decision==='commit'?'committed-unsaved':'discarded');
+    return this.end(a,true,decision==='commit'?(partial?'已应用经核验的部分草稿；任务仍未完整交付，保存和导出需独立确认。':'User committed Project Agent draft to the current timeline. Saving/export remain separate.'):'User discarded proposed draft. Timeline unchanged.',decision==='commit'?'committed-unsaved':'discarded');
   }
   stop(taskId:string):AgentTask{
     const a=this.active;

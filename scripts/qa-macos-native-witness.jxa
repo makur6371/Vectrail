@@ -1,0 +1,40 @@
+// Run only from the hosted, disposable native package QA parent after target PID ownership proof.
+// Reads actual OS UI and may click only the one exact requested native dialog button.
+function run(argv) {
+ const [pidRaw,expectedText,buttonName]=argv;
+ const pid=Number(pidRaw);
+ if(!Number.isSafeInteger(pid)||pid<2||!expectedText||!['','Cancel','Back up','Restore','Confirm and restart'].includes(buttonName))throw Error('Invalid explicit witness scope');
+ const system=Application('System Events');
+ const matches=system.applicationProcesses.whose({unixId:pid})();
+ if(matches.length!==1)throw Error('Target process PID is not unique');
+ const proc=matches[0];
+ if(proc.name()!=='Vectrail')throw Error('Unexpected native process');
+ const get=(o,k)=>{try{const v=o[k]();return typeof v==='string'?v:'';}catch(_){return ''}};
+ const dialogs=[];
+ for(const w of proc.windows()){
+   const role=get(w,'role'),subrole=get(w,'subrole');
+   let sheets=[];try{sheets=w.sheets()}catch(_){}
+   for(const x of sheets)dialogs.push(x);
+   if(role==='AXDialog'||subrole==='AXDialog'||subrole==='AXSystemDialog'||subrole==='AXFloatingWindow')dialogs.push(w);
+ }
+ const collect=(o,depth,out)=>{
+   if(depth>5||out.length>=180)return;
+   const role=get(o,'role');
+   // Do not enumerate normal Chromium content or another application.
+   if(role==='AXWebArea')return;
+   out.push({role,name:get(o,'name'),title:get(o,'title'),description:get(o,'description'),value:role==='AXStaticText'?get(o,'value'):'' ,node:o});
+   let kids=[];try{kids=o.uiElements()}catch(_){}
+   for(const k of kids){if(out.length>=180)break;collect(k,depth+1,out);}
+ };
+ const candidates=dialogs.map(d=>{const rows=[];collect(d,0,rows);const text=rows.map(x=>[x.title,x.name,x.description,x.value].filter(Boolean).join(' ')).join('\n');return {rows,text};});
+ const selected=candidates.filter(c=>c.text.includes(expectedText));
+ if(selected.length!==1)return JSON.stringify({pid,matched:false,nativeModalCount:dialogs.length,observed:candidates.map(c=>({text:c.text.slice(0,4096),buttons:c.rows.filter(r=>r.role==='AXButton').map(r=>r.title||r.name)}))});
+ const d=selected[0],buttons=d.rows.filter(r=>r.role==='AXButton'),found=buttons.filter(b=>(b.title||b.name)===buttonName);
+ const answer={pid,matched:true,nativeModalCount:dialogs.length,text:d.text.slice(0,8192),buttons:buttons.map(b=>b.title||b.name),clicked:null};
+ if(buttonName){
+   if(found.length!==1)throw Error('Exact native dialog button is not unique');
+   if(!found[0].node.enabled())throw Error('Actual native dialog button not enabled');
+   found[0].node.click();answer.clicked=buttonName;
+ }
+ return JSON.stringify(answer);
+}

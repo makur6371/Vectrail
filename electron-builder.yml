@@ -12,6 +12,8 @@ afterPack: scripts/check-native-agent-package.cjs
 extraResources:
   - from: resources/native-agent
     to: native-agent
+  - from: resources/full-pi-plan
+    to: full-pi-plan
   - from: build/Base.mp4
     to: Base.mp4
   - from: build/icon.png

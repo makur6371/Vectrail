@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "sdkVersion": "1.12.0",
+  "piSourceCommit": "145f6b3a1f9239e82e587ad60a17290227ae1b55",
+  "awsSourceCommit": "321a5447a55e565772ecad579b3430e502127add",
+  "awsPublishCommit": "Publish v3.1200.0, 2026-12-30T19:28:53Z",
+  "awsLicenseBlob": "0322cba2eac898acb5c8577a20657e7a74af55a4",
+  "awsPackages": [
+    {"name":"@aws-sdk/credential-provider-http","version":"3.973.5","path":"packages-internal/credential-provider-http/package.json","blob":"2ab2870d8d99c2d1ed4a73497e58e7cabda1f418","metadata":"AWS-http-package-upstream.json","integrity":"sha512-LcuF0qaKu3VFIPzFuG3k2D5cNmir86vK2NFTtm7ywyFPmBYT91YHbB/A7R0R4ssCFwSBLXbqBcG+60EX/L5+EQ=="},
+    {"name":"@aws-sdk/credential-provider-login","version":"3.973.5","path":"packages-internal/credential-provider-login/package.json","blob":"e08a723886ac268a3c951e6093d00e70783af707","metadata":"AWS-login-package-upstream.json","integrity":"sha512-nyRApISxkyOyHlKnM3GT78Uu7k9/+MeyYKUNzkxzWwyW7JroyIzTwl5MoXhtZ/pB/OLSL94V6NmWZmMDsRo8Dg=="},
+    {"name":"@aws-sdk/nested-clients","version":"3.998.13","path":"packages-internal/nested-clients/package.json","blob":"55934f336441e629de72ebb6e05a3c7d4c70937e","metadata":"AWS-nested-package-upstream.json","integrity":"sha512-7sXcmUaD/KL0z3sb7VH8Pln3TznhnoxSNgU5LPl9LOsw5YmgGQA8Ggrg3bEsU7Ye5AeZuMKG5tMlWVk8P7kibg=="}
+  ],
+  "proxy": {"name":"proxy-agent-negotiate","version":"1.1.0","licenseDeclared":"MIT","sourceCommit":"b7e5f7ccce1a3ac5b339cc4c587974e8989cbc16","manifestBlob":"93d1791cbb9c782d0a03d24d9e5379a7b89418f4","manifestPath":"packages/negotiate/package.json","integrity":"sha512-N8IBcM3UgCVzz2L2Lqv8DVntDnnC8/hiV4nEDUPkqq72TPUgYWjQc+bdZlBPZK9LzPAvOY//gAt0S0DApoOXWQ==","npmProvenanceURL":"https://registry.npmjs.org/-/npm/v1/attestations/proxy-agent-negotiate@1.1.0","sourceDigest":"37c20170cdd4802573cf62f62eabfc0d59ed0e79c2f3f8625789c40d43e4aaaef64cf5206168d073e6dd66504f64af4bccf02f398fff800b744b40c0a6839759","relatedMITBlob":"008728cb51847dcff9c68cf1d9c30d76b9323457","status":"source manifest MIT, exact original package license missing; sibling text not claimed as package's own license"},
+  "unresolvedEmbeddedBinaries": ["quickjs-wasi@3.6.2: QuickJS-NG/WASI/extension third-party copyright notices beyond wrapper MIT", "@silvia-odwyer/photon-node@0.3.4: compiled Rust WASM embedded third-party copyright list"],
+  "excluded": ["node_modules/.bin", "node_modules/.package-lock.json", "node_modules/@earendil-works/pi-coding-agent/examples"],
+  "releaseStatus": "blocked pending source-specific proxy and embedded binary notices"
+}

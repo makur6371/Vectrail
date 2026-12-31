@@ -1,3 +1,4 @@
+import type {FullPiRuntimeBridge} from '../shared/fullPiRuntimeTypes';
 import type {ComposerScopeKind,ComposerStageInput,ComposerAttachmentContext,ComposerAttachment} from '../shared/composerAttachments';
 import type {WorkMemoryScope,WorkMemorySnapshot} from '../shared/workMemory';
 import type {WorkbenchRequest} from '../main/magic/supervisor/permissionGate';
@@ -95,7 +96,7 @@ export interface MCPStatusInfo {
   clients: Array<{ id: string; name: string; lastSeen: number }>;
 }
 
-export interface VectrailBridgeAPI {
+export interface VectrailBridgeAPI extends FullPiRuntimeBridge {
   getProfileStatus:()=>Promise<ProfileStatus>;
   activateRestoredProfile:()=>Promise<boolean>;
   rollbackDataProfile:()=>Promise<boolean>;
@@ -269,6 +270,7 @@ export interface VectrailBridgeAPI {
 
   agentCancelRun: (sessionId?: string) => Promise<boolean>;
   agentResolveApproval: (sessionId: string, requestId: string, decision: AgentApprovalDecision) => Promise<boolean>;
+  agentRestorePartial: (sessionId:string)=>Promise<{ok:boolean;message:string}>;
   agentCommitDraft: (sessionId: string) => Promise<{ ok: boolean; message: string; snapshot: EditorSnapshot }>;
   agentDiscardDraft: (sessionId: string) => Promise<{ ok: boolean; message: string; snapshot: EditorSnapshot }>;
   onAgentEvent: (cb: (ev: AgentSessionEvent) => void) => () => void;
@@ -535,6 +537,14 @@ const api: VectrailBridgeAPI = {
   listMediaCapabilities:()=>ipcRenderer.invoke('vectrail:media-capability-list'),
   saveMediaCapability:draft=>ipcRenderer.invoke('vectrail:media-capability-save',draft),
   removeMediaCapability:id=>ipcRenderer.invoke('vectrail:media-capability-remove',id),
+  getFullPiRuntimeStatus:()=>ipcRenderer.invoke('vectrail:full-pi-runtime-status'),
+  downloadFullPiRuntime:()=>ipcRenderer.invoke('vectrail:full-pi-runtime-download'),
+  installFullPiRuntimeOffline:()=>ipcRenderer.invoke('vectrail:full-pi-runtime-offline'),
+  activateFullPiRuntime:()=>ipcRenderer.invoke('vectrail:full-pi-runtime-activate'),
+  rollbackFullPiRuntime:()=>ipcRenderer.invoke('vectrail:full-pi-runtime-rollback'),
+  useMinimalPiRuntime:()=>ipcRenderer.invoke('vectrail:full-pi-runtime-minimal'),
+  cancelFullPiRuntimeInstall:()=>ipcRenderer.invoke('vectrail:full-pi-runtime-cancel'),
+  removeFullPiRuntimeCandidate:()=>ipcRenderer.invoke('vectrail:full-pi-runtime-remove-candidate'),
   getPublicSearchConfig:()=>ipcRenderer.invoke('vectrail:public-search-config'),
   savePublicSearchConfig:input=>ipcRenderer.invoke('vectrail:save-public-search-config',input),
   composerAttachmentContext:(kind,model)=>ipcRenderer.invoke('vectrail:composer-attachment-context',kind,model),
@@ -574,6 +584,7 @@ const api: VectrailBridgeAPI = {
     ipcRenderer.invoke('vectrail:agent-cancel-run', sessionId),
   agentResolveApproval: (sessionId, requestId, decision) =>
     ipcRenderer.invoke('vectrail:agent-resolve-approval', sessionId, requestId, decision),
+  agentRestorePartial:sessionId=>ipcRenderer.invoke('vectrail:agent-restore-partial',sessionId),
   agentCommitDraft: (sessionId) =>
     ipcRenderer.invoke('vectrail:agent-commit-draft', sessionId),
   agentDiscardDraft: (sessionId) =>

@@ -7,7 +7,7 @@ export type TaskState='queued'|'waiting-approval'|'running'|'cancel-requested'|'
 export type ReviewOutcome='pending-review'|'discarded'|'committed-unsaved'|'saved'|'interrupted'|'not-required';
 export type Handoff={summary:string;resultRefs:string[]};
 export type SessionRef={sessionId:string;workspaceId:string;historyRef:string;checkpoint?:Handoff};
-export type AgentTask={id:string;sessionId:string;previousTaskId?:string;workspace:WorkspaceRef;requestedBy:string;instruction:string;state:TaskState;createdAt:number;updatedAt:number;handoff?:Handoff;reviewOutcome?:ReviewOutcome};
+export type AgentTask={id:string;sessionId:string;previousTaskId?:string;workspace:WorkspaceRef;requestedBy:string;instruction:string;state:TaskState;createdAt:number;updatedAt:number;handoff?:Handoff;reviewOutcome?:ReviewOutcome;partial?:boolean};
 export type ApprovalRecord={id:string;role:Role;capabilityId:string;taskId:string;workspaceId:string;revision:string;fingerprint:string;state:'pending'|'approved'|'denied'|'consumed'|'expired';requestedAt:number;expiresAt:number};
 export type Lease={taskId:string;workspace:WorkspaceRef;token:string};
 export type TrustedWorkspaceLookup=(workspaceId:string)=>WorkspaceRef|undefined;
@@ -161,8 +161,8 @@ export class SupervisorKernel {
   }
   /** Adapter must verify/commit any real draft independently. This prototype only
    * records bounded handoff before any actual commit, never claims editing completed. */
-  markPendingReview(l:Lease):AgentTask{
-    const t=this.validateLease(l);if(t.state!=='running'||t.reviewOutcome)throw Error('Task is not awaiting its first actual review');t.reviewOutcome='pending-review';t.updatedAt=this.now();return clone(t);
+  markPendingReview(l:Lease,partial=false):AgentTask{
+    const t=this.validateLease(l);if(t.state!=='running'||t.reviewOutcome)throw Error('Task is not awaiting its first actual review');t.reviewOutcome='pending-review';if(partial)t.partial=true;t.updatedAt=this.now();return clone(t);
   }
   /** Trusted host only after correlated durable project-save receipt. */
   recordVerifiedSaved(id:string):AgentTask{

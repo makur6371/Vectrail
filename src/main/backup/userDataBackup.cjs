@@ -3,6 +3,7 @@ const path = require('node:path');
 const { constants } = require('node:fs');
 const { randomUUID, createHash } = require('node:crypto');
 const { sanitizeSettings } = require('./sanitizers.cjs');
+const mediaArchive=require('./mediaArchive.cjs');
 const CATEGORIES=['settings','preferences','templates','skills','projects','histories','plugins','outputs','scripts'];
 const LIMIT={entries:12000,json:16*1024*1024,text:2*1024*1024,total:2*1024**4,depth:12};
 const hash=b=>createHash('sha256').update(b).digest('hex');
@@ -47,10 +48,11 @@ async function streamCopy(source,dest,signal,onChunk,expected){
   const sha256=sha.digest('hex');if(n!==st.size||!same(initial,stamp(await input.stat()))||expected?.sha256&&sha256!==expected.sha256)fail('Source changed or checksum mismatch');return{bytes:n,sha256};
  }finally{await input.close();if(output)await output.close()}
 }
+async function checkSnapshot(a,message){if(a.absent){try{await fs.lstat(a.source);fail(message)}catch(e){if(!missing(e))throw e}return}if(!same(a.stamp,stamp((await inspect(a.source,'file')).st)))fail(message)}
 async function available(dir){const f=await fs.statfs(dir);return Number(f.bavail)*Number(f.bsize)}
 async function preflight(dir,bytes){await fs.access(dir,constants.W_OK);const f=await available(dir);if(!Number.isFinite(f)||f<bytes+Math.max(16*1024*1024,Math.ceil(bytes*.03)))fail('Insufficient free disk space');return f}
 function redact(s){return s.replace(/(?:Bearer\s+)[^\s"']+/gi,'Bearer [REDACTED]').replace(/\b(?:sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_]{12,})\b/g,'[REDACTED]').replace(/((?:api[_ -]?key|password|secret|token|authorization)\s*[:=]\s*)[^\s"',;]+/gi,'$1[REDACTED]').replace(/https?:\/\/[^\s"'<>]+/gi,'[URL REDACTED]').replace(/(?:[A-Za-z]:[\\/]|\\\\|\/(?:Users|home|tmp|var|mnt|media|Volumes)\/)[^\s"'<>]+/g,'[LOCAL PATH]')}
-const sensitive=/^(?:__proto__|constructor|prototype|api[_-]?key|asrApiKey|encrypted|password|secret|token|accessToken|refreshToken|authorization|credentialRef|cookie[s]?|cookiesFilePath|externalSessionId|activeRunId|nativeBinding|binding|approvalId|command|environment|headers|binaryPath|projectKey|reasoning)$/i;
+const sensitive=/^(?:__proto__|constructor|prototype|api[_-]?key|asrApiKey|encrypted|password|secret|token|accessToken|refreshToken|authorization|credentialRef|cookie[s]?|cookiesFilePath|externalSessionId|providerTaskId|activeRunId|nativeBinding|binding|approvalId|command|environment|headers|binaryPath|projectKey|reasoning)$/i;
 const interrupted=new Set(['running','waiting_approval','waiting-approval','queued','review','committing','cancel-requested','pending','previewing']);
 function scrub(v,history=false,depth=0,count={n:0},keyIndex={n:0}){
  if(++count.n>300000||depth>30)fail('Metadata too complex');
@@ -92,7 +94,7 @@ async function walk(root,signal,callback,level=0,visited={n:0}){
 }
 const secretFilename=f=>/(^|[.\-_])(env|secret|password|credential|token|cookie|private[_-]?key)([.\-_]|$)|\.(pem|key|p12|pfx|kdbx)$/i.test(path.basename(f));
 const extOf=p=>/^\.[a-zA-Z0-9]{1,10}$/.test(path.extname(p))?path.extname(p).toLowerCase():'.bin';
-function allowedEntry(p){return /^(?:Data\/(?:Config\/(?:settings|shortcuts|ui-preferences)\.json|Templates\/user-templates\.json|RestoredSkills\/[\w.-]+\.md|BackupHistory\/[\w.-]+\.json|PluginRestore\/manifest\.json)|Projects\/p[0-9]{4}\/(?:project\.json|(?:Output|Scripts)\/.+)|Objects\/[0-9]{6}\.[a-z0-9]{1,10})$/.test(p)}
+function allowedEntry(p){return /^(?:Data\/(?:Config\/(?:settings|shortcuts|ui-preferences)\.json|Templates\/user-templates\.json|RestoredSkills\/[\w.-]+\.md|BackupHistory\/[\w.-]+\.json|PluginRestore\/manifest\.json)|Projects\/p[0-9]{4}\/(?:project\.json|(?:Output|Scripts)\/.+|Assets\/\.media-staging\/(?:jobs\.json|[a-f0-9-]{36}\.(?:png|mp4)))|Objects\/[0-9]{6}\.[a-z0-9]{1,10})$/.test(p)}
 /** Trusted-main constructor. Renderer/Agent never supplies native paths. */
 class UserDataBackupService {
  #root;#projects;#readPreferences;#plugins;#idle;#plans=new Map();#running;#progress;#appVersion;#acquire;
@@ -113,7 +115,8 @@ class UserDataBackupService {
    const warn=(code,message)=>issues.push({severity:'warning',code,message});
    const add=async (entry,category)=>{abort(signal);if(list.length>=LIMIT.entries||!allowedEntry(entry.path)||entryKeys.has(entry.path.toLowerCase()))fail('Too many or duplicate/unsupported entries');if(entry.buffer){entry.bytes=entry.buffer.length;metadataBytes+=entry.bytes;if(metadataBytes>64*1024*1024)fail('Metadata aggregate exceeds limit')}bytes+=entry.bytes;if(bytes>LIMIT.total)fail('Backup size exceeds bound');entryKeys.add(entry.path.toLowerCase());list.push({...entry,category})};
    const addJson=async(p,v,c)=>add({path:p,buffer:textJson(v)},c);
-   const addFile=async(fp,p,c)=>{const {full,st}=await inspect(fp,'file');await add({path:p,source:full,bytes:st.size,stamp:stamp(st)},c)};
+   const addFile=async(fp,p,c,sha256)=>{const {full,st}=await inspect(fp,'file');await add({path:p,source:full,bytes:st.size,stamp:stamp(st),sha256},c)};
+   const snapshot=async source=>{try{inputSnapshots.push({source,stamp:stamp((await inspect(source,'file')).st)})}catch(e){if(!missing(e))throw e;inputSnapshots.push({source,absent:true})}};
    const readData=async(r)=>optional(rel(this.#root,r),json);
    const settings=await readData('Config/settings.json')??{};
    if(categories.includes('settings'))await addJson('Data/Config/settings.json',sanitizeSettings(settings),'settings');
@@ -144,6 +147,8 @@ class UserDataBackupService {
    const external=new Set();for(const f of approvedExternal){external.add((await inspect(f,'file')).full)}
    const selectedProjectIds=[...new Set(selection.projects??[])];
    if(selectedProjectIds.length&&!categories.includes('projects'))fail('Projects category required');
+   const mediaJobsPath=rel(this.#root,'MediaJobs/jobs.json');let mediaJobs=[];
+   if(selectedProjectIds.length){await snapshot(mediaJobsPath);const v=await optional(mediaJobsPath,json);if(v!==undefined){if(v.version!==1||!Array.isArray(v.jobs)||v.jobs.length>128)fail('Invalid media job ledger');mediaJobs=v.jobs}}
    for(const id of selectedProjectIds){
     abort(signal);const ref=await this.#projects(id);if(!ref||ref.workspaceId!==id)fail('Unknown project selection');
     const {full:source,st}=await inspect(ref.canonicalProjectPath,'file');const root=path.dirname(source),p=projectShape(await json(source));
@@ -165,6 +170,21 @@ class UserDataBackupService {
     delete p.exportDir;if(categories.includes('histories')&&p.magicHistory) p.magicHistory=scrub(p.magicHistory,true);else delete p.magicHistory;
     projects.push({key,oldWorkspaceId:id,name:part(ref.displayName)?ref.displayName:'Restored Project',assets});
     await addJson('Projects/'+key+'/project.json',p,'projects');
+    if(ref.managed){
+      const archivePath=path.join(root,...mediaArchive.NAME.split('/'));await snapshot(archivePath);
+      const archive=mediaArchive.collect(root,id,mediaJobs,{restoring:true});
+      if(archive.doc.jobs.length){
+       await addJson('Projects/'+key+'/'+mediaArchive.NAME,archive.doc,'projects');
+       for(const job of archive.doc.jobs){
+        if(job.artifactState==='missing'){warn('PAID_MEDIA_MISSING','A generated media artifact is missing or changed; its receipt is retained. No generation will be repeated.');continue}
+        if(job.artifactState!=='available')continue;
+        const source=archive.sources.get(job.id),target=mediaArchive.artifactPath(job.id,job.receipt.kind);
+        if(!source)fail('Paid media archive source absent');
+        await addFile(rel(root,source),'Projects/'+key+'/'+target,'projects',job.receipt.sha256);
+       }
+      }
+    }
+
     if(ref.managed)for(const [category,folder]of [['outputs','Output'],['scripts','Scripts']])if(categories.includes(category)){
       const dir=path.join(root,folder);await optional(dir,d=>walk(d,signal,async f=>{
        if(secretFilename(f)){warn('SENSITIVE_FILE_EXCLUDED','Sensitive-looking file excluded from '+folder);return}
@@ -183,7 +203,7 @@ class UserDataBackupService {
   const plan=this.#plans.get(planId);this.#plans.delete(planId);if(!plan||Date.now()-plan.created>15*60*1000)fail('Backup plan expired');
   return this.#exclusive(operationId,async signal=>{
    const {parent,list,summary,projects,inputSnapshots}=plan;
-   for(const a of inputSnapshots)if(!same(a.stamp,stamp((await inspect(a.source,'file')).st)))fail('Project changed after preview');
+   for(const a of inputSnapshots)await checkSnapshot(a,'Project or media journal changed after preview');
    await preflight(parent,summary.bytes);
    const reservation=await fs.mkdtemp(path.join(parent,'Vectrail-backup-'));const stage=path.join(reservation,'.stage');await fs.mkdir(stage,{mode:0o700});let bytesDone=0,filesDone=0;
    const emit=(phase)=>this.#notify({operationId,phase,bytesDone,bytesTotal:summary.bytes,filesDone,filesTotal:list.length});
@@ -194,7 +214,7 @@ class UserDataBackupService {
      else meta=await streamCopy(e.source,dest,signal,n=>{bytesDone+=n;emit('copying')},e);
      files.push({path:e.path,category:e.category,...meta});filesDone++;emit('copying');
     }
-    for(const a of inputSnapshots)if(!same(a.stamp,stamp((await inspect(a.source,'file')).st)))fail('Project changed during backup');
+    for(const a of inputSnapshots)await checkSnapshot(a,'Project or media journal changed during backup');
     const manifest={format:'vectrail-user-data-backup',schemaVersion:2,appVersion:this.#appVersion,createdAt:new Date().toISOString(),files,projects,credentials:'reauthorize',issues:summary.issues};
     await writeOwn(path.join(stage,'manifest.json'),textJson(manifest));
     abort(signal);const directory=await publish(stage,reservation);emit('completed');return{operationId,status:'completed',directory,warnings:summary.issues};
@@ -243,6 +263,10 @@ class UserDataBackupService {
       if(e.path.startsWith('Data/RestoredSkills/'))clean=Buffer.from(redact(b.toString('utf8')));
       else {const v=JSON.parse(b.toString('utf8'));clean=textJson(e.path.endsWith('/ui-preferences.json')?{version:1,values:preferences(v?.values)}:scrub(v,e.path.startsWith('Data/BackupHistory/')))}
       await writeRestored(rel(stage,e.path),clean);bytesDone+=e.bytes;filesDone++;
+     }else if(e.path.endsWith('/'+mediaArchive.NAME)){
+      const p=m.projects.find(p=>p.key===e.path.split('/')[1]);if(!p)fail('Orphan media archive');
+      const doc=mediaArchive.restoreDoc(JSON.parse((await verifyRead(e)).toString('utf8')),p.oldWorkspaceId,newIds[p.oldWorkspaceId]);
+      await writeRestored(rel(stage,e.path),textJson(doc));bytesDone+=e.bytes;filesDone++;
      }else await addFile(e,rel(stage,e.path));
     }
     const se=map.get('Data/Config/settings.json');const s=se?sanitizeSettings(JSON.parse((await verifyRead(se)).toString('utf8'))):{};
@@ -265,6 +289,15 @@ async function publish(stage,reservation){
  await fs.rename(stage,final);try{const d=await fs.open(reservation,'r');try{await d.sync()}finally{await d.close()}}catch{/* Windows dir fsync not supported */}return final
 }
 function safePointer(s){try{const u=new URL(s);return ['http:','https:'].includes(u.protocol)&&!u.username&&!u.password&&!u.search&&!u.hash&&s.length<2000}catch{return false}}
+async function validateMediaInventory(root,base,workspaceId,map){
+ const name=base+'/'+mediaArchive.NAME,prefix=base+'/'+mediaArchive.ROOT+'/';
+ const entries=[...map.keys()].filter(k=>k.startsWith(prefix));if(!entries.length)return;
+ if(!map.has(name))fail('Staged media archive journal missing');
+ const doc=mediaArchive.validate(await json(rel(root,name)),workspaceId),expected=new Set([name]);
+ for(const j of doc.jobs){if(j.artifactState!=='available')continue;const target=base+'/'+mediaArchive.artifactPath(j.id,j.receipt.kind),meta=map.get(target);
+  if(!meta||meta.bytes!==j.receipt.bytes||meta.sha256!==j.receipt.sha256)fail('Paid media archive checksum mismatch');expected.add(target)}
+ if(entries.some(e=>!expected.has(e)))fail('Unreferenced media archive entry');
+}
 async function manifestAt(root){
  const m=await json(rel(root,'manifest.json'));if(!object(m)||m.format!=='vectrail-user-data-backup'||m.schemaVersion!==2||!Array.isArray(m.files)||m.files.length>LIMIT.entries||!Array.isArray(m.projects)||m.projects.length>100)fail('Unsupported manifest');
  const seen=new Set();let total=0;
@@ -274,6 +307,7 @@ async function manifestAt(root){
   for(const a of p.assets){if(++references>LIMIT.entries||!object(a)||typeof a.assetId!=='string'||aIds.has(a.assetId)||!(a.object&&/^Objects\/[0-9]{6}\.[a-z0-9]{1,10}$/.test(a.object)&&files.has(a.object)&&!a.pointer||!a.object&&safePointer(a.pointer)&&a.target.endsWith('.missing'))||!/^Assets\/[0-9]{6}\.[a-z0-9]{1,10}$/.test(a.target)||targets.has(a.target))fail('Invalid asset map');aIds.add(a.assetId);targets.add(a.target)}
  }
  for(const e of m.files){if(e.path.startsWith('Projects/')&&!keys.has(e.path.split('/')[1]))fail('Orphan project entry')}
+ const map=new Map(m.files.map(e=>[e.path,e]));for(const p of m.projects)await validateMediaInventory(root,'Projects/'+p.key,p.oldWorkspaceId,map);
  return m
 }
 /** Main-owned root status, metadata-only, opt-in; no external media traversal. */
@@ -316,7 +350,7 @@ async function readRestoredHistory(restoredRoot,name){
 
 
 function allowedRestoredFile(p){
- return /^(?:Data\/(?:Config\/(?:settings|shortcuts|ui-preferences)\.json|Templates\/user-templates\.json|RestoredSkills\/[\w.-]+\.md|BackupHistory\/[\w.-]+\.json|PluginRestore\/manifest\.json)|Projects\/p[0-9]{4}\/(?:project\.vectrail|\.vectrail-workspace\.json|Assets\/[0-9]{6}\.[a-z0-9]{1,10}|(?:Output|Scripts)\/.+))$/.test(p)
+ return /^(?:Data\/(?:Config\/(?:settings|shortcuts|ui-preferences)\.json|Templates\/user-templates\.json|RestoredSkills\/[\w.-]+\.md|BackupHistory\/[\w.-]+\.json|PluginRestore\/manifest\.json)|Projects\/p[0-9]{4}\/(?:project\.vectrail|\.vectrail-workspace\.json|Assets\/[0-9]{6}\.[a-z0-9]{1,10}|(?:Output|Scripts)\/.+|Assets\/\.media-staging\/(?:jobs\.json|[a-f0-9-]{36}\.(?:png|mp4))))$/.test(p)
 }
 /** Actual fresh restore pre-activation integrity. Not invoked on every startup:
  * a successfully activated profile may subsequently gain legitimate edits.
@@ -357,6 +391,7 @@ async function verifyRestoredProfileIntegrity(readyRoot,{signal,progress=()=>{}}
   abort(signal);const sub=path.relative(root,projectPath).split(path.sep).join('/'),base=sub.slice(0,-'/project.vectrail'.length),key=base.split('/')[1];
   const entry=map.get(sub),bytes=await readBounded(projectPath);if(bytes.length!==entry.bytes||hash(bytes)!==entry.sha256)fail('Restored project changed');
   const pr=projectShape(JSON.parse(bytes.toString('utf8')));
+  await validateMediaInventory(root,base,pr.workspace?.id,map);
   if(!object(pr.workspace)||pr.workspace.layoutVersion!==1||typeof pr.workspace.id!=='string'||workspaceIds.has(pr.workspace.id)||!Object.values(receipt.newIds).includes(pr.workspace.id)||!map.has(base+'/.vectrail-workspace.json'))fail('Restored project workspace metadata missing or invalid');workspaceIds.add(pr.workspace.id);const marker=await json(rel(root,base+'/.vectrail-workspace.json'));if(marker.workspaceId!==pr.workspace.id||marker.layoutVersion!==1)fail('Restored workspace marker mismatch');
   for(const a of pr.assets){if(typeof a.relativePath!=='string'||!/^Assets\/[0-9]{6}\.[a-z0-9]{1,10}$/.test(a.relativePath)||a.path!==rel(root,base+'/'+a.relativePath)||a.playablePath!==undefined)fail('Restored asset reference escapes workspace');
    const pointerKey=key+'\0'+a.id,p=pointers.get(pointerKey);

@@ -1,3 +1,4 @@
+import {FullPiRuntimeSettings} from './FullPiRuntimeSettings';
 import { durableLocalStorage as localStorage } from '../uiPreferences';
 import React, { useEffect, useMemo, useState } from 'react';
 import { CheckCircle2, ChevronDown, ChevronRight, Loader2, PlugZap, RefreshCw, XCircle } from 'lucide-react';
@@ -277,6 +278,7 @@ export const ModelsProvidersPanel: React.FC<Props> = ({ onOpenPluginCenter, onUs
       ) : (
         <div className="space-y-3">
           <NativeProvidersPanel onUseModel={onUseModel} onOpenPluginCenter={onOpenPluginCenter} />
+          <FullPiRuntimeSettings/>
           <PublicWebSettings/>
           <MediaCapabilitySettings/>
         </div>

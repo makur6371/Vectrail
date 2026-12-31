@@ -64,6 +64,9 @@ try{
  }
  pass('native home responsive and workbench conversation controls');
  await click(q('home-nav-settings'));assert(await exists(q('settings-dialog')));await shot('settings');
+ await click(q('settings-nav-providers'));await mustWait(()=>exists(q('full-pi-runtime-settings')),'native full runtime settings');
+ const fullRuntime=await ev('window.vectrail.getFullPiRuntimeStatus()');assert.equal(fullRuntime.selected,'minimal');assert.equal(fullRuntime.downloadAllowed,false);assert.equal(fullRuntime.activationAllowed,false);assert.equal(fullRuntime.canDownload,false);assert.equal(fullRuntime.canActivate,false);
+ pass('actual packaged optional SDK remains unapproved; lightweight default, no automatic installation');
  await click(q('settings-nav-storage'));await mustWait(()=>exists(q('data-management-panel')),'native data storage panel');
  await mustWait(()=>ev('!document.querySelector("[data-testid=data-refresh]").disabled'),'bounded data overview');
  assert(await ev('!!document.querySelector("[data-testid=data-backup-open]")&&!!document.querySelector("[data-testid=data-restore-open]")&&!!document.querySelector("[data-testid=settings-autosave]")'));assert(!await exists(q('data-error')));await shot('data-storage');

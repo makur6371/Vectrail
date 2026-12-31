@@ -11,7 +11,7 @@ export type MediaCapability={id:string;binding:NativeProviderBinding;operation:M
 export type MediaPlan={capabilityId:string;prompt:string;size:string;seconds?:number;referenceAssetId?:string};
 export type MediaScope={workspaceId:string;sessionId:string;revision:string};
 export type MediaReceipt={id:string;sha256:string;kind:'image'|'video';width:number;height:number;bytes:number;assetId?:string};
-type JobState='submitting'|'submit-unknown'|'running'|'verified'|'failed'|'cancelled-local'|'imported';
+type JobState='submitting'|'submit-unknown'|'running'|'verified'|'failed'|'cancelled-local'|'imported'|'artifact-missing';
 export type MediaJobRecord={id:string;scope:MediaScope;capability:MediaCapability;state:JobState;requestDigest:string;approvedAt:number;reason?:'submission-uncertain'|'invalid-artifact'|'remote-failed'|'status-retry'|'local-stopped'|'poll-limit';providerTaskId?:string;receipt?:MediaReceipt;temp?:string;polls:number;nextPoll:number};
 type Job=MediaJobRecord&{cancel?:AbortController;busy?:boolean};
 export interface MediaJobLedger {load():MediaJobRecord[]; save(records:MediaJobRecord[]):void}
@@ -155,7 +155,9 @@ export class MediaBroker {
   cancel(scope:MediaScope,id:string){const j=this.same(scope,id);if(j.state==='submitting'){j.cancel?.abort();j.state='submit-unknown';j.reason='submission-uncertain';this.persist();return this.result(j)}if(j.state==='running'){j.cancel?.abort();j.state='cancelled-local';j.reason='local-stopped';this.persist()}return this.result(j)}
   private async stage(j:Job,bytes:Buffer,kind:'image'|'video',signal?:AbortSignal){
     this.host.assertScope(j.scope);signal?.throwIfAborted();if(kind==='image'?!bytes.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])):bytes.subarray(4,8).toString()!=='ftyp')throw Error('Invalid media signature');
-    const ext=kind==='image'?'png':'mp4',relative='Temp/'+j.id+'.'+ext,p=this.host.resolvePath(j.scope,relative);
+    const ext=kind==='image'?'png':'mp4',relative='Assets/.media-staging/'+j.id+'.'+ext;const directory=this.host.resolvePath(j.scope,'Assets/.media-staging');
+    try{fs.mkdirSync(directory,{mode:0o700})}catch(e){if((e as NodeJS.ErrnoException).code!=='EEXIST')throw e}
+    const stat=fs.lstatSync(this.host.resolvePath(j.scope,'Assets/.media-staging'));if(!stat.isDirectory()||stat.isSymbolicLink())throw Error('Unsafe media staging directory');const p=this.host.resolvePath(j.scope,relative);
     let wrote=false;try{
       fs.writeFileSync(p,bytes,{flag:'wx',mode:0o600});wrote=true;
       const format=kind==='image'?['-f','png_pipe']:['-f','mov','-enable_drefs','0','-use_absolute_path','0'];
@@ -164,6 +166,7 @@ export class MediaBroker {
       if(!v||!Number.isInteger(v.width)||!Number.isInteger(v.height)||v.width<1||v.height<1||v.width>4096||v.height>4096||v.width*v.height>4096*4096||kind==='image'&&(v.codec_name!=='png'||info.streams.length!==1)||kind==='video'&&(!['h264','hevc','av1'].includes(v.codec_name)||!Number.isFinite(Number(info.format.duration))||Number(info.format.duration)<=0||Number(info.format.duration)>31||info.streams.length>2||info.streams.filter((s:{codec_type:string})=>s.codec_type==='video').length!==1||info.streams.some((s:{codec_type:string})=>!['video','audio'].includes(s.codec_type))||!Number.isFinite(rate(v.avg_frame_rate))||rate(v.avg_frame_rate)<=0||rate(v.avg_frame_rate)>120))throw Error('Unsupported generated media');
       await exec(this.host.ffmpeg,['-v','error','-xerror','-max_alloc','134217728','-protocol_whitelist','file,pipe',...format,'-threads','1','-i',p,'-threads','1','-f','null','-'],{timeout:30_000,maxBuffer:128*1024,signal});
       this.host.assertScope(j.scope);signal?.throwIfAborted();if(digest(fs.readFileSync(this.host.resolvePath(j.scope,relative)))!==digest(bytes))throw Error('Staged media changed');
+      const fd=fs.openSync(p,'r+');try{fs.fsyncSync(fd)}finally{fs.closeSync(fd)}
       j.temp=relative;j.receipt={id:j.id,sha256:digest(bytes),kind,width:v.width,height:v.height,bytes:bytes.length};j.state='verified';j.reason=undefined;
     }catch(e){if(wrote){try{if(digest(fs.readFileSync(p))===digest(bytes))fs.unlinkSync(p)}catch{/* no deletion on conflict */}}throw e}
   }

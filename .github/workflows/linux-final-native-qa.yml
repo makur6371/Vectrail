@@ -1,0 +1,166 @@
+name: Vectrail exact Linux x64 package and source evidence (not release)
+on:
+  push:
+    branches: ['qa/v20-new-home-review-20261231']
+permissions:
+  contents: read
+concurrency:
+  group: vectrail-linux-final-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  linux-x64:
+    if: github.repository == 'makur6371/Vectrail' && github.ref == 'refs/heads/qa/v20-new-home-review-20261231' && contains(github.event.head_commit.message, '[v20-final-unified]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      VECTRAIL_CDP_PORT: '47786'
+      VECTRAIL_MCP_PORT: '47886'
+      VECTRAIL_SKIP_CLOSE_PROMPT: '1'
+      VECTRAIL_DISABLE_A11Y: '1'
+      VECTRAIL_CACHE_DIR: ${{ github.workspace }}/qa-cache/desktop-qa-cache2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.15.0
+          architecture: x64
+      - name: Native host, immutable commit and package version
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(uname -m)" = 'x86_64'
+          test "$(id -u)" != 0
+          test "$(node -p process.arch)" = 'x64'
+          test "$(node -p process.version)" = 'v24.15.0'
+          test "$(node -p 'require("./package.json").version')" = '2.0.0'
+          test "$(node -p 'require("./package-lock.json").packages[""].version')" = '2.0.0'
+          command -v xvfb-run
+          mkdir -p qa-cache
+          git rev-parse HEAD HEAD^{tree} | tee qa-cache/exact-source.txt
+      - name: Exact verified BtbN FFmpeg Linux x64 (real drawtext)
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$PWD/qa-cache/ffmpeg-linux.tar.xz"
+          curl --fail --location --connect-timeout 15 --max-time 240 --retry 0 https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-12-30-12-43/ffmpeg-n9.1-69-g8cae55430e-linux64-gpl-9.1.tar.xz -o "$archive"
+          test "$(stat -c %s "$archive")" = '65124852'
+          printf '%s  %s\n' a4709c46df2f379c5b68270acc4646996ef55677ba2562d38f3d739913cd18ff "$archive" | sha256sum -c -
+          mkdir -p "$PWD/qa-cache/ffmpeg-linux"
+          tar -xJf "$archive" -C "$PWD/qa-cache/ffmpeg-linux" --strip-components=1 --no-same-owner --no-same-permissions
+          bin="$PWD/qa-cache/ffmpeg-linux/bin"
+          test -x "$bin/ffmpeg" && test -x "$bin/ffprobe"
+          "$bin/ffmpeg" -version | head -3
+          "$bin/ffprobe" -version | head -1
+          "$bin/ffmpeg" -hide_banner -filters 2>/dev/null | grep drawtext
+          echo "$bin" >> "$GITHUB_PATH"
+      - run: npm ci
+      - run: npm run typecheck
+      - id: build
+        run: npm run build
+      - name: Native targeted regression (no external model)
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            export TMPDIR="$(node -e 'process.stdout.write(require("node:fs").realpathSync(require("node:os").tmpdir()))')"
+          fi
+          node tests/media-transport.local.mjs
+          node tests/media-archive-recovery.node.mjs
+          node --experimental-strip-types --test --test-concurrency=1 tests/local-runtime-install.test.mjs
+          node --test --test-concurrency=1 scripts/test-native-agent-license-hook.cjs src/main/backup/userDataBackup.test.mjs tests/backupWriteLease.node.mjs tests/profile-integrity.test.mjs tests/public-web.test.mjs
+          # Three test-only full-worker files are run through the real manager's verified
+          # isolated worker driver below (not counted as this minimal suite).
+          minimal_tests=()
+          for f in tests/v20-*.test.ts; do
+            case "$f" in
+              tests/v20-director-specialist-consultation.test.ts|tests/v20-full-sdk-workbench-host.test.ts|tests/v20-full-sdk-host-image-compaction.test.ts) ;;
+              *) minimal_tests+=("$f") ;;
+            esac
+          done
+          npx vitest run --no-file-parallelism "${minimal_tests[@]}" tests/publicSearchSettings.test.ts tests/composerInbox.test.ts tests/specialistCollaboration.test.ts tests/durable-agent-sessions.test.ts tests/upgrade-user-data.test.ts tests/restored-profile-activation.test.ts tests/workbenchPermissionGate.test.ts tests/supervisor*.test.ts tests/workbenchReferenceImportE2E.test.ts tests/resource-agent-contract.test.ts tests/resource-mcp.test.ts tests/scrub-cache-idle.test.ts tests/v14-agent-connector-plugin.test.ts tests/v14-agent-registry.test.ts tests/v14-agent-session.test.ts tests/v14-desktop-safety-and-deps.test.ts tests/core-safety-p0-p1.test.ts tests/dji-idle-monitor.test.ts tests/magic-overlay-activity.test.ts tests/dji-plugin-and-templates.test.ts tests/ios-import-qa.test.ts tests/ios-import-ui.test.ts tests/ios-usb-service.test.ts tests/ios-wireless.test.ts tests/rembg-matting.test.ts tests/media-import-plugin.test.ts tests/speech-nle-highlights.test.ts tests/cli-daemon.test.ts tests/cli-json-flags.test.ts tests/cli-sequence-lock.test.ts tests/workContext.test.ts
+      - name: Independent CLI distribution and real installed bin
+        if: success()
+        run: npm run pack:cli && npm run qa:cli-package
+      - name: Select synthetic project created by installed CLI
+        if: success()
+        shell: bash
+        run: |
+          node --input-type=module -e 'import fs from "node:fs"; import path from "node:path";const root=path.resolve("qa-cache/cli-release");const matches=fs.readdirSync(root).filter(x=>x.startsWith("install-")).map(x=>path.join(root,x,"sample work","demo.vectrail")).filter(x=>fs.existsSync(x));if(matches.length!==1)throw Error("Expected one synthetic project");fs.appendFileSync(process.env.GITHUB_ENV,"VECTRAIL_QA_PROJECT="+matches[0]+"\n")'
+      - name: Actual AppImage native package and extracted AppRun entry
+        shell: bash
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          node scripts/package-native-platform.mjs linux AppImage
+          image="$PWD/release/Vectrail-Linux-2.0.0-x64.AppImage"
+          test -f "$image" && test -x "$image"
+          sha256sum "$image"
+          unpack="$PWD/qa-cache/appimage-extracted"
+          mkdir "$unpack"
+          (cd "$unpack"; "$image" --appimage-extract > "$PWD/extract-listed.txt")
+          app="$unpack/squashfs-root"
+          test -x "$app/AppRun"
+          file "$app/AppRun" "$app/resources/native-agent/node"
+          env PATH=/nonexistent "$app/resources/native-agent/node" -p 'process.platform+"/"+process.arch+" "+process.versions.node' | grep -Fx 'linux/x64 24.15.0'
+          for rel in resources/app.asar resources/native-agent/node resources/native-agent/worker.mjs resources/native-agent/runtime.json resources/native-agent/NODE-LICENSE resources/native-agent/THIRD_PARTY_NOTICES.txt; do
+            cmp "release/linux-unpacked/$rel" "$app/$rel"
+            sha256sum "$app/$rel"
+          done
+          export VECTRAIL_QA_EXE="$app/AppRun"
+          # Native xvfb, non-root, no --no-sandbox, no system protection changes.
+          xvfb-run -a node scripts/qa-review-native-desktop.mjs
+          VECTRAIL_CDP_PORT=47789 VECTRAIL_MCP_PORT=47889 xvfb-run -a node scripts/qa-review-native-restart.mjs
+          VECTRAIL_UI_QA_CONFIRM=1 xvfb-run -a node scripts/qa-review-native-provider-ui.mjs
+          VECTRAIL_NATIVE_QA_ALLOWED=1 xvfb-run -a node scripts/qa-v20-package-home-ui.mjs
+          echo 'PASS actual extracted AppRun UI/preview/edit/restart; FUSE-mounted entry not claimed.'
+          targetPlan="$RUNNER_TEMP/vectrail-full-pi-candidate-linux-x64"
+          node scripts/generate-full-pi-candidate-plan.mjs "$PWD/resources/full-pi-plan" "$app/resources/native-agent/node" linux/x64 "$targetPlan" "$GITHUB_SHA"
+          cp "$targetPlan/candidate-evidence.json" qa-cache/full-pi-candidate-evidence.json
+          cp "$targetPlan/plan/plan.json" qa-cache/full-pi-candidate-plan.json
+          node --experimental-strip-types scripts/qa-full-pi-local-runtime.mjs --isolated-qa --source "$PWD" --bundled-node "$app/resources/native-agent/node" --official-download --deep --host-integrations --ffmpeg-bin "$(dirname "$(command -v ffmpeg)")" --report "$PWD/qa-cache/full-pi-platform-report.json"
+          node -e 'const a=require("./qa-cache/full-pi-platform-report.json"),p=require("./qa-cache/full-pi-candidate-evidence.json");if(!a.ok||!a.deep||!a.hostIntegrations||a.actualPlatform!=="linux"||a.arch!=="x64"||a.productionPolicy!=="candidate-unapproved"||a.planHash!==p.planSha256||p.allowOfficialLocal||p.allowBundledDistribution||!a.stdout.includes("ACTUAL_FULL_AND_MINIMAL_HOST_INTEGRATIONS_PASS"))throw Error("Exact deep/host/target proof missing")'
+      - name: Stage actual Linux desktop and independent CLI candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="$PWD/qa-cache/linux-candidate"
+          mkdir "$stage"
+          cp release/Vectrail-Linux-2.0.0-x64.AppImage qa-cache/cli-release/makur-vectrail-cli-2.0.0.tgz "$stage/"
+          (cd "$stage"; sha256sum *.AppImage *.tgz > SHA256SUMS.txt; cat SHA256SUMS.txt)
+      - name: Temporary Linux package validated candidate (not Release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: vectrail-linux-x64-package-candidate-${{ github.sha }}
+          path: |
+            qa-cache/linux-candidate/*.AppImage
+            qa-cache/linux-candidate/*.tgz
+            qa-cache/linux-candidate/SHA256SUMS.txt
+          retention-days: 1
+          if-no-files-found: error
+      - name: Real source data restore fixture (separate from package native consent)
+        timeout-minutes: 6
+        shell: bash
+        run: xvfb-run -a node scripts/qa-native-data-source.mjs
+      - name: Real source 25-turn longline and review fixture
+        timeout-minutes: 8
+        shell: bash
+        run: xvfb-run -a node scripts/qa-native-longline-source.mjs
+      - name: Upload targeted synthetic proofs only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-native-evidence-${{ github.sha }}
+          path: |
+            qa-cache/exact-source.txt
+            qa-cache/full-pi-platform-report.json
+            qa-cache/full-pi-candidate-evidence.json
+            qa-cache/full-pi-candidate-plan.json
+            qa-cache/home-package-qa-*/*.png
+            qa-cache/data-ui-*/*.png
+            qa-cache/workbench-gui-*/*.png
+          retention-days: 1
+          if-no-files-found: warn

@@ -31,6 +31,11 @@ export const nativeAgentTools = () => MCP_TOOL_DEFINITIONS.filter((tool) => SAFE
 
 export interface NativeAgentTurn {
   config: CloudAiConfig;
+  /** Trusted host budget; never supplied by provider or renderer. */
+  executionBudget?: { initialMs:number; maximumMs:number; progressExtensionMs:number };
+  onBudget?: (remainingMs:number)=>void;
+  onDeadline?:()=>void;
+  completeAfterTool?: (name:string)=>boolean;
   approvedPipOverwriteTracks?:readonly string[];
   protectedBaseline?:{project:ProjectStore['project'];scope:PreservationScope};
   prompt: string;
@@ -48,8 +53,18 @@ export interface NativeAgentTurn {
   onDelta?: (text: string) => void;
   onTool?: (event: { id: string; name: string; args: Record<string, unknown>; text?: string; status: 'running' | 'done' | 'error' }) => void;
 }
-export interface NativeAgentOutcome { ok: boolean; summary: string; cancelled?: boolean }
+export interface NativeAgentOutcome { ok: boolean; summary: string; cancelled?: boolean; timedOut?:boolean; partialEligible?:boolean }
 
+/** Only completed, validated host tools can extend the budget, never tokens/heartbeat.
+ * The maximum is absolute and the next request is never retried. */
+export function createNativeBudget(input:Pick<NativeAgentTurn,'executionBudget'|'onBudget'>, expire:()=>void){
+ const b=input.executionBudget??{initialMs:300000,maximumMs:300000,progressExtensionMs:0};
+ const start=Date.now();let deadline=start+b.initialMs,timer:NodeJS.Timeout|undefined;
+ const remaining=()=>Math.max(0,deadline-Date.now());
+ const arm=()=>{if(timer)clearTimeout(timer);timer=setTimeout(expire,remaining());input.onBudget?.(remaining());};
+ arm();
+ return {progress(){deadline=Math.min(start+b.maximumMs,Math.max(deadline,Date.now()+b.progressExtensionMs));arm();},close(){if(timer)clearTimeout(timer);},remaining};
+}
 function runtimeDir(): string {
   const resourcePath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
   const packaged = resourcePath ? path.join(resourcePath, 'native-agent') : '';
@@ -128,6 +143,7 @@ export async function runNativeAgentScope(input: NativeAgentScope): Promise<Nati
     const child = spawn(runtime.node, [runtime.worker], { cwd: path.dirname(runtime.worker), windowsHide: true, env, stdio: ['pipe', 'pipe', 'pipe'] });
     const lines = readline.createInterface({ input: child.stdout });
     let finished = false;
+    let expiry:NativeAgentOutcome|undefined;
     let processing = false;
     let previousFailure: string | undefined;
     let resultChars = 0;
@@ -143,12 +159,12 @@ export async function runNativeAgentScope(input: NativeAgentScope): Promise<Nati
       const visible=keep?safe.slice(0,-keep):safe;
       if(visible)input.onDelta?.(redact(visible));
     };
-    let timer: NodeJS.Timeout;
+    let budget:ReturnType<typeof createNativeBudget>;
     const finish = (out: NativeAgentOutcome) => {
       if (finished) return;
       finished = true;
       if(pendingDelta){input.onDelta?.(redact(pendingDelta));pendingDelta='';}
-      clearTimeout(timer);
+      budget.close();
       input.signal.removeEventListener('abort', abort);
       lines.close();
       child.stdin.end();
@@ -158,15 +174,19 @@ export async function runNativeAgentScope(input: NativeAgentScope): Promise<Nati
     const write = (message: unknown) => {
       if (!finished && !child.stdin.destroyed) child.stdin.write(JSON.stringify(message) + '\n');
     };
-    const abort = () => finish({ ok: false, cancelled: true, summary: 'Stopped.' });
-    timer = setTimeout(() => finish({ ok: false, summary: 'Native Agent timed out; uncommitted changes were discarded.' }), 5 * 60 * 1000);
+    const abort = () => {if(!expiry)finish({ ok: false, cancelled: true, summary: 'Stopped.' });};
+    budget=createNativeBudget(input,()=>{
+      expiry={ok:false,timedOut:true,partialEligible:!processing&&!previousFailure,summary:'本轮运行达到时间预算，未经核验的草稿不会应用。'};
+      if(!processing){finish(expiry);return;}
+      budget.close();child.kill();input.onDeadline?.();
+    });
     input.signal.addEventListener('abort', abort, { once: true });
     child.on('error', () => finish({ ok: false, summary: 'Embedded Node could not start.' }));
-    child.stdin.on('error', () => finish({ ok: false, summary: 'Native Agent worker connection failed.' }));
+    child.stdin.on('error', () => {if(!expiry||!processing)finish(expiry??{ ok: false, summary: 'Native Agent worker connection failed.' });});
     child.stderr.resume(); // Never surface raw dependency/provider logs containing credentials.
-    child.on('close', () => finish({ ok: false, summary: 'Native Agent exited before completing the request.' }));
+    child.on('close', () => {if(!expiry||!processing)finish(expiry??{ ok: false, summary: 'Native Agent exited before completing the request.' });});
     lines.on('line', (line) => {
-      if (finished) return;
+      if (finished||expiry) return;
       let message: { type?: string; id?: string; name?: string; args?: Record<string, unknown>; text?: string; ok?: boolean; summary?: string; cancelled?: boolean };
       try { message = JSON.parse(line); } catch { finish({ ok: false, summary: 'Invalid response from embedded Agent.' }); return; }
       if (message.type === 'delta' && typeof message.text === 'string') consumeDelta(message.text);
@@ -206,9 +226,12 @@ export async function runNativeAgentScope(input: NativeAgentScope): Promise<Nati
           } finally {
             processing = false;
           }
+          if(expiry){finish(expiry);return;}
           if (finished) return;
           const bounded = redact(result);
           input.onTool?.({ id, name, args, text: bounded, status: ok ? 'done' : 'error' });
+          if(ok&&input.completeAfterTool?.(name)){finish({ok:true,summary:'Validated structured result accepted by host.'});return;}
+          if(ok)budget.progress();
           write({ type: 'result', id, ok, text: bounded });
         })();
       }
@@ -242,8 +265,8 @@ async function runFullPiScope(input:NativeAgentScope,scope:FullPiSessionScope):P
   for(const n of ['HOME','USERPROFILE','XDG_CONFIG_HOME','XDG_CACHE_HOME','PI_CODING_AGENT_DIR'])env[n]=privateHome;
   const child=spawn(runtime.node,[runtime.worker],{cwd:path.dirname(runtime.worker),windowsHide:true,env,stdio:['pipe','pipe','pipe']});
   const lines=readline.createInterface({input:child.stdout});
-  let done:NativeAgentOutcome|undefined,forced:NativeAgentOutcome|undefined,finished=false,processing=false,previousFailure:string|undefined,resultChars=0,toolImageBytes=0,pendingDelta='';
-  let timer:NodeJS.Timeout,stopTimer:NodeJS.Timeout|undefined;
+  let done:NativeAgentOutcome|undefined,forced:NativeAgentOutcome|undefined,finished=false,processing=false,childClosed=false,previousFailure:string|undefined,resultChars=0,toolImageBytes=0,pendingDelta='';
+  let budget:ReturnType<typeof createNativeBudget>,stopTimer:NodeJS.Timeout|undefined;
   const consumeDelta=(chunk:string)=>{
    if(!key){input.onDelta?.(redact(chunk));return;}
    const safe=(pendingDelta+chunk).split(key).join('[REDACTED]');let keep=Math.min(key.length-1,safe.length);
@@ -251,17 +274,17 @@ async function runFullPiScope(input:NativeAgentScope,scope:FullPiSessionScope):P
    pendingDelta=keep?safe.slice(-keep):'';const visible=keep?safe.slice(0,-keep):safe;if(visible)input.onDelta?.(redact(visible));
   };
   const write=(v:unknown)=>{if(!finished&&!child.stdin.destroyed&&!child.stdin.writableEnded)child.stdin.write(JSON.stringify(v)+'\n');};
-  const settle=(out:NativeAgentOutcome)=>{if(finished)return;finished=true;if(pendingDelta){input.onDelta?.(redact(pendingDelta));pendingDelta='';}clearTimeout(timer);if(stopTimer)clearTimeout(stopTimer);input.signal.removeEventListener('abort',abort);lines.close();resolve(out);};
+  const settle=(out:NativeAgentOutcome)=>{if(finished)return;finished=true;if(pendingDelta){input.onDelta?.(redact(pendingDelta));pendingDelta='';}budget.close();if(stopTimer)clearTimeout(stopTimer);input.signal.removeEventListener('abort',abort);lines.close();resolve(out);};
   const requestStop=(out:NativeAgentOutcome)=>{
    if(forced||finished)return;forced=out;write({type:'cancel'});stopTimer=setTimeout(()=>{if(!finished)child.kill();},6000);
   };
   const abort=()=>requestStop({ok:false,cancelled:true,summary:'Stopped. No unverified edit committed.'});
-  timer=setTimeout(()=>requestStop({ok:false,summary:'Full SDK turn timed out. No unverified edit committed.'}),5*60*1000);
+  budget=createNativeBudget(input,()=>{requestStop({ok:false,timedOut:true,partialEligible:!processing&&!previousFailure,summary:'本轮完整引擎达到时间预算，未经核验的草稿不会应用。'});if(processing)input.onDeadline?.();});
   input.signal.addEventListener('abort',abort,{once:true});
   child.stderr.resume();
   child.on('error',()=>settle({ok:false,summary:'Full SDK process could not start.'}));
   child.stdin.on('error',()=>requestStop({ok:false,summary:'Full SDK worker connection failed.'}));
-  child.on('close',(code)=>settle(forced??(code===0&&done?done:{ok:false,summary:'Full SDK process exited before clean session persistence. Review the interrupted task; no automatic replay.'})));
+  child.on('close',(code)=>{childClosed=true;if(!forced?.timedOut||!processing)settle(forced??(code===0&&done?done:{ok:false,summary:'Full SDK process exited before clean session persistence. Review the interrupted task; no automatic replay.'}));});
   lines.on('line',line=>{
    if(finished||forced)return;
    if(line.length>28*1024*1024){requestStop({ok:false,summary:'Full SDK response exceeds bounds.'});return;}
@@ -297,7 +320,8 @@ async function runFullPiScope(input:NativeAgentScope,scope:FullPiSessionScope):P
       blocks=[{type:'text',text:redact(text)},...imgs];ok=true;
      }catch(e){text=redact(e instanceof Error?e.message:e);previousFailure??=text;}
      finally{processing=false;}
-     if(!finished&&!forced){input.onTool?.({id,name,args,text:redact(text),status:ok?'done':'error'});write({type:'result',id,ok,text:redact(text),...(ok?{blocks}: {})});}
+     const stopped=forced as NativeAgentOutcome|undefined;if(childClosed&&stopped?.timedOut){settle(stopped);return;}
+     if(!finished&&!forced){input.onTool?.({id,name,args,text:redact(text),status:ok?'done':'error'});if(ok&&input.completeAfterTool?.(name)){requestStop({ok:true,summary:'Validated structured result accepted by host.'});return;}if(ok)budget.progress();write({type:'result',id,ok,text:redact(text),...(ok?{blocks}: {})});}
     })();
    }
   });

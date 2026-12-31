@@ -69,6 +69,7 @@ interface AgentStudioPanelProps {
   onCancelRun: () => void;
   onResolveApproval: (sessionId: string, requestId: string, decision: AgentApprovalDecision) => void;
   onCommitDraft: (sessionId: string) => void;
+  onRestorePartial?: (sessionId:string)=>void;
   onDiscardDraft: (sessionId: string) => void;
   onUndoLast: () => void;
   onOpenSettings: () => void;
@@ -116,7 +117,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
   onSendTurn, attachmentScopeIdentity,
   onCancelRun,
   onResolveApproval,
-  onCommitDraft,
+  onCommitDraft, onRestorePartial,
   onDiscardDraft,
   onUndoLast,
   onOpenSettings,
@@ -736,10 +737,10 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
                     <span className="font-semibold inline-flex items-center gap-1" style={{ color: 'var(--text)' }}>
                       {item.id===currentDraftId&&<MascotStatus visual={{pose:'review',label:['草稿待审阅','Draft awaits review']}} scope={'director:'+activeSession?.id} size={24} motion={false} visible={!collapsed}/>}
                       {dr.status === 'previewing'
-                        ? L('草稿预览待提交', 'Draft Ready for Review')
+                        ? dr.partial?L('部分完成 · 待审阅','Partial result · Review required'):L('草稿预览待提交', 'Draft Ready for Review')
                         : dr.status === 'committed'
                         ? L('已提交到时间线', 'Committed to Timeline')
-                        : L('草稿已放弃', 'Draft Discarded')}
+                        : activeSession?.draft.partialRecovery&&dr.runId===activeSession.draft.runId?L('部分草稿审阅已中断 · 可恢复','Partial preview interrupted · recoverable'):L('草稿已放弃', 'Draft Discarded')}
                     </span>
                     <span className="text-[10px] mono-num" style={{ color: 'var(--text-faint)' }}>
                       {dr.summary}
@@ -767,6 +768,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
                       </button>
                     </div>
                   )}
+                  {dr.status==='discarded'&&activeSession?.draft.status==='discarded'&&activeSession.draft.partialRecovery&&dr.runId===activeSession.draft.runId&&<div className="flex gap-2"><button className="vt-btn rounded-md px-2 py-1" onClick={()=>onRestorePartial?.(activeSession.id)}>{L('恢复部分草稿','Restore partial preview')}</button><button className="vt-btn rounded-md px-2 py-1" onClick={()=>onDiscardDraft(activeSession.id)}>{L('放弃检查点','Discard checkpoint')}</button></div>}
                   {dr.status === 'committed' && (
                     <div className="flex justify-end">
                       <button

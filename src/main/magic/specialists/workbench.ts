@@ -74,7 +74,7 @@ export class SpecialistWorkbench {
    try{
     coordinator.onEvent(event=>{record.attempts=coordinator.list();this.persist(record);this.emit({type:'attempt',event});});
     record.attempts=await coordinator.run(input.roles,{binding,roles:input.roles,maxTasks:input.roles.length,maxParallel:Math.min(2,input.roles.length),approvalId:randomUUID()});
-    record.status=signal.aborted?'cancelled':!current()?'blocked':record.attempts.every(a=>a.status==='proposed')?'proposed-only':'failed';
+    record.status=signal.aborted?'cancelled':!current()?'blocked':record.attempts.some(a=>a.status==='proposed')?'proposed-only':'failed';
     this.persist(record);return {groupId:record.groupId,status:record.status,attempts:record.attempts.map(a=>({role:a.role,sessionId:a.sessionId,attemptId:a.attemptId,status:a.status,artifact:a.artifact}))};
    }catch(e){record.status='failed';this.persist(record);throw e;}finally{signal.removeEventListener('abort',stop);this.consultation=undefined;}
   }finally{this.pending=false;}

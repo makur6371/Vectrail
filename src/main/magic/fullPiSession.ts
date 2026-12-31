@@ -1,3 +1,4 @@
+import {hasOfficialLocalPiRuntimeManager,resolveOfficialLocalPiWorker} from './fullPiRuntimeManager';
 /** Main-owned optional full SDK scope. Never directly exposed as an IPC
  * argument or a model tool. Product default remains the verified small worker.
  * Packaging of the complete SDK (WASM and license inventory) is separately
@@ -48,6 +49,7 @@ export function readFullPiBuiltinSkill(name:string,args:Record<string,unknown>){
  * startup/background scanning. A missing or modified runtime never falls back. */
 export function resolveFullPiWorker(node:string):FullPiWorker|undefined{
  if(testingWorker)return testingWorker;
+ if(hasOfficialLocalPiRuntimeManager()){try{const worker=resolveOfficialLocalPiWorker();return worker?{node,worker}:undefined;}catch{return;}}
  const packaged=(process as NodeJS.Process&{resourcesPath?:string}).resourcesPath;
  const dir=packaged?path.join(packaged,'native-agent-full'):path.resolve(__dirname,'../../../resources/native-agent-full');
  const worker=validateFullPiRuntimeDirectory(dir);

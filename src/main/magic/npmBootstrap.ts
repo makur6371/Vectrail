@@ -1,0 +1,28 @@
+/** Fixed npm 11.21.3 tarball bootstrap. Supports only the proven regular-file
+ * ustar format of this exact official, app-pinned npm artifact. Never invokes
+ * system tar/npm or extracts a user-supplied arbitrary archive. */
+import fs from 'node:fs';import path from 'node:path';import {createHash} from 'node:crypto';import {gunzipSync} from 'node:zlib';
+export interface NpmBootstrapExpected{version:string;engines:{node:string};sha512:string;sha256:string;archiveBytes:number;unpackedBytes:number;files:{path:string;size:number;sha256:string}[]}
+const canonicalPath=(p:string)=>process.platform==='win32'?path.resolve(p).toLowerCase():path.resolve(p);const sha=(b:Buffer)=>createHash('sha256').update(b).digest('hex');const maxArchive=16*1024*1024,maxRaw=80*1024*1024,maxFiles=10000,maxUnpacked=64*1024*1024;
+const utf8=new TextDecoder('utf-8',{fatal:true});const windowsReserved=/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+function safeParts(raw:string){const parts=raw.split('/');if(parts[0]!=='package'||parts.length<2||parts.some(x=>!x||x==='.'||x==='..'||x.endsWith('.')||x.endsWith(' ')||windowsReserved.test(x)||/[\\:\u0000-\u001f\u007f]/.test(x)))throw Error('Unsafe npm archive member');return parts.slice(1);}
+function field(b:Buffer){const end=b.indexOf(0);return utf8.decode(end<0?b:b.subarray(0,end));}
+function numberField(b:Buffer){const s=field(b).trim();if(!/^[0-7]+$/.test(s))throw Error('Invalid tar numeric field');const n=parseInt(s,8);if(!Number.isSafeInteger(n)||n<0)throw Error('Invalid tar numeric field');return n;}
+export function extractPinnedNpmBootstrap(archive:Buffer,destination:string,expected:NpmBootstrapExpected){
+ if(expected.version!=='11.21.3'||archive.length!==expected.archiveBytes||archive.length>maxArchive||sha(archive)!==expected.sha256||'sha512-'+createHash('sha512').update(archive).digest('base64')!==expected.sha512)throw Error('Official npm CLI bootstrap integrity mismatch');
+ if(expected.files.length>maxFiles||expected.unpackedBytes>maxUnpacked)throw Error('Bootstrap expected inventory exceeds bounds');const wanted=new Map(expected.files.map(f=>[f.path,f]));if(wanted.size!==expected.files.length)throw Error('Duplicate expected npm file');
+ const tar=gunzipSync(archive,{maxOutputLength:maxRaw});const rows:{path:string;data:Buffer}[]=[],names=new Set<string>(),spellings=new Map<string,string>(),kinds=new Map<string,string>();let off=0,total=0;
+ while(off+512<=tar.length){const h=tar.subarray(off,off+512);if(h.every(x=>x===0))break;
+  const sum=numberField(h.subarray(148,156)),copy=Buffer.from(h);copy.fill(32,148,156);if(copy.reduce((n,v)=>n+v,0)!==sum)throw Error('Tar checksum mismatch');
+  if(h[156]!==48&&h[156]!==0)throw Error('Unsupported npm tar member type'); // exact proven archive: regular files only
+  const magic=field(h.subarray(257,263));if(magic!=='ustar')throw Error('Unexpected npm archive format');
+  const prefix=field(h.subarray(345,500)),name=field(h.subarray(0,100));const parts=safeParts(prefix?prefix+'/'+name:name),rel=parts.join('/'),fold=rel.toLowerCase();if(names.has(fold))throw Error('Duplicate/case-colliding npm member');names.add(fold);
+  for(let i=1;i<=parts.length;i++){const p=parts.slice(0,i).join('/'),k=p.toLowerCase(),prior=spellings.get(k),kind=i===parts.length?'file':'directory';if(prior!==undefined&&prior!==p||kinds.has(k)&&kinds.get(k)!==kind)throw Error('Unsafe case or directory collision in npm archive');spellings.set(k,p);kinds.set(k,kind);}
+  const size=numberField(h.subarray(124,136)),start=off+512;if(size>16*1024*1024||start+size>tar.length||(total+=size)>maxUnpacked||rows.length>=maxFiles)throw Error('npm file size bound exceeded');const data=tar.subarray(start,start+size),f=wanted.get(rel);if(!f||f.size!==size||f.sha256!==sha(data))throw Error('npm member not in app-pinned inventory');rows.push({path:rel,data});off=start+Math.ceil(size/512)*512;
+ }
+ if(rows.length!==wanted.size||total!==expected.unpackedBytes||tar.length-off<1024||!tar.subarray(off).every(b=>b===0))throw Error('Incomplete or extra npm tar contents');
+ // All known bytes checked before creating the directory. No archive metadata
+ // modes/owners/mtime applied, no symbolic/hard links or external paths.
+ fs.mkdirSync(destination);try{for(const row of rows){const p=path.join(destination,row.path);fs.mkdirSync(path.dirname(p),{recursive:true,mode:0o700});fs.writeFileSync(p,row.data,{flag:'wx',mode:0o600});}if(!verifyPinnedNpmDirectory(destination,expected))throw Error('Extracted npm CLI inventory mismatch');const pkg=JSON.parse(fs.readFileSync(path.join(destination,'package.json'),'utf8'));if(pkg.name!=='npm'||pkg.version!==expected.version)throw Error('npm package metadata mismatch');return path.join(destination,'bin/npm-cli.js');}catch(e){fs.rmSync(destination,{recursive:true,force:true});throw e;}
+}
+export function verifyPinnedNpmDirectory(dir:string,e:NpmBootstrapExpected){try{const canonical=fs.realpathSync(dir);if(canonicalPath(canonical)!==canonicalPath(dir)||!fs.lstatSync(dir).isDirectory()||fs.lstatSync(dir).isSymbolicLink())return false;const wanted=new Map(e.files.map(f=>[f.path,f]));let count=0;const walk=(p:string)=>{for(const n of fs.readdirSync(p)){const f=path.join(p,n),rel=path.relative(dir,f).split(path.sep).join('/'),st=fs.lstatSync(f);if(st.isSymbolicLink())throw Error('link');if(st.isDirectory()){walk(f);continue;}const row=wanted.get(rel);if(!row||!st.isFile()||st.size!==row.size||sha(fs.readFileSync(f))!==row.sha256||++count>wanted.size)throw Error('file');}};walk(dir);return count===wanted.size&&wanted.has('bin/npm-cli.js');}catch{return false;}}
