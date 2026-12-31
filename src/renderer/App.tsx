@@ -62,6 +62,9 @@ import { AudioMixer } from './engine/audioMixer';
 import { useI18n } from './i18n';
 import { TitleBar } from './components/TitleBar';
 import { AgentStudioPanel } from './components/AgentStudioPanel';
+import { SpecialistCollaboration, useSpecialistCollaboration } from './components/SpecialistCollaboration';
+import { SpecialistTimelineOverlay } from './components/SpecialistTimelineOverlay';
+import { LinkedAgentDock } from './components/LinkedAgentDock';
 import { agentSelectionReady } from './components/AgentConnectionPicker';
 import { WorkspaceHome } from './components/WorkspaceHome';
 import { HomeWorkbench, useHomeWorkbench } from './components/HomeWorkbench';
@@ -202,6 +205,9 @@ export const App: React.FC = () => {
   const { locale, toggleLocale, L } = useI18n();
   const homeWorkbench=useHomeWorkbench();
   const [snap, setSnap] = useState<EditorSnapshot | null>(null);
+  const specialist=useSpecialistCollaboration(snap?.project.workspace?.id);
+  const [specialistOpen,setSpecialistOpen]=useState(false);
+  useEffect(()=>{if(specialist.group&&specialist.busy)setSpecialistOpen(true);},[specialist.group?.groupId,specialist.busy]);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [tool, setTool] = useState<'select' | 'cut'>('select');
   const [snapping, setSnapping] = useState(true);
@@ -281,6 +287,7 @@ export const App: React.FC = () => {
   const [agentReviewBeforeCommit, setAgentReviewBeforeCommit] = useState(false);
   const [agentDraftProject, setAgentDraftProject] = useState<Project | null>(null);
   const [agentSidebarCollapsed, setAgentSidebarCollapsed] = useState(false);
+  useEffect(()=>{if(agentSidebarCollapsed||workspaceMode!=='agent'||!specialistOpen)specialist.clearMarks();},[agentSidebarCollapsed,workspaceMode,specialistOpen]);
   const [agentChatWidth, setAgentChatWidth] = useState<number | null>(() => {
     try {
       const raw = localStorage.getItem('vectrail.agentChatWidth');
@@ -308,7 +315,7 @@ export const App: React.FC = () => {
   });
   const [agentMediaOpen, setAgentMediaOpen] = useState(false);
   const [agentInspectorOpen, setAgentInspectorOpen] = useState(false);
-  const [timelineCollapsed, setTimelineCollapsed] = useState(true);
+  const [timelineCollapsed, setTimelineCollapsed] = useState(false);
   const [recoveryInfo, setRecoveryInfo] = useState<RecoverySnapshotInfo | null>(null);
   const activeMagicRunIdRef = useRef<string | null>(null);
   const magicPhaseRef = useRef<'idle' | 'thinking' | 'showing'>('idle');
@@ -745,6 +752,7 @@ export const App: React.FC = () => {
   }, [snap?.playing, loop, shuttleRate]);
 
   const mutate = (fn: (p: Project) => void, recordHistory = true) => {
+    if(specialist.busy){showToast(L('请先处理专项协作草稿。','Resolve the specialist draft first.'),'info');return;}
     const cur = snapRef.current;
     if (!cur) return;
     const draft = JSON.parse(JSON.stringify(cur.project)) as Project;
@@ -1114,7 +1122,7 @@ export const App: React.FC = () => {
   }
 
   const selectedClip = snap.project.clips.find((c) => c.id === selectedIds[0]);
-  const displayProject = agentDraftProject ?? magicPreviewProj ?? snap.project;
+  const displayProject = specialist.preview ?? agentDraftProject ?? magicPreviewProj ?? snap.project;
 
   const changeWorkspaceMode = (nextMode: WorkspaceMode) => {
     setWorkspaceMode(nextMode);
@@ -1269,15 +1277,30 @@ export const App: React.FC = () => {
     }
   };
 
-  // btn-agent-toggle-all-panels is provided by the focused TitleBar menu.
-  const allAgentEditPanelsOpen = agentMediaOpen && agentInspectorOpen && !timelineCollapsed;
-  const immersivePreview = !agentMediaOpen && !agentInspectorOpen && timelineCollapsed && !resourceOpen;
+  // Watch mode is a view preference, not a different project or renderer.
+  // Keep manual drawer choices while watching and restore them on return.
+  const agentTimelineVisible = !agentSidebarCollapsed && !timelineCollapsed;
+  const mediaDrawerVisible = !agentSidebarCollapsed && agentMediaOpen;
+  const inspectorDrawerVisible = !agentSidebarCollapsed && (agentInspectorOpen || Boolean(resourceOpen && resourceSelection));
+  const allAgentEditPanelsOpen = mediaDrawerVisible && agentInspectorOpen && agentTimelineVisible;
+  const immersivePreview = agentSidebarCollapsed;
+  const agentTimelineHeight = Math.min(layout.timelineH,260,Math.max(150,Math.floor(window.innerHeight*.38)));
+  const toggleAgentWatchMode = () => {
+    setAgentSidebarCollapsed(v=>!v);
+    // Returning from watching always restores the core creation timeline.
+    setTimelineCollapsed(false);
+  };
+  // Also invoked by the focused TitleBar menu (btn-agent-toggle-all-panels).
   const toggleAllAgentEditPanels = () => {
     if (allAgentEditPanelsOpen) {
       setAgentMediaOpen(false);
       setAgentInspectorOpen(false);
-      setTimelineCollapsed(true);
+      // Close only the optional professional drawers. The creation
+      // timeline is now part of the base editing/Agent experience.
+      if(resourceOpen&&!resourceBusy)closeResourceBrowser();
+      setTimelineCollapsed(false);
     } else {
+      setAgentSidebarCollapsed(false);
       setAgentMediaOpen(true);
       setAgentInspectorOpen(true);
       setTimelineCollapsed(false);
@@ -2086,6 +2109,8 @@ export const App: React.FC = () => {
           }}
           onPreviewResource={(preset) => {
             changeWorkspaceMode('agent');
+            setAgentSidebarCollapsed(false);
+            setTimelineCollapsed(false);
             setAgentMediaOpen(true);
             setAgentInspectorOpen(true);
             setResourceOpen(true);
@@ -2096,11 +2121,18 @@ export const App: React.FC = () => {
         <div
           className="agent-workspace-frame flex-1 flex min-h-0 overflow-hidden p-2.5 gap-1.5"
           data-testid="agent-workspace"
+          data-view-mode={agentSidebarCollapsed?'watch':'create'}
           style={{ flexDirection: agentPreviewLeft ? 'row-reverse' : 'row' }}
         >
           <div className="agent-chat-dock flex shrink-0 h-full min-h-0" data-side={agentPreviewLeft ? 'right' : 'left'}
                data-collapsed={String(agentSidebarCollapsed)}>
           <AgentStudioPanel
+            specialistOpen={specialistOpen}
+            onOpenSpecialists={()=>{setSpecialistOpen(true);void refreshAgentProvider('cloud');}}
+            specialistPanel={<SpecialistCollaboration controller={specialist} project={snap.project} selectedIds={selectedIds} isDirty={snap.isDirty}
+              blocked={homeWorkbench.busy||!!agentDraftProject||!!magicPreviewProj||activeAgentSession?.status==='running'||activeAgentSession?.status==='waiting_approval'}
+              status={agentProviderStatuses.cloud} onRefresh={()=>void refreshAgentProvider('cloud')} onSettings={()=>{setSettingsInitialCategory('providers');setModal('settings');}}
+              onShowTimeline={()=>setTimelineCollapsed(false)} onClose={()=>setSpecialistOpen(false)}/>}
             project={displayProject}
             assets={displayProject.assets}
             selectedIds={selectedIds}
@@ -2137,7 +2169,7 @@ export const App: React.FC = () => {
                 }
               });
             }}
-            onSendTurn={(p, atts) => {if(homeWorkbench.busy){showToast(L('请先处理工作台当前任务。','Resolve the current Workbench task first.'),'info');return;}void handleAgentSendTurn(p, atts);}}
+            onSendTurn={(p, atts) => {if(specialist.busy){showToast(L('请先处理专项协作。','Resolve specialist team first.'),'info');return;}if(homeWorkbench.busy){showToast(L('请先处理工作台当前任务。','Resolve the current Workbench task first.'),'info');return;}void handleAgentSendTurn(p, atts);}}
             onCancelRun={() => {if(homeWorkbench.active)void homeWorkbench.stop();else void window.vectrail.agentCancelRun(activeAgentSession?.id);}}
             onResolveApproval={(sid, reqId, dec: AgentApprovalDecision) =>
               void window.vectrail.agentResolveApproval(sid, reqId, dec)
@@ -2148,7 +2180,7 @@ export const App: React.FC = () => {
             onOpenSettings={() => setModal('settings')}
             onImportMedia={() => void window.vectrail.importFilesDialog()}
             onSelectResultRef={handleAgentResultRef}
-            onToggleCollapse={() => setAgentSidebarCollapsed((v) => !v)}
+            onToggleCollapse={toggleAgentWatchMode}
           />
             <div
               onMouseDown={(e) => {
@@ -2189,9 +2221,11 @@ export const App: React.FC = () => {
           <div className="agent-preview-card relative flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden rounded-[20px]"
                data-immersive={immersivePreview ? 'true' : 'false'}
                style={{border:'1px solid var(--stroke)',background:'var(--panel)'}}>
-            {immersivePreview && agentDraftProject && <span className="absolute top-3 left-3 z-20 px-2 py-1 rounded text-[11px]"
+            {immersivePreview && (agentDraftProject||specialist.preview) && <span className="absolute top-3 left-3 z-20 px-2 py-1 rounded text-[11px]"
               style={{background:'var(--panel)',color:'var(--accent)'}}>{L('草稿预览','Draft preview')}</span>}
-            {!immersivePreview && <div
+            <LinkedAgentDock open={!immersivePreview} className="agent-linked-toolbar" testId="agent-creation-toolbar">
+              <div className="min-h-0 overflow-hidden">
+              <div
               className="px-3 py-1.5 flex items-center justify-between gap-x-3 gap-y-1 flex-wrap shrink-0 text-[11px]"
               style={{ background: 'var(--panel)', borderBottom: '1px solid var(--stroke)' }}
             >
@@ -2199,7 +2233,7 @@ export const App: React.FC = () => {
                 <span className="mono-num text-[10.5px] truncate" style={{ color: 'var(--text-dim)' }}>
                   {displayProject.width}×{displayProject.height} · {displayProject.fps}fps · {displayProject.clips.length} {L('片段', 'clips')}
                 </span>
-                {agentDraftProject && (
+                {(agentDraftProject||specialist.preview) && (
                   <span
                     className="px-1.5 py-0.5 rounded text-[10px] font-medium"
                     style={{ background: 'rgba(255, 74, 28, 0.14)', color: 'var(--accent)' }}
@@ -2220,10 +2254,11 @@ export const App: React.FC = () => {
                     color: allAgentEditPanelsOpen ? 'var(--accent)' : 'var(--text)',
                     border: `1px solid ${allAgentEditPanelsOpen ? 'var(--accent)' : 'var(--stroke)'}`,
                   }}
-                  title={L('一键展开或收起素材、属性与时间线三处手动剪辑区', 'Expand or collapse Media, Inspector, and Timeline together')}
+                  title={L('展开或收起素材与属性等专业剪辑区；基础时间线保持可见', 'Expand or collapse professional Media and Inspector while keeping the creation timeline')}
                 >
                   {allAgentEditPanelsOpen ? L('收起专业编辑','Hide tools') : L('专业编辑','Edit tools')}
                 </button>
+                {(agentMediaOpen||agentInspectorOpen||timelineCollapsed||resourceOpen)&&<>
                 <button
                   type="button"
                   onClick={() => setAgentMediaOpen((v) => !v)}
@@ -2267,14 +2302,17 @@ export const App: React.FC = () => {
                 >
                   {L('时间线','Timeline')}
                 </button>
+                </>}
               </div>
-            </div>}
+            </div>
+            </div>
+            </LinkedAgentDock>
 
             <div className="flex-1 flex min-h-0 overflow-hidden">
-              {agentMediaOpen && (
+              <LinkedAgentDock open={mediaDrawerVisible} className="agent-linked-side shrink-0 min-h-0" style={{'--agent-linked-size':'clamp(168px,16vw,224px)'} as React.CSSProperties} testId="agent-media-dock">
                 <div
                   data-testid="agent-media-panel"
-                  className="w-[clamp(168px,16vw,224px)] shrink-0 min-h-0 flex flex-col overflow-hidden"
+                  className="agent-linked-side-inner h-full shrink-0 min-h-0 flex flex-col overflow-hidden"
                   style={{ borderRight: '1px solid var(--stroke)', background: 'var(--panel)' }}
                 >
                   <div className="flex shrink-0 items-center gap-1 border-b px-2 py-1" style={{ borderColor: 'var(--stroke)' }}>
@@ -2321,7 +2359,7 @@ export const App: React.FC = () => {
                     </div>
                   )}
                 </div>
-              )}
+              </LinkedAgentDock>
               <div className="relative flex flex-1 min-w-0 min-h-0">
                 <ViewerScreen
                   project={displayProject}
@@ -2353,7 +2391,7 @@ export const App: React.FC = () => {
                   onToggleLoop={() => setLoop((l) => !l)}
                   onImport={() => void window.vectrail.importFilesDialog()}
                 />
-                {resourceOpen && resourceSelection && (
+                {!immersivePreview && resourceOpen && resourceSelection && (
                   <EditingResourceStage
                     key={resourceSelection.preset.id}
                     preset={resourceSelection.preset}
@@ -2365,8 +2403,8 @@ export const App: React.FC = () => {
                   />
                 )}
               </div>
-              {(agentInspectorOpen || (resourceOpen && resourceSelection)) && (
-                <div data-testid="agent-inspector-panel" className="shrink-0 min-h-0 overflow-hidden" style={{ borderLeft: '1px solid var(--stroke)' }}>
+              <LinkedAgentDock open={inspectorDrawerVisible} className="agent-linked-side shrink-0 min-h-0" style={{'--agent-linked-size':'252px'} as React.CSSProperties} testId="agent-inspector-dock">
+                <div data-testid="agent-inspector-panel" className="agent-linked-side-inner h-full shrink-0 min-h-0 overflow-hidden" style={{ borderLeft: '1px solid var(--stroke)' }}>
                   {resourceOpen && resourceSelection ? (
                     <EditingResourceSettings
                       preset={resourceSelection.preset}
@@ -2414,10 +2452,10 @@ export const App: React.FC = () => {
                   />
                   )}
                 </div>
-              )}
+              </LinkedAgentDock>
             </div>
 
-            {timelineCollapsed ? (!immersivePreview && (
+            {timelineCollapsed&&!immersivePreview && (
               <button type="button" onClick={() => setTimelineCollapsed(false)}
                 className="h-8 px-3 flex items-center justify-between shrink-0 text-[11px] vt-hover"
                 style={{background:'var(--panel)',borderTop:'1px solid var(--stroke)',color:'var(--text-dim)'}}
@@ -2425,8 +2463,9 @@ export const App: React.FC = () => {
                 <span>{L('时间线','Timeline')} · {displayProject.clips.length} {L('片段','clips')}</span>
                 <span className="mono-num">{formatTimecode(snap.playhead,displayProject.fps)} ↑</span>
               </button>
-            )) : (
-              <>
+            )}
+            <LinkedAgentDock open={agentTimelineVisible} className="agent-linked-timeline shrink-0 min-w-0" testId="agent-timeline-dock"
+              style={{'--agent-linked-size':`${agentTimelineHeight+4}px`} as React.CSSProperties}>
                 <div
                   onMouseDown={(e) => startSplitDrag('timeline', e)}
                   onDoubleClick={() => setLayout((prev) => ({ ...prev, timelineH: DEFAULT_LAYOUT.timelineH }))}
@@ -2448,11 +2487,12 @@ export const App: React.FC = () => {
                   skim={skim}
                   audioScrub={audioScrub}
                   zoomPx={zoomPx}
-                  height={Math.min(layout.timelineH, 260)}
+                  height={agentTimelineHeight}
                   copiedGrade={copiedGrade}
                   thumbs={snap.thumbs}
                   waveforms={snap.waveforms}
-                  agentCursor={snap.agentCursor}
+                  agentCursor={specialist.busy?undefined:snap.agentCursor}
+                  readOnly={specialist.busy}
                   onSetTool={setTool}
                   onToggleSnap={() => setSnapping((s) => !s)}
                   onToggleSticky={() => setSticky((s) => !s)}
@@ -2485,9 +2525,10 @@ export const App: React.FC = () => {
                   onReverseClip={(clipID) => mutate((p) => { reverseClipGroup(p, clipID); })}
                   onDetachAudio={(clipID) => mutate((p) => { detachAudioLinks(p, [clipID]); })}
                 />
-              </>
-            )}
+            </LinkedAgentDock>
           </div>
+          <SpecialistTimelineOverlay marks={specialist.marks} scope={specialist.preview?'draft':'live'} project={displayProject}
+            enabled={specialistOpen&&!agentSidebarCollapsed&&!timelineCollapsed&&!!specialist.group&&(specialist.group.status==='review'||specialist.group.status==='committed'||specialist.group.status==='save-required')}/>
         </div>
       ) : (
         <>
@@ -2725,7 +2766,8 @@ export const App: React.FC = () => {
         copiedGrade={copiedGrade}
         thumbs={snap.thumbs}
         waveforms={snap.waveforms}
-        agentCursor={snap.agentCursor}
+        agentCursor={specialist.busy?undefined:snap.agentCursor}
+        readOnly={specialist.busy}
         onSetTool={setTool}
         onToggleSnap={() => setSnapping((s) => !s)}
         onToggleSticky={() => setSticky((s) => !s)}

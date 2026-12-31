@@ -77,6 +77,9 @@ interface AgentStudioPanelProps {
   onToggleSide?: () => void;
   onToggleCollapse?: () => void;
   onClose?: () => void;
+  specialistPanel?: React.ReactNode;
+  specialistOpen?: boolean;
+  onOpenSpecialists?: () => void;
   suggestedPrompt?: string;
   onConsumeSuggestion?: () => void;
 }
@@ -88,6 +91,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
   playhead,
   width = 368,
   collapsed = false,
+  specialistPanel, specialistOpen=false, onOpenSpecialists,
   provider,
   providerStatuses,
   sessions,
@@ -258,7 +262,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
           style={{ color: 'var(--accent)' }}
           aria-expanded={!collapsed}
           aria-controls="agent-chat-content"
-          title={L('展开 Agent 对话面板', 'Expand Agent Panel')}
+          title={L('展开 Agent 对话面板 · 创作模式（恢复时间线）', 'Expand Agent Panel · Create mode (restore timeline)')}
         >
           <Sparkles size={15} />
         </button>
@@ -285,7 +289,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
       >
         <div className="flex items-center gap-1.5 min-w-0">
           <Sparkles size={13} style={{ color: 'var(--accent)' }} className="shrink-0" />
-          <button
+          {specialistOpen?<span className="text-[11.5px] font-semibold truncate">{L('协作会话','Team session')}</span>:<button
             type="button"
             onClick={() => { setSessionsOpen((v) => !v); setAgentOptionsOpen(false); }}
             aria-expanded={sessionsOpen}
@@ -298,17 +302,18 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
               {activeSession?.title || L('新剪辑会话', 'New Session')}
             </span>
             <ChevronDown size={11} className="shrink-0 opacity-70" />
-          </button>
+          </button>}
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
-          <button type="button" onClick={() => {setAgentOptionsOpen((v) => !v); setSessionsOpen(false);}}
+          {onOpenSpecialists&&!specialistOpen&&<button data-testid="btn-specialist-open" type="button" onClick={()=>{setSessionsOpen(false);setAgentOptionsOpen(false);onOpenSpecialists();}} className="vt-hover px-1.5 py-1 rounded text-[11px] font-medium" title={L('专项协作','Specialist team')}>{L('协作','Team')}</button>}
+          {!specialistOpen&&<button type="button" onClick={() => {setAgentOptionsOpen((v) => !v); setSessionsOpen(false);}}
                   aria-expanded={agentOptionsOpen}
                   className="vt-hover p-1.5 rounded"
                   style={{ color: reviewBeforeCommit ? 'var(--accent)' : 'var(--text-dim)' }}
                   title={L('对话选项','Chat options')} aria-label={L('对话选项','Chat options')}>
             <MoreHorizontal size={16}/>
-          </button>
+          </button>}
           {onToggleCollapse && (
             <button
               ref={collapseButtonRef}
@@ -318,7 +323,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
               aria-controls="agent-chat-content"
               className="vt-hover p-1 rounded"
               style={{ color: 'var(--text-dim)' }}
-              title={L('折叠面板', 'Collapse panel')}
+              title={L('折叠面板 · 观看模式（同时收起时间线）', 'Collapse panel · Watch mode (hide timeline)')}
             >
               {side === "right" ? <ChevronRight size={13}/> : <ChevronLeft size={13}/>}
             </button>
@@ -435,6 +440,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
         )}
       </div>
 
+      {specialistOpen&&specialistPanel?specialistPanel:<>
       <div className="flex-1 min-h-0 overflow-y-auto px-4 py-4 space-y-4">
         {items.length === 0 ? (
           <div className="min-h-[48%] flex flex-col items-center justify-center text-center px-3 gap-2">
@@ -988,6 +994,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
           </div>
         </div>
       </div>
+      </>}
       </aside>
     </div>
   );

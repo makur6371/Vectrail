@@ -96,6 +96,26 @@ try{
  await click(q('project-menu-current-all'));await click(q('project-details-current-all'));await mustWait(()=>exists(q('project-artifact-summary')),'project inventory');await shot('workspace-details');
  await click('[data-testid=project-workspace-dialog] button[aria-label="关闭"]');
  pass('actual workspace creation with six folders, stable rename and details inventory');
+ // New candidate's actual packaged project editor. This never authorizes a
+ // specialist or sends a real request. A separate Pi localhost source QA
+ // exercises the real group dispatch and review with synthetic-only fixtures.
+ await click(q('home-nav-home'));
+ await click('[data-testid=home-project-card-current] button');
+ await mustWait(()=>exists(q('agent-workspace')),'packaged project editor');
+ assert.equal(await ev('document.querySelector("[data-testid=agent-workspace]").dataset.viewMode'),'create');
+ assert.equal(await ev('document.querySelector("[data-testid=agent-timeline-dock]").dataset.open'),'true');
+ await click(q('btn-specialist-open'));
+ assert(await exists(q('specialist-prompt')));assert(!await exists(q('specialist-preparation')));
+ for(const [w,h] of [[1440,900],[910,680]]){await viewport(w,h);await sleep(200);assert.equal(await ev('document.querySelectorAll("[data-testid=specialist-prompt]").length'),1);assert(!await exists(q('specialist-preparation')));await shot('specialist-chat-'+w);}
+ await ev(`(()=>{const e=document.querySelector('[data-testid=specialist-prompt]');Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(e,'请优化声音与素材');e.dispatchEvent(new Event('input',{bubbles:true}));return true})()`);await sleep(100);
+ await click(q('specialist-prepare'));assert(await exists(q('specialist-preparation')));assert(await ev('document.querySelector("[data-testid=specialist-start]").disabled'));
+ assert(!(await ev('window.vectrail.specialistGetActive()')));await shot('specialist-no-authorization');
+ await click(q('specialist-prepare-back'));assert(!await exists(q('specialist-preparation')));
+ await viewport(1440,900);await click('[data-testid=agent-studio-panel] button[aria-controls=agent-chat-content]');
+ await mustWait(()=>ev('document.querySelector("[data-testid=agent-workspace]").dataset.viewMode==="watch"'),'watch mode');
+ assert.equal(await ev('document.querySelector("[data-testid=agent-timeline-dock]").dataset.open'),'false');
+ await click('[data-testid=agent-panel-collapsed] button');await mustWait(()=>ev('document.querySelector("[data-testid=agent-workspace]").dataset.viewMode==="create"'),'create mode');
+ assert.equal(await ev('document.querySelector("[data-testid=agent-timeline-dock]").dataset.open'),'true');pass('packaged specialist chat-first opt-in, no automatic model/scope approval, create/watch two-state layout');
  result.ok=true;
 }catch(e){console.error(e.stack||e);process.exitCode=1;result.ok=false;}
 finally{

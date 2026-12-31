@@ -1,3 +1,4 @@
+import { SpecialistWorkbench,type SpecialistRequest } from './magic/specialists/workbench';
 import { listProviderModels, cancelProviderModels } from './providerCatalog';
 import { listProviders, saveProvider, deleteProvider, selectProvider, bindNativeProvider, acquireNativeProvider, markProviderVerification, setProviderSecretStorage } from './providerProfiles';
 import { providerModelOptionId, type ProviderDraft } from '../shared/providerProfiles';
@@ -137,7 +138,8 @@ if (process.argv.includes('--mcp')) {
   // never starts a background worker or reads history at process startup.
   let workbench:SupervisorWorkbench|undefined;
   let workbenchLease=false;
-  const assertNoWorkbench=()=>{if(workbenchLease||workbench?.isBusy())throw Error('Finish or stop the Workbench task before changing this project.');};
+  let specialistWorkbench:SpecialistWorkbench|undefined;
+  const assertNoWorkbench=()=>{if(workbenchLease||workbench?.isBusy()||specialistWorkbench?.isBusy())throw Error('Finish or stop the Workbench task before changing this project.');};
   const workbenchHostIdle=()=>!workbenchLease&&!store.isDirty&&!agentManager.hasWorkspaceLock()&&!hasActiveMagicRun()&&!store.replayCapture.active&&!store.exports.list().some(x=>x.status==='waiting'||x.status==='running');
   const getWorkbench=()=>{if(workbench)return workbench;
   const host:{isIdle:()=>boolean;prepareForSession:(target:import('../shared/projectWorkspace').ProjectWorkspaceRef)=>void;acquire:(target:import('./magic/supervisor/dispatchBridge').WorkspaceTarget)=>import('./magic/supervisor/dispatchBridge').WorkspaceGuard}={
@@ -1112,6 +1114,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
       (input.selectedWorkspaceId!==undefined&&typeof input.selectedWorkspaceId!=='string')||
       typeof input.allowCreate!=='boolean'||typeof input.allowBrief!=='boolean'||typeof input.allowHandoff!=='boolean'||(input.allowReferenceImport!==undefined&&typeof input.allowReferenceImport!=='boolean'))throw Error('Invalid workbench request');
     if(input.allowReferenceImport&&(!input.selectedWorkspaceId||!extractUserSourceUrls(input.prompt).length))throw Error('Reference import requires selected project and the literal HTTPS URL.');
+    if(specialistWorkbench?.isBusy())throw Error('Finish specialist workbench first');
     const wb=getWorkbench(),home=wb.getHomeSession(input.sessionId);
     if(!home||wb.isBusy())throw Error('Workbench is unavailable or busy.');
     const workspaceName=input.selectedWorkspaceId?projectWorkspaces.resolveProject(input.selectedWorkspaceId).displayName:input.allowCreate?'One new project in the default Vectrail workspace directory':'No selected project';
@@ -1122,6 +1125,50 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   });
   registerWorkbench('review',(taskId:string,decision:'commit'|'discard')=>{if(decision!=='commit'&&decision!=='discard')throw Error('Invalid review decision');return getWorkbench().review(taskId,decision);});
   registerWorkbench('stop',(sessionId:string)=>getWorkbench().stop(sessionId));
+  // Separate opt-in specialist group; regular project Agent turns do not launch
+  // these roles. Shares the same main process resource lease.
+  const getSpecialists=()=>{
+    if(specialistWorkbench)return specialistWorkbench;
+    const idle=()=>workbenchHostIdle()&&!workbench?.isBusy();
+    specialistWorkbench=new SpecialistWorkbench(store,projectWorkspaces,agentManager,{
+      isIdle:idle,
+      acquire:()=>{if(!idle())throw Error('Another edit is active');workbenchLease=true;return()=>{workbenchLease=false;};},
+      approve:async(input,binding)=>{
+        if(!mainWindow||mainWindow.isDestroyed()||!mainWindow.isVisible())return false;
+        const target=projectWorkspaces.resolveProject(input.workspaceId);
+        const choice=await dialog.showMessageBox(mainWindow,{type:'warning',title:'Run specialist group',message:'Authorize the selected role agents on this provider?',defaultId:0,cancelId:0,buttons:['Cancel','Run selected roles'],
+          detail:['Project: '+target.displayName,'Provider: '+binding.providerId,'Model: '+binding.model,'Roles: '+input.roles.join(', '),
+            'Approved clips: '+input.clipIds.length+'; approved assets: '+input.assetIds.length,
+            input.userBrief?'User request (sent to selected roles; do not include secrets): '+input.userBrief.slice(0,280)+(input.userBrief.length>280?'…':''):'No additional user request.',
+            'Maximum workers: '+input.maxParallel+'; total specialist attempts: '+input.maxTasks,
+            'Each role sends only its own selected facts. Up to 12 model requests per worker; actual billing depends on provider.',
+            'No fallback, no automatic retry; all edits require separate review.'].join('\n')});
+        return choice.response===1;
+      }
+    },getCacheDir('SpecialistWorkbench'));
+    specialistWorkbench.onEvent(event=>{if(mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('vectrail:specialist-event',event);});
+    return specialistWorkbench;
+  };
+  const registerSpecialist=(name:string,handler:(...args:any[])=>unknown)=>ipcMain.handle('vectrail:specialist-'+name,(event,...args)=>{
+    if(!mainWindow||event.sender!==mainWindow.webContents||event.senderFrame!==mainWindow.webContents.mainFrame)throw Error('Only editor may control specialist group');
+    return handler(...args);
+  });
+  registerSpecialist('start',(input:SpecialistRequest)=>getSpecialists().start(input));
+  registerSpecialist('list',(workspaceId:string)=>getSpecialists().list(workspaceId));
+  registerSpecialist('get-active',()=>getSpecialists().getActive());
+  registerSpecialist('get-preview',(groupId:string)=>getSpecialists().getPreview(groupId));
+  registerSpecialist('stop',(groupId:string)=>getSpecialists().stop(groupId));
+  registerSpecialist('review',async(groupId:string,planId:string,revision:string,decision:'commit'|'discard')=>{
+    if(decision!=='commit'&&decision!=='discard')throw Error('Invalid review decision');
+    const sw=getSpecialists(), active=sw.getActive();
+    if(!active||active.groupId!==groupId||active.plan?.planId!==planId||active.revision!==revision||active.status!=='review')throw Error('No matching specialist draft');
+    if(decision==='commit'){
+      const result=await dialog.showMessageBox(mainWindow!,{type:'question',title:'Commit specialist draft',message:'Apply and save reviewed specialist edits?',detail:'Operations: '+active.plan.operations.length+'; Project: '+projectWorkspaces.resolveProject(active.workspaceId).displayName,buttons:['Cancel','Apply and save'],defaultId:0,cancelId:0});
+      if(result.response!==1)return active;
+    }
+    return sw.review(groupId,planId,revision,decision);
+  });
+
   ipcMain.handle('vectrail:agent-cancel-run', (_e, sessionId?: string) =>
     agentManager.cancelActiveRun(sessionId)
   );

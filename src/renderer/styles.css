@@ -270,3 +270,52 @@ input[type="checkbox"] {
 @media (prefers-reduced-motion: reduce) {
   .agent-preview-card[data-immersive="true"] .viewer-transport { transition: none; }
 }
+
+/* Creator/watch use the same clock and easing as the existing chat dock.
+   The video stays in its stable flex viewport; no canvas size/backing or
+   decoder state changes. Closing content remains clipped during motion,
+   then unmounts via LinkedAgentDock to avoid idle timeline rendering. */
+.agent-workspace-frame {
+  --agent-dock-duration: 240ms;
+  --agent-dock-easing: cubic-bezier(.2,.75,.25,1);
+}
+.agent-linked-timeline, .agent-linked-side {
+  --agent-dock-progress: 1;
+  transition: --agent-dock-progress var(--agent-dock-duration) var(--agent-dock-easing);
+  overflow: hidden;
+}
+.agent-linked-timeline { height: calc(var(--agent-linked-size) * var(--agent-dock-progress)); }
+.agent-linked-side { width: calc(var(--agent-linked-size) * var(--agent-dock-progress)); }
+.agent-linked-side-inner { width: var(--agent-linked-size); }
+.agent-linked-timeline[data-open="false"], .agent-linked-side[data-open="false"] {
+  --agent-dock-progress: 0;
+  pointer-events: none;
+}
+.agent-linked-toolbar {
+  display: grid;
+  grid-template-rows: minmax(0,1fr);
+  flex-shrink: 0;
+  overflow: hidden;
+  transition: grid-template-rows var(--agent-dock-duration) var(--agent-dock-easing);
+}
+.agent-linked-toolbar[data-open="false"] {
+  grid-template-rows: minmax(0,0fr);
+  pointer-events: none;
+}
+/* Keep playback transport in the same overlay position in both modes so its
+   30px normal-flow height never jumps during the synchronized resize. */
+.agent-preview-card .vectrail-viewer { position: relative; }
+.agent-preview-card .viewer-stage {
+  --agent-dock-progress: 1;
+  padding-bottom: calc(16px + 44px * var(--agent-dock-progress));
+  transition: --agent-dock-progress var(--agent-dock-duration) var(--agent-dock-easing);
+}
+.agent-preview-card[data-immersive="true"] .viewer-stage { --agent-dock-progress: 0; }
+.agent-preview-card .viewer-resolution-label { display: none; }
+.agent-preview-card .viewer-transport {
+  position: absolute; bottom: 8px; left: 8px; right: 8px; z-index: 15;
+  border: 1px solid var(--stroke); border-radius: 12px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .agent-linked-toolbar, .agent-linked-timeline, .agent-linked-side, .agent-preview-card .viewer-stage { transition: none !important; }
+}

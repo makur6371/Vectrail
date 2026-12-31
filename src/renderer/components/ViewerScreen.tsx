@@ -307,7 +307,7 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
       style={{ background: 'var(--bg)' }}
     >
       <div
-        className={`flex-1 relative flex p-4 min-h-0 ${viewerZoom ? 'overflow-auto items-start justify-start' : 'overflow-hidden items-center justify-center'}`}
+        className={`viewer-stage flex-1 relative flex p-4 min-h-0 ${viewerZoom ? 'overflow-auto items-start justify-start' : 'overflow-hidden items-center justify-center'}`}
       >
         {!hasClips && !activeSource && project.assets.length === 0 ? (
           readOnly ? (

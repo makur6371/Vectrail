@@ -1,3 +1,4 @@
+import type { SpecialistRequest,GroupRecord,GroupEvent } from '../main/magic/specialists/workbench';
 import type { HomeSession, WorkbenchInput, WorkbenchResult, WorkbenchEvent } from '../main/magic/supervisor/workbench';
 import type { AgentTask } from '../main/magic/supervisor/kernel';
 import type { ProjectCreateRequest, ProjectRenameRequest, ProjectLifecycleContext, ProjectWorkspaceRef, WorkspaceArtifactIndex } from '../shared/projectWorkspace';
@@ -204,6 +205,14 @@ export interface VectrailBridgeAPI {
   workbenchSend: (input:WorkbenchInput)=>Promise<WorkbenchResult>;
   workbenchReview: (taskId:string,decision:'commit'|'discard')=>Promise<AgentTask>;
   workbenchStop: (sessionId:string)=>Promise<boolean>;
+  specialistStart:(input:SpecialistRequest)=>Promise<GroupRecord|undefined>;
+  specialistList:(workspaceId:string)=>Promise<GroupRecord[]>;
+  specialistGetActive:()=>Promise<GroupRecord|undefined>;
+  specialistGetPreview:(groupId:string)=>Promise<Project|undefined>;
+  specialistStop:(groupId:string)=>Promise<boolean>;
+  specialistReview:(groupId:string,planId:string,revision:string,decision:'commit'|'discard')=>Promise<GroupRecord>;
+  onSpecialistEvent:(callback:(event:GroupEvent)=>void)=>()=>void;
+
   agentCancelRun: (sessionId?: string) => Promise<boolean>;
   agentResolveApproval: (sessionId: string, requestId: string, decision: AgentApprovalDecision) => Promise<boolean>;
   agentCommitDraft: (sessionId: string) => Promise<{ ok: boolean; message: string; snapshot: EditorSnapshot }>;
@@ -453,6 +462,14 @@ const api: VectrailBridgeAPI = {
   workbenchSend:input=>ipcRenderer.invoke('vectrail:workbench-send',input),
   workbenchReview:(id,decision)=>ipcRenderer.invoke('vectrail:workbench-review',id,decision),
   workbenchStop:id=>ipcRenderer.invoke('vectrail:workbench-stop',id),
+  specialistStart:input=>ipcRenderer.invoke('vectrail:specialist-start',input),
+  specialistList:id=>ipcRenderer.invoke('vectrail:specialist-list',id),
+  specialistGetActive:()=>ipcRenderer.invoke('vectrail:specialist-get-active'),
+  specialistGetPreview:id=>ipcRenderer.invoke('vectrail:specialist-get-preview',id),
+  specialistStop:id=>ipcRenderer.invoke('vectrail:specialist-stop',id),
+  specialistReview:(id,planId,revision,decision)=>ipcRenderer.invoke('vectrail:specialist-review',id,planId,revision,decision),
+  onSpecialistEvent:cb=>{const listener=(_e:Electron.IpcRendererEvent,event:GroupEvent)=>cb(event);ipcRenderer.on('vectrail:specialist-event',listener);return()=>ipcRenderer.removeListener('vectrail:specialist-event',listener);},
+
   agentCancelRun: (sessionId) =>
     ipcRenderer.invoke('vectrail:agent-cancel-run', sessionId),
   agentResolveApproval: (sessionId, requestId, decision) =>

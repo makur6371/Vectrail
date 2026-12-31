@@ -49,8 +49,7 @@ if(await evalJS('!!document.querySelector("[data-testid=workspace-home]")')){awa
 const menuClick=async(q)=>{await click('[data-testid=btn-titlebar-more]');await click(q)};
 assert.equal(await evalJS("document.querySelector('[data-testid=titlebar]').querySelectorAll('button').length"),5,'focused titlebar contains only back, more and window controls');
 assert(await evalJS("!document.querySelector('[data-testid=btn-save-project]') && !document.querySelector('[data-testid=btn-export]')"),'file operations must not be visible by default');
-assert(await evalJS("document.querySelector('.agent-preview-card').dataset.immersive==='true'"),'default preview is immersive');
-assert(!await evalJS("document.querySelector('.viewer-resolution-label') && getComputedStyle(document.querySelector('.viewer-resolution-label')).display!=='none'"),'resolution overlay hidden');
+assert(await evalJS("document.querySelector('[data-testid=agent-workspace]').dataset.viewMode==='create' && !!document.querySelector('[data-testid=timeline-panel]')"),'default creator has a timeline');
 
 await rpc('set_sequence',{width:1920,height:1080,fps:30});
 await rpc('add_solid',{color:'#172C34',start:0,duration:3,track:'V1'});
@@ -69,6 +68,8 @@ await capture('06-agent-portrait');
 await evalJS("Array.from(document.querySelectorAll('[data-testid=agent-studio-panel] button')).find(b=>b.title.includes('Collapse panel')||b.title.includes('折叠面板')).click()");await sleep(400);
 let collapsed=await measure();console.log('collapsed',collapsed);
 assert(collapsed.collapsed && collapsed.preview.w>portrait.preview.w+200);
+assert(await evalJS("document.querySelector('.agent-preview-card').dataset.immersive==='true' && !document.querySelector('[data-testid=timeline-panel]')"),'watching hides and releases timeline');
+assert(!await evalJS("document.querySelector('.viewer-resolution-label') && getComputedStyle(document.querySelector('.viewer-resolution-label')).display!=='none'"),'resolution overlay hidden while watching');
 await capture('07-agent-collapsed');
 await click('[data-testid=agent-panel-collapsed] button');
 await menuClick('[data-testid=btn-agent-toggle-all-panels]');
@@ -83,6 +84,7 @@ assert(Math.abs(narrow.canvas.w/narrow.canvas.h-9/16)<.04,'narrow ratio');
 assert(await evalJS("(()=>{const outer=document.querySelector('[data-testid=agent-media-panel]')?.getBoundingClientRect();const inner=document.querySelector('[data-testid=library-panel]')?.getBoundingClientRect();return !!outer&&!!inner&&inner.width<=outer.width+1})()"),'media library should fit within its drawer');
 await capture('09-agent-narrow');
 await menuClick('[data-testid=btn-agent-toggle-all-panels]');
+assert(await evalJS("!!document.querySelector('[data-testid=timeline-panel]')"),'closing optional professional panels keeps basic timeline');
 await capture('10-agent-narrow-focus');
 await click('[data-testid=btn-titlebar-more]');
 assert(await evalJS("!!document.querySelector('[data-testid=btn-command-palette]')"));
