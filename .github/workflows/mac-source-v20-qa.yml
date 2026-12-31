@@ -43,6 +43,10 @@ jobs:
         with:
           path: qa-cache/intel-ffmpeg-downloads
           key: evermeet-macos-x64-ffmpeg-9.1-signed-9962f7b3-fe81b028-v1
+      - name: Require previously verified exact Intel archive cache (no new upstream request)
+        if: runner.os == 'macOS' && matrix.arch == 'x64'
+        shell: bash
+        run: test "${{ steps.intel-ffmpeg-cache.outputs.cache-hit }}" = "true"
       - name: Verify signed Intel FFmpeg 9.1 (bounded, cooldown enforced)
         if: runner.os == 'macOS' && matrix.arch == 'x64'
         timeout-minutes: 7
