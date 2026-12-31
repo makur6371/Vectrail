@@ -1,0 +1,195 @@
+// Non-install unpacked zip review. Actual native executable + disposable default profile; never claims installer/uninstall. All project/model data synthetic.
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import http from 'node:http';
+import {spawn,spawnSync,execFile} from 'node:child_process';
+import {promisify} from 'node:util';
+import assert from 'node:assert/strict';
+import {fileURLToPath} from 'node:url';
+const exec=promisify(execFile),[exeArg,qaArg]=process.argv.slice(2);
+assert(process.platform==='win32'&&process.env.GITHUB_ACTIONS==='true'&&process.env.RUNNER_ENVIRONMENT==='github-hosted'&&process.env.RUNNER_OS==='Windows'&&process.env.GITHUB_REF==='refs/heads/qa/v20-new-home-review-20261231'&&process.env.VECTRAIL_UNPACKED_REVIEW_QA==='1','Hosted, dedicated non-install QA only');
+assert(!process.env.VECTRAIL_CACHE_DIR&&!process.env.EDITROOM_CACHE_DIR,'No cache override for genuine fresh native profile');
+const qa=path.resolve(qaArg),profile=path.join(process.env.APPDATA,'Vectrail'),exe=path.resolve(exeArg),receipt=path.join(qa,'synthetic-fixture.json');assert(!fs.existsSync(profile),'Prior default profile exists; no cleanup or overwrite');
+const samePath=(a,b)=>path.resolve(a).toLowerCase()===path.resolve(b).toLowerCase();
+assert(samePath(profile,path.join(process.env.APPDATA,'Vectrail')),'Must use actual default AppData profile');
+const qaRel=path.relative(path.resolve(process.cwd(),'qa-cache'),qa);
+assert(qaRel==='unpacked-review-execution'&&samePath(exe,path.join(qa,'payload','Vectrail.exe')),'Unexpected extracted review payload path');
+assert(samePath(fs.realpathSync(qa),qa),'QA path must not be a link');
+const admission=path.join(profile,'.vectrail-writer-admission-v1'),legacyPrompt='Legacy actual saved Magic history marker',legacyTitle='LEGACY INSTALL QA',legacyTemplate='nsis-legacy-template',modernTemplate='nsis-v20-template',legacyModel='legacy-local-fixture',modernModel='nsis-local-fixture'; // all keys below are fake
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+const hash=file=>crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+const read=file=>JSON.parse(fs.readFileSync(file,'utf8'));
+const state={key:'FAKE-UNPACKED-'+crypto.randomUUID(),legacyKey:'unused-synthetic',legacyAsrKey:'unused-synthetic',mockPort:49173,project:path.join(qa,'project','portable-review.vectrail'),media:path.join(qa,'project','source.mp4')};
+const settingsPath=path.join(profile,'Config/settings.json'),templatePath=path.join(profile,'Templates/user-templates.json'),shortcutsPath=path.join(profile,'Config/shortcuts.json');
+function saveState(){fs.writeFileSync(receipt,JSON.stringify(state),{mode:0o600})}
+function sameFile(file,expected,label){assert(fs.existsSync(file),label+' missing');assert(hash(file)===expected,label+' bytes changed')}
+function projectPreserved(){sameFile(state.project,state.legacyProjectHash,'Original project');sameFile(state.media,state.mediaHash,'Original media')}
+function snapshotDurable(){
+ const result={};
+ const add=(rel)=>{const file=path.join(profile,rel);assert(fs.existsSync(file),'Required durable file missing');const st=fs.lstatSync(file);assert(st.isFile()&&!st.isSymbolicLink());result[rel.split(path.sep).join('/')]=hash(file)};
+ add('Config/settings.json');add('Config/shortcuts.json');add('Templates/user-templates.json');
+ const prefs=path.join(profile,'Config','ui-preferences.json');if(fs.existsSync(prefs))add('Config/ui-preferences.json');
+ const root=path.join(profile,'AgentSessions','durable-v1');assert(fs.existsSync(root),'Native session archive absent');
+ add('AgentSessions/durable-v1/migration-complete.json');add('AgentSessions/durable-v1/index.json');
+ const pages=fs.readdirSync(path.join(root,'pages')).filter(x=>/^session-page-[0-9a-f]{64}\.json$/.test(x));assert(pages.length>0,'No durable native session page');
+ for(const n of pages)add('AgentSessions/durable-v1/pages/'+n);
+ return result;
+}
+function checkDurable(){for(const [name,sha]of Object.entries(state.durable??{}))sameFile(path.join(profile,name),sha,'Preserved '+name);assert(Object.keys(state.durable??{}).length>=6)}
+function assertAdmissionEmpty(){if(fs.existsSync(admission)){assert.deepEqual(fs.readdirSync(admission),[],'Admission record must naturally clear')};assert(!fs.existsSync(state.project+'.lock'),'Saved project lock still present')}
+const alive=pid=>{try{process.kill(pid,0);return true}catch(e){if(e.code==='ESRCH')return false;throw e}};
+async function until(fn,ms,label){const deadline=Date.now()+ms;while(Date.now()<deadline){if(await fn())return;await wait(150)}throw Error(label)}
+async function app(isLegacy,fn){
+ assert(!isLegacy&&fs.existsSync(exe)&&samePath(fs.realpathSync(exe),exe));assertAdmissionEmpty();
+ for(const port of [47786,47920])await new Promise((resolve,reject)=>{const probe=http.createServer();probe.once('error',reject);probe.listen(port,'127.0.0.1',()=>probe.close(resolve));});
+ const env={...process.env,VECTRAIL_CDP_PORT:'47786',VECTRAIL_MCP_PORT:'47920',VECTRAIL_SKIP_CLOSE_PROMPT:'1',VECTRAIL_DISABLE_A11Y:'1'};
+ assert(!env.VECTRAIL_CACHE_DIR&&!env.EDITROOM_CACHE_DIR);
+ let ws,child,closed=false,exited=false,exitCode,signal,spawnError;
+ // Installed app itself; no portable launcher, no executable redirection, no isolated userdata.
+ child=spawn(exe,[...(fs.existsSync(state.project)?[state.project]:[])],{env,stdio:['ignore','ignore','ignore'],windowsHide:false});
+ child.on('exit',(code,sig)=>{exited=true;exitCode=code;signal=sig});child.on('error',e=>{spawnError=e});
+ try{
+  let targets;
+  await until(async()=>{if(exited||spawnError)throw Error('Installed app failed before CDP');try{targets=await(await fetch('http://127.0.0.1:47786/json/list',{signal:AbortSignal.timeout(900)})).json();return targets.some(x=>x.type==='page'&&x.webSocketDebuggerUrl)}catch{return false}},75000,'Actual renderer unavailable');
+  const exact=path.join(path.dirname(exe),'resources','app.asar','dist','index.html');const verified=targets.filter(x=>{try{return x.type==='page'&&samePath(fileURLToPath(x.url),exact)&&!!x.webSocketDebuggerUrl}catch{return false}});assert.equal(verified.length,1,'Expected exact real extracted app renderer');const wsUrl=new URL(verified[0].webSocketDebuggerUrl);assert(wsUrl.protocol==='ws:'&&['127.0.0.1','localhost','[::1]'].includes(wsUrl.hostname)&&Number(wsUrl.port)===47786);ws=new WebSocket(verified[0].webSocketDebuggerUrl);await new Promise((r,j)=>{ws.onopen=r;ws.onerror=j});
+  let id=0;const pending=new Map();
+  ws.onmessage=e=>{const m=JSON.parse(e.data);if(m.id&&pending.has(m.id)){const p=pending.get(m.id);pending.delete(m.id);m.error?p.reject(Error('CDP command failed')):p.resolve(m.result)}};
+  function send(method,params={}){return new Promise((resolve,reject)=>{const n=++id;pending.set(n,{resolve,reject});ws.send(JSON.stringify({id:n,method,params}));setTimeout(()=>{if(pending.delete(n))reject(Error('CDP timed out: '+method))},90000).unref()})}
+  const evaluate=async expression=>{const r=await send('Runtime.evaluate',{expression,awaitPromise:true,returnByValue:true});if(r.exceptionDetails)throw Error('Installed app renderer operation failed');return r.result.value};
+  await until(async()=>{try{return await evaluate('!!window.vectrail&&!!document.body&&document.body.children.length>0')}catch{return false}},30000,'Actual preload missing');
+  await until(()=>{try{const entries=fs.readdirSync(admission);if(entries.length!==1)return false;const owner=read(path.join(admission,entries[0]));return owner.kind==='desktop'&&owner.pid===child.pid&&alive(owner.pid)}catch{return false}},15000,'Exact extracted executable does not own native default writer');
+  const call=(name,...args)=>evaluate('window.vectrail['+JSON.stringify(name)+'](...'+JSON.stringify(args)+')');
+  let rpcId=0;
+  const rpc=async(name,args={})=>{const res=await fetch('http://127.0.0.1:47920/mcp',{method:'POST',headers:{'content-type':'application/json','x-vectrail-client':'NSIS Synthetic QA'},body:JSON.stringify({jsonrpc:'2.0',id:++rpcId,method:'tools/call',params:{name,arguments:args}}),signal:AbortSignal.timeout(90000)});assert(res.ok,'Actual MCP HTTP failed');const v=await res.json();assert(!v.error&&!v.result?.isError,'Actual MCP tool failed: '+name);return v.result?.content??[]};
+  // Wait for actual main server; never assert based only on a listening port.
+  await until(async()=>{try{const res=await fetch('http://127.0.0.1:47920/mcp',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:0,method:'tools/list',params:{}}),signal:AbortSignal.timeout(900)});const v=await res.json();return v.result?.tools?.some(t=>t.name==='get_project')}catch{return false}},30000,'Actual MCP service unavailable');
+  if(!isLegacy){
+   const bridge=path.join(profile,'Runtime','vectrail-mcp-bridge.js');
+   const sidecar=JSON.parse(fs.readFileSync(path.join(profile,'Runtime','mcp-port.json'),'utf8'));
+   assert.equal(sidecar.port,47920);assert.match(sidecar.runtimeId,/^[0-9a-f]{32}$/);
+   assert(fs.lstatSync(bridge).isFile()&&!fs.lstatSync(bridge).isSymbolicLink());
+   const bridgeEnv={...env,VECTRAIL_MCP_CLIENT:'NSIS Synthetic copied bridge QA'};
+   delete bridgeEnv.VECTRAIL_MCP_DRAFT_CAPABILITY_FILE;
+   const result=spawnSync(process.execPath,[bridge],{env:bridgeEnv,encoding:'utf8',windowsHide:true,timeout:30000,input:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/list',params:{}})+'\n'});
+   assert.equal(result.status,0,result.error?.message??result.stderr);
+   const reply=JSON.parse(result.stdout.trim());assert(!reply.error&&reply.result?.tools?.some(x=>x.name==='get_project'));
+   console.log('PASS actual installed standalone copied bridge Node tool catalog (active-profile runtime identity)');
+  }
+  const snapshot=()=>call('getSnapshot');
+  const preview=async()=>{
+   // Existing project open is a native IPC; ensure actual timeline frame and renderer canvas.
+   await call('setPlayhead',1);await wait(500);
+   if(!await evaluate('!![...document.querySelectorAll("canvas")].find(c=>c.width>0&&c.height>0&&c.getBoundingClientRect().width>0)')){
+    await evaluate('(()=>{const e=document.querySelector("[data-testid=btn-home-open-timeline]");if(e)e.click();return true})()');await wait(400);
+    await evaluate('(()=>{const e=document.querySelector("[data-testid=btn-mode-agent]");if(e)e.click();return true})()');await wait(400);
+   }
+   const frame=await rpc('get_frame',{time:1});assert(frame.some(x=>{if(x.type!=='image'||typeof x.data!=='string')return false;const bytes=Buffer.from(x.data,'base64');return bytes.length>100&&((bytes[0]===0xff&&bytes[1]===0xd8)||(bytes[0]===0x89&&bytes[1]===0x50))}),'Actual decoded frame image missing');
+   const shot=await send('Page.captureScreenshot',{format:'png'});assert(Buffer.from(shot.data,'base64').length>1000,'No actual renderer screenshot');
+   console.log('PASS actual installed renderer and timeline frame');
+  };
+  await fn({call,rpc,snapshot,evaluate,preview});
+  assert(await evaluate('window.vectrail.getSnapshot().then(s=>s.isDirty===false)'), 'Fixture project must be saved before normal exit');
+  const owners=fs.existsSync(admission)?fs.readdirSync(admission):[];
+  let ownerPid;
+  if(!isLegacy){assert.equal(owners.length,1,'Expected one actual default-root writer');const name=owners[0];assert(/^writer-[-a-f0-9]{36}\.json$/.test(name));const owner=read(path.join(admission,name));assert(owner.kind==='desktop'&&owner.pid>0&&alive(owner.pid));ownerPid=owner.pid}
+  await Promise.race([evaluate('window.vectrail.closeWindow();true').catch(()=>false),wait(3000)]);
+  await until(()=>exited,90000,'Installed app did not close normally');assert(exitCode===0&&signal===null,'Installed app abnormal exit');
+  if(ownerPid)await until(()=>!alive(ownerPid),15000,'Desktop writer process still live');
+  await until(()=>{try{assertAdmissionEmpty();return true}catch{return false}},15000,'Admission or project lock did not release');
+  closed=true;console.log('PASS real normal installed app exit; actual default profile admission naturally cleared');
+ }finally{try{ws?.close()}catch{};if(!closed&&!exited){try{await exec(path.join(process.env.SystemRoot,'System32','taskkill.exe'),['/PID',String(child.pid),'/T','/F'],{windowsHide:true,timeout:5000})}catch{/* test fails; no lock removal */}}}
+}
+async function withMock(fn){
+ let calls=0,authorized=0,unexpected=false;
+ const server=http.createServer(async(req,res)=>{try{let raw='';for await(const chunk of req){raw+=String(chunk);if(raw.length>512000){res.writeHead(413).end();return}}
+   calls++;if(req.method!=='POST'||req.url!=='/v1/chat/completions'||req.headers.authorization!=='Bearer '+state.key){unexpected=true;res.writeHead(401).end();return}
+   authorized++;const body=JSON.parse(raw);if(body.model!==modernModel){unexpected=true;res.writeHead(400).end();return}
+   res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-cache','Connection':'keep-alive'});
+   const emit=(delta,finish_reason=null)=>res.write('data: '+JSON.stringify({id:'nsis-local',object:'chat.completion.chunk',created:1,model:modernModel,choices:[{index:0,delta,finish_reason}]})+'\n\n');
+   emit({role:'assistant',content:'Synthetic NSIS local session ready.'});emit({},'stop');res.end('data: [DONE]\n\n')
+  }catch{unexpected=true;res.writeHead(400).end()}});
+ await new Promise((r,j)=>{server.once('error',j);server.listen(state.mockPort,'127.0.0.1',r)});
+ try{await fn(()=>calls);assert(calls>0&&authorized===calls&&!unexpected,'Real loopback model authentication was not verified');console.log('PASS synthetic loopback model Authorization matched (value not logged)')}
+ finally{server.closeAllConnections();await new Promise(r=>server.close(r))}
+}
+
+async function run(){
+ fs.mkdirSync(path.dirname(state.project),{recursive:true});
+ await exec('ffmpeg',['-hide_banner','-loglevel','error','-f','lavfi','-i','testsrc2=size=320x180:rate=30:duration=3','-f','lavfi','-i','sine=frequency=440:duration=3','-c:v','libx264','-pix_fmt','yuv420p','-c:a','aac','-shortest',state.media],{timeout:30000});
+ const beforeMedia=hash(state.media);
+ await withMock(async()=>app(false,async c=>{
+  const {call,rpc,snapshot,preview}=c;
+  const imported=await call('importPaths',[state.media]);const asset=imported.project.assets.find(a=>samePath(a.path,state.media));assert(asset?.id);
+  await rpc('add_clip',{asset_id:asset.id,start:0,track:'V1',duration:3});await rpc('add_title',{text:'UNPACKED QA',start:.1,duration:2.5,track:'V2',size:48});await rpc('save_project',{path:state.project});await preview();
+  const draft={name:'QA Native DPAPI',baseUrl:'http://127.0.0.1:'+state.mockPort+'/v1',apiKey:state.key,protocol:'openai-chat',models:[modernModel],authKind:'api-key',source:'manual',enabled:true};
+  const p=await call('saveProvider',draft);assert(p.id&&p.credentialStatus==='configured'&&!JSON.stringify(p).includes(state.key),'Real Windows secure storage required');
+  state.providerId=p.id;const directory=await call('selectProvider',p.id,modernModel);assert(directory.secureStorageAvailable===true&&directory.selected?.providerId===p.id&&!JSON.stringify(directory).includes(state.key));
+  const prompt='Synthetic actual unpacked independent native DPAPI history marker';const session=await call('agentSendTurn',{provider:'cloud',model:'vp:'+encodeURIComponent(p.id)+':'+encodeURIComponent(modernModel),prompt,selectedClipIds:[],reviewBeforeCommit:true});assert(session.status==='idle'&&session.items.some(i=>i.kind==='user'&&i.text===prompt)&&session.items.some(i=>i.kind==='assistant'&&i.text.includes('Synthetic NSIS local session ready.')));state.sessionId=session.id;
+  await call('setPluginEnabled','rembg-matting',false);await rpc('save_project');
+ }));
+ const original=hash(state.project),raw=fs.readFileSync(settingsPath,'utf8'),stored=JSON.parse(raw),p=stored.providerDirectory.profiles.find(x=>x.id===state.providerId);assert(p?.encrypted&&typeof p.encrypted==='string'&&!raw.includes(state.key));assert(stored.nativeAgentRuntime!=='full-sdk','Unvalidated full SDK must not be enabled');
+ console.log('PASS actual uninstalled extracted zip first launch, project/video and Windows DPAPI, real local native model, normal quit');
+ await withMock(async modelCount=>app(false,async c=>{
+   const {call,rpc,snapshot,preview}=c;assert.equal(hash(state.project),original);
+   const directory=await call('listProviders'),p=directory.profiles.find(x=>x.id===state.providerId);assert(p?.credentialStatus==='configured'&&directory.secureStorageAvailable===true&&directory.selected?.providerId===state.providerId&&!JSON.stringify(directory).includes(state.key));
+   const old=await call('agentGetSession',state.sessionId);assert(old?.items.some(i=>i.kind==='user'&&i.text==='Synthetic actual unpacked independent native DPAPI history marker'));
+   const replay=await call('agentSendTurn',{provider:'cloud',sessionId:state.sessionId,model:'vp:'+encodeURIComponent(state.providerId)+':'+encodeURIComponent(modernModel),prompt:'Read-only unpacked restart credential proof',selectedClipIds:[],reviewBeforeCommit:true});
+   assert(replay.status==='idle'&&replay.id===state.sessionId&&replay.items.some(i=>i.kind==='user'&&i.text==='Read-only unpacked restart credential proof'));
+   assert((await call('listPlugins')).find(p=>p.id==='rembg-matting')?.enabled===false);await preview();
+   const before=(await snapshot()).project.clips.length;await rpc('add_title',{text:'REVIEW QA',start:.2,duration:1,track:'V3',size:40});assert.equal((await snapshot()).project.clips.length,before+1);
+   await call('undo');assert.equal((await snapshot()).project.clips.length,before);await call('redo');assert.equal((await snapshot()).project.clips.length,before+1);
+   await rpc('export',{name:'Unpacked-review-render',wait:true,format:'video',height:180,codec:'h264',quality:'web',include_audio:true});const output=path.join(path.dirname(state.project),'Unpacked-review-render.mp4');assert(fs.existsSync(output));const probe=JSON.parse((await exec('ffprobe',['-v','error','-show_format','-show_streams','-of','json',output],{timeout:20000})).stdout);assert(probe.streams.some(s=>s.codec_type==='video'&&s.codec_name==='h264')&&probe.streams.some(s=>s.codec_type==='audio')&&Number(probe.format.duration)>=2.9);await rpc('save_project');
+   console.log('PASS actual unpacked payload separate process restart, session/DPAPI, preview, edit/undo/redo/export/save');
+   const {evaluate}=c;
+   if(!await evaluate('!!document.querySelector("[data-testid=workspace-home]")')){
+     await until(async()=>evaluate('(()=>{const b=document.querySelector("[data-testid=btn-mode-home]");if(!b)return false;b.click();return true})()'),15000,'Unpacked return to supervisor unavailable');
+   }
+   await until(async()=>evaluate('!!document.querySelector("[data-testid=workspace-home]")&&!!document.querySelector("[data-testid=home-task-input]")&&!!document.querySelector("[data-testid=home-nav-home]")'),30000,'Unpacked new supervisor homepage unavailable');
+   assert(await evaluate('!document.querySelector("[data-testid=workbench-new-chat]")&&!document.querySelector("[data-testid=workbench-project]")'),'New compact supervisor controls not loaded');
+   assert(await evaluate('document.querySelector("[data-testid=workbench-model]")?.tagName==="BUTTON"&&!document.querySelector("[data-testid=workbench-model-menu]")&&!document.querySelector("[data-testid=workbench-mode]")'),'Custom picker/closed scope controls unavailable');
+   await until(async()=>evaluate('(()=>{const b=document.querySelector("[data-testid=workbench-model]");if(!b||b.disabled)return false;b.click();return true})()'),15000,'Native picker unavailable');
+   await until(async()=>evaluate('!!document.querySelector("[data-testid=workbench-model-menu] [role=option]")'),15000,'Native provider option unavailable');
+   const expectedModel='vp:'+encodeURIComponent(state.providerId)+':'+encodeURIComponent(modernModel);
+   assert(await evaluate('Array.from(document.querySelectorAll("[data-model-option]")).some(x=>x.dataset.modelOption==='+JSON.stringify(expectedModel)+')'),'Restarted unpacked configured model missing from new picker');
+   assert(await evaluate('(()=>{const b=Array.from(document.querySelectorAll("[data-model-option]")).find(x=>x.dataset.modelOption===' + JSON.stringify(expectedModel) + ');if(!b||b.disabled)return false;b.click();return true})()'));
+   await evaluate('document.querySelector("[data-testid=workbench-actions]").click();true');
+   await until(async()=>evaluate('document.querySelector("[data-testid=workbench-mode]")?.value==="auto"'),15000,'Default Auto mode unavailable');
+   await evaluate('document.querySelector("[data-testid=workbench-actions]").click();true');
+   console.log('PASS actual uninstalled unpacked new supervisor homepage, Auto default, configured provider picker and compact composer on native default profile');
+   const uiClick=async id=>{await until(async()=>evaluate('(()=>{const b=document.querySelector('+JSON.stringify('[data-testid='+id+']')+');if(!b||b.disabled)return false;b.click();return true})()'),15000,'Native UI click '+id);await wait(200);};
+   const sendText=async text=>{
+      assert(await evaluate('(()=>{const e=document.querySelector("[data-testid=home-task-input]");if(!e)return false;Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,"value").set.call(e,'+JSON.stringify(text)+');e.dispatchEvent(new Event("input",{bubbles:true}));return true})()'));
+      await uiClick('btn-home-start-agent');
+   };
+   await until(()=>evaluate('!!document.querySelector("[data-testid=home-role-avatar] [data-testid=mascot-status] img")?.naturalWidth'),15000,'Actual decoded installed supervisor role avatar');
+   const countBefore=modelCount(),projectsBefore=await call('listProjectWorkspaces'),savedBeforeAuto=hash(state.project);
+   const noticeIds=()=>evaluate('Array.from(document.querySelectorAll("[data-testid=home-host-notice]")).map(x=>x.dataset.noticeId)');
+   const beforeNotices=await noticeIds();
+   await sendText('Describe a safe read-only planning approach. Do not create or change anything.');
+   await until(()=>evaluate('document.querySelector("[data-testid=workbench-conversation]")?.textContent.includes("Synthetic NSIS local session ready.")&&!document.querySelector("[data-testid=home-reply-pending]")'),60000,'Actual installed Home Auto read-only reply');
+   assert.equal(modelCount(),countBefore+1,'Home Auto ordinary turn should make exactly one local inference');
+   assert.deepEqual((await call('listProjectWorkspaces')).map(r=>[r.workspaceId,r.filePath,r.title]).sort(),projectsBefore.map(r=>[r.workspaceId,r.filePath,r.title]).sort(),'Read-only Home conversation modified workspace identity');assert.equal(hash(state.project),savedBeforeAuto,'Read-only Home changed saved project bytes');
+   await until(async()=>{const rows=await noticeIds();return rows.length>beforeNotices.length&&new Set(rows).size===rows.length},15000,'Actual independent host notification');
+   assert(await evaluate('!!document.querySelector("[data-testid=home-host-notice][data-kind=received]")'),'Missing true received host notice');
+   const directCount=modelCount(),name='Native Review Empty '+crypto.randomUUID().slice(0,8);
+   const context=await call('getProjectWorkspaceContext'),relative=path.relative(process.env.USERPROFILE,context.defaultParent);
+   assert(relative&&!relative.startsWith('..'+path.sep)&&relative!=='..'&&!path.isAbsolute(relative),'Refusing fixture create outside hosted runner profile');
+   await sendText('Create a new empty project named '+name);
+   let direct;await until(async()=>{const refs=await call('listProjectWorkspaces');direct=refs.find(x=>x.title===name);return !!direct?.filePath},30000,'Real installed direct project creation');
+   const loc=path.relative(context.defaultParent,direct.filePath);assert(loc&&!loc.startsWith('..'+path.sep)&&loc!=='..'&&!path.isAbsolute(loc));
+   const bytes=fs.readFileSync(direct.filePath),empty=JSON.parse(bytes.toString());assert.deepEqual(empty.clips,[]);assert.deepEqual(empty.assets,[]);
+   await until(()=>evaluate('document.querySelector("[data-testid=workbench-conversation]")?.textContent.includes("No model was called.")&&!document.querySelector("[data-testid=home-reply-pending]")'),15000,'Real saved direct creation receipt');
+   assert.equal(modelCount(),directCount);assert.equal((await call('listProjectWorkspaces')).length,projectsBefore.length+1);
+   await sendText('Create a new empty project named '+name);
+   await until(()=>evaluate('document.querySelector("[data-testid=workbench-conversation]")?.textContent.includes("Could not confirm creation of the empty project:")&&!document.querySelector("[data-testid=home-reply-pending]")'),15000,'Real installed duplicate refuses');
+   assert.equal(modelCount(),directCount);assert.equal((await call('listProjectWorkspaces')).length,projectsBefore.length+1);assert.deepEqual(fs.readFileSync(direct.filePath),bytes);
+   await uiClick('home-nav-settings');await uiClick('settings-nav-general');await uiClick('settings-theme-light');
+   await until(()=>evaluate('getComputedStyle(document.documentElement).colorScheme==="light"'),15000,'Actual installed light theme');
+   await uiClick('settings-theme-dark');await until(()=>evaluate('getComputedStyle(document.documentElement).colorScheme==="dark"'),15000,'Actual installed dark theme');
+   assert(await evaluate('!!document.querySelector("[data-testid=settings-theme-light]")&&!!document.querySelector("[data-testid=settings-theme-dark]")'),'Two theme choices absent');
+   console.log('PASS actual uninstalled unpacked Home role art, Auto read-only localhost reply and received notice, local direct create and duplicate safeguards with zero model calls, real dual themes');
+ }));
+ assert.equal(hash(state.media),beforeMedia);console.log('PASS exact uninstalled zip payload fresh default profile and restart; NSIS install/upgrade/uninstall/reinstall NOT tested by this review');
+}
+try{await run()}catch(error){console.error('Unpacked review fixture failed:',error instanceof Error?error.message.replaceAll(state.key,'[fixture]'):'Unknown fixture failure');process.exitCode=1}

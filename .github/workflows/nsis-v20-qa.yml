@@ -60,6 +60,9 @@ jobs:
       - name: Real backup and notification-archive safety regression
         shell: bash
         run: node --test --test-concurrency=1 src/main/backup/userDataBackup.test.mjs
+      - name: Pinned official NSIS bounded-copy backport
+        shell: bash
+        run: node scripts/backport-nsis-known-folder.cjs --apply
       - name: Build actual 2.0 NSIS (no publish)
         shell: pwsh
         run: |

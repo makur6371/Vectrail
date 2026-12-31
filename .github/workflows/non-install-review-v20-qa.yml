@@ -1,0 +1,131 @@
+name: Vectrail Windows unpacked review (not installer)
+on:
+  push:
+    branches: ['qa/v20-new-home-review-20261231']
+permissions:
+  contents: read
+concurrency:
+  group: vectrail-v20-unpacked-review-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  unpacked-native:
+    if: github.ref == 'refs/heads/qa/v20-new-home-review-20261231' && github.event_name == 'push' && contains(github.event.head_commit.message, '[v20-unpacked-review]')
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      VECTRAIL_UNPACKED_REVIEW_QA: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.15.0
+          architecture: x64
+      - name: Verify native host / frozen package version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          node -e 'if(process.platform!=="win32"||process.arch!=="x64"||process.version!=="v24.15.0"||require("./package.json").version!=="2.0.0")process.exit(1);console.log(process.platform,process.arch,process.version)'
+          if ($LASTEXITCODE -ne 0) { throw 'Unexpected native toolchain/version' }
+          git rev-parse HEAD
+          New-Item -ItemType Directory -Path 'qa-cache' -Force | Out-Null
+      - name: Pinned actual FFmpeg for installed project and CLI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $dir=Join-Path $PWD 'qa-cache/ffmpeg-win'; New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          $zip=Join-Path $dir 'ffmpeg.zip'
+          curl.exe -fL --max-time 240 https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip -o $zip
+          if ($LASTEXITCODE -ne 0) { throw 'FFmpeg download failed' }
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd') { throw 'Unverified FFmpeg archive' }
+          Expand-Archive $zip -DestinationPath $dir
+          $bin=(Get-ChildItem $dir -Recurse -Filter ffmpeg.exe | Select-Object -First 1).Directory.FullName
+          if (-not (Test-Path "$bin/ffprobe.exe")) { throw 'FFprobe missing' }
+          if (-not (& "$bin/ffmpeg.exe" -hide_banner -filters 2>&1 | Select-String 'drawtext')) { throw 'drawtext missing' }
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - name: Native runtime license gate
+        shell: bash
+        run: node --test --test-concurrency=1 scripts/test-native-agent-license-hook.cjs
+      - name: Actual copied bridge capability and profile isolation regression
+        shell: bash
+        run: npx vitest run --no-file-parallelism tests/v20-mcp-copied-bridge.test.ts tests/v20-mcp-draft-capability.test.ts tests/v20-backup-admission.test.ts tests/v20-close-readiness.test.ts
+      - name: New home, project cover and Workbench regression
+        shell: bash
+        run: npx vitest run --no-file-parallelism tests/workMemoryCompactHome.test.ts tests/v20-project-cover-cache.test.ts tests/workbenchPermissionGate.test.ts tests/v20-home-model-picker-label.test.ts tests/v20-supervisor-model-rebind.test.ts tests/workbenchAutoProposal.test.ts tests/supervisorWorkbench.test.ts tests/v20-direct-project-create.test.ts tests/v20-dual-theme.test.ts tests/v20-home-notifications.test.ts tests/v20-mascot-pose.test.ts tests/v20-persistence-p1.test.ts tests/v20-director-specialist-consultation.test.ts
+      - name: Real backup and notification-archive safety regression
+        shell: bash
+        run: node --test --test-concurrency=1 src/main/backup/userDataBackup.test.mjs
+      - name: Build actual non-install Windows x64 payload (not NSIS or portable launcher)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if(Get-Process -Name Vectrail -ErrorAction SilentlyContinue){throw 'Unexpected existing Vectrail process'}
+          if(Test-Path -LiteralPath (Join-Path $env:APPDATA 'Vectrail')){throw 'Unexpected existing default profile; refuse to alter it'}
+          npx electron-builder --win --x64 --dir --publish never
+          if ($LASTEXITCODE -ne 0) {throw 'Windows unpacked build failed'}
+          & (Join-Path $PWD 'release/win-unpacked/resources/native-agent/node.exe') --version
+          if ($LASTEXITCODE -ne 0) {throw 'Bundled native runtime failed'}
+      - name: ZIP exact unmodified payload and verify every extracted file
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $base=Join-Path $PWD 'qa-cache/unpacked-review-execution'
+          $src=Join-Path $PWD 'release/win-unpacked'
+          $payload=Join-Path $base 'payload'
+          $out=Join-Path $PWD 'qa-cache/unpacked-review-artifact'
+          foreach($p in @($base,$out)){if(Test-Path -LiteralPath $p){throw 'Unexpected existing QA output'}; New-Item -ItemType Directory -Path $p|Out-Null}
+          $zip=Join-Path $out 'Vectrail-Round3-Windows-x64-Unpacked-Review.zip'
+          function FileManifest([string]$root){
+            $root=(Resolve-Path -LiteralPath $root).Path
+            $list=@(Get-ChildItem -LiteralPath $root -Force -Recurse)
+            foreach($entry in $list){if($entry.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Refuse symlink/reparse in package'}}
+            return @($list|Where-Object {-not $_.PSIsContainer}|ForEach-Object {$rel=[IO.Path]::GetRelativePath($root,$_.FullName).Replace('\','/');"$rel|$($_.Length)|$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())"}|Sort-Object)
+          }
+          $original=FileManifest $src
+          if($original.Count -lt 25){throw 'Incomplete unpacked payload'}
+          Compress-Archive -Path (Join-Path $src '*') -DestinationPath $zip -CompressionLevel Optimal
+          Expand-Archive -LiteralPath $zip -DestinationPath $payload
+          $extracted=FileManifest $payload
+          if(Compare-Object $original $extracted -CaseSensitive){throw 'ZIP extraction file/byte inventory differs'}
+          $original|Set-Content -LiteralPath (Join-Path $base 'payload-manifest.txt') -Encoding utf8
+          $exe=Join-Path $payload 'Vectrail.exe'
+          $stream=[IO.File]::OpenRead($exe);$br=[IO.BinaryReader]::new($stream);try{if($br.ReadUInt16() -ne 0x5A4D){throw 'PE header absent'};$stream.Position=0x3c;$offset=$br.ReadUInt32();$stream.Position=$offset;if($br.ReadUInt32() -ne 0x4550 -or $br.ReadUInt16() -ne 0x8664){throw 'Expected actual x64 PE'}}finally{$br.Dispose();$stream.Dispose()}
+          Write-Host "Verified exact unpacked ZIP payload files=$($original.Count) bytes=$((Get-Item -LiteralPath $zip).Length) sha=$((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant())"
+      - name: Actual extracted executable fresh default profile and separate process restart
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $base=Join-Path $PWD 'qa-cache/unpacked-review-execution'
+          $exe=Join-Path $base 'payload/Vectrail.exe'
+          node scripts/qa-unpacked-normal-review.mjs $exe $base
+          if($LASTEXITCODE -ne 0){throw 'Actual unpacked native review failed'}
+      - name: Verify no payload bytes changed during actual GUI test, declare scope and checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $base=Join-Path $PWD 'qa-cache/unpacked-review-execution'
+          $payload=Join-Path $base 'payload'
+          $original=Get-Content -LiteralPath (Join-Path $base 'payload-manifest.txt') -Encoding utf8
+          $all=@(Get-ChildItem -LiteralPath $payload -Force -Recurse)
+          foreach($entry in $all){if($entry.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Unexpected reparse point'}}
+          $actual=@($all|Where-Object {-not $_.PSIsContainer}|ForEach-Object {$rel=[IO.Path]::GetRelativePath($payload,$_.FullName).Replace('\','/');"$rel|$($_.Length)|$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())"}|Sort-Object)
+          if(Compare-Object $original $actual -CaseSensitive){throw 'Payload modified during native test'}
+          $out=Join-Path $PWD 'qa-cache/unpacked-review-artifact';$zip=Join-Path $out 'Vectrail-Round3-Windows-x64-Unpacked-Review.zip'
+          $sha=(Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$sha  $([IO.Path]::GetFileName($zip))"|Set-Content -LiteralPath (Join-Path $out 'SHA256SUMS.txt') -Encoding ascii
+          Write-Host "Verified package bytes=$((Get-Item -LiteralPath $zip).Length) sha256=$sha"
+          Write-Host 'UNPACKED REVIEW ONLY; formal NSIS install/upgrade/uninstall/reinstall NOT validated; optional Full SDK NOT packaged'
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: vectrail-round3-windows-x64-unpacked-review-only
+          path: |
+            qa-cache/unpacked-review-artifact/Vectrail-Round3-Windows-x64-Unpacked-Review.zip
+            qa-cache/unpacked-review-artifact/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 1
