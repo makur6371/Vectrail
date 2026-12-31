@@ -230,11 +230,12 @@ jobs:
         run: npx vitest run --no-file-parallelism tests/v20-linux-ffmpeg-candidate.test.ts tests/v20-rembg-explicit-jobs.test.ts
 
   windows-next-review:
-    if: github.ref == 'refs/heads/qa/v20-final-native-20261231' && github.event_name == 'push' && (contains(github.event.head_commit.message, '[next-review]') || contains(github.event.head_commit.message, '[v20-final-review]'))
+    if: github.ref == 'refs/heads/qa/v20-final-native-20261231' && github.event_name == 'push' && (contains(github.event.head_commit.message, '[next-review]') || contains(github.event.head_commit.message, '[v20-final-review]') || contains(github.event.head_commit.message, '[v20-portable-review]'))
     runs-on: windows-2025
     timeout-minutes: 35
     env:
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      VECTRAIL_PORTABLE_REVIEW_ONLY: ${{ contains(github.event.head_commit.message, '[v20-portable-review]') }}
       VECTRAIL_CDP_PORT: '47786'
       VECTRAIL_MCP_PORT: '47886'
       VECTRAIL_SKIP_CLOSE_PROMPT: '1'
@@ -282,14 +283,21 @@ jobs:
         shell: bash
         run: |
           node --input-type=module -e 'import fs from "node:fs"; import path from "node:path";const root=path.resolve("qa-cache/cli-release");const matches=fs.readdirSync(root).filter(x=>x.startsWith("install-")).map(x=>path.join(root,x,"sample work","demo.vectrail")).filter(x=>fs.existsSync(x));if(matches.length!==1)throw Error("Expected one synthetic project");fs.appendFileSync(process.env.GITHUB_ENV,"VECTRAIL_QA_PROJECT="+matches[0]+"\n")'
-      - name: Native Windows NSIS and portable build
+      - name: Native Windows approved package targets
         shell: pwsh
         run: |
-          npx electron-builder --win nsis portable --x64 --publish never
+          $ErrorActionPreference = 'Stop'
+          if ($env:VECTRAIL_PORTABLE_REVIEW_ONLY -eq 'true') {
+            Write-Host 'PORTABLE REVIEW ONLY: NSIS installation is explicitly NOT TESTED; no installer or release claim.'
+            npx electron-builder --win portable --x64 --publish never
+          } else {
+            npx electron-builder --win nsis portable --x64 --publish never
+          }
           if ($LASTEXITCODE -ne 0) { throw 'Windows package failed' }
           & (Join-Path $PWD 'release/win-unpacked/resources/native-agent/node.exe') --version
           if ($LASTEXITCODE -ne 0) { throw 'Native runtime failed' }
       - name: Real installed NSIS and provider UI
+        if: ${{ !contains(github.event.head_commit.message, '[v20-portable-review]') }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -316,9 +324,44 @@ jobs:
         run: |
           $env:VECTRAIL_QA_EXE=(Get-ChildItem release -Filter 'Vectrail-Windows-Portable-*.exe' | Select-Object -First 1).FullName
           if (-not $env:VECTRAIL_QA_EXE) {throw 'Portable package missing'}
-          $env:VECTRAIL_CACHE_DIR=Join-Path $PWD 'qa-cache/portable-profile'
+          if ($env:VECTRAIL_PORTABLE_REVIEW_ONLY -ne 'true') {
+            $env:VECTRAIL_CACHE_DIR=Join-Path $PWD 'qa-cache/portable-profile'
+          }
+          $stream=[System.IO.File]::OpenRead($env:VECTRAIL_QA_EXE)
+          $reader=[System.IO.BinaryReader]::new($stream)
+          try {
+            if ($reader.ReadUInt16() -ne 0x5a4d) {throw 'Portable file is not MZ'}
+            [void]$stream.Seek(0x3c,[System.IO.SeekOrigin]::Begin)
+            $offset=$reader.ReadInt32()
+            if ($offset -lt 64 -or $offset -gt ($stream.Length-6)) {throw 'Invalid PE offset'}
+            [void]$stream.Seek($offset,[System.IO.SeekOrigin]::Begin)
+            if ($reader.ReadUInt32() -ne 0x4550) {throw 'Portable file is not PE'}
+            $machine=$reader.ReadUInt16()
+            Write-Host ('Portable launcher PE machine=0x{0:X4}' -f $machine)
+          } finally { $reader.Dispose(); $stream.Dispose() }
+          Write-Host ('Portable Authenticode status: '+(Get-AuthenticodeSignature -LiteralPath $env:VECTRAIL_QA_EXE).Status)
+          & (Join-Path $PWD 'release/win-unpacked/resources/native-agent/node.exe') -e 'if(process.arch!=="x64"||process.platform!=="win32"||process.version!=="v24.15.0")process.exit(1);console.log(process.arch,process.platform,process.version)'
+          if ($LASTEXITCODE -ne 0) {throw 'Packaged runtime architecture/version mismatch'}
           node scripts/qa-review-native-desktop.mjs
           if ($LASTEXITCODE -ne 0) {throw 'Portable actual GUI failed'}
+      - name: Portable-only actual restart, provider and Home workspace/gallery UI
+        if: ${{ contains(github.event.head_commit.message, '[v20-portable-review]') }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:VECTRAIL_QA_EXE=(Get-ChildItem release -Filter 'Vectrail-Windows-Portable-*.exe' | Select-Object -First 1).FullName
+          if (-not $env:VECTRAIL_QA_EXE) {throw 'Portable package missing'}
+          $env:VECTRAIL_CDP_PORT='47789'; $env:VECTRAIL_MCP_PORT='47889'
+          # Same disposable profile as the first actual portable session, so restart really proves persistence.
+          node scripts/qa-review-native-restart.mjs
+          if ($LASTEXITCODE -ne 0) {throw 'Portable native restart failed'}
+          $env:VECTRAIL_UI_QA_CONFIRM='1'
+          node scripts/qa-review-native-provider-ui.mjs
+          if ($LASTEXITCODE -ne 0) {throw 'Portable native provider UI failed'}
+          $env:VECTRAIL_NATIVE_QA_ALLOWED='1'
+          node scripts/qa-v20-package-home-ui.mjs
+          if ($LASTEXITCODE -ne 0) {throw 'Portable Home/workspace/gallery UI failed'}
+          Write-Host 'PORTABLE REVIEW ONLY PASS (NSIS install explicitly NOT TESTED; not an installer or official release).'
       - name: Prepare only reviewed portable EXE and SHA256
         shell: pwsh
         run: |
@@ -334,7 +377,7 @@ jobs:
       - name: Temporary Windows candidate artifact (not Release)
         uses: actions/upload-artifact@v4
         with:
-          name: vectrail-windows-x64-review
+          name: ${{ contains(github.event.head_commit.message, '[v20-portable-review]') && 'vectrail-windows-x64-portable-only-review' || 'vectrail-windows-x64-review' }}
           path: |
             qa-cache/review-artifact/Vectrail-Windows-x64-Review.exe
             qa-cache/review-artifact/SHA256SUMS.txt

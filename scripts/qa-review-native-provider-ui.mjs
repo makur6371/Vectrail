@@ -1,7 +1,7 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
-import {spawn} from 'node:child_process';
+import {spawn,execFileSync} from 'node:child_process';
 import assert from 'node:assert/strict';
 assert(process.env.VECTRAIL_UI_QA_CONFIRM==='1','Use a disposable independent checkout and set VECTRAIL_UI_QA_CONFIRM=1');
 const root=process.cwd(), out=path.join(root,'qa-provider-ui','evidence');
@@ -31,7 +31,7 @@ let child,ws,session,send,evaluate,serial=0;
 const log=fs.createWriteStream(path.join(out,'electron.log'));
 async function stop(){
   try{ws?.close()}catch{}
-  if(child&&!child.killed){const gone=new Promise(r=>child.once('exit',r));child.kill('SIGTERM');await Promise.race([gone,sleep(2000)]);}
+  if(child&&child.exitCode===null&&child.signalCode===null){const gone=new Promise(r=>child.once('exit',r));if(process.platform==='win32'&&child.pid){try{execFileSync('taskkill',['/PID',String(child.pid),'/T','/F'],{windowsHide:true,timeout:5000});}catch{child.kill('SIGTERM');}}else child.kill('SIGTERM');await Promise.race([gone,sleep(2000)]);}
   child=undefined;ws=undefined;await sleep(350);
 }
 async function start(){
