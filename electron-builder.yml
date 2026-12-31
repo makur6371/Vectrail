@@ -64,6 +64,7 @@ linux:
         - arm64
 appImage:
   artifactName: Vectrail-Linux-${version}-${arch}.AppImage
+  executableArgs: ['--enable-sandbox']
 fileAssociations:
   - ext: vectrail
     name: Vectrail Project

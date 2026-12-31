@@ -99,6 +99,21 @@ describe('atomic checkpoint and actual manager-shaped dispatch adapter',()=>{
     expect((await f.bridge.runNext())?.id).toBe(b.id);
     expect(f.manager.sendTurn).not.toHaveBeenCalled();expect(f.isLocked()).toBe(false);
   });
+  it('newly authorized terminal error can run, but active or unresolved prior preview is not touched',async()=>{
+    const f=setup(),s=f.sessions.get('s-a')!;
+    s.status='error';s.draft={status:'discarded',runId:'prior-discarded'};
+    f.manager.sendTurn.mockImplementationOnce(async()=>({...s,status:'idle',draft:{status:'previewing',runId:'new-preview'}}));
+    const a=f.add();expect((await f.bridge.runNext())?.reviewOutcome).toBe('pending-review');
+    expect(f.manager.sendTurn).toHaveBeenCalledTimes(1);f.bridge.resolveReview(a.id,'discard');
+    expect(f.isLocked()).toBe(false);f.manager.sendTurn.mockClear();f.manager.discardDraft.mockClear();
+    for(const status of ['running','waiting_approval','previewing','recoverable','active-run'] as const){
+      s.status=status==='running'||status==='waiting_approval'?status:'error';s.activeRunId=status==='active-run'?'active-job':undefined;
+      s.draft=status==='previewing'?{status:'previewing',runId:'user-owned'}:status==='recoverable'?{status:'discarded',runId:'saved-checkpoint',partialRecovery:{version:1}}:{status:'discarded',runId:'old'};
+      const original=structuredClone(s);const task=f.add(),result=await f.bridge.runNext();
+      expect(result?.id).toBe(task.id);expect(result?.state).toBe('failed');expect(result?.handoff?.summary).toMatch(/仍在运行|待审草稿/);
+      expect(f.manager.sendTurn).not.toHaveBeenCalled();expect(f.manager.discardDraft).not.toHaveBeenCalled();expect(s).toEqual(original);expect(f.isLocked()).toBe(false);
+    }
+  });
   it('refuses model invocation when independently pinned account/model budget grant is stale',async()=>{
     const f=setup();f.add();
     f.authorization.assertApproved.mockImplementationOnce(()=>{throw Error('provider changed');});

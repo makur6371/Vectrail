@@ -72,6 +72,7 @@ export interface VoiceConsentPlan {operation:'voiceover'|'translate'|'translate_
 export type VoiceCloudAuthorizer=(plan:VoiceConsentPlan)=>Promise<boolean>;
 interface VoiceRoute {id:VoiceRouteId;endpoint:string;apiKey:string;model:string;recipient:string}
 interface PreparedVoice {asset:MediaAsset; transcript:Transcript; filePath:string; tempPath:string; provider:'openai'|'elevenlabs'}
+class RetainedVoiceError extends Error {}
 function recipient(endpoint:string):string { const parsed=new URL(endpoint);if(!['https:','http:'].includes(parsed.protocol)||parsed.username||parsed.password)throw new Error('Invalid provider URL');return parsed.origin; }
 function configFingerprint(cfg:CloudAiConfig):string {return createHash('sha256').update(JSON.stringify(cfg)).digest('hex')}
 function getRoute(cfg:CloudAiConfig,id:VoiceRouteId,model?:string):VoiceRoute {
@@ -127,7 +128,7 @@ export class VoiceDubbingService implements VectrailPlugin {
     if(this.job)throw new Error('A voice dubbing job is already running.');
     const job={controller:new AbortController(),done:undefined as Promise<unknown>|undefined};
     this.job=job;const task=Promise.resolve().then(()=>action(job.controller.signal));job.done=task;
-    try{return await task;}catch(err){if(job.controller.signal.aborted)throw new Error('Voice dubbing cancelled.');throw err;}
+    try{return await task;}catch(err){if(job.controller.signal.aborted&&!(err instanceof RetainedVoiceError))throw new Error('Voice dubbing cancelled.');throw err;}
     finally{if(this.job===job)this.job=undefined;}
   }
   private async approve(operation:VoiceConsentPlan['operation'],routes:VoiceRoute[],text:string,signal:AbortSignal):Promise<void>{
@@ -139,13 +140,13 @@ export class VoiceDubbingService implements VectrailPlugin {
     finally{signal.removeEventListener('abort',abort);}
   }
   private baseline(){
-    const original=this.store.project,signature=JSON.stringify(original),filePath=this.store.filePath,playhead=this.store.playhead,cfg=getCloudAiConfig(),fingerprint=configFingerprint(cfg);
+    const original=this.store.project,guard=this.store.captureAssetWarmupGuard(),filePath=this.store.filePath,playhead=this.store.playhead,cfg=getCloudAiConfig(),fingerprint=configFingerprint(cfg);
     const assertCurrent=(signal:AbortSignal)=>{
       signal.throwIfAborted();
-      if(!this.active||this.store.project!==original||this.store.filePath!==filePath||JSON.stringify(this.store.project)!==signature)throw new Error('Project changed or plugin stopped. No result applied.');
+      if(!this.active||this.store.project!==original||this.store.filePath!==filePath||!guard.isCurrent())throw new Error('Project changed or plugin stopped. No result applied.');
       if(configFingerprint(getCloudAiConfig())!==fingerprint)throw new Error('Provider configuration changed; confirm the new request again.');
     };
-    return {original,playhead,cfg,fingerprint,assertCurrent};
+    return {original,playhead,cfg,fingerprint,assertCurrent,mergeWarmup:guard.mergeInto};
   }
   private chooseTts(cfg:CloudAiConfig,req:VoiceoverRequest):VoiceRoute{
     return getRoute(cfg,req.provider??(cfg.asrProvider==='elevenlabs'?'elevenlabs':'openai'),req.model);
@@ -197,11 +198,25 @@ export class VoiceDubbingService implements VectrailPlugin {
     if(req.duckMusic!==false)for(const tr of p.audioTracks)if(tr.id!==targetTrackId&&p.clips.some(c=>c.trackID===tr.id&&!c.linkID)){tr.duckUnder=targetTrackId;tr.duckDB=tr.duckDB??-10;}
     return {assetID:asset.id,clipID:insertedClipId,trackID:targetTrackId,filePath,duration:Math.round(asset.duration*1000)/1000,provider};
   }
+  private retainPrepared(prepared:PreparedVoice,error:unknown):never{
+    // A provider already returned valid, probed audio. A stale/aborted project
+    // transaction must not erase that paid result or retry it automatically.
+    let retained=prepared.filePath;
+    try{
+      if(fs.existsSync(prepared.tempPath)){
+        if(fs.existsSync(retained))retained=prepared.tempPath;
+        else {fs.linkSync(prepared.tempPath,retained);fs.unlinkSync(prepared.tempPath);}
+      }
+    }catch{retained=prepared.tempPath;}
+    const reason=error instanceof Error?error.message:'Voice result not applied.';
+    if(!fs.existsSync(retained))throw new RetainedVoiceError(reason+' Validated generated audio could not be retained. No automatic retry.');
+    throw new RetainedVoiceError(reason+' Validated generated audio retained in Voiceovers: '+path.basename(retained)+'. Not applied; no automatic retry.');
+  }
   private commit(next:Project,prepared?:PreparedVoice){
     // No asynchronous boundary between validation, promotion and single undoable commit.
     if(prepared){fs.renameSync(prepared.tempPath,prepared.filePath);this.store.transcripts[prepared.asset.id]=prepared.transcript;}
     try{this.store.replaceProject(next,true,{actor:'Voice Dubbing',role:'User',label:'Cloud voice & captions'});}
-    catch(err){if(prepared){delete this.store.transcripts[prepared.asset.id];fs.rmSync(prepared.filePath,{force:true});}throw err;}
+    catch(err){if(prepared){delete this.store.transcripts[prepared.asset.id];}throw err;}
     if(prepared)void this.store.warmAsset(prepared.asset).catch(()=>{});
   }
   async generateVoiceover(req:VoiceoverRequest):Promise<VoiceoverResult>{
@@ -212,8 +227,8 @@ export class VoiceDubbingService implements VectrailPlugin {
       try{
         prepared=await this.prepareVoice(req,route,signal);base.assertCurrent(signal);
         const next=cloneProject(base.original);const result=this.placeVoice(next,prepared,req,base.playhead);
-        this.commit(next,prepared);this.verified.set(route.id,base.fingerprint+'|'+route.model);return result;
-      }finally{if(prepared)fs.rmSync(prepared.tempPath,{force:true});}
+        base.mergeWarmup(next);this.commit(next,prepared);this.verified.set(route.id,base.fingerprint+'|'+route.model);return result;
+      }catch(error){if(prepared)this.retainPrepared(prepared,error);throw error;}
     });
   }
   async translateProjectCaptions(req:CaptionTranslationRequest):Promise<CaptionTranslationResult>{
@@ -247,9 +262,9 @@ export class VoiceDubbingService implements VectrailPlugin {
       const translatedText=translatedLines.join(' ');let prepared:PreparedVoice|undefined,dubbing:VoiceoverResult|undefined;
       try{
         if(ttsRoute){ttsReq.text=translatedText;prepared=await this.prepareVoice(ttsReq,ttsRoute,signal);checkCaptions();dubbing=this.placeVoice(next,prepared,ttsReq,base.playhead);}
-        checkCaptions();this.commit(next,prepared);this.verified.set('translation',base.fingerprint+'|'+route.model);if(ttsRoute)this.verified.set(ttsRoute.id,base.fingerprint+'|'+ttsRoute.model);
+        checkCaptions();base.mergeWarmup(next);this.commit(next,prepared);this.verified.set('translation',base.fingerprint+'|'+route.model);if(ttsRoute)this.verified.set(ttsRoute.id,base.fingerprint+'|'+ttsRoute.model);
         return {blocksTranslated:translatedLines.length,targetLanguage,bilingual,translatedText,...(dubbing?{dubbing}:{})};
-      }finally{if(prepared)fs.rmSync(prepared.tempPath,{force:true});}
+      }catch(error){if(prepared)this.retainPrepared(prepared,error);throw error;}
     });
   }
 }

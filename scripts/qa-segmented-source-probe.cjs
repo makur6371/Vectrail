@@ -1,5 +1,5 @@
 // QA-only source entrypoint. No Vectrail business or dialog mocks.
-const {app}=require('electron');
+const {app,ipcMain}=require('electron');
 const fs=require('node:fs'),path=require('node:path'),http=require('node:http'),crypto=require('node:crypto');
 const {fileURLToPath}=require('node:url');
 const root=fs.realpathSync(process.cwd()), fixture=fs.realpathSync(process.env.QA_PROBE_ROOT||''),token=process.env.QA_PROBE_TOKEN;
@@ -50,7 +50,22 @@ const tick=setInterval(()=>{atomic(path.join(fixture,'heartbeat.json'),{pid:proc
  log('mailbox-entry',{seq:next,method:input.method});const result=await execute(input.method);atomic(reply,{seq:next,result});log('mailbox-result',{seq:next,method:input.method});
  }catch(e){atomic(reply,{seq:next,error:String(e.message)});log('mailbox-error',{seq:next,error:String(e.message)});}finally{busy=false;}})();
 },250);
+// Observable native calls only: preserve receiver, arguments, return and rejection.
+const register=ipcMain.handle;
+ipcMain.handle=function(channel,handler){
+ return Reflect.apply(register,this,[channel,function(...args){
+  log('ipc-enter',{channel});try{const result=Reflect.apply(handler,this,args);
+   if(result&&typeof result.then==='function')result.then(()=>log('ipc-resolve',{channel}),()=>log('ipc-reject',{channel}));
+   log('ipc-return',{channel});return result;
+  }catch(error){log('ipc-throw',{channel});throw error;}
+ }]);
+};
 app.on('browser-window-created',(_e,w)=>{
+ for(const method of ['show','focus']){
+  const original=w[method];w[method]=function(...args){log('window-native-enter',{method});try{return Reflect.apply(original,this,args)}finally{log('window-native-exit',{method})}};
+ }
+ w.on('ready-to-show',()=>log('window-ready-to-show',{id:w.id}));
+
  const c=w.webContents;log('window-created',{id:c.id});
  c.on('did-finish-load',()=>{if(!exact(c))return;if(wc&&wc!==c&&!wc.isDestroyed())throw Error('ambiguous renderer');wc=c;try{if(!c.debugger.isAttached())c.debugger.attach('1.3');ready=true;log('actual-renderer-attached',{id:c.id,url:c.getURL()});if(server.listening)selfHttp(server.address().port,'renderer-attached');}catch(e){log('attach-error',{error:e.message})}});
  c.on('did-start-loading',()=>{if(wc===c)ready=false});

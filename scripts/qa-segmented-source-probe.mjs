@@ -1,4 +1,4 @@
-import fs from 'node:fs';import path from 'node:path';import http from 'node:http';import {spawn} from 'node:child_process';import {randomBytes} from 'node:crypto';import assert from 'node:assert/strict';import {fileURLToPath} from 'node:url';
+import fs from 'node:fs';import path from 'node:path';import http from 'node:http';import {spawn,spawnSync} from 'node:child_process';import {randomBytes} from 'node:crypto';import assert from 'node:assert/strict';import {fileURLToPath} from 'node:url';
 const mac=process.platform==='darwin'&&process.env.GITHUB_ACTIONS==='true'&&process.env.RUNNER_ENVIRONMENT==='github-hosted'&&process.env.GITHUB_REF==='refs/heads/qa/v20-new-home-review-20261231';
 const linux=process.platform==='linux'&&process.env.VECTRAIL_DOT_LINUX_QA==='1';assert(mac||linux,'Isolated QA only');
 const root=fs.realpathSync(process.cwd()),run=fs.mkdtempSync(path.join(root,'qa-cache','probe-'));fs.chmodSync(run,0o700);
@@ -19,9 +19,20 @@ try{
  const port=await until(()=>read('port.json').port);await until(()=>read('heartbeat.json').ready,60000);assert(read('heartbeat.json').pid===child.pid);
  const h=await measure('heartbeat-file',()=>read('heartbeat.json'));
  const wrong=(token[0]==='0'?'1':'0')+token.slice(1);
+ let sampled=false;
+ const captureStall=()=>{
+   if(!mac||sampled||child.exitCode!==null||child.signalCode!==null||!Number.isSafeInteger(child.pid)||child.pid<2)return;
+   sampled=true;
+   const status=spawnSync('/bin/ps',['-p',String(child.pid),'-o','pid=,ppid=,state=,%cpu=,etime='],{encoding:'utf8',timeout:3000,maxBuffer:65536});
+   if(status.status!==0||!new RegExp('^\\s*'+child.pid+'\\s').test(status.stdout||'')){log('owned-sample-skipped',{status:status.status});return;}
+   fs.writeFileSync(path.join(run,'owned-main-status.txt'),status.stdout,{mode:0o600});
+   const sample=spawnSync('/usr/bin/sample',[String(child.pid),'3','1','-file',path.join(run,'owned-main-sample.txt')],{encoding:'utf8',timeout:12000,maxBuffer:65536});
+   log('owned-main-sample',{status:sample.status,error:sample.error?.code??null});
+ };
+
  // Run HTTP and mailbox independently; never abort the latter when the former times out.
  const get=await measure('parent-http-get',()=>httpRequest(port,'GET','/ready'));
- const ping=await measure('mailbox-ping',()=>mailbox('heartbeat'));
+ const ping=await measure('mailbox-ping',()=>mailbox('heartbeat'));if(!get||!ping)captureStall();
  const post=await measure('parent-http-post-ping',()=>httpRequest(port,'POST','/probe',{method:'heartbeat'}));
  const exec=await measure('mailbox-execute',()=>mailbox('execute'));
  const dbg=await measure('mailbox-debugger',()=>mailbox('debugger'));

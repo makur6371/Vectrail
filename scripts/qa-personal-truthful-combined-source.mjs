@@ -359,10 +359,31 @@ try{
  pass('read-only progress while real review is active and after discard costs zero model calls, preserves exact task and history');
  // A second exact authorized director task is applied, but only a subsequent
  // actual save linked by the verified memory receipt can be called saved.
+
+ // Optional R7 regression: recreate the old serialized terminal R5 history in
+ // this synthetic isolated profile after genuine reviewed discard/clean exit.
+ // The separate real host test creates an actual timeout; here we exercise
+ // the actual Arrange UI on the precise old durable terminal shape.
+ let legacyDirectorId,legacyItems;
+ if(process.env.VECTRAIL_QA_TERMINAL_RETRY==='1'){
+   const h=await ev('window.vectrail.workbenchGetSession('+JSON.stringify(main)+')');legacyDirectorId=h.workspaceSessions[handoffTarget];assert(legacyDirectorId);
+   const before=observations.length;await finish();
+   const pages=path.join(cache,'AgentSessions','durable-v1','pages');
+   const file=fs.readdirSync(pages).map(n=>path.join(pages,n)).find(p=>p.endsWith('.json')&&JSON.parse(fs.readFileSync(p,'utf8')).payload?.id===legacyDirectorId);
+   assert(file&&file.startsWith(path.join(run,'profile')),'synthetic profile only');
+   const page=JSON.parse(fs.readFileSync(file,'utf8')),session=page.payload;assert.equal(session.draft.status,'discarded');assert(!session.draft.partialRecovery);
+   session.status='error';session.activeRunId=undefined;
+   const oldError={id:'synthetic-legacy-r5-timeout',kind:'error',timestamp:Date.now(),message:'Native Agent timed out; uncommitted changes were discarded.'};
+   const filler=Array.from({length:Math.max(0,44-session.items.length)},(_,i)=>({id:'legacy-history-'+i,kind:'assistant',timestamp:i,text:'Synthetic old conversation '+i,streaming:false}));
+   session.items=[...filler,...session.items,oldError];assert.equal(session.items.length,45);legacyItems=JSON.parse(JSON.stringify(session.items));
+   fs.writeFileSync(file,JSON.stringify(page));await start(4);
+   const loaded=await ev('window.vectrail.agentGetSession('+JSON.stringify(legacyDirectorId)+')');assert.equal(loaded.status,'error');assert.equal(loaded.draft.status,'discarded');assert.deepEqual(loaded.items,legacyItems);assert.equal(observations.length,before);pass('normal source app restart retains synthetic old R5 terminal director error and 45 historical items, no implicit model call');
+ }
  const secondHandoffCalls=observations.length;
  if(!await exists('workbench-mode'))await click('workbench-actions');await value('workbench-mode','handoff');
  await find(()=>ev('document.querySelector("[data-testid=workbench-project]")?.options.length>=3'),'manual handoff target choices');await value('workbench-project',handoffTarget);
  await sendFixture('MASCOT_HANDOFF commit verified');await find(()=>exists('workbench-preview-draft'),'second real director draft',30000);
+ if(legacyDirectorId){const loaded=await ev('window.vectrail.agentGetSession('+JSON.stringify(legacyDirectorId)+')');assert.equal(loaded.id,legacyDirectorId);assert.deepEqual(loaded.items.slice(0,45),legacyItems);assert.equal(loaded.draft.status,'previewing');pass('actual Arrange UI reuses failed director with all 45 historical items, real new specialist and preview');}
  assert(!observations.slice(secondHandoffCalls).some(o=>o.names.includes('workspace_list')));assert(observations.slice(secondHandoffCalls).some(o=>o.names.includes('read_material_facts')));pass('manual Arrange invokes real director and scoped specialist with zero supervisor model calls even when model refuses handoff tool');
  await click('workbench-preview-draft');if(await exists('specialist-close'))await click('specialist-close');await find(()=>exists('btn-agent-commit-draft'),'second director review UI');
  await click('btn-agent-commit-draft');await find(()=>ev('window.vectrail.getSnapshot().then(s=>s.isDirty&&s.project.clips.some(c=>c.text?.string==="Synthetic mascot title"))'),'real timeline committed, unsaved');

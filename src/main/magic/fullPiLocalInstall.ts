@@ -9,6 +9,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {spawn} from 'node:child_process';
 import {Readable,Transform} from 'node:stream';
 import {pipeline} from 'node:stream/promises';
+import type {FullPiNpmDiagnostic} from '../../shared/fullPiRuntimeTypes';
 export type RuntimeFile={path:string;sha256:string;size:number};
 export type RuntimeExpected={sdkVersion:string;platform:NodeJS.Platform;arch:string;lockSha256:string;files:ReadonlyArray<RuntimeFile>};
 export type TrustedLocalInstallPlan={expected:RuntimeExpected;packageJson:Buffer;lockfile:Buffer;worker:Buffer;notices:Buffer};
@@ -17,7 +18,7 @@ export type TrustedPackageManager={node:string;npmCli:string;verifyTrustedToolch
 export type LocalInstallApproval={operation:'download-and-local-install';sdkVersion:string;registry:'registry.npmjs.org';tarballs:number;installedBytes:number;offline:boolean;lockSha256:string};
 export type LocalRuntimeReceipt={id:string;manifestSha256:string;lockSha256:string;sdkVersion:string;platform:NodeJS.Platform;arch:string;origin:'official-user-approved-local';validatedAt:string};
 type LocalPointer={current:LocalRuntimeReceipt|null;previous:LocalRuntimeReceipt|null};
-type InstallInput={root:string;plan:TrustedLocalInstallPlan;manager:TrustedPackageManager;offline:boolean;approve:(a:Readonly<LocalInstallApproval>)=>Promise<boolean>;signal:AbortSignal;isCurrent:()=>boolean;fetchTarball:(t:Readonly<OfficialTarball>,target:string,signal:AbortSignal)=>Promise<void>;selfTest:(runtime:string,signal:AbortSignal)=>Promise<boolean>;progress?:(p:{phase:'downloading'|'offline-install'|'verifying'|'self-test';done:number;total:number})=>void;};
+type InstallInput={root:string;plan:TrustedLocalInstallPlan;manager:TrustedPackageManager;offline:boolean;approve:(a:Readonly<LocalInstallApproval>)=>Promise<boolean>;signal:AbortSignal;isCurrent:()=>boolean;fetchTarball:(t:Readonly<OfficialTarball>,target:string,signal:AbortSignal)=>Promise<void>;selfTest:(runtime:string,signal:AbortSignal)=>Promise<boolean>;progress?:(p:{phase:'downloading'|'offline-install'|'verifying'|'self-test';done:number;total:number})=>void;npmDiagnostic?:(d:FullPiNpmDiagnostic)=>void;};
 const sha=(b:Buffer)=>createHash('sha256').update(b).digest('hex');const safePath=(x:string)=>typeof x==='string'&&x.length<=500&&!x.startsWith('/')&&!x.includes('\\')&&!x.split('/').some(p=>!p||p==='.'||p==='..');
 const norm=(p:string)=>process.platform==='win32'?path.resolve(p).toLowerCase():path.resolve(p);
 function rootPath(root:string){const r=fs.realpathSync(root);if(norm(r)!==norm(root)||!fs.lstatSync(root).isDirectory()||fs.lstatSync(root).isSymbolicLink())throw Error('Local runtime root must be a real app-owned directory.');return r;}
@@ -57,15 +58,48 @@ function npmEnv(home:string,cache:string,manager:TrustedPackageManager):NodeJS.P
  if(process.platform==='win32'&&process.env.SystemRoot)env.SystemRoot=process.env.SystemRoot;
  return env;
 }
-const npmArgs=['--offline','--ignore-scripts','--no-audit','--no-fund','--no-progress','--registry=https://registry.npmjs.org','--update-notifier=false','--bin-links=false'];
-async function npmRun(manager:TrustedPackageManager,args:string[],cwd:string,env:NodeJS.ProcessEnv,signal:AbortSignal){
- if(!manager.verifyTrustedToolchain()||!path.isAbsolute(manager.node)||!path.isAbsolute(manager.npmCli))throw Error('No trusted pinned Node/npm toolchain.');signal.throwIfAborted();
- const timeout=AbortSignal.timeout(120000),combined=AbortSignal.any([signal,timeout]);
- await new Promise<void>((resolve,reject)=>{const child=spawn(manager.node,[manager.npmCli,...npmArgs,...args],{cwd,env,stdio:['ignore','ignore','ignore'],windowsHide:true,shell:false,signal:combined});let error:unknown,killTimer:ReturnType<typeof setTimeout>|undefined;const abort=()=>{killTimer=setTimeout(()=>{if(child.exitCode===null&&child.signalCode===null)child.kill('SIGKILL');},3000);killTimer.unref?.();};combined.addEventListener('abort',abort,{once:true});child.on('error',e=>{error=e;});child.on('close',code=>{combined.removeEventListener('abort',abort);if(killTimer)clearTimeout(killTimer);if(error||combined.aborted||code!==0)reject(Error('Offline npm operation failed or cancelled.'));else resolve();});});
+const npmArgs=['--offline','--ignore-scripts','--no-audit','--no-fund','--no-progress','--registry=https://registry.npmjs.org','--update-notifier=false','--bin-links=false','--loglevel=silly'];
+const npmCodes=new Set(['EACCES','EPERM','ENAMETOOLONG','ENOENT','ENOSPC','EINVAL','EIO','EEXIST','ENOTEMPTY','EBUSY','EINTEGRITY','EOFFLINE','ENOTCACHED','ENOMEM','ERR_INVALID_ARG_VALUE','ERR_CHILD_PROCESS_STDIO_MAXBUFFER']);
+function safeNpmCode(code:unknown){return typeof code==='string'&&npmCodes.has(code)?code:undefined;}
+export class LocalInstallDeclinedError extends Error {constructor(){super('User declined optional full SDK installation');}}
+export class NpmOfflineProcessError extends Error {readonly diagnostic:FullPiNpmDiagnostic;constructor(d:FullPiNpmDiagnostic){super('Offline npm '+d.stage+' '+d.state);this.diagnostic=d;}}
+type NpmContext={stage:'cache-add'|'ci';batch?:number;batches?:number};
+type NpmLimits={hardMs:number;idleMs:number;killGraceMs:number};
+/** Main-host-only process runner. Optional short limits are used by native
+ * synthetic fixtures; the install path sets policy itself, never IPC/model. */
+export async function runOfflineNpmProcess(manager:TrustedPackageManager,args:string[],cwd:string,env:NodeJS.ProcessEnv,signal:AbortSignal,context:NpmContext,limits:NpmLimits,report?:(d:FullPiNpmDiagnostic)=>void){
+ if(!manager.verifyTrustedToolchain()||!path.isAbsolute(manager.node)||!path.isAbsolute(manager.npmCli)||!path.isAbsolute(cwd))throw Error('No trusted pinned Node/npm toolchain.');
+ if(context.stage==='cache-add'){if(args[0]!=='cache'||args[1]!=='add'||args.length<3||args.length>10||args.slice(2).some(x=>!path.isAbsolute(x)))throw Error('Untrusted offline tarball paths');}
+ else if(JSON.stringify(args)!==JSON.stringify(['ci','--omit=dev']))throw Error('Unsupported offline npm operation');
+ const started=performance.now();let progressEvents=0,errorCode:string|undefined,lastReport=started;
+ const emit=(state:FullPiNpmDiagnostic['state'],code?:number|null,sig?:NodeJS.Signals|null)=>{const d:FullPiNpmDiagnostic={...context,state,elapsedMs:Math.round(performance.now()-started),progressEvents,...(typeof code==='number'?{exitCode:code}:{}),...(sig?{signal:sig==='SIGTERM'||sig==='SIGKILL'?sig:'other' as const}:{}),...(errorCode?{errorCode}:{})};report?.(d);return d;};
+ if(signal.aborted)throw new NpmOfflineProcessError(emit('cancelled'));
+ if(limits.hardMs<=0||limits.idleMs<=0)throw new NpmOfflineProcessError(emit('deadline'));
+ emit('running');
+ await new Promise<void>((resolve,reject)=>{
+  let child:ReturnType<typeof spawn>;try{child=spawn(manager.node,[manager.npmCli,...npmArgs,...args],{cwd,env,stdio:['ignore','pipe','pipe'],windowsHide:true,shell:false});}catch(e){errorCode=safeNpmCode((e as NodeJS.ErrnoException).code);reject(new NpmOfflineProcessError(emit('spawn-failed')));return;}
+  let terminal:FullPiNpmDiagnostic['state']|undefined,exited=false,spawnError=false,killTimer:ReturnType<typeof setTimeout>|undefined,idleTimer:ReturnType<typeof setTimeout>|undefined,hardTimer:ReturnType<typeof setTimeout>|undefined;
+  const stop=(state:FullPiNpmDiagnostic['state'])=>{if(terminal||exited)return;terminal=state;try{child.kill('SIGTERM');}catch{}killTimer=setTimeout(()=>{if(!exited)try{child.kill('SIGKILL');}catch{}},limits.killGraceMs);killTimer.unref?.();};
+  const refreshIdle=()=>{if(idleTimer)clearTimeout(idleTimer);idleTimer=setTimeout(()=>stop('idle-timeout'),limits.idleMs);};
+  const abort=()=>stop('cancelled');
+  // Consume pipes, retain at most one bounded partial line per pipe. Only exact
+  // known npm process markers influence the idle deadline; raw logs can contain
+  // local paths and must never enter UI, persisted records or QA evidence.
+  const monitor=(stream:NodeJS.ReadableStream|null)=>{if(!stream)return;let pending='',dropping=false;stream.setEncoding('utf8');stream.on('data',(chunk:string)=>{for(const part of chunk.split(/(\n)/)){if(part==='\n'){if(!dropping){const line=pending.replace(/\r$/,'');const c=line.match(/^npm (?:error|ERR!) code ([A-Z0-9_]+)\s*$/);if(c)errorCode=safeNpmCode(c[1])??'OTHER';if(/^npm (?:http cache|silly (?:tarball|reify|ADD)|timing reify)(?:\s|$)/.test(line)&&!terminal){progressEvents++;refreshIdle();const now=performance.now();if(now-lastReport>=2000){lastReport=now;emit('running');}}}pending='';dropping=false;}else if(!dropping){if(pending.length+part.length>1024){pending='';dropping=true;}else pending+=part;}}});stream.on('error',()=>{});};
+  monitor(child.stdout);monitor(child.stderr);child.on('error',e=>{spawnError=true;errorCode=safeNpmCode((e as NodeJS.ErrnoException).code)??errorCode;});child.on('exit',()=>{exited=true;});
+  const cleanup=()=>{signal.removeEventListener('abort',abort);if(killTimer)clearTimeout(killTimer);if(idleTimer)clearTimeout(idleTimer);if(hardTimer)clearTimeout(hardTimer);};
+  child.on('close',(code,sig)=>{exited=true;cleanup();const state=terminal??(signal.aborted?'cancelled':spawnError?'spawn-failed':code!==0?'exit-failed':'completed');const diagnostic=emit(state,code,sig);if(state==='completed')resolve();else reject(new NpmOfflineProcessError(diagnostic));});
+  signal.addEventListener('abort',abort,{once:true});hardTimer=setTimeout(()=>stop('deadline'),limits.hardMs);refreshIdle();if(signal.aborted)abort();
+ });
+}
+async function npmRun(manager:TrustedPackageManager,args:string[],cwd:string,env:NodeJS.ProcessEnv,signal:AbortSignal,context:NpmContext,overallDeadline:number,report?:InstallInput['npmDiagnostic']){
+ const win=process.platform==='win32',ci=context.stage==='ci',hardMs=Math.min(win?(ci?420000:180000):120000,Math.floor(overallDeadline-performance.now()));
+ const idleMs=Math.min(win?(ci?180000:120000):120000,hardMs);
+ return runOfflineNpmProcess(manager,args,cwd,env,signal,context,{hardMs,idleMs,killGraceMs:3000},report);
 }
 const excluded=['node_modules/.bin','node_modules/.package-lock.json','node_modules/@earendil-works/pi-coding-agent/examples'];
 function rmScoped(stage:string,relative:string){const base=rootPath(stage),parts=relative.split('/'),p=path.join(base,relative);if(!safePath(relative)||!norm(p).startsWith(norm(base)+path.sep))throw Error('Unsafe staging cleanup');let parent=base;for(const name of parts.slice(0,-1)){parent=path.join(parent,name);if(!fs.existsSync(parent))return;rootPath(parent);}try{fs.lstatSync(p);fs.rmSync(p,{recursive:true,force:true});}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e;}}
-function guard(input:InstallInput){input.signal.throwIfAborted();if(!input.isCurrent())throw Error('Installation cancelled or superseded');}
+function guard(input:InstallInput){input.signal.throwIfAborted();if(!input.isCurrent())throw Error('Installation scope superseded');}
 function atomicJson(dst:string,record:unknown){const scratch=dst+'.'+randomUUID()+'.tmp';try{const fd=fs.openSync(scratch,'wx',0o600);try{fs.writeFileSync(fd,JSON.stringify(record)+'\n');fs.fsyncSync(fd);}finally{fs.closeSync(fd);}fs.renameSync(scratch,dst);if(process.platform!=='win32'){const d=fs.openSync(path.dirname(dst),'r');try{fs.fsyncSync(d);}finally{fs.closeSync(d);}}}finally{if(fs.existsSync(scratch))fs.unlinkSync(scratch);}}
 /** Creates a fully verified but INACTIVE candidate. Explicit user consent is
  * evaluated before any registry traffic. Fetch callback belongs to main host:
@@ -74,7 +108,7 @@ function atomicJson(dst:string,record:unknown){const scratch=dst+'.'+randomUUID(
 export async function prepareOfficialLocalRuntime(input:InstallInput):Promise<LocalRuntimeReceipt>{
  const root=rootPath(input.root),e=input.plan.expected,tarballs=parsePinnedLock(input.plan),total=e.files.reduce((n,f)=>n+f.size,0);if(e.sdkVersion!=='1.12.0'||e.platform!==process.platform||e.arch!==process.arch||!Number.isSafeInteger(total)||total<=0||total>350*1024*1024)throw Error('Unapproved full SDK manifest');
  const disk=fs.statfsSync(root);const requiredFree=Math.max(512*1024*1024,Math.ceil(total*1.7)+2*160*1024*1024+64*1024*1024);if(Number(disk.bavail)*Number(disk.bsize)<requiredFree)throw Error('Insufficient free space for optional local SDK plus isolated cache and rollback reserve');
- guard(input);if(!await input.approve(Object.freeze({operation:'download-and-local-install',sdkVersion:e.sdkVersion,registry:'registry.npmjs.org',tarballs:tarballs.length,installedBytes:total,offline:input.offline,lockSha256:e.lockSha256})))throw Error('User declined optional full SDK installation');guard(input);
+ guard(input);if(!await input.approve(Object.freeze({operation:'download-and-local-install',sdkVersion:e.sdkVersion,registry:'registry.npmjs.org',tarballs:tarballs.length,installedBytes:total,offline:input.offline,lockSha256:e.lockSha256})))throw new LocalInstallDeclinedError();guard(input);
  if(!input.manager.verifyTrustedToolchain())throw Error('Trusted Node/npm toolchain missing');
  const installLock=path.join(root,'.install.lock'),lockNonce=randomUUID();let lockFd:number|undefined;try{lockFd=fs.openSync(installLock,'wx',0o600);fs.writeFileSync(lockFd,JSON.stringify({pid:process.pid,nonce:lockNonce}));fs.fsyncSync(lockFd);}catch{if(lockFd!==undefined){fs.closeSync(lockFd);try{fs.unlinkSync(installLock);}catch{}}throw Error('Another local SDK installation is active or needs explicit recovery');}finally{if(lockFd!==undefined)try{fs.closeSync(lockFd);}catch{}}
  const releaseLock=()=>{try{const record=JSON.parse(readFile(installLock,4096).toString('utf8'));if(record.nonce===lockNonce&&record.pid===process.pid)fs.unlinkSync(installLock);}catch{}};
@@ -85,9 +119,9 @@ export async function prepareOfficialLocalRuntime(input:InstallInput):Promise<Lo
   // Trusted fixture/full production locks are copied from app resources, not
   // npm registry metadata, and all package operations are OFFLINE.
   for(const [name,body] of [['package.json',input.plan.packageJson],['package-lock.json',input.plan.lockfile],['full-session-worker.mjs',input.plan.worker],['THIRD_PARTY_NOTICES.txt',input.plan.notices]] as const)fs.writeFileSync(path.join(runtime,name),body,{flag:'wx'});
-  const env=npmEnv(home,cache,input.manager);input.progress?.({phase:'offline-install',done:0,total:files.length});
-  for(let i=0;i<files.length;i+=8){guard(input);await npmRun(input.manager,['cache','add',...files.slice(i,i+8)],runtime,env,input.signal);input.progress?.({phase:'offline-install',done:Math.min(i+8,files.length),total:files.length});}
-  await npmRun(input.manager,['ci','--omit=dev'],runtime,env,input.signal);guard(input);for(const x of excluded)rmScoped(runtime,x);
+  const env=npmEnv(home,cache,input.manager),overallDeadline=performance.now()+(process.platform==='win32'?900000:600000);input.progress?.({phase:'offline-install',done:0,total:files.length});
+  for(let i=0;i<files.length;i+=8){guard(input);await npmRun(input.manager,['cache','add',...files.slice(i,i+8)],runtime,env,input.signal,{stage:'cache-add',batch:Math.floor(i/8)+1,batches:Math.ceil(files.length/8)},overallDeadline,input.npmDiagnostic);input.progress?.({phase:'offline-install',done:Math.min(i+8,files.length),total:files.length});}
+  await npmRun(input.manager,['ci','--omit=dev'],runtime,env,input.signal,{stage:'ci'},overallDeadline,input.npmDiagnostic);guard(input);for(const x of excluded)rmScoped(runtime,x);
   input.progress?.({phase:'verifying',done:0,total:e.files.length});if(!validateRuntimeInventory(runtime,e))throw Error('Installed runtime does not match the app-pinned inventory');guard(input);
   input.progress?.({phase:'self-test',done:0,total:1});if(!await input.selfTest(runtime,input.signal))throw Error('Full SDK local synthetic handshake failed');guard(input);
   if(!validateRuntimeInventory(runtime,e))throw Error('Runtime altered during synthetic handshake');

@@ -9,7 +9,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   mac-candidate:
-    if: github.repository == 'makur6371/Vectrail' && github.ref == 'refs/heads/qa/v20-new-home-review-20261231' && contains(github.event.head_commit.message, '[v20-final-unified]')
+    if: github.repository == 'makur6371/Vectrail' && github.ref == 'refs/heads/qa/v20-new-home-review-20261231' && (contains(github.event.head_commit.message, '[v20-final-unified]') || contains(github.event.head_commit.message, '[v20-r7-native]'))
     strategy:
       fail-fast: false
       matrix:
@@ -115,6 +115,11 @@ jobs:
             esac
           done
           npx vitest run --no-file-parallelism "${minimal_tests[@]}" tests/publicSearchSettings.test.ts tests/composerInbox.test.ts tests/specialistCollaboration.test.ts tests/durable-agent-sessions.test.ts tests/upgrade-user-data.test.ts tests/restored-profile-activation.test.ts tests/workbenchPermissionGate.test.ts tests/supervisor*.test.ts tests/workbenchReferenceImportE2E.test.ts tests/resource-agent-contract.test.ts tests/resource-mcp.test.ts tests/scrub-cache-idle.test.ts tests/v14-agent-connector-plugin.test.ts tests/v14-agent-registry.test.ts tests/v14-agent-session.test.ts tests/v14-desktop-safety-and-deps.test.ts tests/core-safety-p0-p1.test.ts tests/dji-idle-monitor.test.ts tests/magic-overlay-activity.test.ts tests/dji-plugin-and-templates.test.ts tests/ios-import-qa.test.ts tests/ios-import-ui.test.ts tests/ios-usb-service.test.ts tests/ios-wireless.test.ts tests/rembg-matting.test.ts tests/media-import-plugin.test.ts tests/speech-nle-highlights.test.ts tests/cli-daemon.test.ts tests/cli-json-flags.test.ts tests/cli-sequence-lock.test.ts tests/workContext.test.ts
+      - name: R7 real terminal and media safety / process supervision regression
+        shell: bash
+        run: |
+          npx vitest run --no-file-parallelism tests/editor-security.test.ts tests/code-motion-isolation.test.ts tests/project-media-access.test.ts tests/three-runtime-packaging.test.ts
+          node --experimental-strip-types --test --test-concurrency=1 tests/full-pi-npm-process.test.mjs
       - name: Independent CLI distribution and real installed bin
         if: success()
         run: npm run pack:cli && npm run qa:cli-package
@@ -143,7 +148,8 @@ jobs:
         shell: bash
         run: |
           node --input-type=module -e 'import fs from "node:fs"; import path from "node:path";const root=path.resolve("qa-cache/cli-release");const matches=fs.readdirSync(root).filter(x=>x.startsWith("install-")).map(x=>path.join(root,x,"sample work","demo.vectrail")).filter(x=>fs.existsSync(x));if(matches.length!==1)throw Error("Expected one synthetic project");fs.appendFileSync(process.env.GITHUB_ENV,"VECTRAIL_QA_PROJECT="+matches[0]+"\n")'
-      - name: macOS package and actual distributable DMG
+      - name: macOS package and actual distributable DMG (minimal experience)
+        id: mac-package
         if: ${{ success() && runner.os == 'macOS' && env.VECTRAIL_QA_PROJECT != null }}
         shell: bash
         run: |
@@ -173,17 +179,9 @@ jobs:
           VECTRAIL_CDP_PORT=47789 VECTRAIL_MCP_PORT=47889 node scripts/qa-review-native-restart.mjs
           VECTRAIL_UI_QA_CONFIRM=1 node scripts/qa-review-native-provider-ui.mjs
           VECTRAIL_NATIVE_QA_ALLOWED=1 node scripts/qa-v20-package-home-ui.mjs
-          # Real target bundled Node; official pinned tarballs and manager QA-only
-          # unapproved candidate plan. No production policy or profile change.
-          targetPlan="$RUNNER_TEMP/vectrail-full-pi-candidate-${{ matrix.arch }}"
-          node scripts/generate-full-pi-candidate-plan.mjs "$PWD/resources/full-pi-plan" "$contents/Resources/native-agent/node" "darwin/${{ matrix.arch }}" "$targetPlan" "$GITHUB_SHA"
-          cp "$targetPlan/candidate-evidence.json" qa-cache/full-pi-candidate-evidence.json
-          cp "$targetPlan/plan/plan.json" qa-cache/full-pi-candidate-plan.json
-          node --experimental-strip-types scripts/qa-full-pi-local-runtime.mjs --isolated-qa --source "$PWD" --bundled-node "$contents/Resources/native-agent/node" --official-download --deep --host-integrations --ffmpeg-bin "$(dirname "$(command -v ffmpeg)")" --report "$PWD/qa-cache/full-pi-platform-report.json"
-          node -e 'const a=require("./qa-cache/full-pi-platform-report.json"); if(!a.ok||!a.deep||!a.hostIntegrations||a.actualPlatform!=="darwin"||a.arch!==process.arch||a.productionPolicy!=="candidate-unapproved"||a.planHash!==require("./qa-cache/full-pi-candidate-evidence.json").planSha256||!a.stdout.includes("ACTUAL_FULL_AND_MINIMAL_HOST_INTEGRATIONS_PASS")) throw Error("Actual deep and host-integrations proof absent")'
           hdiutil detach "$mount"
           trap - EXIT
-          echo 'PASS actual mounted DMG and native restart'
+          echo 'PASS actual mounted DMG and native restart (minimal; full SDK and native permission gate separate)'
       - name: Stage verified Mac desktop and independent CLI distributions
         if: ${{ success() && runner.os == 'macOS' }}
         shell: bash
@@ -218,6 +216,26 @@ jobs:
           dmg="$PWD/release/Vectrail-macOS-2.0.0-${{ matrix.arch }}.dmg"
           sha="$(shasum -a 256 "$dmg" | awk '{print $1}')"
           env -u VECTRAIL_CACHE_DIR -u EDITROOM_CACHE_DIR -u VECTRAIL_CDP_PORT -u VECTRAIL_MCP_PORT -u VECTRAIL_DISABLE_A11Y -u VECTRAIL_SKIP_CLOSE_PROMPT VECTRAIL_NATIVE_QA_ALLOWED=1 node scripts/qa-macos-dmg-native-preflight.mjs "$dmg" "$sha" '${{ matrix.arch }}'
+      - name: Real target official Full SDK and host integrations (unapproved test-only)
+        if: always() && steps.mac-package.outcome == 'success'
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          set -euo pipefail
+          dmg="$PWD/release/Vectrail-macOS-2.0.0-${{ matrix.arch }}.dmg"
+          mount="$PWD/qa-cache/full-pi-dmg-mount"
+          mkdir "$mount"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$dmg"
+          trap 'hdiutil detach "$mount"' EXIT
+          contents="$mount/Vectrail.app/Contents"
+          targetPlan="$RUNNER_TEMP/vectrail-full-pi-candidate-${{ matrix.arch }}"
+          node scripts/generate-full-pi-candidate-plan.mjs "$PWD/resources/full-pi-plan" "$contents/Resources/native-agent/node" "darwin/${{ matrix.arch }}" "$targetPlan" "$GITHUB_SHA"
+          cp "$targetPlan/candidate-evidence.json" qa-cache/full-pi-candidate-evidence.json
+          cp "$targetPlan/plan/plan.json" qa-cache/full-pi-candidate-plan.json
+          node --experimental-strip-types scripts/qa-full-pi-local-runtime.mjs --isolated-qa --source "$PWD" --bundled-node "$contents/Resources/native-agent/node" --official-download --deep --host-integrations --ffmpeg-bin "$(dirname "$(command -v ffmpeg)")" --report "$PWD/qa-cache/full-pi-platform-report.json"
+          node -e 'const a=require("./qa-cache/full-pi-platform-report.json"); if(!a.ok||!a.deep||!a.hostIntegrations||a.actualPlatform!=="darwin"||a.arch!==process.arch||a.productionPolicy!=="candidate-unapproved"||a.planHash!==require("./qa-cache/full-pi-candidate-evidence.json").planSha256||!a.stdout.includes("ACTUAL_FULL_AND_MINIMAL_HOST_INTEGRATIONS_PASS")) throw Error("Actual deep and host-integrations proof absent")'
+          hdiutil detach "$mount"
+          trap - EXIT
       - name: Segmented actual source renderer diagnostic (not business gate)
         if: always() && steps.build.outcome == 'success'
         timeout-minutes: 5
@@ -237,5 +255,7 @@ jobs:
             qa-cache/mac-real-native-*/cancelled-chooser.png
             qa-cache/probe-*/parent-events.ndjson
             qa-cache/probe-*/child-events.ndjson
+            qa-cache/probe-*/owned-main-sample.txt
+            qa-cache/probe-*/owned-main-status.txt
           if-no-files-found: warn
           retention-days: 1

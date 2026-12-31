@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
+import { makeMediaPreviewTransport } from './previewTransport';
 import path from 'node:path';
 import type { ProjectStore } from '../../state';
 import type { PluginSummary } from '../../../shared/djiTypes';
@@ -703,42 +704,9 @@ export class MediaImportService implements VectrailPlugin {
     });
   }
 
-  async streamRemote(url: string, range?: string): Promise<unknown> {
+  async streamRemote(url: string, range?: string, signal:AbortSignal=AbortSignal.timeout(120000)): Promise<unknown> {
     this.assertEnabled();
-    return new Promise((resolve, reject) => {
-      const protocol = url.startsWith('https:') ? https : http;
-      const referer = cdnRefererForUrl(url);
-      const request = protocol.get(
-        url,
-        {
-          headers: {
-            'User-Agent':
-              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-            ...(referer ? { Referer: referer } : {}),
-            ...(range ? { Range: range } : {}),
-          },
-        },
-        (response) => {
-          if (response.statusCode && response.statusCode >= 300 && response.statusCode < 400) {
-            const location = response.headers.location;
-            if (location) {
-              response.resume();
-              this.streamRemote(new URL(location, url).toString(), range).then(resolve, reject);
-              return;
-            }
-          }
-          resolve({
-            status: response.statusCode ?? 500,
-            contentType: response.headers['content-type'] ?? 'video/mp4',
-            contentLength: response.headers['content-length'],
-            contentRange: response.headers['content-range'],
-            acceptRanges: response.headers['accept-ranges'] ?? 'bytes',
-            body: response,
-          });
-        }
-      );
-      request.on('error', reject);
-    });
+    return makeMediaPreviewTransport()(url,range,signal,cdnRefererForUrl);
   }
 }
 

@@ -15,8 +15,9 @@ export interface WorkspaceLeasePort {
 export interface ManagerSession<P extends string> {
   id:string;provider:P;projectKey:string;model?:string;effort?:string;
   status:'idle'|'running'|'waiting_approval'|'error';
+  activeRunId?:string;
   items?:readonly {kind:string;id:string;toolName?:string;status?:string;statusText?:string;done?:boolean}[];
-  draft:{status:'none'|'previewing'|'committed'|'discarded';summary?:string;partial?:boolean};
+  draft:{status:'none'|'previewing'|'committed'|'discarded';summary?:string;partial?:boolean;runId?:string;partialRecovery?:unknown};
 }
 export interface ManagerPort<P extends string,S extends ManagerSession<P>> {
   getSession(id:string):S|undefined;
@@ -63,16 +64,35 @@ export class SupervisorDispatchBridge<P extends string,S extends ManagerSession<
     const task=this.kernel.get(lease.taskId)!;
     const a:Active={lease,task,preview:false,running:false,stopped:false};this.active=a;
     this.emit({taskId:task.id,phase:'preparing'});
+    // These are host-owned phase codes, never raw exception/provider text.
+    let failure='派单检查点无法安全保存，未启动导演。';
+    let invoked=false,previousDraftRunId:string|undefined;
     try {
       this.save(); // Fail closed before any runtime/provider invocation.
+      failure='项目身份或已批准版本已变化，未启动导演。';
       const target=this.workspaces.resolveProject(task.workspace.workspaceId);
       if(target.workspaceId!==task.workspace.workspaceId||target.revision!==task.workspace.revision)throw Error('Workspace revision changed');
+      failure='项目编辑锁未能安全取得或工程已变动，未启动导演。';
       a.guard=await this.lock.acquire(target);
       a.guard.assertCurrent();
       if(a.stopped)return this.end(a,false,'Task cancelled before model invocation.');
+      failure='原导演历史无法安全读取，未启动导演。';
       const session=this.manager.getSession(task.sessionId);
-      if(!session||session.projectKey!==target.canonicalProjectPath||session.status!=='idle'||session.draft.status==='previewing'||String(session.provider)==='local')
-        throw Error('Existing project session is missing, belongs to another project, or is not idle');
+      if(!session||session.projectKey!==target.canonicalProjectPath||String(session.provider)==='local'){
+        failure='原导演会话不存在、属于其他工程或旧运行时已停用，未启动导演。';throw Error('Director session scope unavailable');
+      }
+      // An error is a terminal historical outcome, not an active run. A
+      // newly authorized exact task may continue the same durable session.
+      // Never alter historical messages, recover a previous draft implicitly,
+      // or reinterpret a genuinely running/waiting session as free.
+      if((session.status!=='idle'&&session.status!=='error')||session.activeRunId){
+        failure='原导演仍在运行或等待授权，请先结束当前任务。';throw Error('Director session still active');
+      }
+      if(session.draft.status==='previewing'||session.draft.partialRecovery){
+        failure='原导演仍有待审草稿或中断检查点，请先明确恢复、审阅或放弃。';throw Error('Director has a prior unresolved draft');
+      }
+      previousDraftRunId=session.draft.runId;
+      failure='已批准的模型、账号、项目或版本绑定无法验证，请重新确认配置；未启动导演。';
       this.authorization.assertApproved(task,session);
       const priorTools=new Set((session.items??[]).filter(i=>i.kind==='tool').map(i=>i.id));const seen=new Map<string,string>();let lastBudget='';
       a.unsubscribe=this.manager.onEvent(e=>{
@@ -80,7 +100,9 @@ export class SupervisorDispatchBridge<P extends string,S extends ManagerSession<
         if(e.session.status==='waiting_approval')this.emit({taskId:task.id,phase:'waiting_approval'});
         else if(e.session.status==='running'){const item=e.session.items?.filter(i=>i.kind==='tool'&&!priorTools.has(i.id)).at(-1);if(item&&item.toolName&&/^[a-z_]{1,80}$/.test(item.toolName)&&['running','done','error'].includes(item.status??'')&&seen.get(item.id)!==item.status){seen.set(item.id,item.status!);const phase=item.status==='done'?'tool-completed':item.status==='error'?'tool-error':'tool-running';this.emit({taskId:task.id,phase:`${phase}:${item.toolName}`,callKey:item.id});}const progress=e.session.items?.filter(i=>i.kind==='progress'&&!i.done).at(-1),m=progress?.statusText?.match(/剩余预算约 (\d{1,3})秒/);if(m&&m[1]!==lastBudget){lastBudget=m[1];this.emit({taskId:task.id,phase:`director-budget:${Math.min(600,Number(m[1]))}`});}}
       });
+      failure='项目编辑锁或版本在启动前变化，未启动导演。';
       a.guard.assertCurrent();a.running=true;this.emit({taskId:task.id,phase:'running'});
+      failure='导演回合无法安全启动或执行；检查原模型连接、会话和项目状态。不会自动重试。';invoked=true;
       const result=await this.manager.sendTurn({sessionId:session.id,provider:session.provider,prompt:task.instruction,selectedClipIds:[],reviewBeforeCommit:true,autoApprove:false},specialistGrant);
       a.running=false;
       if(result.id!==session.id||result.projectKey!==target.canonicalProjectPath||result.provider!==session.provider){
@@ -88,10 +110,12 @@ export class SupervisorDispatchBridge<P extends string,S extends ManagerSession<
         return this.end(a,false,'Project Agent session binding changed unexpectedly.');
       }
       if(a.stopped){if(result.draft.status==='previewing')this.manager.discardDraft(session.id);return this.end(a,false,'Task cancelled. Uncommitted draft discarded.');}
+      failure='导演返回时工程或编辑锁已变化，未确认剪辑结果。';
       a.guard.assertCurrent();
-      if(result.status==='error')return this.end(a,false,'Project Agent reported an error; open its conversation for details.');
+      if(result.status==='error')return this.end(a,false,'导演实际回合失败，详见原项目对话；没有自动重试或确认保存。');
       if(result.status!=='idle')return this.end(a,false,'Project Agent returned without finishing.');
       if(result.draft.status==='previewing'){
+        failure='实际草稿的待审检查点未能安全保存；未应用正式项目。';
         a.preview=true;this.kernel.markPendingReview(a.lease,result.draft.partial===true);this.save();this.emit({taskId:task.id,phase:'review'});
         // Hold lease + host lock until explicit commit/discard. The checkpoint
         // remains unfinished; restart never resumes/commits a draft.
@@ -102,10 +126,11 @@ export class SupervisorDispatchBridge<P extends string,S extends ManagerSession<
       // Do not expose dependency/provider exception content to the supervisor.
       if(this.active!==a)throw Error('Checkpoint or lock finalization failed');
       a.running=false;
-      const current=this.manager.getSession(task.sessionId);
-      if(current?.draft.status==='previewing')this.manager.discardDraft(task.sessionId);
+      // A preflight rejection must not destroy the prior user's preview.
+      // Discard only a new draft from this exact invocation, if any.
+      if(invoked){try{const current=this.manager.getSession(task.sessionId);if(current?.draft.status==='previewing'&&current.draft.runId!==previousDraftRunId)this.manager.discardDraft(task.sessionId);}catch{/* original failure remains; no unsafe replay */}}
       this.emit({taskId:task.id,phase:'blocked'});
-      return this.end(a,false,'Project binding, lock, checkpoint or Agent execution failed.');
+      return this.end(a,false,failure);
     }
   }
   /** Trusted UI's explicit review action. Do not offer this tool to a model. */

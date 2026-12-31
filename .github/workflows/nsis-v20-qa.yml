@@ -9,13 +9,13 @@ concurrency:
   cancel-in-progress: false
 jobs:
   nsis-native:
-    if: github.ref == 'refs/heads/qa/v20-new-home-review-20261231' && github.event_name == 'push' && (contains(github.event.head_commit.message, '[v20-new-home-review]') || (contains(github.event.head_commit.message, '[v20-final-unified]') || contains(github.event.head_commit.message, '[v20-final-win-linux-retest]')))
+    if: github.ref == 'refs/heads/qa/v20-new-home-review-20261231' && github.event_name == 'push' && (contains(github.event.head_commit.message, '[v20-new-home-review]') || ((contains(github.event.head_commit.message, '[v20-final-unified]') || contains(github.event.head_commit.message, '[v20-r7-native]')) || contains(github.event.head_commit.message, '[v20-final-win-linux-retest]')))
     runs-on: windows-2025
-    timeout-minutes: 65
+    timeout-minutes: 90
     env:
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
       VECTRAIL_NSIS_QA: '1'
-      VECTRAIL_FINAL_MATRIX: ${{ (contains(github.event.head_commit.message, '[v20-final-unified]') || contains(github.event.head_commit.message, '[v20-final-win-linux-retest]')) && '1' || '0' }}
+      VECTRAIL_FINAL_MATRIX: ${{ ((contains(github.event.head_commit.message, '[v20-final-unified]') || contains(github.event.head_commit.message, '[v20-r7-native]')) || contains(github.event.head_commit.message, '[v20-final-win-linux-retest]')) && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -82,6 +82,18 @@ jobs:
         run: |
           node tests/media-archive-recovery.node.mjs
           node --experimental-strip-types --test --test-concurrency=1 tests/local-runtime-install.test.mjs
+      - name: Final R7 terminal history retry, editor sandbox, media ownership and voice warmup
+        if: env.VECTRAIL_FINAL_MATRIX == '1'
+        shell: bash
+        run: |
+          npx vitest run --no-file-parallelism tests/v20-terminal-director-retry.test.ts tests/editor-security.test.ts tests/code-motion-isolation.test.ts tests/project-media-access.test.ts tests/v20-voice-warmup-race.test.ts tests/speech-nle-highlights.test.ts tests/three-runtime-packaging.test.ts
+          node --experimental-strip-types --test --test-concurrency=1 tests/full-pi-npm-process.test.mjs
+      - name: Real source editor renderer security proof (isolated synthetic profile)
+        if: env.VECTRAIL_FINAL_MATRIX == '1'
+        env:
+          VECTRAIL_NATIVE_QA_ALLOWED: '1'
+        shell: pwsh
+        run: node scripts/qa-editor-sandbox-proof-source.mjs
       - name: Pinned official NSIS bounded-copy backport
         shell: bash
         run: node scripts/backport-nsis-known-folder.cjs --apply
@@ -113,26 +125,7 @@ jobs:
       - name: Independent Windows CLI package consumer
         shell: bash
         run: npm run pack:cli && npm run qa:cli-package
-      - name: Native actual installed Node candidate plan and official Full Pi host tests (unapproved)
-        if: env.VECTRAIL_FINAL_MATRIX == '1'
-        timeout-minutes: 18
-        shell: pwsh
-        run: |
-          $ErrorActionPreference='Stop'
-          $actual=$env:VECTRAIL_VERIFIED_PACKAGED_NODE
-          if(-not $actual -or -not(Test-Path -LiteralPath $actual)){throw 'Actual installed verified Node path required'}
-          $ffmpeg=(Get-Command ffmpeg.exe -ErrorAction Stop).Source
-          $targetPlan=Join-Path $env:RUNNER_TEMP ('VectrailPiCandidate-'+[Guid]::NewGuid().ToString('N'))
-          node scripts/generate-full-pi-candidate-plan.mjs "$PWD/resources/full-pi-plan" $actual 'win32/x64' $targetPlan $env:GITHUB_SHA
-          if($LASTEXITCODE -ne 0){throw 'Candidate metadata generation failed'}
-          node --experimental-strip-types scripts/qa-full-pi-local-runtime.mjs --isolated-qa --source "$PWD" --bundled-node $actual --official-download --deep --host-integrations --ffmpeg-bin (Split-Path -Parent $ffmpeg) --report "$PWD/qa-cache/full-pi-platform-report.json"
-          if($LASTEXITCODE -ne 0){throw 'Actual official Full Pi host integrations failed'}
-          $p=Get-Content -Raw -LiteralPath (Join-Path $targetPlan 'candidate-evidence.json')|ConvertFrom-Json
-          $r=Get-Content -Raw -LiteralPath 'qa-cache/full-pi-platform-report.json'|ConvertFrom-Json
-          if(-not $r.ok -or -not $r.hostIntegrations -or -not $r.deep -or $r.actualPlatform -ne 'win32' -or $r.arch -ne 'x64' -or $r.productionPolicy -ne 'candidate-unapproved' -or $r.planHash -ne $p.planSha256 -or $p.allowOfficialLocal -or $p.allowBundledDistribution -or $r.stdout -notmatch 'ACTUAL_FULL_AND_MINIMAL_HOST_INTEGRATIONS_PASS'){throw 'Exact deep/host/policy/target evidence mismatch'}
-          Copy-Item -LiteralPath (Join-Path $targetPlan 'candidate-evidence.json') -Destination 'qa-cache/full-pi-candidate-evidence.json'
-          Copy-Item -LiteralPath (Join-Path $targetPlan 'plan/plan.json') -Destination 'qa-cache/full-pi-candidate-plan.json'
-      - name: Prepare passed NSIS and independent CLI artifacts (temporary review, not Release)
+      - name: Prepare passed minimal NSIS and independent CLI artifacts (experience only; Full SDK gate separate)
         if: success()
         shell: pwsh
         run: |
@@ -145,7 +138,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: success()
         with:
-          name: vectrail-windows-x64-new-home-normal-profile-review
+          name: vectrail-windows-x64-r7-minimal-experience-only
           path: |
             qa-cache/nsis-review-artifact/Vectrail-Setup-2.0.0.exe
             qa-cache/nsis-review-artifact/makur-vectrail-cli-2.0.0.tgz
@@ -153,6 +146,25 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      - name: Native actual installed Node candidate plan and official Full Pi host tests (unapproved)
+        if: env.VECTRAIL_FINAL_MATRIX == '1'
+        timeout-minutes: 45
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $actual=$env:VECTRAIL_VERIFIED_PACKAGED_NODE
+          if(-not $actual -or -not(Test-Path -LiteralPath $actual)){throw 'Actual installed verified Node path required'}
+          $ffmpeg=(Get-Command ffmpeg.exe -ErrorAction Stop).Source
+          $targetPlan=Join-Path $env:RUNNER_TEMP ('VectrailPiCandidate-'+[Guid]::NewGuid().ToString('N'))
+          node scripts/generate-full-pi-candidate-plan.mjs "$PWD/resources/full-pi-plan" $actual 'win32/x64' $targetPlan $env:GITHUB_SHA
+          if($LASTEXITCODE -ne 0){throw 'Candidate metadata generation failed'}
+          Copy-Item -LiteralPath (Join-Path $targetPlan 'candidate-evidence.json') -Destination 'qa-cache/full-pi-candidate-evidence.json'
+          Copy-Item -LiteralPath (Join-Path $targetPlan 'plan/plan.json') -Destination 'qa-cache/full-pi-candidate-plan.json'
+          node --experimental-strip-types scripts/qa-full-pi-local-runtime.mjs --isolated-qa --source "$PWD" --bundled-node $actual --official-download --deep --host-integrations --ffmpeg-bin (Split-Path -Parent $ffmpeg) --report "$PWD/qa-cache/full-pi-platform-report.json"
+          if($LASTEXITCODE -ne 0){throw 'Actual official Full Pi host integrations failed'}
+          $p=Get-Content -Raw -LiteralPath (Join-Path $targetPlan 'candidate-evidence.json')|ConvertFrom-Json
+          $r=Get-Content -Raw -LiteralPath 'qa-cache/full-pi-platform-report.json'|ConvertFrom-Json
+          if(-not $r.ok -or -not $r.hostIntegrations -or -not $r.deep -or $r.actualPlatform -ne 'win32' -or $r.arch -ne 'x64' -or $r.productionPolicy -ne 'candidate-unapproved' -or $r.planHash -ne $p.planSha256 -or $p.allowOfficialLocal -or $p.allowBundledDistribution -or $r.stdout -notmatch 'ACTUAL_FULL_AND_MINIMAL_HOST_INTEGRATIONS_PASS'){throw 'Exact deep/host/policy/target evidence mismatch'}
       - name: Upload exact target candidate runtime proof only (not distribution approval)
         if: always() && env.VECTRAIL_FINAL_MATRIX == '1'
         uses: actions/upload-artifact@v4

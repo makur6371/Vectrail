@@ -312,6 +312,10 @@ export class ProjectStore {
   // Analysis/proxy/waveform can decode an entire recording. Keep one active
   // asset warmup per store, plus the independently serial scrub worker.
   private warmupGeneration = 0;
+  private projectEditEpoch = 0;
+  private warmupMetadataRevision = 0;
+  private warmupMetadataWrites = new WeakMap<MediaAsset,Partial<Record<'hasAlpha'|'playablePath',{revision:number;value:string|boolean|undefined}>>>();
+
   private warmupQueue: AssetWarmup[] = [];
   private warmupJobs = new Map<string, AssetWarmup>();
   private activeWarmup?: AssetWarmup;
@@ -488,6 +492,7 @@ export class ProjectStore {
   }
 
   mutate(mutator: (draft: Project) => void, recordHistory = true, meta?: Partial<ActionHistoryEntry>): void {
+    this.projectEditEpoch++;
     const before = recordHistory ? cloneProject(this.project) : undefined;
     const workspace=this.project.workspace?{...this.project.workspace}:undefined;
     mutator(this.project);
@@ -502,6 +507,7 @@ export class ProjectStore {
 
   /** Metadata is project-level, not an editable timeline operation. */
   adoptWorkspaceMetadata(metadata: NonNullable<Project['workspace']>):void {
+    this.projectEditEpoch++;
     this.project.workspace={...metadata};for(const p of [...this.undoStack,...this.redoStack])p.workspace={...metadata};
     if(this.isDirty)this.scheduleRecoverySnapshot();this.emit();
   }
@@ -1134,6 +1140,48 @@ export class ProjectStore {
     }, true);
   }
 
+  /**
+   * Long-running paid voice actions must still reject every actual project edit.
+   * Only the two cache fields written by a current, host-owned warmup are allowed
+   * to change. A direct/manual field change does not acquire that provenance.
+   */
+  captureAssetWarmupGuard(): {isCurrent():boolean;mergeInto(next:Project):void} {
+    const original=this.project, revision=this.warmupMetadataRevision, editEpoch=this.projectEditEpoch, filePath=this.filePath;
+    const semantic=(p:Project)=>JSON.stringify({...p,assets:p.assets.map(a=>{const copy={...a};delete copy.hasAlpha;delete copy.playablePath;return copy;})});
+    const signature=semantic(original);
+    const fingerprint=(p:string)=>{
+      try{const s=fs.statSync(p,{bigint:true});return [s.dev,s.ino,s.size,s.mtimeNs,s.ctimeNs].map(String).join(':');}
+      catch(e){return 'unavailable:'+((e as NodeJS.ErrnoException).code??'unknown');}
+    };
+    const baseline=original.assets.map(asset=>({asset,hasAlpha:asset.hasAlpha,playablePath:asset.playablePath,source:fingerprint(asset.path)}));
+    const isCurrent=()=>{
+      if(this.project!==original||this.filePath!==filePath||this.projectEditEpoch!==editEpoch||semantic(this.project)!==signature)return false;
+      return baseline.every((old,i)=>{
+        const current=this.project.assets[i];if(current!==old.asset||fingerprint(current.path)!==old.source)return false;
+        const writes=this.warmupMetadataWrites.get(current);
+        return (['hasAlpha','playablePath'] as const).every(key=>{
+          if(current[key]===old[key])return true;
+          const write=writes?.[key];return !!write&&write.revision>revision&&write.value===current[key];
+        });
+      });
+    };
+    return {isCurrent,mergeInto:(next:Project)=>{
+      if(!isCurrent())throw Error('Project changed or plugin stopped. No result applied.');
+      for(const old of baseline){
+        const current=old.asset,target=next.assets.find(a=>a.id===current.id&&a.path===current.path);
+        if(!target)continue;
+        if(current.hasAlpha===undefined)delete target.hasAlpha;else target.hasAlpha=current.hasAlpha;
+        if(current.playablePath===undefined)delete target.playablePath;else target.playablePath=current.playablePath;
+      }
+    }};
+  }
+
+  private noteWarmupMetadata(asset:MediaAsset,key:'hasAlpha'|'playablePath'):void {
+    const writes=this.warmupMetadataWrites.get(asset)??{};
+    writes[key]={revision:++this.warmupMetadataRevision,value:asset[key]};
+    this.warmupMetadataWrites.set(asset,writes);
+  }
+
   private isCurrentWarmup(job: AssetWarmup): MediaAsset | undefined {
     if (job.controller.signal.aborted || job.generation !== this.warmupGeneration ||
         this.warmupJobs.get(job.asset.id) !== job) return undefined;
@@ -1229,10 +1277,12 @@ export class ProjectStore {
           const target = current();
           if (!target) return;
           target.hasAlpha = hasAlpha || undefined;
+          this.noteWarmupMetadata(target,'hasAlpha');
           asset.hasAlpha = hasAlpha || undefined;
           if (hasAlpha && asset.playablePath) {
             delete asset.playablePath;
             delete target.playablePath;
+            this.noteWarmupMetadata(target,'playablePath');
             this.emit();
           }
         }
@@ -1244,6 +1294,7 @@ export class ProjectStore {
           if (!target) return;
           if (proxy) {
             target.playablePath = proxy;
+            this.noteWarmupMetadata(target,'playablePath');
             asset.playablePath = proxy;
             this.emit();
           }

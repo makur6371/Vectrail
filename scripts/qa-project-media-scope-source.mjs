@@ -1,0 +1,46 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import assert from 'node:assert/strict';
+import {spawn,execFileSync} from 'node:child_process';
+if(process.env.VECTRAIL_DOT_LINUX_QA!=='1'||process.env.VECTRAIL_NATIVE_QA_ALLOWED!=='1')throw Error('Synthetic QA only');
+const cwd=process.cwd(),root=fs.mkdtempSync(path.join(cwd,'qa-cache','media-scope-')),home=path.join(root,'home'),profile=path.join(root,'profile'),fixtures=path.join(root,'fixtures');
+for(const d of [path.join(home,'.config'),fixtures])fs.mkdirSync(d,{recursive:true});
+fs.writeFileSync(path.join(home,'.config/user-dirs.dirs'),'XDG_DOCUMENTS_DIR="$HOME/Documents"\n');
+const image=path.join(fixtures,'image.png'),video=path.join(fixtures,'video.webm'),audio=path.join(fixtures,'audio.wav'),unrelated=path.join(fixtures,'unrelated.png'),png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAACAAAAAYCAIAAAAUMWhjAAAAJklEQVR4nGP8KqnLQEvARFPTRy0YtWDUglELRi0YtWDUglELqAYAEuYBa4e863oAAAAASUVORK5CYII=','base64');
+fs.writeFileSync(image,png);fs.writeFileSync(unrelated,png);
+execFileSync('ffmpeg',['-v','error','-f','lavfi','-i','color=c=blue:s=160x120:r=10:d=1','-c:v','libvpx','-threads','1',video]);
+execFileSync('ffmpeg',['-v','error','-f','lavfi','-i','sine=frequency=440:duration=1','-c:a','pcm_s16le',audio]);
+const modulePath=p=>path.join(cwd,'dist-electron/main',p),launcher=path.join(root,'main.cjs'),receipt=path.join(root,'receipt.json');
+fs.writeFileSync(launcher,`const {app}=require('electron'),fs=require('fs'),assert=require('assert/strict'),{PassThrough}=require('stream');let clock=1000,mockDials=0,redirectDials=0;const checks=[];
+const save=()=>fs.writeFileSync(${JSON.stringify(receipt)},JSON.stringify({checks,mockDials,redirectDials,realExternalCalls:0},null,2));
+const mediaAccess=require(${JSON.stringify(modulePath('projectMediaAccess.js'))}),RealGrant=mediaAccess.RemotePreviewGrant;mediaAccess.RemotePreviewGrant=class extends RealGrant{constructor(){super(()=>clock)}};
+const {MediaImportService}=require(${JSON.stringify(modulePath('plugins/media-import/service.js'))}),{makeMediaPreviewTransport}=require(${JSON.stringify(modulePath('plugins/media-import/previewTransport.js'))});const good='https://cdn.public-fixture.com/good?sig=synthetic',redirect='https://cdn.public-fixture.com/redirect';
+MediaImportService.prototype.resolveLink=async function(input){return {engine:'synthetic',platform:'generic',sourceUrl:'https://source.public-fixture.com/video',id:'fixture',title:'Synthetic preview',description:'',author:'',authorId:'',duration:1,formats:[{id:'fixture',label:'WebM',url:input.includes('redirect')?redirect:good,extension:'webm',height:120,fps:10,filesize:null,filesizeApprox:null,hasVideo:true,hasAudio:false}],subtitles:[],gallery:[]};};
+MediaImportService.prototype.streamRemote=async function(url,range,signal){return makeMediaPreviewTransport(async()=>['93.184.216.34'],async({url,range})=>{mockDials++;const body=new PassThrough();if(url.pathname==='/redirect'){redirectDials++;return {status:302,body,contentType:'',location:'http://127.0.0.1:1234/private'};}const bytes=fs.readFileSync(${JSON.stringify(video)});let start=0,end=bytes.length-1;const match=range?.match(/^bytes=(\\d+)-(\\d*)$/);if(match){start=Number(match[1]);if(match[2])end=Math.min(end,Number(match[2]));}body.end(bytes.subarray(start,end+1));return {status:range?206:200,body,contentType:'video/webm',contentLength:String(end-start+1),contentRange:range?'bytes '+start+'-'+end+'/'+bytes.length:undefined,acceptRanges:'bytes'};})(url,range,signal);};
+app.on('browser-window-created',(_e,w)=>{if(w.webContents.isOffscreen())return;w.webContents.once('did-finish-load',async()=>{try{
+ const ev=expr=>w.webContents.executeJavaScript(expr),sleep=ms=>new Promise(r=>setTimeout(r,ms)),pass=s=>{checks.push(s);save();};
+ const snap=await ev('window.vectrail.createProjectWorkspace({name:"Synthetic A"})');const idA=snap.project.workspace.id;
+ const imported=await ev('window.vectrail.importPaths('+JSON.stringify(${JSON.stringify([image,video,audio])})+')');assert.equal(imported.project.assets.length,3);const assets=imported.project.assets;
+ const fetchUrl=url=>ev('(async()=>{try{const r=await fetch('+JSON.stringify(url)+',{headers:{Range:"bytes=0-7"}});return {status:r.status,length:(await r.arrayBuffer()).byteLength}}catch{return {status:0,length:0}}})()');
+ const local=fp=>fetchUrl('vectrail-media://local?path='+encodeURIComponent(fp));
+ const decode=(kind,url)=>ev('(async()=>{const e=document.createElement('+JSON.stringify(kind)+');e.preload="metadata";return await new Promise(resolve=>{e.onload=()=>resolve({ok:true,width:e.naturalWidth});e.onloadedmetadata=()=>resolve({ok:true,duration:e.duration});e.onerror=()=>resolve({ok:false,error:e.error?.code});e.src='+JSON.stringify(url)+';setTimeout(()=>resolve({ok:false,timeout:true}),5000);})})()');
+ for(const a of assets){const d=await local(a.path);assert.equal(d.status,206);assert.equal(d.length,8);}pass('authorized image/video/audio exact range stream');
+ for(const a of assets){const d=await decode(a.kind==='image'?'img':a.kind,'vectrail-media://local?path='+encodeURIComponent(a.playablePath||a.path));assert(d.ok,a.kind+' actual media decode '+JSON.stringify(d));}pass('actual image/video/audio DOM decoding');
+ assert.notEqual((await local(${JSON.stringify(unrelated)})).status,206);const saved=await ev('window.vectrail.saveProjectDialog()');assert(typeof saved.filePath==='string'&&fs.existsSync(saved.filePath));assert.notEqual((await local(saved.filePath)).status,206);pass('unrelated path and actual private project JSON denied');
+ let warmed;for(let i=0;i<160;i++){warmed=await ev('window.vectrail.getSnapshot()');if(Object.values(warmed.scrubStrips||{}).some(x=>x.files?.length)&&Object.values(warmed.thumbs||{}).some(x=>x.length))break;await sleep(100);}assert(Object.values(warmed.thumbs||{}).some(x=>x.length));const scrub=Object.values(warmed.scrubStrips||{}).find(x=>x.files?.length)?.files[0];assert(scrub);assert.equal((await local(scrub)).status,206);pass('actual thumbnail and generated scrub stream');
+ await ev('window.vectrail.createProjectWorkspace({name:"Synthetic B"})');for(const a of assets)assert.notEqual((await local(a.path)).status,206);assert.notEqual((await local(scrub)).status,206);pass('cross-project old media and scrub revoked');
+ await ev('window.vectrail.openProjectWorkspace('+JSON.stringify(idA)+')');assert.equal((await local(assets[0].path)).status,206);pass('explicit project reopen reauthorizes media');
+ const remote=target=>'vectrail-webimport://preview/video?url='+encodeURIComponent(target);
+ assert.notEqual((await fetchUrl(remote(good))).status,206);assert.equal(mockDials,0);
+ await ev('window.vectrail.mediaImportResolve("good")');const ranged=await fetchUrl(remote(good));assert.equal(ranged.status,206,'actual remote protocol range '+JSON.stringify(ranged));assert.equal(ranged.length,8);const decoded=await decode('video',remote(good));assert(decoded.ok,'exact remote video decoding '+JSON.stringify(decoded));const n=mockDials;assert(n>=2);
+ clock+=15*60*1000;assert.notEqual((await fetchUrl(remote(good))).status,206);assert.equal(mockDials,n);
+ await ev('window.vectrail.mediaImportResolve("redirect")');assert.notEqual((await fetchUrl(remote(redirect))).status,206);assert.equal(redirectDials,1);pass('actual granted remote stream/decode, unknown and expiry deny, private redirect before dial');
+ setTimeout(()=>w.close(),1200);
+ }catch(e){save();console.error("MEDIA_SCOPE_QA",e);app.quit();setTimeout(()=>app.exit(1),3000);}});});require(${JSON.stringify(modulePath('index.js'))});`);
+let child;
+try{
+ const env={...process.env,HOME:home,XDG_CONFIG_HOME:path.join(home,'.config'),VECTRAIL_CACHE_DIR:profile,VECTRAIL_SKIP_CLOSE_PROMPT:'1',VECTRAIL_DISABLE_A11Y:'1'};
+ child=spawn(fs.realpathSync(path.join(cwd,'node_modules/electron/dist/electron')),['--ozone-platform=headless','--headless',launcher],{cwd,env,stdio:['ignore','pipe','pipe']});
+ const log=fs.createWriteStream(path.join(root,'electron.log'));child.stderr.pipe(log);child.stdout.pipe(log);const code=await new Promise((r,j)=>{const t=setTimeout(()=>{child.kill();j(Error('Media scope timeout'));},70000);child.on('error',j);child.on('close',c=>{clearTimeout(t);r(c);});});
+ const proof=JSON.parse(fs.readFileSync(receipt,'utf8'));console.log(JSON.stringify(proof));console.log('Media scope QA '+receipt);assert.equal(code,0);assert.equal(proof.checks.length,7);
+}finally{if(child?.exitCode===null)child.kill();}

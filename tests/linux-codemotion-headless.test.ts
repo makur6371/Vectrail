@@ -16,6 +16,6 @@ describe('Code Motion worker display backend', () => {
   });
   it('preserves existing macOS and Windows launch flags', () => {
     expect(resolveCodeMotionWorkerArgs(runner, 'darwin', {})).toEqual([runner]);
-    expect(resolveCodeMotionWorkerArgs(runner, 'win32', {})).toEqual(['--no-sandbox', '--disable-gpu-sandbox', runner]);
+    expect(resolveCodeMotionWorkerArgs(runner, 'win32', {})).toEqual([runner]);
   });
 });

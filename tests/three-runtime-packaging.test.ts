@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { buildThreePreloadJs, resolveThreeBundlePath } from '../src/main/engine/threeRuntime';
+import { loadThreeBrowserSource, resolveThreeBundlePath } from '../src/main/engine/threeRuntime';
 
 const keys = ['resourcesPath', 'defaultApp'] as const;
 const original = new Map(keys.map((key) => [key, Object.getOwnPropertyDescriptor(process, key)]));
@@ -29,14 +29,15 @@ describe('Code Motion runtime resource resolution', () => {
     setElectronProcess(resources);
     vi.spyOn(fs, 'existsSync').mockImplementation((file) => file === packaged || file === dev);
     expect(resolveThreeBundlePath()).toBe(packaged);
-    expect(buildThreePreloadJs()).toContain(JSON.stringify(packaged));
+    const read=vi.spyOn(fs,'readFileSync').mockReturnValue('window.THREE={synthetic:true};');
+    expect(loadThreeBrowserSource()).toBe('window.THREE={synthetic:true};');expect(read).toHaveBeenCalledWith(packaged,'utf8');
   });
 
   it('does not evaluate launch-directory JavaScript if the packaged bundle is missing', () => {
     setElectronProcess(resources);
     const probe = vi.spyOn(fs, 'existsSync').mockImplementation((file) => file === dev);
     expect(resolveThreeBundlePath()).toBeUndefined();
-    expect(buildThreePreloadJs()).toBe('');
+    expect(loadThreeBrowserSource()).toBe('');
     expect(probe.mock.calls).toEqual([[packaged], [packaged]]);
   });
 

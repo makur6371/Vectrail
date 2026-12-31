@@ -1,3 +1,6 @@
+import {Readable} from 'node:stream';
+import {authorizeProjectFile,RemotePreviewGrant} from './projectMediaAccess';
+import {editorDocumentUrl,assertTrustedEditorSender,matchesEditorDocument} from './editorSecurity';
 import { FullPiRuntimeManager,fullPiRuntimeReleasePolicy,setOfficialLocalPiRuntimeManager } from './magic/fullPiRuntimeManager';
 import { registerFullPiRuntimeIpc } from './ipc/fullPiRuntimeIpc';
 import { nativeAgentRuntime } from './magic/nativeAgent';
@@ -118,13 +121,17 @@ if (process.argv.includes('--mcp')) {
   runStdioMcpBridge(undefined,path.join(resolveAppDataRoot(),'Runtime'));
 } else {
   const dataWriteLease=(()=>{try{return openProfileWriter('desktop');}catch(e){const reason=e instanceof Error?e.message:String(e);dialog.showErrorBox('Vectrail 数据保护 / Data protected',reason+'\n\n若另一个备份或资料切换正在运行，请先等待完成。若系统曾异常退出，请先核实所有 Vectrail、CLI 及后台写入进程均停止，保留原资料及写锁记录，再进行人工诊断恢复。软件不会自动删除任何锁、工程或资料。');app.exit(1);throw e;}})();
+  const editorFile=path.resolve(__dirname, '../../dist/index.html');
+  const expectedEditor=editorDocumentUrl(editorFile,app.isPackaged,process.env.VITE_DEV_SERVER_URL);
+  const assertEditor=(event:Electron.IpcMainInvokeEvent|Electron.IpcMainEvent)=>assertTrustedEditorSender(event,mainWindow,expectedEditor);
   // Every existing renderer command is covered, including future channels by default.
   const registerDataIpc:typeof ipcMain.handle=(channel,handler)=>ipcMain.handle(channel,(event,...args)=>{
+    assertEditor(event);
     // The one waitable status IPC still takes the same real admission lease.
     return (channel==='vectrail:ffmpeg-status'||channel==='vectrail:project-cover')?dataWriteLease.runCloseWaitableProbe(()=>handler(event,...args)):runGuardedIpc(dataWriteLease,channel,()=>handler(event,...args));
   });
   const registerDataEvent=(channel:string,handler:(event:Electron.IpcMainEvent,...args:any[])=>void)=>ipcMain.on(channel,(event,...args)=>{
-    try{runGuardedIpc(dataWriteLease,channel,()=>handler(event,...args));}
+    try{assertEditor(event);runGuardedIpc(dataWriteLease,channel,()=>handler(event,...args));}
     catch(e){event.returnValue={ok:false,message:e instanceof Error?e.message:String(e)};}
   });
   let pluginInitializationComplete=false;
@@ -136,11 +143,6 @@ if (process.argv.includes('--mcp')) {
     fs.mkdirSync(userDataDir, { recursive: true });
     app.setPath('userData', userDataDir);
   }
-  if (process.platform === 'win32') {
-    app.commandLine.appendSwitch('no-sandbox');
-    app.commandLine.appendSwitch('disable-gpu-sandbox');
-    app.commandLine.appendSwitch('disable-features', 'RendererCodeIntegrity');
-  }
   if (process.env.VECTRAIL_DISABLE_A11Y !== '1') {
     app.commandLine.appendSwitch('force-renderer-accessibility');
   }
@@ -149,6 +151,7 @@ if (process.argv.includes('--mcp')) {
     app.commandLine.appendSwitch('remote-debugging-port', cdpPort);
   }
   protocol.registerSchemesAsPrivileged([
+    {scheme:'vectrail-motion',privileges:{standard:true,secure:true,supportFetchAPI:true}},
     {
       scheme: 'vectrail-media',
       privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true },
@@ -274,7 +277,10 @@ if (process.argv.includes('--mcp')) {
     store.openFromFile(ref.canonicalProjectPath);return store.snapshot();
   };
 
+  let authorizedDraftMedia:Project|undefined;
+  store.onProjectReplacing(()=>{authorizedDraftMedia=undefined;});
   agentManager.onEvent((ev) => {
+    if(ev.type==='draft_preview')authorizedDraftMedia=ev.draftProject;
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('vectrail:agent-event', ev);
     }
@@ -435,6 +441,8 @@ if (process.argv.includes('--mcp')) {
         preload: path.resolve(__dirname, '../preload/index.js'),
         contextIsolation: true,
         nodeIntegration: false,
+        sandbox: true,
+        webSecurity: true,
         backgroundThrottling: false,
       },
     });
@@ -456,12 +464,13 @@ if (process.argv.includes('--mcp')) {
       }
     });
 
-    const devUrl = process.env.VITE_DEV_SERVER_URL;
-    if (devUrl) {
-      void mainWindow.loadURL(devUrl);
-    } else {
-      void mainWindow.loadFile(path.resolve(__dirname, '../../dist/index.html'));
-    }
+    // A navigation must never carry the privileged preload into an arbitrary document.
+    mainWindow.webContents.setWindowOpenHandler(()=>({action:'deny'}));
+    mainWindow.webContents.on('will-navigate',event=>event.preventDefault());
+    mainWindow.webContents.on('will-redirect',(event,url)=>{if(!matchesEditorDocument(url,expectedEditor))event.preventDefault();});
+    mainWindow.webContents.on('will-attach-webview',event=>event.preventDefault());
+    if(expectedEditor.startsWith('file:'))void mainWindow.loadFile(editorFile);
+    else void mainWindow.loadURL(expectedEditor);
     mainWindow.webContents.on('console-message', (_e, level, message) => {
       if (level >= 2) console.error('[Renderer]', message);
     });
@@ -628,6 +637,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   const baseHeaders: Record<string, string> = {
     'Content-Type': mime,
     'Accept-Ranges': 'bytes',
+    'Cache-Control': 'no-store',
     'Access-Control-Allow-Origin': '*',
   };
 
@@ -676,11 +686,12 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   return new Response(openMediaRangeStream(filePath, 0, size - 1), { status: 200, headers });
 }
 
+  const remotePreview=new RemotePreviewGrant();
   app.whenReady().then(() => {
     protocol.handle('vectrail-media', async (req) => {
       const u = new URL(req.url);
-      const filePath = u.searchParams.get('path') ?? '';
-      if (!filePath || !fs.existsSync(filePath)) {
+      const filePath = authorizeProjectFile(u.searchParams.get('path')??'',[store.project,authorizedDraftMedia],store.scrubStrips);
+      if (!filePath) {
         return new Response('Not Found', { status: 404 });
       }
       return serveMediaRequest(req, filePath);
@@ -696,9 +707,12 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
 
     protocol.handle('vectrail-webimport', async (req) => {
       const mediaUrl = new URL(req.url).searchParams.get('url') ?? '';
-      if (!/^https?:\/\//i.test(mediaUrl)) return new Response('Bad Request', { status: 400 });
+      if (!/^https?:\/\//i.test(mediaUrl)||!remotePreview.allows(mediaUrl)) return new Response('Not authorized', { status: 403 });
+      const cors={'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'GET, HEAD, OPTIONS','Access-Control-Allow-Headers':'Range','Access-Control-Expose-Headers':'Content-Length, Content-Range, Accept-Ranges','Cache-Control':'no-store'};
+      if(req.method==='OPTIONS')return new Response(null,{status:204,headers:cors});
+      if(req.method!=='GET'&&req.method!=='HEAD')return new Response(null,{status:405});
       const range = req.headers.get('range') ?? undefined;
-      const result = (await mediaImportPlugin.streamRemote(mediaUrl, range)) as {
+      const result = (await mediaImportPlugin.streamRemote(mediaUrl, range, req.signal)) as {
         status: number;
         contentType: string;
         contentLength?: string;
@@ -708,11 +722,14 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
       };
       const headers: Record<string, string> = {
         'Content-Type': result.contentType,
+        ...cors,
       };
       if (result.contentLength) headers['Content-Length'] = result.contentLength;
       if (result.contentRange) headers['Content-Range'] = result.contentRange;
       if (result.acceptRanges) headers['Accept-Ranges'] = result.acceptRanges;
-      return new Response(result.body as ReadableStream, { status: result.status, headers });
+      if(!(result.body instanceof Readable))return new Response(null,{status:502,headers:cors});
+      if(req.method==='HEAD'){result.body.destroy();return new Response(null,{status:result.status,headers});}
+      return new Response(Readable.toWeb(result.body) as unknown as ReadableStream, { status: result.status, headers });
     });
 
     const rawMcpPort = process.env.VECTRAIL_MCP_PORT ?? process.env.EDITROOM_MCP_PORT;
@@ -759,7 +776,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   };
   const idleForData=()=>{const proof=proveDataWritesIdle();return proof.verified&&proof.reasons.length===0;};
   const trustedDataWindow=()=>{if(!mainWindow||mainWindow.isDestroyed()||!mainWindow.isVisible())throw Error('Only the editor window may manage data');return mainWindow;};
-  const trustDataSender=(event:unknown)=>{const e=event as Electron.IpcMainInvokeEvent,w=trustedDataWindow();if(e.sender!==w.webContents||e.senderFrame!==w.webContents.mainFrame)throw Error('Untrusted data IPC sender');};
+  const trustDataSender=(event:unknown)=>{trustedDataWindow();assertEditor(event as Electron.IpcMainInvokeEvent);};
   // Main-owned optional official local full SDK route. The generic data IPC
   // writer wrapper must not acquire a second in-flight admission around these
   // routes; install holds a real writer admission, activation acquires exclusive.
@@ -1044,7 +1061,8 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   });
   registerDataIpc('vectrail:read-text', (_e, filePath: string) => {
     try {
-      return fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : undefined;
+      const approved=authorizeProjectFile(filePath,[store.project,authorizedDraftMedia],store.scrubStrips,'lut');
+      return approved?fs.readFileSync(approved,'utf8'):undefined;
     } catch {
       return undefined;
     }
@@ -1245,6 +1263,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
         model: extra?.model,
         effort: extra?.effort,
         onProgress: (ev) => {
+          if(ev.draftProject)authorizedDraftMedia=ev.draftProject;
           if (mainWindow && !mainWindow.isDestroyed()) {
             mainWindow.webContents.send('vectrail:magic-progress', ev);
           }
@@ -1415,7 +1434,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   registerWorkbench('list-sessions',()=>getWorkbench().listHomeSessions());
   registerWorkbench('get-session',(id:string)=>getWorkbench().getHomeSession(id));
   registerWorkbench('get-active',()=>getWorkbench().getActive());
-  registerWorkbench('get-draft-preview',(taskId:string)=>getWorkbench().getDraftPreview(taskId));
+  registerWorkbench('get-draft-preview',(taskId:string)=>{const draft=getWorkbench().getDraftPreview(taskId);if(draft)authorizedDraftMedia=draft;return draft;});
   registerWorkbench('get-task',(id:string)=>getWorkbench().getTask(id));
   // Independent read-only UI status peek. Never invokes a model or alters a
   // pending turn/controller. Main-frame admission and home ownership apply.
@@ -1483,7 +1502,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   registerSpecialist('start',(input:SpecialistRequest)=>getSpecialists().start(input));
   registerSpecialist('list',(workspaceId:string)=>getSpecialists().list(workspaceId));
   registerSpecialist('get-active',()=>getSpecialists().getActive());
-  registerSpecialist('get-preview',(groupId:string)=>getSpecialists().getPreview(groupId));
+  registerSpecialist('get-preview',(groupId:string)=>{const draft=getSpecialists().getPreview(groupId);if(draft)authorizedDraftMedia=draft;return draft;});
   registerSpecialist('stop',(groupId:string)=>getSpecialists().stop(groupId));
   registerSpecialist('review',async(groupId:string,planId:string,revision:string,decision:'commit'|'discard')=>{
     if(decision!=='commit'&&decision!=='discard')throw Error('Invalid review decision');
@@ -1690,7 +1709,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   registerDataIpc('vectrail:dji-cancel-usb', (_e, taskId: string) => djiPlugin.cancelUsbImport(taskId));
   registerDataIpc('vectrail:dji-clear-usb', () => djiPlugin.clearFinishedUsbImports());
   registerDataIpc('vectrail:media-import-health', () => mediaImportPlugin.healthCheck());
-  registerDataIpc('vectrail:media-import-resolve', (_e, input: string) => mediaImportPlugin.resolveLink(input));
+  registerDataIpc('vectrail:media-import-resolve', async (_e, input: string) => {const id=remotePreview.begin();const result=await mediaImportPlugin.resolveLink(input);remotePreview.complete(id,result.formats.map(f=>f.url));return result;});
   registerDataIpc('vectrail:media-import-resolved', (_e, media: VideoImportMedia, formatId: string) =>
     mediaImportPlugin.importResolved(media, formatId)
   );

@@ -497,9 +497,10 @@ home.messages.push({role:'assistant',content:summary.slice(0,16000)});this.persi
       const beforeMemory=this.workMemory?.captureDispatchMemoryIds(fresh);
       const done=await this.bridge.runNext(input.allowSpecialists===true&&input.allowHandoff);
       this.persistProjectSession(fresh.workspaceId,sessionId);
-      const state=this.manager.getSession(sessionId)?.draft.status==='previewing'?'review':done?.state==='succeeded'?'complete':done?.state==='cancelled'?'cancelled':'failed';
+      const state=done?.state==='running'&&done.reviewOutcome==='pending-review'&&this.manager.getSession(sessionId)?.draft.status==='previewing'?'review':done?.state==='succeeded'?'complete':done?.state==='cancelled'?'cancelled':'failed';
       if(state==='review'||state==='complete'){try{this.workMemory?.recordHandoff(fresh,sessionId,t.id,beforeMemory);}catch{console.warn('Delegation occurred; work memory metadata not recorded. Existing project result preserved.');}}
       summary=/[\p{Script=Han}]/u.test(originalPrompt)?(state==='review'?'项目导演已实际执行本轮操作，真实剪辑草稿已生成、等待你审阅；时间线尚未修改。':state==='complete'?'项目导演已结束本轮操作，但尚未确认保存剪辑结果。':state==='cancelled'?'项目导演任务已停止，未确认完成剪辑。':'项目导演执行失败或受阻，未确认完成剪辑。'):state==='review'?'Project director executed the authorized turn. A real draft is ready for review; timeline has not been changed.':state==='complete'?'Project director finished its authorized turn. No saved timeline edit is confirmed.':state==='cancelled'?'Project director task was cancelled; no completed edit is claimed.':'Project director task failed or was blocked; no completed edit is claimed.';
+      if(state==='failed'&&done?.handoff?.summary)summary=done.handoff.summary;else if(state==='failed'&&done?.state==='conflict')summary='工程已变动，剪辑结果未确认；请检查项目版本后重新授权。';
       const partial=this.manager.getSession(sessionId)?.draft.partial===true&&state==='review';if(partial)summary='导演达到本轮时间预算；经核验的部分草稿已生成，任务尚未完整交付。可审阅或继续；正式时间线尚未修改或保存。';
       // Replace stale model prose about the queue with actual host outcome.
       // Review/discard later appends a separate truthful result.

@@ -11,7 +11,8 @@ import {
   CodeMotionSpec,
 } from '../../shared/codeMotionTemplates';
 import { FFMPEG_BIN, getDurableDataDir } from './ffmpeg';
-import { buildThreePreloadJs, threeSceneHelperJs } from './threeRuntime';
+import { loadThreeBrowserSource, threeSceneHelperJs } from './threeRuntime';
+import {createMotionSession} from './codeMotionIsolation';
 
 const execFileAsync = promisify(execFile);
 
@@ -24,13 +25,13 @@ function cleanupTempDirSafe(dirPath: string): void {
 }
 
 /**
- * Preload script for a Code Motion window.
+ * Trusted offline browser bootstrap for a Code Motion scene (no preload).
  *
- * Order matters: the Three.js bundle is injected first so `THREE` exists before any scene script
+ * Order matters: the actual bundled Three.js code is inserted first so `THREE` exists before any scene script
  * runs, then the Vectrail runtime bootstrap (motion helpers, audio/beat context) is installed.
  */
-function buildMotionPreloadJs(bootstrapJs: string): string {
-  return [buildThreePreloadJs(), bootstrapJs, threeSceneHelperJs()].join('\n;\n');
+function buildMotionRuntimeSource(bootstrapJs: string): string {
+  return [loadThreeBrowserSource(),bootstrapJs,threeSceneHelperJs()].join('\n;\n');
 }
 
 export interface RenderedCodeMotionResult {
@@ -59,7 +60,7 @@ interface SampleStep {
 
 interface CaptureConfig {
   htmlPath: string;
-  preloadPath: string;
+  runtimeSource: string;
   bootstrapJs: string;
   framesDir: string;
   width: number;
@@ -72,10 +73,14 @@ interface CaptureConfig {
 }
 
 function resolveInlineImageSpec(spec: CodeMotionSpec): CodeMotionSpec {
+  if(!spec||typeof spec.template!=='string'||!/^[a-z][a-z0-9_]{0,48}$/.test(spec.template))throw Error('Invalid Code Motion template');
+  for(const [key,value] of Object.entries({width:spec.width,height:spec.height,fps:spec.fps,duration:spec.duration}))if(value!==undefined&&(!Number.isFinite(value)||value<=0||((key==='width'||key==='height')&&value>4096)))throw Error('Invalid or oversized Code Motion geometry');
+  if(spec.imageUrl&&(!/^data:image\/(?:png|jpeg|webp|gif);base64,/i.test(spec.imageUrl)||spec.imageUrl.length>44*1024*1024))throw Error('Use an imported local image or bounded inline image for Code Motion; external URLs are not loaded.');
   if (spec.imageUrl || !spec.imagePath) return spec;
   const absImg = path.resolve(spec.imagePath);
-  if (!fs.existsSync(absImg)) return spec;
+  const stat=fs.lstatSync(absImg);if(!stat.isFile()||stat.isSymbolicLink()||stat.size<=0||stat.size>32*1024*1024)throw Error('Image file is not a supported bounded local asset.');
   const ext = path.extname(absImg).toLowerCase();
+  if(!['.png','.webp','.gif','.jpg','.jpeg'].includes(ext))throw Error('Unsupported local image format');
   const mime =
     ext === '.png'
       ? 'image/png'
@@ -90,21 +95,20 @@ function resolveInlineImageSpec(spec: CodeMotionSpec): CodeMotionSpec {
 
 function buildElectronOffscreenLoopJs(config: CaptureConfig): string {
   return `
-const { app, BrowserWindow } = require('electron');
+const { app, BrowserWindow, protocol } = require('electron');
 const fs = require('fs');
 const path = require('path');
 app.setPath('userData', path.join(path.dirname(${JSON.stringify(config.framesDir)}), 'electron-user'));
-if (process.platform === 'win32') {
-  app.commandLine.appendSwitch('no-sandbox');
-  app.commandLine.appendSwitch('disable-gpu-sandbox');
-  app.commandLine.appendSwitch('disable-features', 'RendererCodeIntegrity');
-} else if (process.platform === 'linux') {
+protocol.registerSchemesAsPrivileged([{scheme: 'vectrail-motion', privileges: {standard:true,secure:true,supportFetchAPI:true}}]);
+if (process.platform === 'linux') {
   app.disableHardwareAcceleration();
 }
 app.commandLine.appendSwitch('force-device-scale-factor', '1');
 app.whenReady().then(async () => {
-  let win;
+  let win, isolation, exitCode=0;
   try {
+    const {createMotionSession}=require(${JSON.stringify(resolveMotionIsolationModule())});
+    isolation=createMotionSession(${JSON.stringify(config.htmlPath)},${JSON.stringify(config.runtimeSource)});
     win = new BrowserWindow({
       width: ${config.width},
       height: ${config.height},
@@ -116,9 +120,11 @@ app.whenReady().then(async () => {
       webPreferences: {
         offscreen: true,
         backgroundThrottling: false,
-        contextIsolation: false,
-        sandbox: false,
-        preload: ${JSON.stringify(config.preloadPath)},
+        contextIsolation: true,
+        sandbox: true,
+        nodeIntegration: false,
+        webSecurity: true,
+        session:isolation.session,
       },
     });
     let paintResolve = null;
@@ -143,7 +149,11 @@ app.whenReady().then(async () => {
         if (paintResolve) { paintResolve = null; resolve(null); }
       }, 500);
     });
-    await win.loadFile(${JSON.stringify(config.htmlPath)});
+    win.webContents.setWindowOpenHandler(()=>({action:'deny'}));
+    win.webContents.on('will-navigate',event=>event.preventDefault());
+    win.webContents.on('will-redirect',event=>event.preventDefault());
+    win.webContents.on('will-attach-webview',event=>event.preventDefault());
+    await win.loadURL(isolation.url);
     await win.webContents.executeJavaScript('(document.fonts && document.fonts.ready) ? document.fonts.ready : Promise.resolve()');
     await win.webContents.executeJavaScript('Promise.all(Array.from(document.images).map(i => i.complete ? Promise.resolve() : new Promise(r => { i.onload = r; i.onerror = r; })))');
     await win.webContents.executeJavaScript(${JSON.stringify(config.bootstrapJs)});
@@ -170,28 +180,32 @@ app.whenReady().then(async () => {
       const name = 'frame-' + String(i).padStart(5, '0') + '.png';
       fs.writeFileSync(path.join(${JSON.stringify(config.framesDir)}, name), img.toPNG());
     }
-    app.exit(0);
   } catch (err) {
-    console.error(err);
-    app.exit(1);
+    console.error('Motion capture failed');
+    exitCode=1;
   } finally {
     try { if (win && !win.isDestroyed()) win.close(); } catch {}
+    try { await isolation?.close(); } catch {}
+    app.exit(exitCode);
   }
 });
 `;
 }
 
-async function captureFramesInProcess(config: CaptureConfig): Promise<void> {
+class MotionTimeBudgetExceeded extends Error{}
+async function captureFramesInProcess(config: CaptureConfig,timeoutMs:number): Promise<void> {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const electronMod = require('electron') as {
     app?: { isReady?: () => boolean };
     BrowserWindow?: new (opts: Record<string, unknown>) => {
-      loadFile: (p: string) => Promise<void>;
+      loadURL: (p: string) => Promise<void>;
       getContentSize: () => [number, number];
       isDestroyed: () => boolean;
       close: () => void;
+      destroy: () => void;
       webContents: {
-        on: (ev: string, fn: (e: unknown, d: unknown, img: { toPNG: () => Buffer }) => void) => void;
+        on: (ev: string, fn: (e: any, d: unknown, img: { toPNG: () => Buffer }) => void) => void;
+        setWindowOpenHandler: (fn:()=>{action:'deny'})=>void;
         setZoomFactor: (factor: number) => void;
         invalidate: () => void;
         executeJavaScript: (code: string) => Promise<unknown>;
@@ -202,6 +216,7 @@ async function captureFramesInProcess(config: CaptureConfig): Promise<void> {
   if (!electronMod?.BrowserWindow || !electronMod?.app?.isReady?.()) {
     throw new Error('In-process Electron BrowserWindow is not ready.');
   }
+  const isolation=createMotionSession(config.htmlPath,config.runtimeSource);
   const win = new electronMod.BrowserWindow({
     width: config.width,
     height: config.height,
@@ -213,11 +228,14 @@ async function captureFramesInProcess(config: CaptureConfig): Promise<void> {
     webPreferences: {
       offscreen: true,
       backgroundThrottling: false,
-      contextIsolation: false,
-      sandbox: false,
-      preload: config.preloadPath,
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false,
+      webSecurity: true,
+      session:isolation.session,
     },
   });
+  let expired=false;const deadline=setTimeout(()=>{expired=true;if(!win.isDestroyed())win.destroy();},timeoutMs);
   type NativeImg = { toPNG: () => Buffer; isEmpty: () => boolean };
   let frameImg: NativeImg | null = null;
   let lastValidImg: NativeImg | null = null;
@@ -251,7 +269,9 @@ async function captureFramesInProcess(config: CaptureConfig): Promise<void> {
     });
 
   try {
-    await win.loadFile(config.htmlPath);
+    win.webContents.setWindowOpenHandler(()=>({action:'deny'}));
+    for(const event of ['will-navigate','will-redirect','will-attach-webview'])win.webContents.on(event,e=>e.preventDefault());
+    await win.loadURL(isolation.url);
     await win.webContents.executeJavaScript(
       '(document.fonts && document.fonts.ready) ? document.fonts.ready : Promise.resolve()'
     );
@@ -285,12 +305,14 @@ async function captureFramesInProcess(config: CaptureConfig): Promise<void> {
       const frameFile = path.join(config.framesDir, `frame-${String(i).padStart(5, '0')}.png`);
       fs.writeFileSync(frameFile, img.toPNG());
     }
-  } finally {
+  } catch(e){if(expired)throw new MotionTimeBudgetExceeded('Code Motion exceeded its time budget; no automatic retry.');throw e;} finally {
+    clearTimeout(deadline);
     try {
       if (!win.isDestroyed()) win.close();
     } catch {
       // ignore window cleanup error
     }
+    await isolation.close();
   }
 }
 
@@ -305,6 +327,7 @@ function hashSceneInputs(spec: CodeMotionSpec, normalized: {
   const h = crypto.createHash('sha256');
   h.update(
     JSON.stringify({
+      isolationPolicy:'scene-v1',
       width: normalized.width,
       height: normalized.height,
       fps: normalized.fps,
@@ -344,18 +367,27 @@ function hashSceneInputs(spec: CodeMotionSpec, normalized: {
 // This does not disable the Linux process sandbox. Allow opt-in when CI's
 // DISPLAY variable is set but cannot be used.
 export function resolveCodeMotionWorkerArgs(runnerPath:string, platform:NodeJS.Platform=process.platform, env:NodeJS.ProcessEnv=process.env):string[] {
-  if(platform==='win32')return ['--no-sandbox','--disable-gpu-sandbox',runnerPath];
+  if(platform==='win32')return [runnerPath];
   if(platform==='linux'&&(env.VECTRAIL_CODE_MOTION_HEADLESS==='1'||(!env.DISPLAY?.trim()&&!env.WAYLAND_DISPLAY?.trim())))return ['--ozone-platform=headless','--headless',runnerPath];
   return [runnerPath];
+}
+
+function resolveMotionIsolationModule(){
+  const direct=path.join(__dirname,'codeMotionIsolation.js');
+  const compiled=path.resolve(__dirname,'../../../dist-electron/main/engine/codeMotionIsolation.js');
+  const result=[direct,compiled].find(p=>fs.existsSync(p));
+  if(!result)throw Error('Compiled isolated Code Motion runtime is unavailable');
+  return result;
 }
 
 async function runOffscreenCapture(config: CaptureConfig, timeoutMs: number): Promise<void> {
   let usedInProcess = false;
   if (process.versions.electron) {
     try {
-      await captureFramesInProcess(config);
+      await captureFramesInProcess(config,timeoutMs);
       usedInProcess = true;
-    } catch {
+    } catch(e) {
+      if(e instanceof MotionTimeBudgetExceeded)throw e;
       usedInProcess = false;
     }
   }
@@ -366,8 +398,8 @@ async function runOffscreenCapture(config: CaptureConfig, timeoutMs: number): Pr
     }
     const runnerPath = path.join(path.dirname(config.framesDir), 'worker.cjs');
     fs.writeFileSync(runnerPath, buildElectronOffscreenLoopJs(config), 'utf8');
-    const env = { ...process.env };
-    delete env.ELECTRON_RUN_AS_NODE;
+    const env:NodeJS.ProcessEnv={};
+    for(const n of ['SystemRoot','SYSTEMROOT','WINDIR','TEMP','TMP','TMPDIR','HOME','USERPROFILE','DISPLAY','WAYLAND_DISPLAY','XDG_RUNTIME_DIR','LANG','LC_ALL','PATH'])if(process.env[n])env[n]=process.env[n];
     const args = resolveCodeMotionWorkerArgs(runnerPath, process.platform, env);
     await execFileAsync(electronBin, args, { windowsHide: true, timeout: timeoutMs, env });
   }
@@ -421,8 +453,7 @@ export async function previewCodeMotionFrames(
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vectrail-motion-prev-'));
   const framesDir = path.join(tmpDir, 'frames');
   fs.mkdirSync(framesDir, { recursive: true });
-  const preloadPath = path.join(tmpDir, 'preload.cjs');
-  fs.writeFileSync(preloadPath, buildMotionPreloadJs(bootstrapJs), 'utf8');
+  const runtimeSource=buildMotionRuntimeSource(bootstrapJs);
 
   let htmlPath: string;
   if (resolvedSpec.htmlPath) {
@@ -445,7 +476,7 @@ export async function previewCodeMotionFrames(
     await runOffscreenCapture(
       {
         htmlPath,
-        preloadPath,
+        runtimeSource,
         bootstrapJs,
         framesDir,
         width,
@@ -532,8 +563,7 @@ export async function renderCodeMotionVideo(spec: CodeMotionSpec): Promise<Rende
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vectrail-motion-'));
   const framesDir = path.join(tmpDir, 'frames');
   fs.mkdirSync(framesDir, { recursive: true });
-  const preloadPath = path.join(tmpDir, 'preload.cjs');
-  fs.writeFileSync(preloadPath, buildMotionPreloadJs(bootstrapJs), 'utf8');
+  const runtimeSource=buildMotionRuntimeSource(bootstrapJs);
   const htmlPath = spec.htmlPath ? path.resolve(spec.htmlPath) : path.join(tmpDir, 'scene.html');
   if (!spec.htmlPath && htmlContent !== undefined) {
     fs.writeFileSync(htmlPath, htmlContent, 'utf8');
@@ -548,7 +578,7 @@ export async function renderCodeMotionVideo(spec: CodeMotionSpec): Promise<Rende
     await runOffscreenCapture(
       {
         htmlPath,
-        preloadPath,
+        runtimeSource,
         bootstrapJs,
         framesDir,
         width,

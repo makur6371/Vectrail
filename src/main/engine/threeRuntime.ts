@@ -8,7 +8,7 @@ import { FFMPEG_BIN } from './ffmpeg';
  * Code Motion scenes render inside an offscreen Electron window whose page is loaded over `file://`.
  * ES modules are blocked there by CORS rules, so `import * as THREE from 'three'` cannot work in a scene.
  * Instead the library is bundled into a classic IIFE (`resources/motion/three.iife.js`) and injected
- * through the window preload script, which puts a real `THREE` global in front of every scene script.
+ * through the isolated scene response bootstrap, which puts a real `THREE` global in front of every scene script without a Node preload.
  *
  * Scenes additionally get `window.__vectrailThree`, a small helper that wires the deterministic
  * seek-based playback model: scenes are rendered frame-by-frame at an explicit time `t`, so nothing may
@@ -32,28 +32,8 @@ export function resolveThreeBundlePath(): string | undefined {
   return candidates.find((candidate) => fs.existsSync(candidate));
 }
 
-/**
- * Preload-side injection script.
- *
- * The preload runs before any page script, so `THREE` is already defined when a scene's own
- * `<script>` executes. The IIFE is evaluated in the page's global scope rather than being
- * `require`d, because the preload and the page share the same JS context (contextIsolation is off).
- */
-export function buildThreePreloadJs(): string {
-  const bundlePath = resolveThreeBundlePath();
-  if (!bundlePath) return '';
-  return [
-    '(function(){',
-    '  try {',
-    '    const fs = require("fs");',
-    `    const src = fs.readFileSync(${JSON.stringify(bundlePath)}, "utf8");`,
-    '    (0, eval)(src);',
-    '  } catch (err) {',
-    '    console.error("[Vectrail] Three.js runtime injection failed:", err && err.message);',
-    '  }',
-    '})();',
-  ].join('\n');
-}
+/** Trusted host only: read actual packaged browser bundle before scene execution. */
+export function loadThreeBrowserSource():string{const file=resolveThreeBundlePath();return file?fs.readFileSync(file,'utf8'):'';}
 
 /**
  * Scene-facing Three.js helper, injected alongside the library.

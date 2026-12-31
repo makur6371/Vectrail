@@ -57,6 +57,11 @@ async function app(isLegacy,fn){
   function send(method,params={}){return new Promise((resolve,reject)=>{const n=++id;pending.set(n,{resolve,reject});ws.send(JSON.stringify({id:n,method,params}));setTimeout(()=>{if(pending.delete(n))reject(Error('CDP timed out: '+method))},90000).unref()})}
   const evaluate=async expression=>{const r=await send('Runtime.evaluate',{expression,awaitPromise:true,returnByValue:true});if(r.exceptionDetails)throw Error('Installed app renderer operation failed');return r.result.value};
   await until(async()=>{try{return await evaluate('!!window.vectrail&&!!document.body&&document.body.children.length>0')}catch{return false}},30000,'Actual preload missing');
+  if(!isLegacy){
+   const page=await evaluate('({bridge:!!window.vectrail,requireType:typeof require,processType:typeof process})');
+   assert.deepEqual(page,{bridge:true,requireType:'undefined',processType:'undefined'},'Actual installed renderer must not expose Node integration');
+   console.log('PASS actual installed isolated renderer page (preload bridge only); source sandbox proof independent');
+  }
   const call=(name,...args)=>evaluate('window.vectrail['+JSON.stringify(name)+'](...'+JSON.stringify(args)+')');
   let rpcId=0;
   const rpc=async(name,args={})=>{const res=await fetch('http://127.0.0.1:47920/mcp',{method:'POST',headers:{'content-type':'application/json','x-vectrail-client':'NSIS Synthetic QA'},body:JSON.stringify({jsonrpc:'2.0',id:++rpcId,method:'tools/call',params:{name,arguments:args}}),signal:AbortSignal.timeout(90000)});assert(res.ok,'Actual MCP HTTP failed');const v=await res.json();assert(!v.error&&!v.result?.isError,'Actual MCP tool failed: '+name);return v.result?.content??[]};
