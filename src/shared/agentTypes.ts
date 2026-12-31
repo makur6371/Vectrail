@@ -1,3 +1,4 @@
+import type {ComposerTurnAttachments} from './composerAttachments';
 import type { NativeProviderBinding } from './providerProfiles';
 import type { MagicStage, Project } from './types';
 
@@ -209,6 +210,7 @@ export interface AgentSessionEvent {
 }
 
 export interface AgentSendTurnInput {
+  composerAttachments?:ComposerTurnAttachments;
   sessionId?: string;
   provider: AgentProviderId;
   prompt: string;

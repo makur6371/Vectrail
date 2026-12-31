@@ -1,5 +1,7 @@
+import {ComposerAttachmentButton,ComposerAttachmentTray,useComposerAttachments} from './ComposerAttachments';
+import type {ComposerTurnAttachments} from '../../shared/composerAttachments';
 import {Fragment,useEffect,useLayoutEffect,useRef,useState,type ReactNode} from 'react';
-import {ArrowUpRight, CheckCircle2, CircleAlert, FolderOpen, Loader2, Plus, Send, Square, Workflow, PanelRightClose, PanelRightOpen} from 'lucide-react';
+import {ArrowUpRight, CheckCircle2, CircleAlert, FolderOpen, Loader2, Send, Square, Workflow, PanelRightClose, PanelRightOpen} from 'lucide-react';
 import type {HomeNotice,HomeNoticeKind} from '../../shared/homeNotifications';
 import type {HomeSession,WorkbenchEvent,WorkbenchResult} from '../../main/magic/supervisor/workbench';
 import type {AgentTask} from '../../main/magic/supervisor/kernel';
@@ -145,7 +147,7 @@ export function useHomeWorkbench(){
       setSession(next);setDrafts(prev=>({...prev,[id]:{...(prev[id]??emptyComposer),model:option.id}}));await refreshHistory();return true;
     }catch(e){setError(errorText(e));return false;}finally{switchingRef.current=false;setSwitchingModel(false);}
   }
-  async function send(prompt:string,model:string,mode:WorkbenchMode,workspace?:RecentProjectCard){
+  async function send(prompt:string,model:string,mode:WorkbenchMode,workspace?:RecentProjectCard,composerAttachments?:ComposerTurnAttachments){
     const text=prompt.trim();
     if(!text||text.length>8000||pendingRef.current||activeRef.current||switchingRef.current||!model||loading)return false;
     if(canonicalRef.current&&sessionRef.current!==canonicalRef.current){setError('Archived conversations are read-only. Return to the main supervisor.');return false;}
@@ -171,7 +173,7 @@ export function useHomeWorkbench(){
       // Every write intent is explicit, once per turn. Reset to discussion
       // after the user's click, so a later greeting cannot inherit it.
       setDrafts(prev=>({...prev,[id]:{...(prev[id]??emptyComposer),mode:'auto'}}));setWorkspaceId('');
-      const turn=await window.vectrail.workbenchSend({sessionId:id,prompt:text,mode,modelSelection:model,
+      const turn=await window.vectrail.workbenchSend({sessionId:id,prompt:text,mode,modelSelection:model,...(composerAttachments?{composerAttachments}:{}),
         ...((mode==='brief'||mode==='handoff'||mode==='reference-import')&&workspace?.workspaceId&&workspace.revision?{selectedWorkspaceId:workspace.workspaceId,expectedRevision:workspace.revision}:{})});
       setResult(turn);
       if(turn.taskId)setTask(await window.vectrail.workbenchGetTask(turn.taskId));
@@ -287,7 +289,10 @@ export function HomeWorkbench({controller:wb,status,cards,onSettings,onOpenProje
   const writable=!!target?.workspaceId&&!!target.revision;
   const readOrAuto=mode==='auto'||mode==='discuss';
   const validScope=readOrAuto||mode==='create'||(writable&&(mode!=='reference-import'||Boolean(target?.managed&&/https:\/\//.test(prompt))));
-  const canSend=!wb.isArchive&&!wb.loading&&!wb.busy&&ready&&!!prompt.trim()&&validScope&&(readOrAuto||!isDirty);
+  // The canonical supervisor owns staged attachments locally; opening an archive
+  // does not attach prior items or grant sends.
+  const composerFiles=useComposerAttachments('home',wb.isArchive?wb.composerKey:'home:supervisor',selected,wb.isArchive||wb.busy||wb.loading);
+  const canSend=!wb.isArchive&&!wb.loading&&!wb.busy&&ready&&!!prompt.trim()&&composerFiles.ready&&validScope&&(readOrAuto||!isDirty);
   const reviewing=wb.active?.phase==='review'&&!!wb.active.taskId&&!!wb.task&&wb.task.id===wb.active.taskId;
   const finalWorkspace=wb.task?.workspace.workspaceId||wb.result?.workspaceId;
   const finalSession=wb.task?.sessionId||wb.result?.projectSessionId;
@@ -308,18 +313,20 @@ export function HomeWorkbench({controller:wb,status,cards,onSettings,onOpenProje
   useEffect(()=>{const el=messages.current;if(el&&nearBottom.current)el.scrollTop=el.scrollHeight;},[wb.session?.messages.length,wb.session?.notices?.length,wb.active?.phase,wb.events.length,wb.result,wb.pendingMessage,activeConversation]);
   const run=()=>{
     if(!canSend)return;nearBottom.current=true;setNavigationError('');setActionsOpen(false);
-    void wb.send(prompt,selected,mode,readOrAuto||mode==='create'?undefined:target);
+    void wb.send(prompt,selected,mode,readOrAuto||mode==='create'?undefined:target,composerFiles.turn()).then(accepted=>{if(accepted)composerFiles.clear();});
   };
   const open=async(workspaceId:string,sessionId?:string,reviewTaskId?:string)=>{
     setNavigationError('');try{await onOpenProject(workspaceId,sessionId,reviewTaskId,wb.session?.id);}catch(e){setNavigationError(errorText(e));}
   };
-  const composer=<div data-testid="home-task-composer" className="home-task-composer px-3.5 py-3 space-y-2">
+  const composer=<div data-testid="home-task-composer" className="home-task-composer px-3.5 py-3 space-y-2" onDragOver={composerFiles.onDragOver} onDragLeave={composerFiles.onDragLeave} onDrop={composerFiles.onDrop} onPaste={composerFiles.onPaste}>
+      <ComposerAttachmentTray control={composerFiles} testId="home-attachment"/>
       <textarea aria-label={L('描述创作意图','Describe your creative intent')} data-testid="home-task-input" value={wb.pending&&wb.pendingMessage?.text===prompt.trim()?'':prompt} rows={2} maxLength={8000} onChange={e=>wb.updateComposer({prompt:e.target.value})}
         placeholder={activeConversation?L('继续告诉总 Agent 你的想法…','Continue the conversation…'):L('例如：我想制作一条科技口播视频，应该怎么开始？','e.g. I want to create a technology video. Where should I start?')}
         className='block w-full bg-transparent text-[14px] leading-relaxed outline-none resize-y min-h-[45px] max-h-[min(24vh,160px)]' onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.nativeEvent.isComposing){e.preventDefault();run();}}}/>
       <div className="flex items-center gap-2 flex-wrap pt-1">
+        <ComposerAttachmentButton control={composerFiles} testId="home-attachment"/>
         <HomeModelPicker models={models} selected={selected} fallback={wb.session?.binding.model} disabled={wb.busy||wb.loading||wb.isArchive} choose={option=>void wb.switchModel(option)} label={L('选择模型','Choose model')} unavailableLabel={L('不可用，请检查设置','Unavailable; check Settings')}/>
-        <button type="button" data-testid="workbench-actions" aria-label={L('安排操作','Actions')} title={L('安排操作（创建、脚本、剪辑、参考链接）','Actions (create, brief, edit, reference)')} aria-expanded={actionsOpen} disabled={wb.busy} onClick={()=>{wb.updateComposer({mode:'auto'});wb.setWorkspaceId('');setActionsOpen(!actionsOpen);}} className="vt-hover rounded-md inline-flex items-center justify-center w-8 h-8 shrink-0" style={{color:actionsOpen?'var(--accent)':'var(--text-dim)',background:actionsOpen?'var(--field)':'transparent'}}><Plus size={17} className={actionsOpen?'rotate-45':''}/></button>
+        <button type="button" data-testid="workbench-actions" aria-label={L('安排操作','Actions')} title={L('安排操作（创建、脚本、剪辑、参考链接）','Actions (create, brief, edit, reference)')} aria-expanded={actionsOpen} disabled={wb.busy} onClick={()=>{wb.updateComposer({mode:'auto'});wb.setWorkspaceId('');setActionsOpen(!actionsOpen);}} className="vt-hover rounded-md inline-flex items-center justify-center w-8 h-8 shrink-0" style={{color:actionsOpen?'var(--accent)':'var(--text-dim)',background:actionsOpen?'var(--field)':'transparent'}}><Workflow size={15}/></button>
         <button type="button" disabled={!canSend} data-testid="btn-home-start-agent" onClick={run} className="ml-auto inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-[13px] font-semibold disabled:opacity-40" style={{background:'var(--accent)',color:'#fff'}}><Send size={14}/>{L('发送','Send')}</button>
       </div>
       {actionsOpen&&<div data-testid="workbench-action-scope" className="rounded-lg p-2.5 space-y-1.5" style={{background:'var(--panel)',border:'1px solid var(--stroke)'}}>

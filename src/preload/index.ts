@@ -1,3 +1,4 @@
+import type {ComposerScopeKind,ComposerStageInput,ComposerAttachmentContext,ComposerAttachment} from '../shared/composerAttachments';
 import type {WorkMemoryScope,WorkMemorySnapshot} from '../shared/workMemory';
 import type {WorkbenchRequest} from '../main/magic/supervisor/permissionGate';
 import type {ProfileStatus,ProfileVerificationProgress} from '../main/storage/profileActivation';
@@ -229,6 +230,13 @@ export interface VectrailBridgeAPI {
   agentGetSession: (sessionId: string) => Promise<AgentSession | undefined>;
   agentCreateSession: (provider: AgentProviderId, model?: string, effort?: string) => Promise<AgentSession>;
   agentDeleteSession: (sessionId: string) => Promise<boolean>;
+  getPublicSearchConfig:()=>Promise<import('../main/magic/publicSearchSettings').PublicSearchStatus>;
+  savePublicSearchConfig:(input:{enabled:boolean;key?:string;clear?:boolean;temporary?:boolean})=>Promise<import('../main/magic/publicSearchSettings').PublicSearchStatus>;
+  composerAttachmentContext:(kind:ComposerScopeKind,model?:string)=>Promise<ComposerAttachmentContext>;
+  composerStageAttachment:(kind:ComposerScopeKind,scopeKey:string,input:ComposerStageInput)=>Promise<ComposerAttachment>;
+  composerPickAttachments:(kind:ComposerScopeKind,scopeKey:string,remaining:number,remainingBytes:number)=>Promise<ComposerAttachment[]>;
+  composerImportAttachment:(scopeKey:string,id:string)=>Promise<{assetId:string;name:string;status:'imported-unsaved'}>;
+  composerRemoveAttachment:(kind:ComposerScopeKind,scopeKey:string,id:string)=>Promise<boolean>;
   agentSendTurn: (input: AgentSendTurnInput) => Promise<AgentSession>;
   workMemoryGet:(scope:WorkMemoryScope)=>Promise<WorkMemorySnapshot>;
   workMemoryRemember:(scope:WorkMemoryScope,expectedVersion:number,goal:string)=>Promise<WorkMemorySnapshot>;
@@ -521,6 +529,13 @@ const api: VectrailBridgeAPI = {
     ipcRenderer.invoke('vectrail:agent-create-session', provider, model, effort),
   agentDeleteSession: (sessionId) =>
     ipcRenderer.invoke('vectrail:agent-delete-session', sessionId),
+  getPublicSearchConfig:()=>ipcRenderer.invoke('vectrail:public-search-config'),
+  savePublicSearchConfig:input=>ipcRenderer.invoke('vectrail:save-public-search-config',input),
+  composerAttachmentContext:(kind,model)=>ipcRenderer.invoke('vectrail:composer-attachment-context',kind,model),
+  composerStageAttachment:(kind,scopeKey,input)=>ipcRenderer.invoke('vectrail:composer-stage-attachment',kind,scopeKey,input),
+  composerPickAttachments:(kind,scopeKey,remaining,remainingBytes)=>ipcRenderer.invoke('vectrail:composer-pick-attachments',kind,scopeKey,remaining,remainingBytes),
+  composerImportAttachment:(scopeKey,id)=>ipcRenderer.invoke('vectrail:composer-import-attachment',scopeKey,id),
+  composerRemoveAttachment:(kind,scopeKey,id)=>ipcRenderer.invoke('vectrail:composer-remove-attachment',kind,scopeKey,id),
   agentSendTurn: (input) =>
     ipcRenderer.invoke('vectrail:agent-send-turn', input),
   workMemoryGet:scope=>ipcRenderer.invoke('vectrail:workbench-memory-get',scope),

@@ -38,7 +38,7 @@ describe('Explicit main Workbench authorization with real bounded Pi loopback',(
     if(mode==='discuss')return tool('workspace_list',{});
     if(mode==='create')return tool('workspace_create',{name:'Authorized single project'});
     if(mode==='brief')return tool('workspace_write_brief',{workspace_id:badTarget?prior.workspaceId:targetId,brief:'A bounded script'});
-    return tool('workspace_handoff',{workspace_id:targetId,instruction:'Create one approved title'});
+    return answer('Intentionally refuses to call handoff. Host must dispatch.');
    }
    projectCalls++;if(last==='tool')return answer('Draft ready');
    return tool('add_title',{text:'Approved edit',start:0,duration:1,track:'V1'});
@@ -67,7 +67,13 @@ describe('Explicit main Workbench authorization with real bounded Pi loopback',(
    mode='brief';changeRevision=true;before=requests;await expect(gate.submit(request('brief',targetId))).rejects.toThrow(/changed/);expect(requests).toBe(before);changeRevision=false;
    badTarget=true;const refused=await gate.submit(request('brief',targetId));expect(refused.state).toBe('failed');expect(workspace.listProjectArtifacts(prior.workspaceId).files.filter(f=>f.kind==='scripts')).toHaveLength(0);expect(workspace.listProjectArtifacts(targetId).files.filter(f=>f.kind==='scripts')).toHaveLength(0);badTarget=false;
    const brief=await gate.submit(request('brief',targetId));expect(brief.state).toBe('complete');expect(projectCalls).toBe(0);expect(workspace.listProjectArtifacts(targetId).files.some(f=>f.kind==='scripts')).toBe(true);
-   mode='handoff';const handoff=await gate.submit(request('handoff',targetId));expect(handoff.state).toBe('review');expect(store.project.clips).toHaveLength(0);firstDirectorId=handoff.projectSessionId;expect(firstDirectorId).toBeTruthy();
+   mode='handoff';before=requests;approve=false;
+   expect((await gate.submit(request('handoff',targetId))).state).toBe('cancelled');expect(requests).toBe(before);
+   approve=true;expire=true;expect((await gate.submit(request('handoff',targetId))).state).toBe('cancelled');expect(requests).toBe(before);expire=false;
+   await expect(gate.submit({...request('handoff',targetId),manualHandoffGrant:'forged'} as any)).rejects.toThrow();
+   const homeBefore=homeCalls;
+   const pending=gate.submit(request('handoff',targetId));await expect(gate.submit(request('handoff',targetId))).rejects.toThrow(/busy/i);
+   const handoff=await pending;expect(homeCalls).toBe(homeBefore);expect(events.at(-1)?.maxTurns).toBe(1);expect(events.at(-1)?.prompt).toBe(request('handoff',targetId).prompt);expect(handoff.state).toBe('review');expect(store.project.clips).toHaveLength(0);firstDirectorId=handoff.projectSessionId;expect(firstDirectorId).toBeTruthy();
    wb.review(handoff.taskId!,'commit');expect(store.project.clips[0].text?.string).toBe('Approved edit');store.saveToFile();
    expect(wb.getLinkedProjectSession(home.id,targetId)?.id).toBe(firstDirectorId);
    const another=wb.createHomeSession('mock-model');const second=await gate.submit(request('handoff',targetId,another.id));expect(second.state).toBe('review');expect(second.projectSessionId).toBe(firstDirectorId);wb.review(second.taskId!,'discard');

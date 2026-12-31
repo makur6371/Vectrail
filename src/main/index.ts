@@ -1,3 +1,7 @@
+import {PublicSearchSettings} from './magic/publicSearchSettings';
+import {createPublicWebCapability,literalPublicWebUrls,type WebReadScope} from './magic/publicWeb';
+import {ComposerInbox,composerScopeKey,composerTextContext} from './magic/composerInbox';
+import type {ComposerScopeKind,ComposerStageInput} from '../shared/composerAttachments';
 import {registerDataManagementHost} from './backup/dataManagementHost';
 import {ProfilePointerStore,ProfileActivationService} from './storage/profileActivation';
 import {registerProfileActivationIpc} from './storage/profileActivationIpc';
@@ -17,7 +21,7 @@ import { SupervisorWorkbench, extractUserSourceUrls } from './magic/supervisor/w
 import { SupervisorImportCapabilityHandler, mediaImportLinkFactory, type ImportApprovalCard } from './magic/supervisor/importCapabilityHandler';
 import { registerWorkspacePluginReader } from './mcp/workspaceCapabilityTools';
 import type { ProjectCreateRequest, ProjectRenameRequest } from '../shared/projectWorkspace';
-import { app, BrowserWindow, dialog, ipcMain, protocol, shell, safeStorage } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, protocol, shell, safeStorage, nativeImage } from 'electron';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -67,7 +71,7 @@ import {
 } from './settings';
 import { downloadWhisperModel, getWhisperStatus, WhisperStatus } from './engine/analyzer';
 import { detectSpeechCutsCloudFirst } from './engine/cloudSpeech';
-import { FfmpegStatus, getFfmpegStatus, installFfmpegWithWinget, getCacheDir,activeDataProfile,resolveVectrailAppDataRoot,resolveAppDataRoot } from './engine/ffmpeg';
+import { FfmpegStatus, probeMediaAsset, getFfmpegStatus, installFfmpegWithWinget, getCacheDir,activeDataProfile,resolveVectrailAppDataRoot,resolveAppDataRoot } from './engine/ffmpeg';
 import { DependencyManager } from './engine/dependencyManager';
 import { buildFcpxml, exportJianyingDraft } from './engine/nleExport';
 import { buildAssCaptionsDocument, buildCaptionBlocks, buildSrtCaptionsDocument } from '../shared/captions';
@@ -161,6 +165,19 @@ if (process.argv.includes('--mcp')) {
   agentConnectorPlugin.setOnDisabled(()=>agentManager.cancelExternalRun());
   const projectWorkspaces = new ProjectWorkspaceService(path.join(app.getPath('documents'), 'Vectrail Projects'));
   const projectCovers=new ProjectCoverCache(resolveAppDataRoot());
+  let attachmentPending=false;
+  const composerInbox=new ComposerInbox(path.join(resolveAppDataRoot(),'ComposerInbox'));
+  const attachmentScope=(kind:ComposerScopeKind)=>{
+    if(kind==='home')return composerScopeKey('home:supervisor');
+    if(kind!=='project')throw Error('Unknown attachment scope');
+    if(!store.filePath)return null;
+    const ref=projectWorkspaces.inspectExplicitProject(store.filePath);
+    return composerScopeKey('project:'+ref.workspaceId);
+  };
+  const requireAttachmentScope=(kind:ComposerScopeKind,key:string)=>{
+    if(attachmentScope(kind)!==key)throw Error('Attachment scope changed. Choose files in the current conversation/project.');
+    return key;
+  };
   const workMemory=new WorkMemoryRuntime(store,projectWorkspaces);
   agentManager.setWorkMemory(workMemory);
   store.onProjectPersisted(()=>{try{workMemory.reconcileSaved();if(workbench&&store.filePath)workbench.publishSavedNotices(projectWorkspaces.resolveProject(store.filePath).workspaceId);}catch{console.warn('Saved project retained; working memory receipt could not be recorded.');}});
@@ -172,10 +189,14 @@ if (process.argv.includes('--mcp')) {
   let workbenchPermissions:WorkbenchPermissionGate|undefined;
   let workbenchLease=false;
   let specialistWorkbench:SpecialistWorkbench|undefined;
-  const assertNoWorkbench=()=>{if(workbenchLease||workbench?.isBusy()||specialistWorkbench?.isBusy()||workbenchPermissions?.isPending()||dataWriteLease.busy||dataWriteLease.writesSealed)throw Error('Finish or stop the Workbench task before changing this project.');};
-  const workbenchHostIdle=()=>!workbenchLease&&!store.isDirty&&!agentManager.hasWorkspaceLock()&&!hasActiveMagicRun()&&!store.replayCapture.active&&!store.exports.list().some(x=>x.status==='waiting'||x.status==='running');
+  const assertNoWorkbench=()=>{if(attachmentPending||workbenchLease||workbench?.isBusy()||specialistWorkbench?.isBusy()||workbenchPermissions?.isPending()||dataWriteLease.busy||dataWriteLease.writesSealed)throw Error('Finish or stop the Workbench task before changing this project.');};
+  const publicSearch=new PublicSearchSettings({available:()=>safeStorage.isEncryptionAvailable()&&(process.platform!=='linux'||safeStorage.getSelectedStorageBackend()!=='basic_text'),encrypt:key=>safeStorage.encryptString(key).toString('base64'),decrypt:blob=>safeStorage.decryptString(Buffer.from(blob,'base64'))});
+  const makePublicWeb=(scope:Omit<WebReadScope,'approve'|'getSearchProvider'>,prompt:string)=>{const original=literalPublicWebUrls(prompt);return createPublicWebCapability({...scope,getSearchProvider:()=>publicSearch.provider(),approve:async request=>{if(!scope.isCurrent()||scope.signal.aborted)return false;if(request.action==='fetch'&&original.has(request.target))return true;if(!mainWindow||mainWindow.isDestroyed()||!mainWindow.isVisible())return false;const r=await dialog.showMessageBox(mainWindow,{type:'question',title:'公开网页访问 / Public web access',message:request.action==='search'?'允许公开搜索？':'允许读取此公开网页？',detail:['Recipient: '+request.recipient,'Target: '+request.target,'Public read only; no private token, file upload, login or media import.',request.mayIncurCost?'The search provider may charge.':'Same-origin redirects only.'].join('\n'),buttons:['取消','允许一次'],cancelId:0,defaultId:0});return r.response===1;}});};
+  agentManager.setPublicWebFactory(makePublicWeb);
+  const workbenchHostIdle=()=>!attachmentPending&&!workbenchLease&&!store.isDirty&&!agentManager.hasWorkspaceLock()&&!hasActiveMagicRun()&&!store.replayCapture.active&&!store.exports.list().some(x=>x.status==='waiting'||x.status==='running');
   const getWorkbench=()=>{if(workbench)return workbench;
-  const host:{isIdle:()=>boolean;canRebind:()=>boolean;isCurrentWorkspace:(target:import('../shared/projectWorkspace').ProjectWorkspaceRef)=>boolean;prepareForSession:(target:import('../shared/projectWorkspace').ProjectWorkspaceRef)=>void;acquire:(target:import('./magic/supervisor/dispatchBridge').WorkspaceTarget)=>import('./magic/supervisor/dispatchBridge').WorkspaceGuard}={
+  const host:{publicWeb:typeof makePublicWeb;isIdle:()=>boolean;canRebind:()=>boolean;isCurrentWorkspace:(target:import('../shared/projectWorkspace').ProjectWorkspaceRef)=>boolean;prepareForSession:(target:import('../shared/projectWorkspace').ProjectWorkspaceRef)=>void;acquire:(target:import('./magic/supervisor/dispatchBridge').WorkspaceTarget)=>import('./magic/supervisor/dispatchBridge').WorkspaceGuard}={
+    publicWeb:makePublicWeb,
     isIdle:workbenchHostIdle,
     canRebind:()=>!workbenchPermissions?.isPending()&&!specialistWorkbench?.isBusy(),
     isCurrentWorkspace:target=>store.filePath===target.canonicalProjectPath,
@@ -1227,8 +1248,85 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   registerDataIpc('vectrail:agent-delete-session', (_e, sessionId: string) =>
     agentManager.deleteSession(sessionId)
   );
-  registerDataIpc('vectrail:agent-send-turn', (_e, input: AgentSendTurnInput) => {
-    assertNoWorkbench();return agentManager.sendTurn(input);
+
+  // Selected files are staged only after trusted editor IPC; all writes use
+  // existing data admission. No renderer may invoke the host-only turn claim.
+  registerDataIpc('vectrail:public-search-config',event=>{trustDataSender(event);return publicSearch.status();});
+  registerDataIpc('vectrail:save-public-search-config',(event,input)=>{trustDataSender(event);assertNoWorkbench();return publicSearch.save(input);});
+  registerDataIpc('vectrail:composer-attachment-context',(event,kind:ComposerScopeKind,model?:string)=>{
+    trustDataSender(event);
+    const scopeKey=attachmentScope(kind);
+    let textSendReady=false;try{if(scopeKey&&model){const b=bindNativeProvider(model);const lease=acquireNativeProvider(b);lease.release();textSendReady=true;}}catch{/* unknown binding */}
+    return {scopeKey,imageSendReady:false,localReferenceReady:false,textSendReady,explanation:scopeKey?'Text attachments: up to 12 KB per turn with explicit delivery approval. Images/video/audio can be staged only; verified model capability is not yet available.':'Save the project first to create its local attachment inbox.'};
+  });
+  // Native file selection: paths come from dialog, not renderer. Scope is
+  // rechecked after the user returns, then selected bytes are copied locally.
+  registerDataIpc('vectrail:composer-pick-attachments',async(event,kind:ComposerScopeKind,key:string,remaining:number,remainingBytes:number)=>{
+    trustDataSender(event);requireAttachmentScope(kind,key);
+    if(!Number.isInteger(remaining)||remaining<1||remaining>4||!Number.isInteger(remainingBytes)||remainingBytes<1||remainingBytes>20*1024*1024)throw Error('Invalid remaining attachment limits.');
+    const win=mainWindow;if(!win)throw Error('Editor is unavailable');
+    const result=await dialog.showOpenDialog(win,{title:'添加附件 / Add attachments',properties:['openFile','multiSelections'],filters:[{name:'Images, documents or media',extensions:['png','jpg','jpeg','webp','txt','md','json','mp4','mov','webm','wav','mp3']}]});
+    if(result.canceled)return [];
+    requireAttachmentScope(kind,key);
+    if(result.filePaths.length>remaining)throw Error('Choose fewer attachments (up to four total).');
+    const inputs:ComposerStageInput[]=[];let remainingTotal=remainingBytes;
+    for(const p of result.filePaths){const i=composerInbox.readSelectedFile(p,remainingTotal);remainingTotal-=i.bytes.length;inputs.push(i);}
+    const made:import('../shared/composerAttachments').ComposerAttachment[]=[];
+    try{for(const i of inputs){
+      const item=composerInbox.stage(key,i);made.push(item);
+      if(item.kind==='image'){try{const img=nativeImage.createFromBuffer(Buffer.from(i.bytes));
+        if(!img.isEmpty())item.previewDataUrl=img.resize({width:96}).toDataURL();
+        else if(item.mime==='image/webp')item.previewDataUrl='data:'+item.mime+';base64,'+Buffer.from(i.bytes).toString('base64');
+        else throw Error('Unable to decode selected image.');
+      }catch(e){throw e;}}
+    }}catch(e){for(const item of made)try{composerInbox.remove(key,item.id);}catch{/* preserve if storage unavailable */}throw e;}
+    return made;
+  });
+  registerDataIpc('vectrail:composer-stage-attachment',(event,kind:ComposerScopeKind,key:string,input:ComposerStageInput)=>{
+    trustDataSender(event);const current=requireAttachmentScope(kind,key),item=composerInbox.stage(current,input);
+    if(item.kind==='image'&&item.mime!=='image/webp'){
+      try{if(nativeImage.createFromBuffer(Buffer.from(input.bytes)).isEmpty())throw Error('Unable to decode selected image.');}
+      catch(e){try{composerInbox.remove(current,item.id);}catch{}throw e;}
+    }
+    return item;
+  });
+  registerDataIpc('vectrail:composer-import-attachment',async(event,key:string,id:string)=>{
+    trustDataSender(event);assertNoWorkbench();requireAttachmentScope('project',key);
+    if(store.isDirty||agentManager.hasWorkspaceLock()||!store.filePath)throw Error('Save the current managed project before importing an attachment.');
+    const ref=projectWorkspaces.resolveProject(store.filePath);if(!ref.managed)throw Error('Use a managed project.');
+    const [selected]=composerInbox.inspectForTurn(key,[id]);if(selected.attachment.kind==='text')throw Error('Text documents are not editable media.');
+    const current=()=>store.filePath===ref.canonicalProjectPath&&!store.isDirty&&!agentManager.hasWorkspaceLock()&&projectWorkspaces.resolveProject(ref.workspaceId).revision===ref.revision;
+    const ext=path.extname(selected.attachment.name).toLowerCase(),dest=projectWorkspaces.resolveProjectPath(ref.workspaceId,'Assets/Attachment-'+id+ext);if(!current())throw Error('Project changed');
+    attachmentPending=true;let created=false,added=false;
+    try{const fd=fs.openSync(dest,'wx',0o600);created=true;try{fs.writeFileSync(fd,selected.bytes);fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
+      const probed=await probeMediaAsset(dest);if(!current()||!Number.isFinite(probed.duration)||probed.duration<=0||selected.attachment.kind==='image'&&probed.kind!=='image'||selected.attachment.kind==='media'&&probed.kind==='image')throw Error('Attachment could not be verified as editable media.');
+      const assets=await store.importFiles([dest]);const asset=assets.find(a=>path.resolve(a.path)===path.resolve(dest));if(!asset)throw Error('Attachment import not confirmed');added=true;
+      // The source project itself is not auto-saved or applied to timeline.
+      try{composerInbox.remove(key,id);}catch{/* actual asset remains; staged bytes retained */}
+      return {assetId:asset.id,name:asset.name,status:'imported-unsaved' as const};
+    }finally{if(created&&!added&&!store.project.assets.some(a=>path.resolve(a.path)===path.resolve(dest)))try{fs.unlinkSync(dest);}catch{}attachmentPending=false;}
+  });
+  registerDataIpc('vectrail:composer-remove-attachment',(event,kind:ComposerScopeKind,key:string,id:string)=>{
+    trustDataSender(event);return composerInbox.remove(requireAttachmentScope(kind,key),id);
+  });
+  const prepareTextAttachments=async(kind:ComposerScopeKind,binding:import('../shared/providerProfiles').NativeProviderBinding,selection:import('../shared/composerAttachments').ComposerTurnAttachments,isCurrent:()=>boolean)=>{
+    requireAttachmentScope(kind,selection.scopeKey);if(!isCurrent()||!mainWindow||mainWindow.isDestroyed()||!mainWindow.isVisible())throw Error('Attachment scope expired');
+    const entries=composerInbox.inspectForTurn(selection.scopeKey,selection.ids);composerTextContext(entries);
+    const r=await dialog.showMessageBox(mainWindow,{type:'question',title:'确认发送附件 / Send attachments',message:'将所选文本发送给当前模型？',detail:['Provider: '+binding.providerId,'Model: '+binding.model,...entries.map(e=>e.attachment.name+' ('+e.attachment.size+'B)'), '文本会发送给当前供应商，可能计费；附件内容只是参考资料，不授权任何额外操作。'].join('\n'),buttons:['取消','确认发送'],cancelId:0,defaultId:0});
+    if(r.response!==1)throw Error('Attachment delivery declined; staged files retained.');
+    if(!isCurrent())throw Error('Attachment scope changed; staged files retained.');
+    bindNativeProvider(undefined,binding);requireAttachmentScope(kind,selection.scopeKey);
+    const checked=composerInbox.inspectForTurn(selection.scopeKey,selection.ids);composerTextContext(checked);
+    const bytes=composerInbox.claimForTurn(selection.scopeKey,selection.ids);return composerTextContext(bytes);
+  };
+  registerDataIpc('vectrail:agent-send-turn', async (event,input: AgentSendTurnInput) => {
+    trustDataSender(event);assertNoWorkbench();
+    if(!input.composerAttachments?.ids.length)return agentManager.sendTurn(input);
+    if(input.provider!=='cloud'||!input.sessionId)throw Error('Choose an existing native director conversation to send text attachments.');
+    const s=agentManager.getSession(input.sessionId),binding=s?.nativeBinding,projectPath=store.filePath;if(!binding||s?.provider!=='cloud'||s.projectKey!==projectPath)throw Error('Choose the current native director conversation.');
+    const current=()=>store.filePath===projectPath&&!store.isDirty&&!agentManager.hasWorkspaceLock()&&agentManager.getSession(s.id)?.nativeBinding?.revision===binding.revision&&!workbench?.isBusy()&&!workbenchPermissions?.isPending();
+    attachmentPending=true;let context:string;try{context=await prepareTextAttachments('project',binding,input.composerAttachments,current);}finally{attachmentPending=false;}
+    assertNoWorkbench();if(!current())throw Error('Attachment scope expired');return agentManager.sendTurn(input,false,context);
   });
   // Safe entry point for a future homepage UI. Only the visible editor may
   // call; a single confirmation authorizes at most the selected two turns
@@ -1293,11 +1391,12 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
       if(!mainWindow||mainWindow.isDestroyed()||!mainWindow.isVisible())return false;
       const labels={create:'仅新建一个项目（不写稿、不剪辑）',brief:'仅在指定项目新建一份简稿（不启动剪辑）',handoff:'仅交给指定项目导演执行一个剪辑回合（草稿需审阅）','reference-import':'仅导入本轮明确提供的链接（解析与下载另行确认）'};
       const detail=['操作：'+labels[card.scope],'供应商：'+card.providerId,'模型：'+card.model,'范围：'+(card.projectName??'默认项目目录中的一个新项目'),
-        '最多 '+card.maxTurns+' 个模型回合；每回合可能包含多次工具请求，实际计费以供应商为准。','不切换供应商，不自动重试。',...(card.scope==='handoff'?['导演可在相同项目、同一模型内咨询最多2个专项角色（每角色最多12次模型请求，仅真实指定素材/片段，另行计费随供应商规则；不自动重试）。专项只提方案，不直接写时间线。']:[]),...(card.proposal?['自动模式仅完成了只读理解，尚未执行。','拟执行：'+card.proposal,'目标版本：'+(card.revision??'新工程')]:[]),'请求：'+card.prompt].join('\n');
+        card.scope==='handoff'?'确认后直接派发一次导演任务，不额外调用总Agent；导演回合可能包含多次模型请求，实际计费以供应商为准。':'最多 '+card.maxTurns+' 个模型回合；每回合可能包含多次工具请求，实际计费以供应商为准。','不切换供应商，不自动重试。',...(card.scope==='handoff'?['目标版本：'+card.revision,'导演可在相同项目、同一模型内咨询最多2个专项角色（每角色最多12次模型请求，仅真实指定素材/片段，另行计费随供应商规则；不自动重试）。专项只提方案，不直接写时间线。']:[]),...(card.proposal?['自动模式仅完成了只读理解，尚未执行。','拟执行：'+card.proposal,'目标版本：'+(card.revision??'新工程')]:[]),'请求：'+card.prompt].join('\n');
       const result=await dialog.showMessageBox(mainWindow,{type:'question',title:'确认工作台操作',message:labels[card.scope],detail,buttons:['取消','确认本次范围'],defaultId:0,cancelId:0});
       return result.response===1;
     },
     createDirect:(home,prompt,name)=>getWorkbench().createDirectProject(home,prompt,name),
+    prepareTextAttachments:(home,input,current)=>{if(getWorkbench().listHomeSessions()[0]?.id!==home.id)throw Error('Only the current main conversation may send attachments');return prepareTextAttachments('home',home.binding,input,current);},
     statusReply:(id,prompt)=>getWorkbench().answerTaskStatus(id,prompt),
     notify:(id,requestId,kind,anchor)=>getWorkbench().publishNotice(id,requestId,kind,anchor),
     run:input=>getWorkbench().run(input)

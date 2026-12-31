@@ -34,6 +34,7 @@ export interface NativeAgentTurn {
   systemPrompt: string;
   allowedNames?: readonly string[];
   consultation?: (args:Record<string,unknown>)=>Promise<MCPContentBlock[]>;
+  publicWeb?:import('./publicWeb').PublicWebCapability;
   history?: Array<{ role: 'user' | 'assistant'; content: string }>;
   /** Internal host-only opt-in session contract. No renderer/model supplies it. */
   fullSession?: FullPiSessionScope;
@@ -70,7 +71,9 @@ export async function runNativeAgent(input: NativeAgentTurn): Promise<NativeAgen
   const palette=visual?[...nativeAgentTools(),...MCP_TOOL_DEFINITIONS.filter(t=>['look_at_media','get_frame'].includes(t.name)&&isToolAvailable(t.name))]:nativeAgentTools();
   const tools=palette.filter(tool => !input.allowedNames || input.allowedNames.includes(tool.name));
   if(input.consultation)tools.push({name:'consult_specialists',title:'Consult specialist team',description:'Request at most two read-only specialist analyses of actual selected IDs. Proposals are not timeline edits or generated media. One bounded consultation per director turn. Use proposals only after verifying facts.',inputSchema:{type:'object',properties:{roles:{type:'array',items:{type:'string',enum:['subtitle','motion','audio','material']},minItems:1,maxItems:2,uniqueItems:true},clip_ids:{type:'array',items:{type:'string'},maxItems:100},asset_ids:{type:'array',items:{type:'string'},maxItems:100},brief:{type:'string',maxLength:1000}},required:['roles','clip_ids','asset_ids','brief'],additionalProperties:false},annotations:{readOnlyHint:true,destructiveHint:false,openWorldHint:false}});
+  if(input.publicWeb)tools.push(...input.publicWeb.definitions);
   return runNativeAgentScope({...input,tools,callTool:async(name,args)=>{
+    if(input.publicWeb?.definitions.some(t=>t.name===name))return input.publicWeb.callTool(name,args);
     if(name==='consult_specialists'&&input.consultation)return input.consultation(args);
     if(input.fullSession&&(name==='get_skill'||name==='list_skills'))return readFullPiBuiltinSkill(name,args);
     if(name==='audit_cuts'&&(args.auto_fix||args.auto_fix_fades))throw Error('Automatic cut-wide repair is not allowed; edit the requested clips explicitly.');

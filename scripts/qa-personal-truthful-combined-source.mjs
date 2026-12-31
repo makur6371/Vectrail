@@ -44,7 +44,7 @@ const server=http.createServer(async(req,res)=>{
   if(last!=='tool')return tool('workspace_create',{name:scenario});return answer('Synthetic project creation returned.');
  }
  if(scenario==='MASCOT_HANDOFF'&&names.includes('workspace_handoff')){
-  if(last!=='tool')return tool('workspace_handoff',{workspace_id:handoffTarget,instruction:'MASCOT_HANDOFF add one subtitle title'});return answer('Handoff request recorded.');
+  return answer('Intentionally refuses to call handoff. Host must dispatch.');
  }
  if(scenario==='MASCOT_HANDOFF'&&names.includes('read_material_facts')){if(last!=='tool')return tool('read_material_facts',{});if(previous==='read_material_facts'){const f=JSON.parse(body.messages.at(-1).content);assert(f.assets.some(a=>a.assetId===consultAsset));return tool('propose_material_plan',{summary:'Actual approved synthetic video referenced',operations:[{assetId:consultAsset,start:0,end:0.5,sourceStart:0}]});}return answer('Proposal only, not edited');}
  if(scenario==='MASCOT_HANDOFF'&&names.includes('add_title')&&!names.includes('workspace_list')){
@@ -130,8 +130,8 @@ try{
   assert.equal(pointer.active,'home-task-input');assert(pointer.within);assert.equal(pointer.outline,'none');assert.equal(pointer.innerShadow,'none');assert.notEqual(pointer.border,rest.border);assert.notEqual(pointer.shadow,'none');assert(parseFloat(pointer.radius)>=12);
   await shot('composer-focused-'+w);
   const tab=async(reverse=false)=>{for(const type of ['keyDown','keyUp'])await cmd('Input.dispatchKeyEvent',{type,key:'Tab',code:'Tab',windowsVirtualKeyCode:9,modifiers:reverse?8:0});await pause(100);};
-  await tab();const modelFocus=await focusState();assert.equal(modelFocus.active,'workbench-model');assert(modelFocus.within);assert.equal(modelFocus.activeOutline,'solid');assert(parseFloat(modelFocus.activeOutlineWidth)>0);
-  await tab(true);const keyFocus=await focusState();assert.equal(keyFocus.active,'home-task-input');assert(keyFocus.within);assert.equal(keyFocus.outline,'none');assert.equal(keyFocus.border,pointer.border);assert.notEqual(keyFocus.shadow,'none');
+  await tab();const attachmentFocus=await focusState();assert.equal(attachmentFocus.active,'home-attachment');assert(attachmentFocus.within);assert.equal(attachmentFocus.activeOutline,'solid');await tab();const modelFocus=await focusState();assert.equal(modelFocus.active,'workbench-model');assert(modelFocus.within);assert.equal(modelFocus.activeOutline,'solid');assert(parseFloat(modelFocus.activeOutlineWidth)>0);
+  await tab(true);await tab(true);const keyFocus=await focusState();assert.equal(keyFocus.active,'home-task-input');assert(keyFocus.within);assert.equal(keyFocus.outline,'none');assert.equal(keyFocus.border,pointer.border);assert.notEqual(keyFocus.shadow,'none');
   await shot('composer-keyboard-focused-'+w);
   await ev("document.activeElement.blur();true");const blurred=await focusState();assert(!blurred.within);assert.equal(blurred.border,rest.border);assert.equal(blurred.shadow,'none');await shot('composer-unfocused-'+w);
  }
@@ -340,7 +340,7 @@ try{
      await cmd('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});await cmd('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});await pause(100);
      const actual=await directorFocus();assert.equal(actual.active,'agent-prompt-input');assert.equal(actual.outline,'none');assert.equal(actual.innerShadow,'none');assert(actual.within);assert.notEqual(actual.border,rest.border);assert.notEqual(actual.shadow,'none');
      await shot('director-rounded-'+theme+'-'+w);
-     await tab();const control=await directorFocus();assert.equal(control.active,'agent-attach-toggle');assert.equal(control.activeOutline,'solid');assert(parseFloat(control.activeOutlineWidth)>0);assert(control.within);
+     await tab();const control=await directorFocus();assert(['director-attachment','agent-attach-toggle'].includes(control.active));assert.equal(control.activeOutline,'solid');assert(parseFloat(control.activeOutlineWidth)>0);assert(control.within);
      await tab(true);const keyboard=await directorFocus();assert.equal(keyboard.active,'agent-prompt-input');assert.equal(keyboard.outline,'none');assert.equal(keyboard.border,actual.border);
      await ev('document.activeElement.blur();true');const blurred=await directorFocus();assert(!blurred.within);assert.equal(blurred.border,rest.border);assert.equal(blurred.shadow,'none');
    }
@@ -359,8 +359,11 @@ try{
  pass('read-only progress while real review is active and after discard costs zero model calls, preserves exact task and history');
  // A second exact authorized director task is applied, but only a subsequent
  // actual save linked by the verified memory receipt can be called saved.
- const secondHandoffCalls=observations.length;await sendFixture('MASCOT_HANDOFF commit verified');await find(()=>exists('workbench-preview-draft'),'second real director draft',30000);
- assert(!observations.slice(secondHandoffCalls).some(o=>o.names.includes('workspace_handoff')));
+ const secondHandoffCalls=observations.length;
+ if(!await exists('workbench-mode'))await click('workbench-actions');await value('workbench-mode','handoff');
+ await find(()=>ev('document.querySelector("[data-testid=workbench-project]")?.options.length>=3'),'manual handoff target choices');await value('workbench-project',handoffTarget);
+ await sendFixture('MASCOT_HANDOFF commit verified');await find(()=>exists('workbench-preview-draft'),'second real director draft',30000);
+ assert(!observations.slice(secondHandoffCalls).some(o=>o.names.includes('workspace_list')));assert(observations.slice(secondHandoffCalls).some(o=>o.names.includes('read_material_facts')));pass('manual Arrange invokes real director and scoped specialist with zero supervisor model calls even when model refuses handoff tool');
  await click('workbench-preview-draft');if(await exists('specialist-close'))await click('specialist-close');await find(()=>exists('btn-agent-commit-draft'),'second director review UI');
  await click('btn-agent-commit-draft');await find(()=>ev('window.vectrail.getSnapshot().then(s=>s.isDirty&&s.project.clips.some(c=>c.text?.string==="Synthetic mascot title"))'),'real timeline committed, unsaved');
  await click('btn-mode-home');await find(()=>exists('home-workbench'),'home after commit');

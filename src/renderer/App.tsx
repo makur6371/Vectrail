@@ -1,3 +1,4 @@
+import type {ComposerTurnAttachments} from '../shared/composerAttachments';
 import { durableLocalStorage as localStorage,getUiPreferenceError } from './uiPreferences';
 import { providerModelOptionId, decodeProviderModelOptionId } from '../shared/providerProfiles';
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
@@ -1241,8 +1242,8 @@ export const App: React.FC = () => {
     } catch(err) { showToast(err instanceof Error ? err.message : String(err), 'error'); }
   };
 
-  const handleAgentSendTurn = async (promptText: string, attachments: AgentAttachment[]) => {
-    if (agentProvider === 'local' || activeAgentSession?.provider === 'local') { showToast(L('旧本地会话仅供查看，请选择模型后新建会话。','Choose a model and start a new chat; retired Local history is read-only.'), 'info'); return; }
+  const handleAgentSendTurn = async (promptText: string, attachments: AgentAttachment[],composerAttachments?:ComposerTurnAttachments):Promise<boolean> => {
+    if (agentProvider === 'local' || activeAgentSession?.provider === 'local') { showToast(L('旧本地会话仅供查看，请选择模型后新建会话。','Choose a model and start a new chat; retired Local history is read-only.'), 'info'); return false; }
     try {
       let sid = activeAgentSession?.id;
       const binding = activeAgentSession?.nativeBinding;
@@ -1259,13 +1260,16 @@ export const App: React.FC = () => {
         prompt: promptText,
         selectedClipIds: selectedIds,
         attachments,
+        ...(composerAttachments?{composerAttachments}:{}),
         model: agentModel || undefined,
         effort: agentEffort || undefined,
         reviewBeforeCommit: agentReviewBeforeCommit,
       });
+      return true;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       showToast(msg.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, ''), 'error');
+      return false;
     }
   };
 
@@ -2187,7 +2191,8 @@ export const App: React.FC = () => {
                 }
               });
             }}
-            onSendTurn={(p, atts) => {if(specialist.busy){showToast(L('请先处理专项协作。','Resolve specialist team first.'),'info');return;}if(homeWorkbench.busy){showToast(L('请先处理工作台当前任务。','Resolve the current Workbench task first.'),'info');return;}void handleAgentSendTurn(p, atts);}}
+            attachmentScopeIdentity={snap.filePath??'unsaved'}
+            onSendTurn={async(p, atts, files) => {if(specialist.busy){showToast(L('请先处理专项协作。','Resolve specialist team first.'),'info');return false;}if(homeWorkbench.busy){showToast(L('请先处理工作台当前任务。','Resolve the current Workbench task first.'),'info');return false;}return handleAgentSendTurn(p, atts,files);}}
             onCancelRun={() => {if(homeWorkbench.active)void homeWorkbench.stop();else void window.vectrail.agentCancelRun(activeAgentSession?.id);}}
             onResolveApproval={(sid, reqId, dec: AgentApprovalDecision) =>
               void window.vectrail.agentResolveApproval(sid, reqId, dec)

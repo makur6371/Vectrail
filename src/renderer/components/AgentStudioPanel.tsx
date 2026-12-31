@@ -1,3 +1,5 @@
+import {ComposerAttachmentButton,ComposerAttachmentTray,useComposerAttachments} from './ComposerAttachments';
+import type {ComposerTurnAttachments} from '../../shared/composerAttachments';
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {MascotStatus} from './MascotStatus';
 import {directorToolMascot} from './mascotPose';
@@ -62,7 +64,8 @@ interface AgentStudioPanelProps {
   onSelectSession: (sessionId: string) => void;
   onNewSession: () => void;
   onDeleteSession: (sessionId: string) => void;
-  onSendTurn: (prompt: string, attachments: AgentAttachment[]) => void;
+  onSendTurn: (prompt: string, attachments: AgentAttachment[],composerAttachments?:ComposerTurnAttachments) => Promise<boolean>;
+  attachmentScopeIdentity?:string;
   onCancelRun: () => void;
   onResolveApproval: (sessionId: string, requestId: string, decision: AgentApprovalDecision) => void;
   onCommitDraft: (sessionId: string) => void;
@@ -110,7 +113,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
   onSelectSession,
   onNewSession,
   onDeleteSession,
-  onSendTurn,
+  onSendTurn, attachmentScopeIdentity,
   onCancelRun,
   onResolveApproval,
   onCommitDraft,
@@ -174,6 +177,8 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
 
   const isRunning = activeSession?.status === 'running' || activeSession?.status === 'waiting_approval';
   const historicLocal = activeSession?.provider === 'local';
+  const composerFiles=useComposerAttachments('project',attachmentScopeIdentity??activeSession?.projectKey??project.workspace?.id??'unsaved',provider==='cloud'?selectedModel:'',isRunning||historicLocal||collapsed);
+  const [submittingFiles,setSubmittingFiles]=useState(false);
   const providerReady = agentSelectionReady(provider, providerStatuses, selectedModel, connectorEnabled);
 
   useEffect(() => {
@@ -231,19 +236,19 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
     setAttachMenuOpen(false);
   };
 
-  const handleSubmit = () => {
-    if (isRunning || !providerReady || historicLocal) return;
-    if (!prompt.trim() && attachments.length === 0) {
-      return;
-    }
-    const text = prompt;
-    const atts = attachments;
-    setPrompt('');
-    setAttachments([]);
-    onSendTurn(text, atts);
+  const handleSubmit = async () => {
+    if (isRunning || submittingFiles || !providerReady || historicLocal || !composerFiles.ready) return;
+    if (!prompt.trim() && attachments.length === 0 && composerFiles.items.length===0) return;
+    const text=prompt, atts=attachments, files=composerFiles.turn();
+    setSubmittingFiles(true);
+    try{if(await onSendTurn(text,atts,files)){
+      setPrompt(previous=>previous===text?'':previous);
+      setAttachments(previous=>previous===atts?[]:previous);
+      composerFiles.clear();
+    }}finally{setSubmittingFiles(false);}
   };
+  const canSend = !submittingFiles && providerReady && !historicLocal && composerFiles.ready && Boolean(prompt.trim() || attachments.length || composerFiles.items.length);
 
-  const canSend = providerReady && !historicLocal && Boolean(prompt.trim() || attachments.length);
   const items = activeSession?.items ?? [];
   const currentToolId=isRunning?[...items].reverse().find(i=>i.kind==='tool'&&i.status==='running')?.id:undefined;
   const currentApprovalId=activeSession?.status==='waiting_approval'?[...items].reverse().find(i=>i.kind==='approval'&&i.approval.status==='pending')?.id:undefined;
@@ -810,7 +815,9 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
       <div
         className="p-2.5 space-y-2 shrink-0 relative"
         style={{ borderTop: '1px solid var(--stroke)', background: 'var(--panel)' }}
+        onDragOver={composerFiles.onDragOver} onDragLeave={composerFiles.onDragLeave} onDrop={composerFiles.onDrop} onPaste={composerFiles.onPaste}
       >
+        <ComposerAttachmentTray control={composerFiles} testId="director-attachment"/>
         {attachments.length > 0 && (
           <div className="flex flex-wrap gap-1">
             {attachments.map((att, idx) => (
@@ -905,6 +912,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
 
           <div className="flex items-end justify-between gap-1.5">
             <div className="flex items-center gap-1 min-w-0 flex-1">
+              <ComposerAttachmentButton control={composerFiles} testId="director-attachment"/>
               <div className="relative">
                 <button
                   type="button"
