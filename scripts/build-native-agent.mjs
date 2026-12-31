@@ -82,8 +82,9 @@ if (cached) {
     if (!lockKey.startsWith('node_modules/')) throw Error('Bundle depends on a package outside the native dependency lock: '+name);
     dirs.set(lockKey,{dir,name});
   }
-  const known = new Set(['node_modules/@anthropic-ai/sdk', 'node_modules/@earendil-works/pi-agent-core', 'node_modules/@earendil-works/pi-ai', 'node_modules/@earendil-works/pi-schema', 'node_modules/@earendil-works/pi-telemetry', 'node_modules/@google/genai', 'node_modules/base64-js', 'node_modules/bignumber.js', 'node_modules/buffer-equal-constant-time', 'node_modules/data-uri-to-buffer', 'node_modules/debug', 'node_modules/ecdsa-sig-formatter', 'node_modules/extend', 'node_modules/fetch-blob', 'node_modules/formdata-polyfill', 'node_modules/gaxios', 'node_modules/gaxios/node_modules/agent-base', 'node_modules/gaxios/node_modules/https-proxy-agent', 'node_modules/gcp-metadata', 'node_modules/google-auth-library', 'node_modules/google-logging-utils', 'node_modules/json-bigint', 'node_modules/jwa', 'node_modules/jws', 'node_modules/ms', 'node_modules/node-domexception', 'node_modules/node-fetch', 'node_modules/openai', 'node_modules/p-retry', 'node_modules/partial-json', 'node_modules/retry', 'node_modules/safe-buffer', 'node_modules/standardwebhooks', 'node_modules/web-streams-polyfill', 'node_modules/ws']);
+  const known = new Set(JSON.parse(readFileSync(path.join(source, 'audited-packages.json'), 'utf8')));
   if ([...dirs.keys()].some(k=>!known.has(k))) throw Error('Native Agent package graph changed; review licenses: '+[...dirs.keys()].filter(k=>!known.has(k)).join(', '));
+  if ([...known].some(k=>!dirs.has(k))) throw Error('Native Agent package graph missing audited dependencies: '+[...known].filter(k=>!dirs.has(k)).join(', '));
   const packages = [...dirs.keys()].sort().map(lockKey=>{
     const {dir,name}=dirs.get(lockKey);
     const pkg=JSON.parse(readFileSync(path.join(dir,'package.json'),'utf8'));

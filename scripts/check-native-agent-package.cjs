@@ -2,6 +2,34 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
+const auditedPackages = require('../native-agent/audited-packages.json');
+const lockedPackages = require('../native-agent/package-lock.json').packages;
+
+function validateLicenseManifest(meta, notice) {
+  const expected = new Set(auditedPackages);
+  const packages = meta.packages;
+  if (!Array.isArray(packages) || packages.length !== expected.size) throw new Error('Packaged native Agent license manifest is incomplete.');
+  for (const pkg of packages) {
+    const key = pkg?.lockKey;
+    if (!expected.delete(key)) throw new Error('Unexpected or duplicate packaged native Agent dependency.');
+    const lock = lockedPackages[key];
+    const name = key.slice(key.lastIndexOf('node_modules/') + 'node_modules/'.length);
+    if (!lock?.integrity || !lock.license || !lock.resolved || pkg.name !== name
+      || pkg.version !== lock.version || pkg.integrity !== lock.integrity
+      || pkg.license !== lock.license || pkg.resolved !== lock.resolved) {
+      throw new Error('Packaged native Agent dependency does not match audited lock: ' + name);
+    }
+    if (!name.startsWith('@earendil-works/') && !notice.includes('--- ' + name + ' ' + pkg.version + ' / ')
+      && !notice.includes('--- ' + name + ' ' + pkg.version + ' ---')) {
+      throw new Error('Packaged native Agent dependency license text missing: ' + name);
+    }
+  }
+  if (expected.size !== 0 || !notice.includes(JSON.stringify(packages, null, 2))
+    || !notice.includes('--- Pi Agent Core, Pi AI, Pi Schema, Pi Telemetry (MIT) ---')
+    || !notice.includes('--- TypeBox portions embedded in Pi Schema (MIT) ---')) {
+    throw new Error('Packaged native Agent license manifest is incomplete.');
+  }
+}
 // A packaged app must contain the matching platform sidecar. Build macOS x64
 // and arm64 independently on corresponding runners.
 module.exports = async (ctx) => {
@@ -19,6 +47,9 @@ module.exports = async (ctx) => {
   const workerHash = createHash('sha256').update(fs.readFileSync(path.join(dir, 'worker.mjs'))).digest('hex');
   if (workerHash !== meta.workerHash || !fs.existsSync(path.join(dir, 'NODE-LICENSE'))) throw new Error('Packaged native Agent runtime is incomplete.');
   if (!meta.bundled || meta.coreVersion !== '1.12.0' || fs.existsSync(path.join(dir, 'node_modules'))) throw new Error('Packaged Agent bundle is invalid or contains redundant dependencies.');
-  const noticeHash = createHash('sha256').update(fs.readFileSync(path.join(dir, 'THIRD_PARTY_NOTICES.txt'))).digest('hex');
-  if (noticeHash !== meta.noticeHash || meta.packages?.length !== 6) throw new Error('Packaged native Agent license manifest is incomplete.');
+  const notice = fs.readFileSync(path.join(dir, 'THIRD_PARTY_NOTICES.txt'), 'utf8');
+  const noticeHash = createHash('sha256').update(notice).digest('hex');
+  if (noticeHash !== meta.noticeHash) throw new Error('Packaged native Agent license manifest hash mismatch.');
+  validateLicenseManifest(meta, notice);
 };
+module.exports.validateLicenseManifest = validateLicenseManifest;
