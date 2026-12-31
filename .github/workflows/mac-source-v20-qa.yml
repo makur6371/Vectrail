@@ -9,11 +9,11 @@ concurrency:
   cancel-in-progress: false
 jobs:
   native-source:
-    if: github.ref == 'refs/heads/qa/v20-final-native-20261231' && github.event_name == 'push' && (contains(github.event.head_commit.message, '[v20-mac-source-only-arm]') || contains(github.event.head_commit.message, '[v20-mac-source-only-intel]'))
+    if: github.ref == 'refs/heads/qa/v20-final-native-20261231' && github.event_name == 'push' && (contains(github.event.head_commit.message, '[v20-mac-source-only-arm]') || contains(github.event.head_commit.message, '[v20-mac-source-only-intel]') || contains(github.event.head_commit.message, '[v20-mac-source-only-both]'))
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(contains(github.event.head_commit.message, '[v20-mac-source-only-intel]') && '[{"runner":"macos-15-intel","arch":"x64"}]' || '[{"runner":"macos-15","arch":"arm64"}]') }}
+        include: ${{ fromJSON(contains(github.event.head_commit.message, '[v20-mac-source-only-both]') && '[{"runner":"macos-15","arch":"arm64"},{"runner":"macos-15-intel","arch":"x64"}]' || contains(github.event.head_commit.message, '[v20-mac-source-only-intel]') && '[{"runner":"macos-15-intel","arch":"x64"}]' || '[{"runner":"macos-15","arch":"arm64"}]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     env:
@@ -81,10 +81,12 @@ jobs:
       - id: source_build
         run: npm run build
       - name: Actual native source backup and restore
+        timeout-minutes: 8
         if: always() && steps.source_build.outcome == 'success'
         shell: bash
         run: node scripts/qa-native-data-source.mjs
       - name: Actual native source longline workbench
+        timeout-minutes: 10
         if: always() && steps.source_build.outcome == 'success'
         shell: bash
         run: node scripts/qa-native-longline-source.mjs
