@@ -1,3 +1,4 @@
+import {attachActualSourceRenderer,assertQaPortsFree} from './qa-source-cdp.mjs';
 import {assertQaProfileReady,cleanupFailedNativeQaApp} from './qa-native-clean-exit.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -14,7 +15,7 @@ for(const dir of [home,documents,path.join(home,'Videos'),path.join(home,'AppDat
 const projectRoot=path.join(documents,'Vectrail Projects');
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
 const portOf=()=>new Promise(r=>{const s=http.createServer();s.listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p))})});
-const port=await portOf(),mcp=await portOf();
+const port=process.platform==='darwin'?47786:await portOf(),mcp=process.platform==='darwin'?47886:await portOf();await assertQaPortsFree(port,mcp);
 let n=0,firstWorkspace,phase=1,homeRequests=0,projectRequests=0,secondHistory=false,held=false,scopeBad=false,longEarly=false,longGoal=false,longCompact=false;
 const specialistHeld=[];let specialistPeak=0,specialistRequests=0,roleLeak=false;
 const EARLY='QA-FIRST-FACT: orange title, keep live footage unchanged';
@@ -96,14 +97,8 @@ async function startApp(label,project){
  child=spawn(exe,[...(dotLinux?['--ozone-platform=headless','--headless']:[]),'--remote-debugging-port='+port,'--remote-debugging-address=127.0.0.1','--user-data-dir='+path.join(cache,'ElectronUserData'),'--enable-logging=stderr',launcher,...(project?[project]:[])],{env,stdio:['ignore','pipe','pipe']});
  child.on('error',e=>{launchError=e;console.error('Source Electron spawn failed:',e.message)});child.stdout.pipe(log);child.stderr.pipe(log);child.stdout.on('data',report);child.stderr.on('data',report);
  console.log('Actual source Electron process launch:',JSON.stringify({platform:process.platform,pid:child.pid??null,cdpPort:port,fixture:true}));
- let target;try{target=await until(async()=>{if(launchError||child.exitCode!==null||child.signalCode!==null)return {launchFailed:true};try{return(await(await fetch('http://127.0.0.1:'+port+'/json/list')).json()).find(t=>t.type==='page'&&String(t.url).includes('/dist/index.html')&&t.webSocketDebuggerUrl)}catch{return false}},'CDP',60000);assert(!target.launchFailed,'Source Electron exited before CDP');}
+ try{const actual=await attachActualSourceRenderer(port);ws=actual.ws;send=actual.send;ev=actual.evaluate;}
  catch(e){console.error('Source Electron startup diagnostics:',JSON.stringify({exitCode:child.exitCode,signalCode:child.signalCode,launchError:launchError?.message,writerExists:fs.existsSync(path.join(cache,'.vectrail-writer-admission-v1')),logTail:tail}));throw e;}
-
- ws=new WebSocket(target.webSocketDebuggerUrl);await new Promise((r,j)=>{ws.onopen=r;ws.onerror=j});const pending=new Map();
- ws.onmessage=e=>{const msg=JSON.parse(e.data),h=pending.get(msg.id);if(h){pending.delete(msg.id);msg.error?h.j(Error(JSON.stringify(msg.error))):h.r(msg.result)}};
- send=(method,params={})=>new Promise((r,j)=>{const id=++serial;pending.set(id,{r,j});ws.send(JSON.stringify({id,method,params}));setTimeout(()=>{if(pending.delete(id))j(Error('CDP timeout '+method))},30000).unref()});
- ev=async expression=>{const x=await send('Runtime.evaluate',{expression,awaitPromise:true,returnByValue:true});if(x.exceptionDetails)throw Error(x.exceptionDetails.exception?.description||x.exceptionDetails.text);return x.result.value};
- await until(()=>ev('!!window.vectrail&&!!document.querySelector("[data-testid=vectrail-app]")'),'app');
  await send('Emulation.setDeviceMetricsOverride',{width:1440,height:900,deviceScaleFactor:1,mobile:false});
  await ev("window.vectrail.patchUiPreferences({'vectrail.locale.v1':'zh','vectrail.workspaceMode.v1':'home'})");await send('Page.reload');await until(()=>ev('!!document.querySelector("[data-testid=home-workbench]")'),'home');
 }

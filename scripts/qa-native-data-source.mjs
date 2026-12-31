@@ -1,3 +1,4 @@
+import {attachActualSourceRenderer,assertQaPortsFree} from './qa-source-cdp.mjs';
 import fs from 'node:fs';import path from 'node:path';import http from 'node:http';import {spawn,execFileSync} from 'node:child_process';import assert from 'node:assert/strict';
 // Source-level native Electron data integration; package tests remain separate.
 // Hosted macOS or explicitly isolated Dot Linux only. No Vectrail user directory.
@@ -7,7 +8,7 @@ assert(onMac||onDot,'Requires hosted Mac QA or explicitly scoped Dot Linux fixtu
 const root=fs.realpathSync(process.cwd()),out=path.join(root,'qa-cache');fs.mkdirSync(out,{recursive:true});const run=fs.mkdtempSync(path.join(fs.realpathSync(out),'data-ui-'));
 const home=path.join(run,'home'),documents=path.join(run,'docs'),backup=path.join(run,'backups'),restores=path.join(run,'restores'),data=process.platform==='darwin'?path.join(home,'Library','Application Support'):path.join(home,'data'),original=path.join(data,'Vectrail'),electronDefault=path.join(run,'electron-default');
 for(const dir of [home,documents,backup,restores,data,path.join(home,'Videos'),path.join(home,'config'),path.join(home,'cache'),electronDefault])fs.mkdirSync(dir,{recursive:true});
-const wait=ms=>new Promise(r=>setTimeout(r,ms));const portOf=()=>new Promise(r=>{const s=http.createServer();s.listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p))})});const port=await portOf(),mcp=await portOf();
+const wait=ms=>new Promise(r=>setTimeout(r,ms));const portOf=()=>new Promise(r=>{const s=http.createServer();s.listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p))})});const port=onMac?47786:await portOf(),mcp=onMac?47886:await portOf();await assertQaPortsFree(port,mcp);
 const inherited=Object.fromEntries(Object.entries(process.env).filter(([key])=>!['home','userprofile','appdata','localappdata','vectrail_cache_dir','editroom_cache_dir','electron_run_as_node','vite_dev_server_url'].includes(key.toLowerCase())));
 const env={...inherited,HOME:home,PATH:process.env.PATH,LANG:'C.UTF-8',XDG_DATA_HOME:data,XDG_CONFIG_HOME:path.join(home,'config'),XDG_CACHE_HOME:path.join(home,'cache'),VECTRAIL_CDP_PORT:String(port),VECTRAIL_MCP_PORT:String(mcp),VECTRAIL_SKIP_CLOSE_PROMPT:'1',VECTRAIL_DISABLE_A11Y:'1',QA_ROOT:run,QA_DOCUMENTS:documents,QA_MAIN:path.join(root,'dist-electron/main/index.js'),QA_ELECTRON_DEFAULT:electronDefault,QA_DOT_LINUX:onDot?'1':''};
 const launcher=path.join(run,'qa-data-management-launch.cjs');
@@ -17,28 +18,9 @@ async function until(fn,label,ms=45000){const end=Date.now()+ms;let last;while(D
 const q=id=>'[data-testid="'+id+'"]';
 const currentPid=()=>Number(fs.readFileSync(path.join(run,'pids.txt'),'utf8').trim().split('\n').at(-1));
 async function connect(){
- // A default Electron page or the initial about:blank target is not our app.
- // Select the actual built renderer URL and reconnect if the target is replaced.
- const deadline=Date.now()+90000;let last=[];
- while(Date.now()<deadline){
-  let targets=[];try{targets=await(await fetch('http://127.0.0.1:'+port+'/json/list',{signal:AbortSignal.timeout(1500)})).json()}catch{}
-  last=targets.map(t=>({type:t.type,url:t.url}));
-  const target=targets.find(t=>t.type==='page'&&String(t.url).includes('/dist/index.html')&&t.webSocketDebuggerUrl);
-  if(!target){await wait(200);continue;}
-  try{
-   ws=new WebSocket(target.webSocketDebuggerUrl);await new Promise((r,j)=>{const timer=setTimeout(()=>j(Error('CDP WebSocket open timeout')),5000);ws.onopen=()=>{clearTimeout(timer);r()};ws.onerror=()=>{clearTimeout(timer);j(Error('CDP WebSocket error'))}});
-   const pending=new Map();ws.onmessage=e=>{const msg=JSON.parse(e.data),h=pending.get(msg.id);if(h){pending.delete(msg.id);msg.error?h.j(Error(JSON.stringify(msg.error))):h.r(msg.result)}};
-   send=(method,params={})=>new Promise((r,j)=>{const id=++serial;pending.set(id,{r,j});ws.send(JSON.stringify({id,method,params}));setTimeout(()=>{if(pending.delete(id))j(Error('CDP timeout '+method))},8000).unref()});
-   ev=async expression=>{const x=await send('Runtime.evaluate',{expression,awaitPromise:true,returnByValue:true});if(x.exceptionDetails)throw Error(x.exceptionDetails.exception?.description||x.exceptionDetails.text);return x.result.value};
-   if(await ev('!!window.vectrail&&!!document.querySelector("[data-testid=vectrail-app]")')){
-    console.log('Actual source renderer attached:',target.url);
-    lastPid=currentPid();await until(()=>{try{const dir=path.join(original,'.vectrail-writer-admission-v1'),files=fs.readdirSync(dir).filter(n=>n.startsWith('writer-'));return files.length===1&&JSON.parse(fs.readFileSync(path.join(dir,files[0]),'utf8')).pid===lastPid}catch{return false}},'actual fixed-root writer belongs to current process');
-    await send('Emulation.setDeviceMetricsOverride',{width:1440,height:900,deviceScaleFactor:1,mobile:false});return;
-   }
-  }catch(e){console.log('Waiting for actual source page:',e.message);}
-  try{ws?.close()}catch{};await wait(200);
- }
- throw Error('Actual renderer did not attach; available targets: '+JSON.stringify(last));
+ const actual=await attachActualSourceRenderer(port);ws=actual.ws;send=actual.send;ev=actual.evaluate;
+ lastPid=currentPid();await until(()=>{try{const dir=path.join(original,'.vectrail-writer-admission-v1'),files=fs.readdirSync(dir).filter(n=>n.startsWith('writer-'));return files.length===1&&JSON.parse(fs.readFileSync(path.join(dir,files[0]),'utf8')).pid===lastPid}catch{return false}},'actual fixed-root writer belongs to current process');
+ await send('Emulation.setDeviceMetricsOverride',{width:1440,height:900,deviceScaleFactor:1,mobile:false});
 }
 let startupTail='',spawnError;
 async function startApp(){

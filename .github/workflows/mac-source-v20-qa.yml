@@ -1,0 +1,96 @@
+name: Vectrail native Mac source-only acceptance
+on:
+  push:
+    branches: ['qa/v20-final-native-20261231']
+permissions:
+  contents: read
+concurrency:
+  group: vectrail-mac-source-only-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  native-source:
+    if: github.ref == 'refs/heads/qa/v20-final-native-20261231' && github.event_name == 'push' && (contains(github.event.head_commit.message, '[v20-mac-source-only-arm]') || contains(github.event.head_commit.message, '[v20-mac-source-only-intel]'))
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(contains(github.event.head_commit.message, '[v20-mac-source-only-intel]') && '[{"runner":"macos-15-intel","arch":"x64"}]' || '[{"runner":"macos-15","arch":"arm64"}]') }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      VECTRAIL_SKIP_CLOSE_PROMPT: '1'
+      VECTRAIL_DISABLE_A11Y: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.15.0
+          architecture: ${{ matrix.arch }}
+      - name: Native architecture/version
+        shell: bash
+        run: |
+          test "$(node -p process.arch)" = '${{ matrix.arch }}'
+          node -e 'console.log(process.platform,process.arch,process.version);if(process.version!=="v24.15.0")process.exit(1)'
+          mkdir -p qa-cache
+          git rev-parse HEAD
+      - name: Restore exact signed Intel FFmpeg archives
+        if: runner.os == 'macOS' && matrix.arch == 'x64'
+        id: intel-ffmpeg-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: qa-cache/intel-ffmpeg-downloads
+          key: evermeet-macos-x64-ffmpeg-9.1-signed-9962f7b3-fe81b028-v1
+      - name: Verify signed Intel FFmpeg 9.1 (bounded, cooldown enforced)
+        if: runner.os == 'macOS' && matrix.arch == 'x64'
+        timeout-minutes: 7
+        run: bash scripts/qa-intel-ffmpeg.sh
+      - name: Save verified exact Intel FFmpeg archives
+        if: runner.os == 'macOS' && matrix.arch == 'x64' && steps.intel-ffmpeg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: qa-cache/intel-ffmpeg-downloads
+          key: evermeet-macos-x64-ffmpeg-9.1-signed-9962f7b3-fe81b028-v1
+      - name: Apple Silicon FFmpeg with drawtext
+        if: runner.os == 'macOS' && matrix.arch == 'arm64'
+        timeout-minutes: 12
+        run: |
+          command -v ffmpeg || brew install ffmpeg
+          if ! ffmpeg -hide_banner -filters 2>/dev/null | grep -q drawtext; then
+            brew install ffmpeg-full
+            echo "$(brew --prefix ffmpeg-full)/bin" >> "$GITHUB_PATH"
+            export PATH="$(brew --prefix ffmpeg-full)/bin:$PATH"
+          fi
+          ffprobe -version | head -1
+          ffmpeg -version | head -3
+          ffmpeg -hide_banner -filters 2>/dev/null | grep drawtext
+      - name: Verify toolchain
+        shell: bash
+        run: |
+          ffprobe -version | head -1
+          ffmpeg -version | head -3
+          ffmpeg -hide_banner -filters 2>/dev/null | grep drawtext
+      - run: npm ci
+      - run: npm run typecheck
+      - id: source_build
+        run: npm run build
+      - name: Actual native source backup and restore
+        if: always() && steps.source_build.outcome == 'success'
+        shell: bash
+        run: node scripts/qa-native-data-source.mjs
+      - name: Actual native source longline workbench
+        if: always() && steps.source_build.outcome == 'success'
+        shell: bash
+        run: node scripts/qa-native-longline-source.mjs
+      - name: Upload synthetic source screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mac-source-${{ matrix.arch }}-synthetic-evidence
+          path: |
+            qa-cache/data-ui-*/*.png
+            qa-cache/workbench-gui-*/*.png
+          if-no-files-found: ignore
+          retention-days: 1
