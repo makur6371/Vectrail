@@ -56,10 +56,22 @@ jobs:
         run: npx vitest run --no-file-parallelism tests/v20-mcp-copied-bridge.test.ts tests/v20-mcp-draft-capability.test.ts tests/v20-backup-admission.test.ts tests/v20-close-readiness.test.ts
       - name: New home, project cover and Workbench regression
         shell: bash
-        run: npx vitest run --no-file-parallelism tests/workMemoryCompactHome.test.ts tests/v20-project-cover-cache.test.ts tests/workbenchPermissionGate.test.ts tests/v20-home-model-picker-label.test.ts tests/v20-supervisor-model-rebind.test.ts tests/workbenchAutoProposal.test.ts tests/supervisorWorkbench.test.ts tests/v20-direct-project-create.test.ts tests/v20-dual-theme.test.ts tests/v20-home-notifications.test.ts tests/v20-mascot-pose.test.ts tests/v20-persistence-p1.test.ts
-      - name: Explicit runtime scope (Full SDK gate not run in minimal review)
+        run: npx vitest run --no-file-parallelism tests/workMemoryCompactHome.test.ts tests/v20-project-cover-cache.test.ts tests/workbenchPermissionGate.test.ts tests/v20-home-model-picker-label.test.ts tests/v20-supervisor-model-rebind.test.ts tests/workbenchAutoProposal.test.ts tests/supervisorWorkbench.test.ts tests/v20-direct-project-create.test.ts tests/v20-dual-theme.test.ts tests/v20-home-notifications.test.ts tests/v20-mascot-pose.test.ts tests/v20-persistence-p1.test.ts tests/composerInbox.test.ts tests/publicSearchSettings.test.ts tests/v20-public-web-native-workbench.test.ts
+      - name: Actual minimal media, scoped edits and bounded partial draft regression
         shell: bash
-        run: echo 'NOT RUN tests/v20-director-specialist-consultation.test.ts (requires separately validated complete Full SDK runtime; minimal bundle only, not a pass). Formal Full SDK remains pending.'
+        run: npx vitest run --no-file-parallelism tests/v20-media-draft-host.test.ts tests/v20-director-overlay-layout.test.ts tests/v20-pip-preserve-baseline.test.ts tests/specialistCollaboration.test.ts tests/supervisorDispatch.test.ts tests/supervisorWorkbench.test.ts tests/v20-director-partial-timeout.test.ts tests/v20-full-sdk-runtime-integrity.test.ts
+      - name: Actual synthetic transport, archive and public web safeguards
+        shell: bash
+        run: |
+          node --test --test-concurrency=1 tests/public-web.test.mjs
+          node tests/media-transport.local.mjs
+          node tests/media-archive-recovery.node.mjs
+      - name: Actual synthetic runtime installer lifecycle (not official Full SDK)
+        shell: bash
+        run: node --experimental-strip-types --test --test-concurrency=1 tests/local-runtime-install.test.mjs
+      - name: Explicit runtime scope (Full SDK NOT VERIFIED)
+        shell: bash
+        run: echo 'NOT RUN full-SDK-only consultation/host/image/compaction and official installer gates. Official Full SDK installation previously failed; this is minimal-only experience, not Full SDK validation or release.'
       - name: Real backup and notification-archive safety regression
         shell: bash
         run: node --test --test-concurrency=1 src/main/backup/userDataBackup.test.mjs
@@ -82,7 +94,7 @@ jobs:
           $payload=Join-Path $base 'payload'
           $out=Join-Path $PWD 'qa-cache/unpacked-review-artifact'
           foreach($p in @($base,$out)){if(Test-Path -LiteralPath $p){throw 'Unexpected existing QA output'}; New-Item -ItemType Directory -Path $p|Out-Null}
-          $zip=Join-Path $out 'Vectrail-Round3-Windows-x64-Unpacked-Review.zip'
+          $zip=Join-Path $out 'Vectrail-Round6-Windows-x64-Unpacked-Review.zip'
           function FileManifest([string]$root){
             $root=(Resolve-Path -LiteralPath $root).Path
             $list=@(Get-ChildItem -LiteralPath $root -Force -Recurse)
@@ -118,7 +130,7 @@ jobs:
           foreach($entry in $all){if($entry.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Unexpected reparse point'}}
           $actual=@($all|Where-Object {-not $_.PSIsContainer}|ForEach-Object {$rel=[IO.Path]::GetRelativePath($payload,$_.FullName).Replace('\','/');"$rel|$($_.Length)|$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())"}|Sort-Object)
           if(Compare-Object $original $actual -CaseSensitive){throw 'Payload modified during native test'}
-          $out=Join-Path $PWD 'qa-cache/unpacked-review-artifact';$zip=Join-Path $out 'Vectrail-Round3-Windows-x64-Unpacked-Review.zip'
+          $out=Join-Path $PWD 'qa-cache/unpacked-review-artifact';$zip=Join-Path $out 'Vectrail-Round6-Windows-x64-Unpacked-Review.zip'
           $sha=(Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
           "$sha  $([IO.Path]::GetFileName($zip))"|Set-Content -LiteralPath (Join-Path $out 'SHA256SUMS.txt') -Encoding ascii
           Write-Host "Verified package bytes=$((Get-Item -LiteralPath $zip).Length) sha256=$sha"
@@ -126,9 +138,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: success()
         with:
-          name: vectrail-round3-windows-x64-unpacked-review-only
+          name: vectrail-round6-windows-x64-unpacked-review-only
           path: |
-            qa-cache/unpacked-review-artifact/Vectrail-Round3-Windows-x64-Unpacked-Review.zip
+            qa-cache/unpacked-review-artifact/Vectrail-Round6-Windows-x64-Unpacked-Review.zip
             qa-cache/unpacked-review-artifact/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 1
