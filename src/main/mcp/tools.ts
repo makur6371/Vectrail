@@ -31,6 +31,7 @@ import {
   SpeedRamp,
   StabilizeMode,
   TextEntrance,
+  Track,
   TrackKind,
   TransformKeyframe,
   TransitionKind,
@@ -61,6 +62,7 @@ import {
   freezeFrameClip,
   hexToRgba,
   linkedIds,
+  isTrackLocked,
   makeClipsForAsset,
   newId,
   projectDuration,
@@ -427,13 +429,14 @@ export const MCP_TOOL_DEFINITIONS: MCPToolDefinition[] = [
   def(
     'place_pip',
     'Place or style PiP / Split-Screen',
-    'Applies Picture-in-Picture corner card, split-screen, or center card layout (with safe-zone margins, aspect crop, rounded corners, and optional chroma key) to an existing clip or new overlay asset.',
+    'Applies Picture-in-Picture layout to an existing visual clip or safely appends a new overlay. New overlays use the requested free visible unlocked track or the next free/new higher track. Existing clips are never silently removed. Only set overwrite when an explicit user request authorizes replacement on the exact named track.',
     {
       clip_id: str('Existing visual clip id to style (optional if asset_id provided).'),
       asset_id: str('Asset id to place on V2/free track if clip_id is omitted.'),
       start: num('Timeline start when placing new asset (default playhead).'),
       duration: num('Duration when placing new asset.'),
-      track: str('Video track when placing new asset (defaults to V2).'),
+      track: str('Preferred video track (default V2). If occupied, use a free/new higher track without replacing original clips.'),
+      overwrite: bool('Explicitly replace overlapped clips on the exact specified existing track. Default false; only when user expressly authorizes replacement.'),
       layout: {
         type: 'string',
         enum: [
@@ -2667,28 +2670,50 @@ async function executeMCPTool(
       if (!validLayouts.includes(layout)) throw new Error(`Invalid layout: ${layout}`);
 
       let targetId = typeof args.clip_id === 'string' ? args.clip_id : '';
+      const existing=targetId?p.clips.find(c=>c.id===targetId):undefined;
+      if(targetId&&(!existing||!['video','image'].includes(existing.kind)))throw Error('Unknown or non-media PiP clip');
+      if(existing&&isTrackLocked(p,existing.trackID))throw Error('PiP clip track is locked');
+      if(args.overwrite!==undefined&&typeof args.overwrite!=='boolean')throw Error('overwrite must be a boolean');
+      if(existing&&args.overwrite===true)throw Error('overwrite applies only when placing a new asset');
+      let placement:{asset:MediaAsset;start:number;duration:number;videoIndex:number;audioIndex?:number;overwrite:boolean}|undefined;
+      if(!existing){
+        const asset=requireAsset(args,p);
+        if(asset.kind==='audio')throw Error('place_pip requires a video or image asset.');
+        const start=snapFrame(Math.max(0,asNum(args.start)??store.playhead),p.fps);
+        const duration=Math.max(1/p.fps,snapFrame(Math.max(.25,asNum(args.duration)??(asset.kind==='image'?4:asset.duration)),p.fps));
+        const free=(t:Track)=>!t.locked&&!t.hidden&&!p.clips.some(c=>c.trackID===t.id&&c.start<start+duration-1e-6&&clipEnd(c)>start+1e-6);
+        const overwrite=args.overwrite===true;
+        const requested=typeof args.track==='string'?resolveTrackByName(p,args.track,'video'):undefined;
+        let preferred=requested?p.videoTracks.findIndex(t=>t.id===requested.id):1;
+        if(typeof args.track==='string'&&!requested){
+          const m=args.track.trim().toUpperCase().match(/^V(\d+)$/),idx=m?Number(m[1]):0;
+          if(!idx||idx>16)throw Error('Unknown preferred PiP video track');
+          preferred=idx-1;
+        }
+        if(overwrite&&(!requested||requested.locked||requested.hidden))throw Error('Explicit replacement requires exact existing unlocked visible video track');
+        let videoIndex=overwrite?preferred:p.videoTracks.findIndex((t,i)=>i>=preferred&&free(t));
+        if(videoIndex<0)videoIndex=Math.max(preferred,p.videoTracks.length);
+        if(videoIndex>=16)throw Error('No available higher PiP track; original clips retained');
+        let audioIndex:number|undefined;
+        if(asset.hasAudio){
+          audioIndex=p.audioTracks.findIndex(t=>free(t));
+          if(audioIndex<0)audioIndex=p.audioTracks.length;
+          if(audioIndex>=16)throw Error('No available audio track; original clips retained');
+        }
+        placement={asset,start,duration,videoIndex,audioIndex,overwrite};
+      }
       store.mutate((draft) => {
         let item = targetId ? draft.clips.find((x) => x.id === targetId) : undefined;
         let sw = draft.width;
         let sh = draft.height;
-        if (!item) {
-          const asset = requireAsset(args, draft);
-          if (asset.kind === 'audio') throw new Error('place_pip requires a video or image asset.');
-          const start = Math.max(0, asNum(args.start) ?? store.playhead);
-          const dur = Math.max(0.25, asNum(args.duration) ?? (asset.kind === 'image' ? 4 : asset.duration));
-          while (draft.videoTracks.length < 2) addTrack(draft, 'video');
-          const vTrack =
-            (typeof args.track === 'string' ? resolveTrackByName(draft, args.track, 'video') : undefined) ??
-            draft.videoTracks[1];
-          const aTrack =
-            (asset.hasAudio ? freeTrack(draft, 'audio', start, dur) : undefined) ??
-            draft.audioTracks[0]?.id ??
-            addTrack(draft, 'audio').id;
-          const made = makeClipsForAsset(draft, asset, start, vTrack.id, aTrack, 0, dur);
+        if (placement) {
+          const {asset,start,duration,videoIndex,audioIndex,overwrite}=placement;
+          while(draft.videoTracks.length<=videoIndex)addTrack(draft,'video');
+          if(audioIndex!==undefined)while(draft.audioTracks.length<=audioIndex)addTrack(draft,'audio');
+          const made=makeClipsForAsset(draft,asset,start,draft.videoTracks[videoIndex].id,draft.audioTracks[audioIndex??0]?.id??'',0,duration);
           draft.clips.push(...made);
-          resolveOverlaps(draft, new Set(made.map((m) => m.id)));
-          item = made.find((m) => m.kind !== 'audio');
-          if (item) targetId = item.id;
+          if(overwrite)resolveOverlaps(draft,new Set(made.filter(c=>c.kind!=='audio').map(c=>c.id)));
+          item=made.find(m=>m.kind!=='audio');if(item)targetId=item.id;
         }
         if (!item) throw new Error('Could not find or create visual clip for PiP.');
         if (item.assetID) {

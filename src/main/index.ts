@@ -1,3 +1,6 @@
+import {MediaCapabilitySettings,type MediaCapabilityDraft} from './media/capabilitySettings';
+import {createDraftMediaHost} from './media/draftMediaHost';
+import {DurableMediaLedger} from './media/ledger';
 import {PublicSearchSettings} from './magic/publicSearchSettings';
 import {createPublicWebCapability,literalPublicWebUrls,type WebReadScope} from './magic/publicWeb';
 import {ComposerInbox,composerScopeKey,composerTextContext} from './magic/composerInbox';
@@ -71,7 +74,7 @@ import {
 } from './settings';
 import { downloadWhisperModel, getWhisperStatus, WhisperStatus } from './engine/analyzer';
 import { detectSpeechCutsCloudFirst } from './engine/cloudSpeech';
-import { FfmpegStatus, probeMediaAsset, getFfmpegStatus, installFfmpegWithWinget, getCacheDir,activeDataProfile,resolveVectrailAppDataRoot,resolveAppDataRoot } from './engine/ffmpeg';
+import { FfmpegStatus, probeMediaAsset, getFfmpegStatus, installFfmpegWithWinget, getCacheDir,getDurableDataDir,FFMPEG_BIN,FFPROBE_BIN,activeDataProfile,resolveVectrailAppDataRoot,resolveAppDataRoot } from './engine/ffmpeg';
 import { DependencyManager } from './engine/dependencyManager';
 import { buildFcpxml, exportJianyingDraft } from './engine/nleExport';
 import { buildAssCaptionsDocument, buildCaptionBlocks, buildSrtCaptionsDocument } from '../shared/captions';
@@ -193,6 +196,17 @@ if (process.argv.includes('--mcp')) {
   const publicSearch=new PublicSearchSettings({available:()=>safeStorage.isEncryptionAvailable()&&(process.platform!=='linux'||safeStorage.getSelectedStorageBackend()!=='basic_text'),encrypt:key=>safeStorage.encryptString(key).toString('base64'),decrypt:blob=>safeStorage.decryptString(Buffer.from(blob,'base64'))});
   const makePublicWeb=(scope:Omit<WebReadScope,'approve'|'getSearchProvider'>,prompt:string)=>{const original=literalPublicWebUrls(prompt);return createPublicWebCapability({...scope,getSearchProvider:()=>publicSearch.provider(),approve:async request=>{if(!scope.isCurrent()||scope.signal.aborted)return false;if(request.action==='fetch'&&original.has(request.target))return true;if(!mainWindow||mainWindow.isDestroyed()||!mainWindow.isVisible())return false;const r=await dialog.showMessageBox(mainWindow,{type:'question',title:'公开网页访问 / Public web access',message:request.action==='search'?'允许公开搜索？':'允许读取此公开网页？',detail:['Recipient: '+request.recipient,'Target: '+request.target,'Public read only; no private token, file upload, login or media import.',request.mayIncurCost?'The search provider may charge.':'Same-origin redirects only.'].join('\n'),buttons:['取消','允许一次'],cancelId:0,defaultId:0});return r.response===1;}});};
   agentManager.setPublicWebFactory(makePublicWeb);
+  const mediaSettings=new MediaCapabilitySettings();
+  agentManager.setMediaFactory((session,draft,signal,isCurrent)=>{
+    if(!mediaSettings.active().length||!store.filePath||store.isDirty||!session.nativeBinding)return;
+    const ref=projectWorkspaces.resolveProject(store.filePath);if(!ref.managed||ref.canonicalProjectPath!==session.projectKey||draft.project.workspace?.id!==ref.workspaceId)return;
+    const scope={workspaceId:ref.workspaceId,sessionId:session.id,revision:ref.revision};
+    const assertScope=(s:typeof scope)=>{if(JSON.stringify(s)!==JSON.stringify(scope)||signal.aborted||!isCurrent()||store.filePath!==ref.canonicalProjectPath||store.isDirty||projectWorkspaces.resolveProject(ref.workspaceId).revision!==ref.revision||agentManager.getSession(session.id)?.status!=='running')throw Error('Media generation scope changed');};
+    return createDraftMediaHost({capabilities:()=>mediaSettings.active(),acquire:acquireNativeProvider,assertScope,resolvePath:(s,relative)=>{assertScope(s);return projectWorkspaces.resolveProjectPath(ref.workspaceId,relative);},ffmpeg:FFMPEG_BIN,ffprobe:FFPROBE_BIN,
+      readReference:async(s,id)=>{assertScope(s);const asset=store.project.assets.find(a=>a.id===id&&a.kind==='image');if(!asset||path.extname(asset.path).toLowerCase()!=='.png')throw Error('Choose an existing PNG image asset in this project.');const stat=fs.lstatSync(asset.path);if(!stat.isFile()||stat.isSymbolicLink()||stat.size>8*1024*1024)throw Error('Reference image exceeds approved limits');return fs.readFileSync(asset.path);},
+      approve:async(s,plan,cap,reference)=>{assertScope(s);if(!mainWindow||mainWindow.isDestroyed()||!mainWindow.isVisible())return false;const profile=listProviders().profiles.find(p=>p.id===cap.binding.providerId);if(!profile)return false;const r=await dialog.showMessageBox(mainWindow,{type:'warning',title:'确认生成媒体 / Generate media',message:'是否授权向所选供应商提交一次媒体生成？',detail:['Project: '+ref.displayName,'Provider: '+profile.name,'Recipient: '+profile.baseUrl,'Model: '+cap.binding.model,'Adapter: '+cap.adapter,'Size: '+plan.size,...(plan.seconds?['Seconds: '+plan.seconds]:[]),'Prompt: '+plan.prompt,'Price: '+cap.priceLabel+' (actual provider billing; not a guaranteed cap)',...(reference?['Reference asset: '+reference.assetId,'SHA256: '+reference.sha256,'Bytes sent: '+reference.bytes]:[]),'只提交一次；生成媒体先暂存，再引用到待审草稿。不会自动保存、导出或重试。停止本地等待不代表供应商取消计费。'].join('\n'),buttons:['取消','授权一次生成'],cancelId:0,defaultId:0});return r.response===1;}
+    },new DurableMediaLedger(path.join(getDurableDataDir('MediaJobs'),'jobs.json')),scope,draft,store,signal);
+  });
   const workbenchHostIdle=()=>!attachmentPending&&!workbenchLease&&!store.isDirty&&!agentManager.hasWorkspaceLock()&&!hasActiveMagicRun()&&!store.replayCapture.active&&!store.exports.list().some(x=>x.status==='waiting'||x.status==='running');
   const getWorkbench=()=>{if(workbench)return workbench;
   const host:{publicWeb:typeof makePublicWeb;isIdle:()=>boolean;canRebind:()=>boolean;isCurrentWorkspace:(target:import('../shared/projectWorkspace').ProjectWorkspaceRef)=>boolean;prepareForSession:(target:import('../shared/projectWorkspace').ProjectWorkspaceRef)=>void;acquire:(target:import('./magic/supervisor/dispatchBridge').WorkspaceTarget)=>import('./magic/supervisor/dispatchBridge').WorkspaceGuard}={
@@ -1251,6 +1265,9 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
 
   // Selected files are staged only after trusted editor IPC; all writes use
   // existing data admission. No renderer may invoke the host-only turn claim.
+  registerDataIpc('vectrail:media-capability-list',event=>{trustDataSender(event);return mediaSettings.list();});
+  registerDataIpc('vectrail:media-capability-save',(event,draft:MediaCapabilityDraft)=>{trustDataSender(event);assertNoWorkbench();return mediaSettings.save(draft);});
+  registerDataIpc('vectrail:media-capability-remove',(event,id:string)=>{trustDataSender(event);assertNoWorkbench();return mediaSettings.remove(id);});
   registerDataIpc('vectrail:public-search-config',event=>{trustDataSender(event);return publicSearch.status();});
   registerDataIpc('vectrail:save-public-search-config',(event,input)=>{trustDataSender(event);assertNoWorkbench();return publicSearch.save(input);});
   registerDataIpc('vectrail:composer-attachment-context',(event,kind:ComposerScopeKind,model?:string)=>{

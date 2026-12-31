@@ -230,6 +230,9 @@ export interface VectrailBridgeAPI {
   agentGetSession: (sessionId: string) => Promise<AgentSession | undefined>;
   agentCreateSession: (provider: AgentProviderId, model?: string, effort?: string) => Promise<AgentSession>;
   agentDeleteSession: (sessionId: string) => Promise<boolean>;
+  listMediaCapabilities:()=>Promise<import('../main/media/broker').MediaCapability[]>;
+  saveMediaCapability:(draft:import('../main/media/capabilitySettings').MediaCapabilityDraft)=>Promise<import('../main/media/broker').MediaCapability[]>;
+  removeMediaCapability:(id:string)=>Promise<import('../main/media/broker').MediaCapability[]>;
   getPublicSearchConfig:()=>Promise<import('../main/magic/publicSearchSettings').PublicSearchStatus>;
   savePublicSearchConfig:(input:{enabled:boolean;key?:string;clear?:boolean;temporary?:boolean})=>Promise<import('../main/magic/publicSearchSettings').PublicSearchStatus>;
   composerAttachmentContext:(kind:ComposerScopeKind,model?:string)=>Promise<ComposerAttachmentContext>;
@@ -529,6 +532,9 @@ const api: VectrailBridgeAPI = {
     ipcRenderer.invoke('vectrail:agent-create-session', provider, model, effort),
   agentDeleteSession: (sessionId) =>
     ipcRenderer.invoke('vectrail:agent-delete-session', sessionId),
+  listMediaCapabilities:()=>ipcRenderer.invoke('vectrail:media-capability-list'),
+  saveMediaCapability:draft=>ipcRenderer.invoke('vectrail:media-capability-save',draft),
+  removeMediaCapability:id=>ipcRenderer.invoke('vectrail:media-capability-remove',id),
   getPublicSearchConfig:()=>ipcRenderer.invoke('vectrail:public-search-config'),
   savePublicSearchConfig:input=>ipcRenderer.invoke('vectrail:save-public-search-config',input),
   composerAttachmentContext:(kind,model)=>ipcRenderer.invoke('vectrail:composer-attachment-context',kind,model),

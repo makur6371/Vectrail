@@ -1,3 +1,4 @@
+import {inspectOverlayLayout,requiresNonOcclusion,requestedPreservation,inspectPreservedBaseline} from '../overlayLayout';
 /** Single writer director. Specialist artifacts never write store; no invisible
  * commit. Actual two deterministic supported mappings use shared MCP engine. */
 import {randomUUID} from 'node:crypto';
@@ -76,11 +77,23 @@ export class SpecialistDirector {
      op.kind==='material'?await callMCPTool('add_clip',{asset_id:op.assetId,start:op.start,duration:op.end-op.start,source_start:op.sourceStart,track:materialTrack},draft,'Specialist Director'):undefined;
     if(!result)throw Error('Unsupported director operation');
     for(const b of result)if(b.type==='text'){let json:any;try{json=JSON.parse(b.text);}catch{/* tool text */}if(json?.ok===false)throw Error('Director tool refused');}
+    if(op.kind==='material'&&op.scale!==undefined){
+     const created=draft.project.clips.find(c=>!before.clips.some(o=>o.id===c.id)&&c.kind!=='audio'&&c.assetID===op.assetId);
+     if(!created)throw Error('Material placement did not create actual visual clip');
+     await callMCPTool('set_transform',{clip_id:created.id,scale:op.scale,x:op.x,y:op.y},draft,'Specialist Director');
+    }
     const changes=this.changes(before,draft.project);
     const event:DirectorEvent={...identity,stage:changes.length?'draft-applied':'draft-noop',scope:'draft',...(changes.length?{receipt:{toolName,changes}}:{})};
     if(changes.length)receipts.push(event);this.emit(event);
    }
    if(!this.current())throw Error('Project changed during review preparation');
+   const scope=requestedPreservation((this.snapshot.userBrief??'')+' '+this.snapshot.motion.brief);
+   if(scope!=='none'&&!inspectPreservedBaseline(this.store.project,draft.project,scope).ok){draft.dispose();return {plan:{...plan,status:'blocked',conflicts:['未满足保留原片要求：原片段、素材或轨道发生变化；未应用草稿。']}};}
+   const layout=inspectOverlayLayout(this.store.project,draft.project);
+   if(requiresNonOcclusion((this.snapshot.userBrief??'')+' '+this.snapshot.motion.brief)&&(layout.issues.length||layout.unknown.length||layout.truncated)){
+    draft.dispose();
+    return {plan:{...plan,status:'blocked',conflicts:['未满足不遮挡要求：上层素材几何覆盖原有标题或无法核验；请指定缩放与位置后重新提案。'],pendingVisualReview:plan.pendingVisualReview}};
+   }
    this.preview={plan:structuredClone(plan),draft,receipts};
    return {plan,project:structuredClone(draft.project)};
   }catch(error){this.emit({planId:plan.planId,workspaceId:plan.workspaceId,stage:'failed',scope:'draft'});draft.dispose();throw error;}

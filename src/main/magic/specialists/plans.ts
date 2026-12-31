@@ -3,7 +3,7 @@ export type PlanOp=
  |{kind:'subtitle';segmentId:string;start:number;end:number;text:string}
  |{kind:'audio';clipId:string;gainDb:number}
  |{kind:'motion';resourceId:string;start:number;end:number;clipId:string}
- |{kind:'material';assetId:string;start:number;end:number;sourceStart:number};
+ |{kind:'material';assetId:string;start:number;end:number;sourceStart:number;scale?:number;x?:number;y?:number};
 export interface SpecialistArtifact{role:SpecialistRole;workspaceId:string;revision:string;sessionId:string;attemptId:string;summary:string;operations:PlanOp[]}
 const validText=(x:unknown,n:number):x is string=>typeof x==='string'&&x.trim().length>0&&x.length<=n;
 const numeric=(x:unknown):x is number=>typeof x==='number'&&Number.isFinite(x);
@@ -35,9 +35,21 @@ export function validateArtifact(role:SpecialistRole,args:unknown,snapshot:Speci
    if(!c||t.start<c.start||t.end>c.end||!snapshot.motion.candidates.some(s=>s.id===o.resourceId))throw Error('Motion proposal needs selected clip and actual resource candidate');
    return {kind:'motion',resourceId:String(o.resourceId),clipId:c.clipId,...t} as const;
   }
-  const o=object(raw,['assetId','start','end','sourceStart']),t=interval(o,snapshot.duration),a=snapshot.material.assets.find(s=>s.assetId===o.assetId);
+  const hasPlacement=!!raw&&typeof raw==='object'&&['scale','x','y'].some(k=>k in raw);
+  const o=object(raw,['assetId','start','end','sourceStart',...(hasPlacement?['scale','x','y']:[])]),t=interval(o,snapshot.duration),a=snapshot.material.assets.find(s=>s.assetId===o.assetId);
   if(!a||!numeric(o.sourceStart)||o.sourceStart<0||(a.kind==='image'&&o.sourceStart!==0)||(a.kind==='video'&&o.sourceStart+t.end-t.start>a.duration+0.001))throw Error('Material proposal references unauthorized or short source');
-  return {kind:'material',assetId:a.assetId,sourceStart:o.sourceStart,...t} as const;
+  // Respect explicitly selected visual intervals, allowing contiguous ranges
+  // across selected clips but never jumping through an unauthorized gap.
+  if(snapshot.material.clips.length){
+   let covered=t.start;
+   for(const c of [...snapshot.material.clips].sort((a,b)=>a.start-b.start)){
+    if(c.start<=covered+.001&&c.end>covered)covered=c.end;
+    if(covered>=t.end-.001)break;
+   }
+   if(covered<t.end-.001)throw Error('Material placement exceeds selected visual interval');
+  }
+  if(hasPlacement&&(!numeric(o.scale)||o.scale<0.05||o.scale>1||!numeric(o.x)||Math.abs(o.x)>.5||!numeric(o.y)||Math.abs(o.y)>.5))throw Error('Invalid explicit overlay placement (scale .05..1, offsets -.5..+.5)');
+  return {kind:'material',assetId:a.assetId,sourceStart:o.sourceStart,...t,...(hasPlacement?{scale:o.scale as number,x:o.x as number,y:o.y as number}:{})} as const;
  });
  return {role,workspaceId:snapshot.workspaceId,revision:snapshot.revision,sessionId,attemptId,summary:root.summary,operations};
 }

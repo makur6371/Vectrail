@@ -84,14 +84,14 @@ describe('Real Pi worker + project workspace + manager workbench, loopback mock 
       expect(store.project.clips).toHaveLength(0);
       expect(wb.getTaskStatuses(home.id,result.taskId!)[0]?.status).toBe('review');expect(wb.answerTaskStatus(home.id,'开始了吗')?.summary).toContain('等待审阅');expect(()=>wb.getTaskStatuses('other-home',result.taskId!)).toThrow();expect(wb.getActive()?.phase).toBe('review');expect(wb.getDraftPreview(result.taskId!)?.clips[0].text?.string).toBe('Episode 01');expect(wb.getDraftPreview('wrong-task')).toBeUndefined();
       expect(workspace.listProjectArtifacts(result.workspaceId!).files.some(f=>f.kind==='scripts'&&f.path.includes('Brief-'))).toBe(true);
-      expect(wb.review(result.taskId!,'commit').state).toBe('succeeded');expect(wb.getTaskStatuses(home.id,result.taskId!)[0]?.status).toBe('committed-unsaved');expect(notices).toContain('committed-unsaved');
-      expect(locked).toBe(false);expect(wb.getActive()).toBeUndefined();expect(wb.getDraftPreview(result.taskId!)).toBeUndefined();expect(store.project.clips[0].text?.string).toBe('Episode 01');store.saveToFile();expect(wb.getTaskStatuses(home.id,result.taskId!)[0]?.status).toBe('saved');expect(notices.filter(n=>n==='saved')).toHaveLength(1);wb.publishSavedNotices(result.workspaceId!);wb.publishSavedNotices(result.workspaceId!);expect(notices.filter(n=>n==='saved')).toHaveLength(1);
+      expect(wb.review(result.taskId!,'commit')).toMatchObject({state:'succeeded',reviewOutcome:'committed-unsaved'});expect(wb.getTaskStatuses(home.id,result.taskId!)[0]?.status).toBe('committed-unsaved');expect(notices).toContain('committed-unsaved');
+      expect(locked).toBe(false);expect(wb.getActive()).toBeUndefined();expect(wb.getDraftPreview(result.taskId!)).toBeUndefined();expect(store.project.clips[0].text?.string).toBe('Episode 01');store.saveToFile();expect(wb.getTaskStatuses(home.id,result.taskId!)[0]?.status).toBe('saved');expect(wb.getTask(result.taskId!)?.reviewOutcome).toBe('saved');expect(notices.filter(n=>n==='saved')).toHaveLength(1);wb.publishSavedNotices(result.workspaceId!);wb.publishSavedNotices(result.workspaceId!);expect(notices.filter(n=>n==='saved')).toHaveLength(1);
       const firstId=result.projectSessionId;
       // Legacy index changes do not erase new authoritative session pages.
       const legacy=path.join(tmp,'cache','AgentSessions','sessions.json');
       fs.writeFileSync(legacy,'[]');manager=new AgentSessionManager(store);manager.setWorkMemory(memory);
       expect(manager.getSession(firstId!)?.id).toBe(firstId);
-      wb=new SupervisorWorkbench(workspace,manager,host,durable,undefined,memory);expect(wb.getTaskStatuses(home.id,result.taskId!)[0]?.status).toBe('saved');expect(wb.getHomeSession(home.id)?.notices?.filter(n=>n.kind==='saved')).toHaveLength(1);turn=2;
+      wb=new SupervisorWorkbench(workspace,manager,host,durable,undefined,memory);expect(wb.getTaskStatuses(home.id,result.taskId!)[0]?.status).toBe('saved');expect(wb.getTask(result.taskId!)?.reviewOutcome).toBe('saved');expect(wb.getHomeSession(home.id)?.notices?.filter(n=>n.kind==='saved')).toHaveLength(1);turn=2;
       const second=await wb.run({sessionId:home.id,prompt:'Continue same project, edit the title',selectedWorkspaceId:result.workspaceId,allowCreate:false,allowBrief:false,allowHandoff:true});
       expect(second.state,JSON.stringify(second)).toBe('review');expect(second.projectSessionId).toBe(firstId);
       expect(historySeen).toBe(true);expect(badScope).toBe(false);

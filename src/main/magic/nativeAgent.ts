@@ -1,3 +1,4 @@
+import {inspectOverlayLayout,inspectPreservedBaseline,type PreservationScope} from './overlayLayout';
 import {resolveFullPiWorker,fullPiInput,readFullPiBuiltinSkill,type FullPiSessionScope} from './fullPiSession';
 import { providerConnection } from '../providerConnection';
 import { boundedWorkHistory } from './workContext';
@@ -30,11 +31,14 @@ export const nativeAgentTools = () => MCP_TOOL_DEFINITIONS.filter((tool) => SAFE
 
 export interface NativeAgentTurn {
   config: CloudAiConfig;
+  approvedPipOverwriteTracks?:readonly string[];
+  protectedBaseline?:{project:ProjectStore['project'];scope:PreservationScope};
   prompt: string;
   systemPrompt: string;
   allowedNames?: readonly string[];
   consultation?: (args:Record<string,unknown>)=>Promise<MCPContentBlock[]>;
   publicWeb?:import('./publicWeb').PublicWebCapability;
+  media?:import('../media/draftMediaHost').DraftMediaPort;
   history?: Array<{ role: 'user' | 'assistant'; content: string }>;
   /** Internal host-only opt-in session contract. No renderer/model supplies it. */
   fullSession?: FullPiSessionScope;
@@ -71,13 +75,23 @@ export async function runNativeAgent(input: NativeAgentTurn): Promise<NativeAgen
   const palette=visual?[...nativeAgentTools(),...MCP_TOOL_DEFINITIONS.filter(t=>['look_at_media','get_frame'].includes(t.name)&&isToolAvailable(t.name))]:nativeAgentTools();
   const tools=palette.filter(tool => !input.allowedNames || input.allowedNames.includes(tool.name));
   if(input.consultation)tools.push({name:'consult_specialists',title:'Consult specialist team',description:'Request at most two read-only specialist analyses of actual selected IDs. Proposals are not timeline edits or generated media. One bounded consultation per director turn. Use proposals only after verifying facts.',inputSchema:{type:'object',properties:{roles:{type:'array',items:{type:'string',enum:['subtitle','motion','audio','material']},minItems:1,maxItems:2,uniqueItems:true},clip_ids:{type:'array',items:{type:'string'},maxItems:100},asset_ids:{type:'array',items:{type:'string'},maxItems:100},brief:{type:'string',maxLength:1000}},required:['roles','clip_ids','asset_ids','brief'],additionalProperties:false},annotations:{readOnlyHint:true,destructiveHint:false,openWorldHint:false}});
-  if(input.publicWeb)tools.push(...input.publicWeb.definitions);
+  const initialLayout=structuredClone(input.draft.project);
+  if(!input.allowedNames||input.allowedNames.includes('check_overlay_layout'))tools.push({name:'check_overlay_layout',title:'Check overlay layout',description:'Read-only static geometry audit of changed/new upper image/video clips against original visible titles. Issues are bounding-box/title-anchor risks, not image understanding; unknown means inspect actual preview. Call after adding or moving overlays, fix issues using set_transform/place_pip/track placement before final answer.',inputSchema:{type:'object',properties:{},required:[],additionalProperties:false},annotations:{readOnlyHint:true,destructiveHint:false,openWorldHint:false}});
+  if(input.publicWeb)tools.push(...input.publicWeb.definitions);if(input.media)tools.push(...input.media.definitions);
   return runNativeAgentScope({...input,tools,callTool:async(name,args)=>{
+    if(name==='check_overlay_layout'){if(Object.keys(args).length)throw Error('No arguments expected');return [{type:'text',text:JSON.stringify({...inspectOverlayLayout(initialLayout,input.draft.project),...(input.protectedBaseline?{baselinePreservation:inspectPreservedBaseline(input.protectedBaseline.project,input.draft.project,input.protectedBaseline.scope)}:{})})}];}
+    if(input.media?.definitions.some(t=>t.name===name))return input.media.callTool(name,args);
     if(input.publicWeb?.definitions.some(t=>t.name===name))return input.publicWeb.callTool(name,args);
     if(name==='consult_specialists'&&input.consultation)return input.consultation(args);
     if(input.fullSession&&(name==='get_skill'||name==='list_skills'))return readFullPiBuiltinSkill(name,args);
     if(name==='audit_cuts'&&(args.auto_fix||args.auto_fix_fades))throw Error('Automatic cut-wide repair is not allowed; edit the requested clips explicitly.');
-    return await callMCPTool(name,name==='list_editing_resources'?{...args,for_agent:true}:args,input.draft,'Vectrail Agent');
+    if(name==='place_pip'&&args.overwrite===true&&(!input.approvedPipOverwriteTracks?.includes(String(args.track??'').trim().toUpperCase())||input.protectedBaseline))throw Error('PiP replacement not explicitly authorized for this exact track; use safe append without overwrite.');
+    const result=await callMCPTool(name,name==='list_editing_resources'?{...args,for_agent:true}:args,input.draft,'Vectrail Agent');
+    if(name==='audit_cuts'&&input.protectedBaseline){
+      const audit=inspectPreservedBaseline(input.protectedBaseline.project,input.draft.project,input.protectedBaseline.scope);
+      return result.map(b=>{if(b.type!=='text')return b;try{return {...b,text:JSON.stringify({...JSON.parse(b.text),baselinePreservation:audit,warning:'Cut audit alone cannot establish original clip preservation.'})};}catch{return b;}});
+    }
+    return result;
   }});
 }
 /** Main-process-only scoped internal harness. Only trusted domain services may

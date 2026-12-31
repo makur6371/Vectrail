@@ -132,7 +132,7 @@ class UserDataBackupService {
     const scanHistory=async (r,prefix,pattern)=>{
      const dir=rel(this.#root,r);await optional(dir,async d=>{await inspect(d,'directory');for(const n of await fs.readdir(d)){abort(signal);if(!pattern.test(n))continue;await addJson('Data/BackupHistory/'+prefix+'-'+n,scrub(await json(path.join(d,n)),true),'histories')}});
     };
-    for(const [r,n] of [['AgentSessions/sessions.json','ordinary-legacy.json'],['AgentSessions/durable-v1/index.json','ordinary-index.json'],['SupervisorWorkbench/home-sessions.json','supervisor-home.json'],['SupervisorWorkbench/home-notifications.json','supervisor-notifications.json'],['SupervisorWorkbench/index/supervisor-index.json','supervisor-index.json'],['Notes/media-notes.json','media-notes.json'],['Recovery/autosave-recovery.json','recovery-legacy.json'],['Plugins/dji-wireless-import/history.json','dji-history.json']]){
+    for(const [r,n] of [['AgentSessions/sessions.json','ordinary-legacy.json'],['AgentSessions/durable-v1/index.json','ordinary-index.json'],['SupervisorWorkbench/home-sessions.json','supervisor-home.json'],['SupervisorWorkbench/home-notifications.json','supervisor-notifications.json'],['MediaJobs/jobs.json','media-jobs.json'],['SupervisorWorkbench/index/supervisor-index.json','supervisor-index.json'],['Notes/media-notes.json','media-notes.json'],['Recovery/autosave-recovery.json','recovery-legacy.json'],['Plugins/dji-wireless-import/history.json','dji-history.json']]){
      const v=await readData(r);if(v!==undefined)await addJson('Data/BackupHistory/'+n,scrub(v,true),'histories');
     }
     await scanHistory('AgentSessions/durable-v1/pages','ordinary',/^session-page-[a-f0-9]{64}\.json$/);

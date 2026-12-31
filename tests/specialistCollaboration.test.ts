@@ -224,3 +224,34 @@ describe('Production specialist workbench entry with real manager, workspace ser
   }finally{await local.close();f.close();}
  },30000);
 });
+
+
+it('actual imported PNG + selected title and solid retain independent facts; director blocks oversized overlap but previews accurate safe transform while all 8 originals remain',async()=>{
+ const f=scene();
+ try{
+  const png='iVBORw0KGgoAAAANSUhEUgAAACAAAAAYCAIAAAAUMWhjAAAAJklEQVR4nGP8KqnLQEvARFPTRy0YtWDUglELRi0YtWDUglELqAYAEuYBa4e863oAAAAASUVORK5CYII=';
+  const fp=path.join(f.root,'fixture.png');fs.writeFileSync(fp,Buffer.from(png,'base64'));
+  const [asset]=await f.store.importFiles([fp]);expect(asset?.kind).toBe('image');
+  f.store.mutate(p=>{p.clips=[];p.assets=p.assets.filter(a=>a.id===asset.id);
+    const trackID=p.videoTracks[0].id;
+    for(let i=0;i<7;i++)p.clips.push({id:'solid-'+i,trackID,kind:'solid',start:i<4?i:i+4,duration:1,color:{r:.05,g:.05,b:.05,a:1}});
+    p.clips.push({id:'brand-hook',trackID,kind:'text',start:4,duration:3.5,text:{string:'SYNTHETIC BRAND',fontName:'Inter',bold:true,size:110,color:{r:1,g:1,b:1,a:1},x:.5,y:.5}});
+  });f.store.saveToFile();
+  const snapshot=captureSpecialistSnapshot(f.store,{workspaceId:f.ref.workspaceId,revision:f.revision(),clipIds:['brand-hook','solid-2'],assetIds:[asset.id],visualBrief:'新加入素材不遮挡原有品牌钩子',userBrief:'不遮挡原有标题'});
+  const motion=roleContext(snapshot,'motion') as any,material=roleContext(snapshot,'material') as any;
+  expect(motion.clips.map((c:any)=>c.clipId).sort()).toEqual(['brand-hook','solid-2']);expect(motion.clips.every((c:any)=>c.luma===null&&c.motion===null)).toBe(true);
+  expect(material.clips.map((c:any)=>c.clipId).sort()).toEqual(['brand-hook','solid-2']);expect(material.assets[0]).toMatchObject({assetId:asset.id,width:32,height:24});
+  const motionArtifact=validateArtifact('motion',{summary:'Use selected text timing; not executed',operations:[{clipId:'brand-hook',start:4,end:5,resourceId:motion.candidates[0].id}]},snapshot,'motion-session','motion-attempt');expect(motionArtifact.operations).toHaveLength(1);
+  const original=structuredClone(f.store.project),disk=fs.readFileSync(f.ref.canonicalProjectPath);
+  const attempt=(placement:object)=>({role:'material' as const,sessionId:'material-session',attemptId:'material-attempt',status:'proposed' as const,artifact:validateArtifact('material',{summary:'Actual PNG placement',operations:[{assetId:asset.id,start:4,end:7.5,sourceStart:0,...placement}]},snapshot,'material-session','material-attempt')});
+  const director=new SpecialistDirector(f.store,snapshot,f.revision);
+  const bad=await director.prepare([attempt({})]);expect(bad.plan.status).toBe('blocked');expect(bad.project).toBeUndefined();expect(f.store.project).toEqual(original);expect(fs.readFileSync(f.ref.canonicalProjectPath)).toEqual(disk);
+  expect(()=>attempt({scale:.2,x:.3})).toThrow();
+  expect(()=>validateArtifact('material',{summary:'Cross unauthorized timeline gap',operations:[{assetId:asset.id,start:2,end:5,sourceStart:0}]},snapshot,'material-session','out-of-scope')).toThrow(/selected visual interval/);
+  const good=await director.prepare([attempt({scale:.2,x:.3,y:.28})]);expect(good.plan.status).toBe('ready');expect(good.project!.clips).toHaveLength(9);
+  for(const c of original.clips)expect(good.project!.clips.find(q=>q.id===c.id)).toEqual(c);
+  expect(good.project!.clips.find(c=>c.assetID===asset.id)?.transform).toMatchObject({scale:.2,x:.3,y:.28});
+  expect(f.store.project).toEqual(original);expect(fs.readFileSync(f.ref.canonicalProjectPath)).toEqual(disk);
+  expect(director.review(good.plan.planId,snapshot.revision,false)).toBe(false);expect(f.store.project).toEqual(original);expect(fs.readFileSync(f.ref.canonicalProjectPath)).toEqual(disk);
+ }finally{f.close();}
+},30000);

@@ -10,22 +10,23 @@ export const ROLE_SKILLS:Readonly<Record<SpecialistRole,RoleSkill>>=Object.freez
  subtitle:Object.freeze({role:'subtitle',version:'1',label:'字幕编排',readTool:'read_subtitle_facts',submitTool:'propose_subtitle_plan',
   system:'You are the subtitle specialist only. Use supplied timed transcript segments. Preserve spoken text and exact timestamps; do not invent transcript or edit duration. Propose readable timed text overlays, not arbitrary timeline mutations.'}),
  motion:Object.freeze({role:'motion',version:'1',label:'背景与动效',readTool:'read_motion_facts',submitTool:'propose_motion_plan',
-  system:'You are the visual-motion specialist only. Use the authorized visual brief, selected clip visual measurements and real resource candidates. A candidate is not an executed effect or factual evidence. Propose a resource and time range only; director later validates parameters and evidence.'}),
+  system:'You are the visual-motion specialist only. Use the authorized visual brief, actual selected clip timing/geometry/title anchors and real resource candidates. A selected text or solid clip is valid evidence even when motion/luma are null; null means no measured pixel/source analysis, not no selected clip. Never invent measurements. A candidate is not an executed effect or factual evidence. Propose a resource and time range only; director later validates parameters and evidence.'}),
  audio:Object.freeze({role:'audio',version:'1',label:'声音处理',readTool:'read_audio_facts',submitTool:'propose_audio_plan',
   system:'You are the audio specialist only. Use actual selected audio clip timing, gain, peak and envelope dB measurements (not LUFS). Recommend a safe gain within -18 to +6 dB without clipping. If evidence is unavailable, return no operations and explain why. No music generation, arbitrary source reads or editing.'}),
  material:Object.freeze({role:'material',version:'1',label:'真实素材',readTool:'read_material_facts',submitTool:'propose_material_plan',
-  system:'You are the B-roll/material specialist only. Use only supplied explicitly authorized indexed asset IDs and durations. Never invent, search for or download assets. Propose exact visual placement within selected timeline range; no timeline writes.'}),
+  system:'You are the B-roll/material specialist only. Use only supplied explicitly authorized indexed asset IDs and durations. Never invent, search for or download assets. Propose exact visual placement within selected timeline range; use supplied canvas, title anchors, track geometry and actual asset size. When placing material over an existing hook/title supply all three structured operation fields scale(.05..1), x,y(-.5..+.5 center offsets). Choose position using authorized visible title anchors. If impossible return no operations and explain. Explain layout in summary. A textual proposal is not a rendered visual verification. No timeline writes.'}),
 });
 export type SubtitleFact={id:string;start:number;end:number;text:string};
 export type AudioFact={clipId:string;start:number;end:number;gainDb:number;envelopeDb:number|null;peakDb:number|null};
-export type MotionFact={clipId:string;start:number;end:number;luma:number|null;motion:number|null};
-export type MaterialFact={assetId:string;name:string;kind:'video'|'image';duration:number};
+export type VisualClipFact={clipId:string;kind:'video'|'image'|'solid'|'text';start:number;end:number;track:string;hidden:boolean;title?:{text:string;x:number;y:number;size:number};transform?:{scale:number;x:number;y:number;rotation:number;animated:boolean};assetId?:string};
+export type MotionFact=VisualClipFact&{luma:number|null;motion:number|null};
+export type MaterialFact={assetId:string;name:string;kind:'video'|'image';duration:number;width:number;height:number;hasAlpha:boolean};
 export interface SpecialistSnapshot {
  workspaceId:string;revision:string;projectSignature:string;duration:number;userBrief?:string;
  subtitle:Readonly<{segments:readonly SubtitleFact[]}>;
  audio:Readonly<{clips:readonly AudioFact[]}>;
- motion:Readonly<{brief:string;clips:readonly MotionFact[];candidates:readonly {id:string;title:string;category:string}[]}>;
- material:Readonly<{assets:readonly MaterialFact[]}>;
+ motion:Readonly<{brief:string;canvas:{width:number;height:number};clips:readonly MotionFact[];assets:readonly MaterialFact[];candidates:readonly {id:string;title:string;category:string}[]}>;
+ material:Readonly<{canvas:{width:number;height:number};clips:readonly VisualClipFact[];assets:readonly MaterialFact[]}>;
 }
 const finite=(x:unknown):x is number=>typeof x==='number'&&Number.isFinite(x);
 const round=(x:number)=>Math.round(x*1000)/1000;
@@ -61,20 +62,28 @@ export function captureSpecialistSnapshot(store:ProjectStore, input:{workspaceId
   return {clipId:c.id,start:round(c.start),end:round(c.start+c.duration),gainDb:finite(c.gainDB)?c.gainDB:0,
    envelopeDb:finite(e)?round(e):null,peakDb:finite(peak)?round(peak):null};
  });
- const visual:MotionFact[]=clips.filter(c=>c.kind==='video'||c.kind==='image').filter(c=>!!c.assetID&&assets.has(c.assetID)).map(c=>{
-  const samples=store.clipAnalyses[c.assetID!]?.samples?.filter(s=>s.time>=(c.sourceStart??0)&&s.time<=(c.sourceStart??0)+c.duration).slice(0,30)??[];
+ const visual:MotionFact[]=clips.filter(c=>c.kind!=='audio').map(c=>{
+  // Clip selection authorizes timing, geometry and title text independently
+  // of asset selection. Source-derived measurements require that asset too.
+  const sourceAllowed=!!c.assetID&&assets.has(c.assetID);
+  const samples=sourceAllowed?(store.clipAnalyses[c.assetID!]?.samples?.filter(s=>s.time>=(c.sourceStart??0)&&s.time<=(c.sourceStart??0)+c.duration).slice(0,30)??[]):[];
   const avg=(key:'luma'|'motion')=>{const nums=samples.map(s=>s[key]).filter(finite);return nums.length?round(nums.reduce((a,b)=>a+b,0)/nums.length):null;};
-  return {clipId:c.id,start:round(c.start),end:round(c.start+c.duration),luma:avg('luma'),motion:avg('motion')};
+  const trackIndex=p.videoTracks.findIndex(t=>t.id===c.trackID),t=c.transform;
+  return {clipId:c.id,kind:c.kind as VisualClipFact['kind'],start:round(c.start),end:round(c.start+c.duration),track:'V'+(trackIndex+1),hidden:!!p.videoTracks[trackIndex]?.hidden,
+   ...(sourceAllowed?{assetId:c.assetID}:{}),...(c.text?{title:{text:bounded(c.text.string,160),x:c.text.x,y:c.text.y,size:c.text.size}}:{}),
+   ...(t?{transform:{scale:t.scale,x:t.x,y:t.y,rotation:t.rotation??0,animated:!!t.keyframes?.length||!!t.zoom}}:{}),
+   luma:avg('luma'),motion:avg('motion')};
  });
+ const canvas={width:p.width,height:p.height};
  const candidates=['background','motion'].flatMap(category=>{
   const page=discoverEditingResources({category,for_agent:true,limit:5},store);
   // The alternate non-agent response has richer metadata; explicitly retain
   // only actual candidate IDs/labels, not defaults, paths or unrelated facts.
   return page.resources.map(r=>({id:r.id,title:r.titleZh,category:r.category}));
  });
- const material=p.assets.filter(a=>assets.has(a.id)&&(a.kind==='video'||a.kind==='image')).map(a=>({assetId:a.id,name:bounded(a.name,100),kind:a.kind as 'video'|'image',duration:round(a.duration)}));
+ const material=p.assets.filter(a=>assets.has(a.id)&&(a.kind==='video'||a.kind==='image')).map(a=>({assetId:a.id,name:bounded(a.name,100),kind:a.kind as 'video'|'image',duration:round(a.duration),width:a.width,height:a.height,hasAlpha:!!a.hasAlpha}));
  const snapshot:SpecialistSnapshot={workspaceId:input.workspaceId,revision:input.revision,projectSignature:projectSignature(store),duration:round(duration),...(input.userBrief?{userBrief:input.userBrief}:{}),
-  subtitle:{segments:segments.slice(0,35)},audio:{clips:audio.slice(0,40)},motion:{brief:bounded(input.visualBrief,1500),clips:visual.slice(0,40),candidates},material:{assets:material.slice(0,40)}};
+  subtitle:{segments:segments.slice(0,35)},audio:{clips:audio.slice(0,40)},motion:{brief:bounded(input.visualBrief,1500),canvas,clips:visual.slice(0,40),assets:material.slice(0,40),candidates},material:{canvas,clips:visual.slice(0,40).map(({luma,motion,...clip})=>clip),assets:material.slice(0,40)}};
  return deepFreeze(snapshot) as SpecialistSnapshot;
 }
 /** Each model receives only its domain, plus common duration. Workspace ID,

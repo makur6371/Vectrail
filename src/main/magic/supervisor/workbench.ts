@@ -150,7 +150,10 @@ export class SupervisorWorkbench{
   publishSavedNotices(workspaceId:string){
     // A save concerns one exact project, not every project on disk.
     for(const task of this.kernel.list().filter(t=>t.workspace.workspaceId===workspaceId&&t.state==='succeeded').slice(-12)){
-      if(this.getTaskStatuses(task.requestedBy,task.id)[0]?.status==='saved')this.publishNotice(task.requestedBy,task.id,'saved');
+      if(this.getTaskStatuses(task.requestedBy,task.id)[0]?.status==='saved'){
+        if(task.reviewOutcome==='committed-unsaved'){try{this.kernel.recordVerifiedSaved(task.id);this.index.save(this.kernel.checkpoint());}catch{console.warn('Verified historical save receipt exists; structured checkpoint write not confirmed.');}}
+        this.publishNotice(task.requestedBy,task.id,'saved');
+      }
     }
   }
   getDraftPreview(taskId:string){
@@ -216,13 +219,14 @@ export class SupervisorWorkbench{
       let projectName:string|undefined;try{projectName=this.workspace.resolveProject(t.workspace.workspaceId).displayName;}catch{/* historical missing project */}
       let status:string=t.state;
       const phase=this.operation?.taskId===t.id&&this.activeEvent?.taskId===t.id?this.activeEvent.phase:undefined;
-      if(t.state==='running'&&phase==='review')status='review';
+      if(t.state==='running'&&(t.reviewOutcome==='pending-review'||phase==='review'))status='review';
       else if(t.state==='running'&&phase==='preparing')status='preparing';
       else if(t.state==='running'&&phase==='waiting_approval')status='waiting-approval';
       if(t.state==='succeeded'){
         const outcome=t.handoff?.summary;
-        if(outcome==='User discarded proposed draft. Timeline unchanged.')status='discarded';
-        else if(outcome==='User committed Project Agent draft to the current timeline. Saving/export remain separate.')status='committed-unsaved';
+        if(t.reviewOutcome==='saved')status='saved';
+        else if(t.reviewOutcome==='discarded'||outcome==='User discarded proposed draft. Timeline unchanged.')status='discarded';
+        else if(t.reviewOutcome==='committed-unsaved'||outcome==='User committed Project Agent draft to the current timeline. Saving/export remain separate.')status='committed-unsaved';
         else status='turn-completed-no-edit-proof';
       }
       // Only exact durable correlated memory receipts can establish that a
@@ -232,7 +236,7 @@ export class SupervisorWorkbench{
         if(status==='committed-unsaved'&&tracked?.status==='completed'&&tracked.receipt?.kind==='artifact'&&tracked.receipt.artifactRefs.some(r=>r.kind==='project'&&r.id===t.workspace.workspaceId&&r.sha256===tracked.receipt?.revision))status='saved';
         else if(status==='committed-unsaved'&&tracked?.status==='conflict')status='conflict';
       }catch{/* retain conservative core status */}
-      return {taskId:t.id,workspaceId:t.workspace.workspaceId,projectName,sessionId:t.sessionId,status,updatedAt:t.updatedAt,receipt:t.handoff?.summary};
+      return {taskId:t.id,workspaceId:t.workspace.workspaceId,projectName,sessionId:t.sessionId,status,reviewOutcome:t.reviewOutcome,updatedAt:t.updatedAt,receipt:t.handoff?.summary};
     });
   }
   /** Fast read-only status replies use actual task records without model cost. */

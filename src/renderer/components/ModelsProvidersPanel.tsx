@@ -3,6 +3,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { CheckCircle2, ChevronDown, ChevronRight, Loader2, PlugZap, RefreshCw, XCircle } from 'lucide-react';
 import type { AgentProviderId, AgentProviderStatus } from '../../shared/agentTypes';
 import { AGENT_RUNTIMES } from '../../shared/agentRuntimes';
+import {MediaCapabilitySettings} from './MediaCapabilitySettings';
 import {PublicWebSettings} from './PublicWebSettings';
 import { NativeProvidersPanel } from './NativeProvidersPanel';
 import { AgentBrandIcon } from './AgentBrandIcon';
@@ -277,6 +278,7 @@ export const ModelsProvidersPanel: React.FC<Props> = ({ onOpenPluginCenter, onUs
         <div className="space-y-3">
           <NativeProvidersPanel onUseModel={onUseModel} onOpenPluginCenter={onOpenPluginCenter} />
           <PublicWebSettings/>
+          <MediaCapabilitySettings/>
         </div>
       )}
     </div>

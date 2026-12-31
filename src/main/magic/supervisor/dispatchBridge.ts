@@ -44,10 +44,10 @@ export class SupervisorDispatchBridge<P extends string,S extends ManagerSession<
   onEvent(fn:(e:DispatchEvent)=>void){this.listeners.add(fn);return()=>this.listeners.delete(fn);}
   private emit(e:DispatchEvent){for(const fn of this.listeners){try{fn(e);}catch{/* listeners cannot change execution */}}}
   private save(){this.persistence.save(this.kernel.checkpoint());}
-  private end(a:Active,ok:boolean,summary:string):AgentTask {
+  private end(a:Active,ok:boolean,summary:string,reviewOutcome?:'discarded'|'committed-unsaved'):AgentTask {
     // Clear transport callback and host lock, even if persistence fails after
     // final state, without falsely claiming the checkpoint write succeeded.
-    const finished=this.kernel.finish(a.lease,{ok,summary});
+    const finished=this.kernel.finish(a.lease,{ok,summary,reviewOutcome});
     try{this.save();return finished;}
     finally{
       a.unsubscribe?.();
@@ -92,7 +92,7 @@ export class SupervisorDispatchBridge<P extends string,S extends ManagerSession<
       if(result.status==='error')return this.end(a,false,'Project Agent reported an error; open its conversation for details.');
       if(result.status!=='idle')return this.end(a,false,'Project Agent returned without finishing.');
       if(result.draft.status==='previewing'){
-        a.preview=true;this.emit({taskId:task.id,phase:'review'});
+        a.preview=true;this.kernel.markPendingReview(a.lease);this.save();this.emit({taskId:task.id,phase:'review'});
         // Hold lease + host lock until explicit commit/discard. The checkpoint
         // remains unfinished; restart never resumes/commits a draft.
         return this.kernel.get(task.id);
@@ -122,7 +122,7 @@ export class SupervisorDispatchBridge<P extends string,S extends ManagerSession<
     }
     const result=decision==='commit'?this.manager.commitDraft(a.task.sessionId):this.manager.discardDraft(a.task.sessionId);
     if(!result.ok)return this.end(a,false,'Project Agent could not finalize the preview.');
-    return this.end(a,true,decision==='commit'?'User committed Project Agent draft to the current timeline. Saving/export remain separate.':'User discarded proposed draft. Timeline unchanged.');
+    return this.end(a,true,decision==='commit'?'User committed Project Agent draft to the current timeline. Saving/export remain separate.':'User discarded proposed draft. Timeline unchanged.',decision==='commit'?'committed-unsaved':'discarded');
   }
   stop(taskId:string):AgentTask{
     const a=this.active;
@@ -133,7 +133,7 @@ export class SupervisorDispatchBridge<P extends string,S extends ManagerSession<
     if(a.preview){
       const result=this.manager.discardDraft(a.task.sessionId);
       if(!result.ok)throw Error('Draft cancellation not confirmed; host lock retained');
-      return this.end(a,false,'Uncommitted draft cancelled.');
+      return this.end(a,false,'Uncommitted draft cancelled.','discarded');
     }
     return t; // runNext releases only after manager acknowledges stop by settling.
   }

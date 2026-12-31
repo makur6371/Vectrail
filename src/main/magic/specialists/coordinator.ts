@@ -8,7 +8,7 @@ import type {MCPToolDefinition} from '../../mcp/tools';
 import {ROLE_SKILLS,roleContext,type SpecialistRole,type SpecialistSnapshot} from './roles';
 import {validateArtifact,type SpecialistArtifact} from './plans';
 export type AttemptStatus='queued'|'running'|'proposed'|'failed'|'cancelled'|'conflict';
-export interface SpecialistAttempt{role:SpecialistRole;sessionId:string;attemptId:string;status:AttemptStatus;artifact?:SpecialistArtifact;progress?:string}
+export interface SpecialistAttempt{role:SpecialistRole;sessionId:string;attemptId:string;status:AttemptStatus;artifact?:SpecialistArtifact;progress?:string;startedAt?:number}
 export interface SpecialistEvent{groupId:string;role:SpecialistRole;sessionId:string;attemptId:string;status:AttemptStatus;progress?:string}
 export interface UserGroupGrant{
  /** Main process only: explicit user-selected model/account and upper bounds.
@@ -20,13 +20,13 @@ const opSchemas:Record<SpecialistRole,Record<string,unknown>>={
  subtitle:{segmentId:text,start:num,end:num,text},
  audio:{clipId:text,gainDb:num},
  motion:{resourceId:text,clipId:text,start:num,end:num},
- material:{assetId:text,start:num,end:num,sourceStart:num}
+ material:{assetId:text,start:num,end:num,sourceStart:num,scale:{type:'number',description:'Explicit bounded overlay scale .05..1; supply x and y too.'},x:{type:'number',description:'Normalized center offset -.5..+.5'},y:{type:'number',description:'Normalized center offset -.5..+.5'}}
 };
 function toolsFor(role:SpecialistRole):MCPToolDefinition[]{
  const s=ROLE_SKILLS[role],props=opSchemas[role];
  return [
   {name:s.readTool,title:s.label+' read facts',description:'Read only your role-specific authorized project facts.',inputSchema:{type:'object',properties:{},required:[],additionalProperties:false},annotations:{readOnlyHint:true,destructiveHint:false,openWorldHint:false}},
-  {name:s.submitTool,title:s.label+' submit proposal',description:'Submit one bounded structured proposal; this does not edit the timeline.',inputSchema:{type:'object',properties:{summary:{type:'string'},operations:{type:'array',maxItems:30,items:{type:'object',properties:props,required:Object.keys(props),additionalProperties:false}}},required:['summary','operations'],additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:false,openWorldHint:false}}
+  {name:s.submitTool,title:s.label+' submit proposal',description:'Submit one bounded structured proposal; this does not edit the timeline.',inputSchema:{type:'object',properties:{summary:{type:'string'},operations:{type:'array',maxItems:30,items:{type:'object',properties:props,required:Object.keys(props).filter(k=>role!=='material'||!['scale','x','y'].includes(k)),additionalProperties:false}}},required:['summary','operations'],additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:false,openWorldHint:false}}
  ];
 }
 const opaque=(workspace:string,role:SpecialistRole)=>'specialist-'+createHash('sha256').update(JSON.stringify([workspace,role])).digest('hex').slice(0,28);
@@ -85,7 +85,7 @@ export class SpecialistCoordinator {
  }
  private async runOne(a:SpecialistAttempt,binding:NativeProviderBinding,signal:AbortSignal){
   let provider:ReturnType<typeof acquireNativeProvider>|undefined,proposal:SpecialistArtifact|undefined,read=false;
-  this.publish(a,'running','started');
+  a.startedAt=Date.now();this.publish(a,'running','started');
   try{
    provider=acquireNativeProvider(binding);
    const skill=ROLE_SKILLS[a.role];

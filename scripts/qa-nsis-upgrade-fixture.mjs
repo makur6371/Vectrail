@@ -239,6 +239,17 @@ async function run(){
    await uiClick('home-nav-settings');await uiClick('settings-nav-providers');await until(()=>evaluate('!!document.querySelector("[data-testid=public-web-settings]")'),15000,'Real public search settings installed');
    const search=await call('getPublicSearchConfig');assert.equal(search.enabled,false);assert.equal(search.configured,false);assert(await evaluate('document.querySelector("[data-testid=public-search-key]")?.value===""'));assert.equal(modelCount(),beforeDraft);
    console.log('PASS actual manual project scope selection without a model call, genuine local image bytes/thumbnail/vision send block/removal, public search disabled and empty key setting; no external HTTP');
+   await until(()=>evaluate('!!document.querySelector("[data-testid=media-capability-settings]")'),15000,'Real installed media capability settings');
+   assert.deepEqual(await call('listMediaCapabilities'),[],'No unrequested media capabilities');
+   await uiClick('media-capability-add');
+   await until(()=>evaluate('document.querySelector("[data-testid=media-capability-save]")?.disabled===true'),15000,'Media generation configuration requires explicit model');
+   await until(()=>evaluate('Array.from(document.querySelector("[data-testid=media-capability-model]").options).some(o=>o.value==='+JSON.stringify(expectedModel)+')'),15000,'Actual configured synthetic provider in media picker');
+   await setField('media-capability-model',expectedModel);await setField('media-capability-sizes','32x24');
+   await uiClick('media-capability-save');
+   let configured;await until(async()=>{configured=await call('listMediaCapabilities');return configured.length===1},15000,'Actual saved media capability');
+   assert.equal(configured[0].verification,'configured');assert.equal(configured[0].binding.providerId,state.providerId);assert.deepEqual(configured[0].sizes,['32x24']);assert.equal(configured[0].operation,'image.generate');assert.equal(modelCount(),beforeDraft,'Configuring a capability must not send an inference request');
+   await call('removeMediaCapability',configured[0].id);assert.deepEqual(await call('listMediaCapabilities'),[]);assert.equal(modelCount(),beforeDraft,'Removing a capability must not send an inference request');
+   console.log('PASS actual installed media capability picker, explicit configuration and removal, no inference or paid media request');
    await uiClick('settings-nav-general');await uiClick('settings-theme-light');
    await until(()=>evaluate('getComputedStyle(document.documentElement).colorScheme==="light"'),15000,'Actual installed light theme');
    await uiClick('settings-theme-dark');await until(()=>evaluate('getComputedStyle(document.documentElement).colorScheme==="dark"'),15000,'Actual installed dark theme');

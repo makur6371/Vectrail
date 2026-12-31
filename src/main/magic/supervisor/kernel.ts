@@ -4,9 +4,10 @@ import { capabilityFor, requiresApproval, type Role } from './capabilities';
 
 export type WorkspaceRef={workspaceId:string;revision:string};
 export type TaskState='queued'|'waiting-approval'|'running'|'cancel-requested'|'cancelled'|'succeeded'|'failed'|'conflict'|'interrupted';
+export type ReviewOutcome='pending-review'|'discarded'|'committed-unsaved'|'saved'|'interrupted'|'not-required';
 export type Handoff={summary:string;resultRefs:string[]};
 export type SessionRef={sessionId:string;workspaceId:string;historyRef:string;checkpoint?:Handoff};
-export type AgentTask={id:string;sessionId:string;previousTaskId?:string;workspace:WorkspaceRef;requestedBy:string;instruction:string;state:TaskState;createdAt:number;updatedAt:number;handoff?:Handoff};
+export type AgentTask={id:string;sessionId:string;previousTaskId?:string;workspace:WorkspaceRef;requestedBy:string;instruction:string;state:TaskState;createdAt:number;updatedAt:number;handoff?:Handoff;reviewOutcome?:ReviewOutcome};
 export type ApprovalRecord={id:string;role:Role;capabilityId:string;taskId:string;workspaceId:string;revision:string;fingerprint:string;state:'pending'|'approved'|'denied'|'consumed'|'expired';requestedAt:number;expiresAt:number};
 export type Lease={taskId:string;workspace:WorkspaceRef;token:string};
 export type TrustedWorkspaceLookup=(workspaceId:string)=>WorkspaceRef|undefined;
@@ -60,7 +61,10 @@ export class SupervisorKernel {
       const session=this.sessions.get(task.sessionId);assertWorkspace(task.workspace);
       if(!session||session.workspaceId!==task.workspace.workspaceId||!bounded(task.id,200)||this.tasks.has(task.id)||!bounded(task.instruction,8000)||!bounded(task.requestedBy,200))throw Error('Invalid checkpoint task');
       if(task.handoff)assertHandoff(task.handoff);
-      this.tasks.set(task.id,{...clone(task),state:terminal.has(task.state)?task.state:'interrupted'});
+      const state=terminal.has(task.state)?task.state:'interrupted';
+      const legacyReview=task.state==='succeeded'?(task.handoff?.summary==='User discarded proposed draft. Timeline unchanged.'?'discarded':task.handoff?.summary==='User committed Project Agent draft to the current timeline. Saving/export remain separate.'?'committed-unsaved':'not-required'):undefined;
+      const reviewOutcome=state==='interrupted'&&task.reviewOutcome==='pending-review'?'interrupted':task.reviewOutcome??legacyReview;
+      this.tasks.set(task.id,{...clone(task),state,...(reviewOutcome?{reviewOutcome}:{})});
     }
   }
   list(){return [...this.tasks.values()].map(clone);}
@@ -157,9 +161,17 @@ export class SupervisorKernel {
   }
   /** Adapter must verify/commit any real draft independently. This prototype only
    * records bounded handoff before any actual commit, never claims editing completed. */
-  finish(l:Lease,result:{ok:boolean;summary:string;resultRefs?:string[]}):AgentTask {
+  markPendingReview(l:Lease):AgentTask{
+    const t=this.validateLease(l);if(t.state!=='running'||t.reviewOutcome)throw Error('Task is not awaiting its first actual review');t.reviewOutcome='pending-review';t.updatedAt=this.now();return clone(t);
+  }
+  /** Trusted host only after correlated durable project-save receipt. */
+  recordVerifiedSaved(id:string):AgentTask{
+    const t=this.task(id);if(t.state!=='succeeded'||t.reviewOutcome!=='committed-unsaved')throw Error('No committed review awaiting verified save');t.reviewOutcome='saved';t.updatedAt=this.now();return clone(t);
+  }
+  finish(l:Lease,result:{ok:boolean;summary:string;resultRefs?:string[];reviewOutcome?:'discarded'|'committed-unsaved'}):AgentTask {
     const t=this.validateLease(l);
     assertHandoff({summary:result.summary,resultRefs:result.resultRefs??[]});
+    if(result.reviewOutcome&&t.reviewOutcome!=='pending-review'||t.reviewOutcome==='pending-review'&&result.ok&&!result.reviewOutcome)throw Error('Actual pending-review outcome required');
     if(t.state==='cancel-requested')this.change(t,'cancelled');
     else if(t.state!=='running')throw Error('Task is not running');
     else if(!this.fresh(t.workspace))this.change(t,'conflict');
@@ -168,6 +180,8 @@ export class SupervisorKernel {
       t.handoff={summary:result.summary,resultRefs:[...(result.resultRefs??[])]};
       this.sessions.get(t.sessionId)!.checkpoint=clone(t.handoff);
     }
+    if((t.state as TaskState)==='succeeded')t.reviewOutcome=result.reviewOutcome??'not-required';
+    else if(t.reviewOutcome==='pending-review')t.reviewOutcome=result.reviewOutcome==='discarded'?'discarded':'interrupted';
     this.lease=undefined;
     for(const r of this.approvals.values())if(r.taskId===t.id&&(r.state==='pending'||r.state==='approved'))r.state='expired';
     return clone(t);

@@ -83,13 +83,13 @@ describe('atomic checkpoint and actual manager-shaped dispatch adapter',()=>{
     f.bridge.onEvent(e=>events.push(e.phase));
     expect((await f.bridge.runNext())?.id).toBe(a.id);expect(f.isLocked()).toBe(true);
     expect(f.manager.sendTurn).toHaveBeenCalledTimes(1);
-    expect(f.manager.sendTurn).toHaveBeenCalledWith({sessionId:'s-a',provider:'cloud',prompt:'trim intro',selectedClipIds:[],reviewBeforeCommit:true,autoApprove:false});
+    expect(f.manager.sendTurn).toHaveBeenCalledWith({sessionId:'s-a',provider:'cloud',prompt:'trim intro',selectedClipIds:[],reviewBeforeCommit:true,autoApprove:false},false);
     expect(await f.bridge.runNext()).toBeUndefined();
-    expect(events).toContain('review');expect(f.manager.commitDraft).not.toHaveBeenCalled();
-    expect(f.bridge.resolveReview(a.id,'commit').state).toBe('succeeded');expect(f.isLocked()).toBe(false);
+    expect(events).toContain('review');expect(f.kernel.get(a.id)?.reviewOutcome).toBe('pending-review');expect(f.persist.load()?.tasks.find(t=>t.id===a.id)?.reviewOutcome).toBe('pending-review');const interrupted=new SupervisorKernel(f.lookup);interrupted.restore(f.persist.load()!);expect(interrupted.get(a.id)).toMatchObject({state:'interrupted',reviewOutcome:'interrupted'});expect(interrupted.startNext()).toBeUndefined();expect(f.manager.commitDraft).not.toHaveBeenCalled();
+    expect(f.bridge.resolveReview(a.id,'commit')).toMatchObject({state:'succeeded',reviewOutcome:'committed-unsaved'});expect(f.isLocked()).toBe(false);
     expect(f.kernel.getSession('s-a')?.checkpoint?.summary).toContain('User committed');
     expect((await f.bridge.runNext())?.id).toBe(b.id);
-    f.bridge.resolveReview(b.id,'discard');
+    expect(f.bridge.resolveReview(b.id,'discard')).toMatchObject({state:'succeeded',reviewOutcome:'discarded'});expect(f.persist.load()?.tasks.find(t=>t.id===b.id)?.reviewOutcome).toBe('discarded');const restored=new SupervisorKernel(f.lookup);restored.restore(f.persist.load()!);expect(restored.get(b.id)).toMatchObject({state:'succeeded',reviewOutcome:'discarded'});const old=f.persist.load()!;delete old.tasks.find(t=>t.id===b.id)!.reviewOutcome;const migrated=new SupervisorKernel(f.lookup);migrated.restore(old);expect(migrated.get(b.id)?.reviewOutcome).toBe('discarded');
     expect(f.manager.discardDraft).toHaveBeenCalledWith('s-b');
   });
   it('does not dispatch if dirty/open lock fails or the manager session belongs to a different active project',async()=>{
