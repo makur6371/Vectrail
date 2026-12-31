@@ -90,6 +90,10 @@ export interface MCPClientInfo {
 }
 
 export class MCPServer {
+  private enterDataWrite?:()=>()=>void;
+  setDataWriteAdmission(enter:()=>()=>void):void {this.enterDataWrite=enter;}
+  private pendingListenerStartups=0;
+  hasPendingDataWrites():boolean{return Boolean(this.magicDraft||this.liveInFlight||this.pendingListenerStartups);}
   private server?: http.Server;
   private store: ProjectStore;
   private onStatusChange?: () => void;
@@ -108,6 +112,8 @@ export class MCPServer {
   }
 
   setMagicDraft(draftStore: ProjectStore, onTool?: ScopedDraft['onTool']): McpDraftCapability {
+    const releaseAdmission=this.enterDataWrite?.();
+    try {
     if (!draftStore.isDraft) throw new Error('External Agent edits require an isolated draft store.');
     if (this.magicDraft || this.liveInFlight > 0) throw new Error('Another MCP editing operation is active. Wait for it to finish.');
     const token = crypto.randomBytes(32).toString('hex');
@@ -123,6 +129,7 @@ export class MCPServer {
     }
     this.magicDraft = { token, capabilityFile, store: draftStore, onTool, inFlight: 0, authenticated: false };
     return { token, capabilityFile };
+    } finally {releaseAdmission?.();}
   }
 
   /** Closing one exact scope cannot accidentally close a later editing turn. */
@@ -151,7 +158,11 @@ export class MCPServer {
     const srv = http.createServer((req, res) => {
       void this.handleHttp(req, res);
     });
+    this.pendingListenerStartups++;
+    let startupDone=false;const finishStartup=()=>{if(!startupDone){startupDone=true;this.pendingListenerStartups--;}};
+    srv.once('close',finishStartup);
     srv.on('error', (err: NodeJS.ErrnoException) => {
+      finishStartup();
       if (err.code === 'EADDRINUSE' && port !== 0) {
         this.server = undefined;
         this.problem = 'Another copy of Vectrail is using port 47920; running on dynamic port.';
@@ -162,7 +173,9 @@ export class MCPServer {
         this.onStatusChange?.();
       }
     });
-    srv.listen(port, '127.0.0.1', () => {
+    try { srv.listen(port, '127.0.0.1', () => {
+      try {
+      if(this.server!==srv)return;
       const addr = srv.address() as AddressInfo | null;
       this.listeningPort = addr?.port ?? port;
       this.running = true;
@@ -178,7 +191,8 @@ export class MCPServer {
         // ignore runtime file write errors
       }
       this.onStatusChange?.();
-    });
+      } finally {finishStartup();}
+    }); } catch(e){finishStartup();throw e;}
     this.server = srv;
   }
 
@@ -327,6 +341,8 @@ export class MCPServer {
       const clientName = fallbackClient || [...this.clients.values()].pop()?.name || 'Agent';
       this.clients.set(clientName, { id: clientName, name: clientName, lastSeen: Date.now() });
       this.onStatusChange?.();
+      let releaseAdmission:(()=>void)|undefined;
+      try {releaseAdmission=this.enterDataWrite?.();} catch(e){return denied(e instanceof Error?e.message:String(e));}
       const activeStore = scopedDraft?.store ?? this.store;
       if (scopedDraft) scopedDraft.inFlight++;
       else this.liveInFlight++;
@@ -377,6 +393,7 @@ export class MCPServer {
       } finally {
         if (scopedDraft) scopedDraft.inFlight--;
         else this.liveInFlight--;
+        releaseAdmission?.();
       }
     }
 

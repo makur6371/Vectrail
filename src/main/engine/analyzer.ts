@@ -1,3 +1,4 @@
+import { readDurableJson,writeDurableJson,isRecord } from '../storage/durableJson';
 import fs from 'node:fs';
 import https from 'node:https';
 import os from 'node:os';
@@ -5,7 +6,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { ClipAnalysis, ClipSample, MediaAsset, MusicAnalysis, Transcript, TranscriptWord } from '../../shared/types';
-import { FFMPEG_BIN, fileHashKey, getCacheDir, runFfmpegBuffer } from './ffmpeg';
+import { FFMPEG_BIN, fileHashKey, getDurableDataDir, runFfmpegBuffer } from './ffmpeg';
 import { getCloudAiConfig, resolveCloudAsrConfig } from '../settings';
 
 const execFileAsync = promisify(execFile);
@@ -14,7 +15,7 @@ const ANALYSIS_VERSION = 2;
 
 function cacheFile(filePath: string, kind: string): string {
   const base = path.basename(filePath, path.extname(filePath));
-  return path.join(getCacheDir('Analysis'), `${base}-${fileHashKey(filePath)}-${kind}-v${ANALYSIS_VERSION}.json`);
+  return path.join(getDurableDataDir('Analysis'), `${base}-${fileHashKey(filePath)}-${kind}-v${ANALYSIS_VERSION}.json`);
 }
 
 export interface MediaNoteEntry {
@@ -24,27 +25,23 @@ export interface MediaNoteEntry {
 }
 
 export function getMediaNotesPath(): string {
-  return path.join(getCacheDir('Notes'), 'media-notes.json');
+  return path.join(getDurableDataDir('Notes'), 'media-notes.json');
 }
 
+const validMediaNotes=(value:unknown):value is Record<string,MediaNoteEntry>=>isRecord(value)&&Object.values(value).every(entry=>isRecord(entry)&&typeof entry.text==='string'&&typeof entry.updatedAt==='string'&&(entry.by===undefined||typeof entry.by==='string'));
 export function readAllMediaNotes(): Record<string, MediaNoteEntry> {
-  const p = getMediaNotesPath();
-  if (!fs.existsSync(p)) return {};
-  try {
-    return JSON.parse(fs.readFileSync(p, 'utf8')) as Record<string, MediaNoteEntry>;
-  } catch {
-    return {};
-  }
+  return readDurableJson(getMediaNotesPath(),{},validMediaNotes,'media notes');
 }
 
 export function saveMediaNote(assetPath: string, text: string, by?: string): void {
   const all = readAllMediaNotes();
   all[path.resolve(assetPath)] = { text, by, updatedAt: new Date().toISOString() };
-  fs.writeFileSync(getMediaNotesPath(), JSON.stringify(all, null, 2), 'utf8');
+  writeDurableJson(getMediaNotesPath(),all);
 }
 
 export function getMediaNote(assetPath: string): MediaNoteEntry | undefined {
-  return readAllMediaNotes()[path.resolve(assetPath)];
+  try { return readAllMediaNotes()[path.resolve(assetPath)]; }
+  catch { return undefined; } // Notes failure cannot block ordinary timeline inspection; writes still fail closed.
 }
 
 function measureRgbFrame(buf: Buffer, width: number, height: number, prev?: Buffer, time = 0): ClipSample {
@@ -345,7 +342,7 @@ export interface WhisperStatus {
 }
 
 export function findWhisperModel(): string | undefined {
-  const dirs = [getCacheDir('Models')];
+  const dirs = [getDurableDataDir('Models')];
   if (process.resourcesPath) dirs.push(path.join(process.resourcesPath, 'models'));
   dirs.push(path.resolve(process.cwd(), 'resources', 'models'));
   const preferred = ['ggml-base.bin', 'ggml-small.bin', 'ggml-tiny.bin', 'ggml-base.en.bin', 'ggml-tiny.en.bin'];
@@ -386,7 +383,7 @@ export async function getWhisperStatus(): Promise<WhisperStatus> {
     supported: whisperFilterSupported,
     modelPath,
     modelName: modelPath ? path.basename(modelPath) : undefined,
-    modelsDir: getCacheDir('Models'),
+    modelsDir: getDurableDataDir('Models'),
     cloudReady: Boolean(asr.apiKey),
     cloudProvider: asr.provider,
     cloudModel: asr.model,
@@ -395,7 +392,7 @@ export async function getWhisperStatus(): Promise<WhisperStatus> {
 
 export async function downloadWhisperModel(size: 'tiny' | 'base' = 'tiny'): Promise<string> {
   const fileName = size === 'base' ? 'ggml-base.bin' : 'ggml-tiny.bin';
-  const dest = path.join(getCacheDir('Models'), fileName);
+  const dest = path.join(getDurableDataDir('Models'), fileName);
   if (fs.existsSync(dest) && fs.statSync(dest).size > 1_000_000) return dest;
   fs.mkdirSync(path.dirname(dest), { recursive: true });
   const candidates = [

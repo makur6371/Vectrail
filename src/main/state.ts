@@ -1,3 +1,5 @@
+import { recoveryKeyFor,recoveryRecordKey,saveRecoveryRecord,newestRecoveryRecord,clearRecoveryRecord } from './storage/recoveryStore';
+import { readDurableJson,writeDurableJson,isRecord } from './storage/durableJson';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -24,7 +26,7 @@ import {
   extractThumbnailStrip,
   extractWaveform,
   probeHasAlpha,
-  getCacheDir,
+  getDurableDataDir,
   probeMediaAsset,
   WaveformData,
 } from './engine/ffmpeg';
@@ -304,6 +306,7 @@ export class ProjectStore {
   private agentClearTimer?: NodeJS.Timeout;
   private autoSaveTimer?: NodeJS.Timeout;
   private recoveryTimer?: NodeJS.Timeout;
+  private restoredRecoveryKey?: string;
   private pendingWarmups = new Set<Promise<void>>();
   // Analysis/proxy/waveform can decode an entire recording. Keep one active
   // asset warmup per store, plus the independently serial scrub worker.
@@ -529,29 +532,24 @@ export class ProjectStore {
     }, 2500);
   }
 
-  private recoveryFilePath(): string {
-    return path.join(getCacheDir('Recovery'), 'autosave-recovery.json');
+  private currentRecoveryKey(): string {
+    return this.restoredRecoveryKey ?? recoveryKeyFor(this.project,this.filePath,this.untitledToken);
+  }
+
+  private flushRecoverySnapshot(): void {
+    if (this.isDraft || process.env.VECTRAIL_DISABLE_RECOVERY === '1' || !this.isDirty) return;
+    saveRecoveryRecord({ recoveryKey:this.currentRecoveryKey(), filePath:this.filePath, title:this.title,
+      savedAt:Date.now(),project:cloneProject(this.project) });
   }
 
   private scheduleRecoverySnapshot(): void {
-    if (this.isDraft) return;
-    if (process.env.VECTRAIL_DISABLE_RECOVERY === '1') return;
+    if (this.isDraft || process.env.VECTRAIL_DISABLE_RECOVERY === '1') return;
     if (this.recoveryTimer) clearTimeout(this.recoveryTimer);
     this.recoveryTimer = setTimeout(() => {
       this.recoveryTimer = undefined;
-      if (!this.isDirty) return;
       try {
-        const payload = {
-          filePath: this.filePath,
-          title: this.title,
-          savedAt: Date.now(),
-          project: cloneProject(this.project),
-        };
-        writeFileAtomicSync(this.recoveryFilePath(), JSON.stringify(payload));
-        if (this.lastRecoveryError) {
-          this.lastRecoveryError = undefined;
-          this.emit();
-        }
+        this.flushRecoverySnapshot();
+        if(this.lastRecoveryError){this.lastRecoveryError=undefined;this.emit();}
       } catch (err) {
         this.lastRecoveryError = err instanceof Error ? err.message : String(err);
         this.emit();
@@ -562,14 +560,7 @@ export class ProjectStore {
   getRecoveryInfo(): RecoverySnapshotInfo | null {
     if (this.isDraft) return null;
     try {
-      const fp = this.recoveryFilePath();
-      if (!fs.existsSync(fp)) return null;
-      const raw = JSON.parse(fs.readFileSync(fp, 'utf8')) as {
-        filePath?: string;
-        title?: string;
-        savedAt?: number;
-        project?: Project;
-      };
+      const raw = newestRecoveryRecord();
       if (!raw?.project || !Array.isArray(raw.project.clips)) return null;
       return {
         filePath: raw.filePath,
@@ -586,13 +577,9 @@ export class ProjectStore {
 
   restoreRecoverySnapshot(): boolean {
     if (this.isDraft) return false;
+    if(this.isDirty)throw Error('Save the current project before restoring another recovery snapshot.');
     try {
-      const fp = this.recoveryFilePath();
-      if (!fs.existsSync(fp)) return false;
-      const raw = JSON.parse(fs.readFileSync(fp, 'utf8')) as {
-        filePath?: string;
-        project?: Project;
-      };
+      const raw = newestRecoveryRecord();
       if (!raw?.project) return false;
       if (raw.filePath) {
         const projDir = path.dirname(path.resolve(raw.filePath));
@@ -604,11 +591,13 @@ export class ProjectStore {
         }
       }
       sanitizeProject(raw.project);
+      this.keepRecoveryBeforeProjectSwitch();
       this.notifyProjectReplacing();
       if(this.autoSaveTimer){clearTimeout(this.autoSaveTimer);this.autoSaveTimer=undefined;}
       this.resetProjectWarmups();
       this.project = raw.project;
       this.filePath = raw.filePath;
+      this.restoredRecoveryKey=recoveryRecordKey(raw);
       this.isDirty = true;
       this.lastSaveError = undefined;
       this.lastRecoveryError = undefined;
@@ -630,19 +619,22 @@ export class ProjectStore {
     }
   }
 
-  clearRecoverySnapshot(): void {
+  clearRecoverySnapshot(key=this.currentRecoveryKey()): void {
     if (this.isDraft) return;
-    if (this.recoveryTimer) {
-      clearTimeout(this.recoveryTimer);
-      this.recoveryTimer = undefined;
-    }
-    this.lastRecoveryError = undefined;
-    try {
-      const fp = this.recoveryFilePath();
-      if (fs.existsSync(fp)) fs.unlinkSync(fp);
-    } catch {
-      // ignore cleanup failure
-    }
+    if (this.recoveryTimer) {clearTimeout(this.recoveryTimer);this.recoveryTimer=undefined;}
+    this.lastRecoveryError=undefined;
+    try{clearRecoveryRecord(key);}catch{/* retain inaccessible records */}
+  }
+  /** Explicit recovery-banner discard removes only the latest offered record. */
+  discardLatestRecoverySnapshot(): void {
+    if(this.isDraft)return;
+    try{const offered=newestRecoveryRecord();if(offered)clearRecoveryRecord(recoveryRecordKey(offered));}
+    catch(err){this.lastRecoveryError=err instanceof Error?err.message:String(err);this.emit();}
+  }
+  private keepRecoveryBeforeProjectSwitch():void {
+    if(this.isDirty)this.flushRecoverySnapshot();
+    if(this.recoveryTimer){clearTimeout(this.recoveryTimer);this.recoveryTimer=undefined;}
+    this.restoredRecoveryKey=undefined;
   }
 
   undo(): boolean {
@@ -783,6 +775,7 @@ export class ProjectStore {
   }
 
   newProject(): void {
+    this.keepRecoveryBeforeProjectSwitch();
     this.notifyProjectReplacing();
     if(this.autoSaveTimer){clearTimeout(this.autoSaveTimer);this.autoSaveTimer=undefined;}
     this.resetProjectWarmups();
@@ -797,7 +790,6 @@ export class ProjectStore {
     this.redoStack = [];
     this.undoEntries = [];
     this.redoEntries = [];
-    this.clearRecoverySnapshot();
     this.emit();
   }
 
@@ -810,6 +802,7 @@ export class ProjectStore {
       this.autoSaveTimer = undefined;
     }
     const oldKey = this.sessionProjectKey;
+    const oldRecoveryKey=this.currentRecoveryKey();
     const resolvedOut = path.resolve(outPath);
     const projDir = path.dirname(resolvedOut);
     const serializable = cloneProject(this.project);
@@ -824,7 +817,7 @@ export class ProjectStore {
       if(isCopy&&serializable.workspace){this.project.workspace={...serializable.workspace};for(const p of [...this.undoStack,...this.redoStack])p.workspace={...serializable.workspace};}
       this.isDirty = false;
       this.lastSaveError = undefined;
-      this.clearRecoverySnapshot();
+      this.clearRecoverySnapshot(oldRecoveryKey);this.restoredRecoveryKey=undefined;
       addRecentProject(this.filePath);
       const newKey = this.sessionProjectKey;
       if (oldKey !== newKey) {
@@ -871,6 +864,7 @@ export class ProjectStore {
     sanitizeProject(raw);
     // Index writes can fail; only notify replacement after the project has loaded and the index persisted.
     addRecentProject(resolved);
+    this.keepRecoveryBeforeProjectSwitch();
     this.notifyProjectReplacing();
     if(this.autoSaveTimer){clearTimeout(this.autoSaveTimer);this.autoSaveTimer=undefined;}
     this.resetProjectWarmups();
@@ -884,12 +878,13 @@ export class ProjectStore {
     this.redoStack = [];
     this.undoEntries = [];
     this.redoEntries = [];
-    this.clearRecoverySnapshot();
     this.emit();
     for (const a of raw.assets) {
       void this.warmAsset(a);
     }
   }
+
+  hasPendingStorageWrites():boolean {return Boolean(this.autoSaveTimer||this.recoveryTimer||this.pendingWarmups.size||this.activeWarmup||this.scrubCache.hasPendingWrites()||this.exports.hasPendingWrites());}
 
   async waitForIdle(): Promise<void> {
     do {
@@ -1294,21 +1289,16 @@ export class ProjectStore {
   }
 }
 
+const validShortcuts=(v:unknown):v is Record<string,string>=>isRecord(v)&&Object.values(v).every(x=>typeof x==='string');
+function shortcutsPath(): string {return path.join(getDurableDataDir('Config'),'shortcuts.json');}
 export function loadSavedShortcuts(): Record<string, string> {
-  try {
-    const p = path.join(getCacheDir('Config'), 'shortcuts.json');
-    if (!fs.existsSync(p)) return {};
-    return JSON.parse(fs.readFileSync(p, 'utf8')) as Record<string, string>;
-  } catch {
-    return {};
-  }
+  return readDurableJson(shortcutsPath(),{},validShortcuts,'keyboard shortcuts');
 }
 
 export function saveShortcutsConfig(map: Record<string, string>): void {
-  try {
-    const p = path.join(getCacheDir('Config'), 'shortcuts.json');
-    fs.writeFileSync(p, JSON.stringify(map, null, 2), 'utf8');
-  } catch {
-    // ignore
-  }
+  // Strictly inspect old data before replacing; do not turn a corrupt map into
+  // empty then silently save defaults.
+  loadSavedShortcuts();
+  if(!validShortcuts(map))throw Error('Invalid shortcut map.');
+  writeDurableJson(shortcutsPath(),map);
 }

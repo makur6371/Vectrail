@@ -1,9 +1,15 @@
+import {registerDataManagementHost} from './backup/dataManagementHost';
+import {ProfilePointerStore,ProfileActivationService} from './storage/profileActivation';
+import {registerProfileActivationIpc} from './storage/profileActivationIpc';
+import {WorkbenchPermissionGate,type WorkbenchRequest} from './magic/supervisor/permissionGate';
+import {openProfileWriter,runGuardedIpc} from './storage/profileWriterAdmission';
+import { readUiPreferences,patchUiPreferences } from './storage/uiPreferencesStore';
 import { SpecialistWorkbench,type SpecialistRequest } from './magic/specialists/workbench';
 import { listProviderModels, cancelProviderModels } from './providerCatalog';
 import { listProviders, saveProvider, deleteProvider, selectProvider, bindNativeProvider, acquireNativeProvider, markProviderVerification, setProviderSecretStorage } from './providerProfiles';
 import { providerModelOptionId, type ProviderDraft } from '../shared/providerProfiles';
 import { ProjectWorkspaceService } from './projectWorkspace';
-import { SupervisorWorkbench, extractUserSourceUrls, type WorkbenchInput } from './magic/supervisor/workbench';
+import { SupervisorWorkbench, extractUserSourceUrls } from './magic/supervisor/workbench';
 import { SupervisorImportCapabilityHandler, mediaImportLinkFactory, type ImportApprovalCard } from './magic/supervisor/importCapabilityHandler';
 import { registerWorkspacePluginReader } from './mcp/workspaceCapabilityTools';
 import type { ProjectCreateRequest, ProjectRenameRequest } from '../shared/projectWorkspace';
@@ -57,7 +63,7 @@ import {
 } from './settings';
 import { downloadWhisperModel, getWhisperStatus, WhisperStatus } from './engine/analyzer';
 import { detectSpeechCutsCloudFirst } from './engine/cloudSpeech';
-import { FfmpegStatus, getFfmpegStatus, installFfmpegWithWinget, getCacheDir } from './engine/ffmpeg';
+import { FfmpegStatus, getFfmpegStatus, installFfmpegWithWinget, getCacheDir,activeDataProfile,resolveVectrailAppDataRoot,resolveAppDataRoot } from './engine/ffmpeg';
 import { DependencyManager } from './engine/dependencyManager';
 import { buildFcpxml, exportJianyingDraft } from './engine/nleExport';
 import { buildAssCaptionsDocument, buildCaptionBlocks, buildSrtCaptionsDocument } from '../shared/captions';
@@ -65,6 +71,7 @@ import { MCP_DEFAULT_PORT, MCPServer } from './mcp/server';
 import { runStdioMcpBridge } from './mcp/bridge';
 import {
   callMCPTool,
+  hasPendingMcpDataWrites,
   registerHighlightClipperForMcp,
   registerMediaImportServiceForMcp,
   registerReplayDispatcherForMcp,
@@ -94,9 +101,19 @@ if (process.argv.includes('--mcp')) {
   const port = Number.parseInt(process.env.VECTRAIL_MCP_PORT || process.env.EDITROOM_MCP_PORT || '', 10) || MCP_DEFAULT_PORT;
   runStdioMcpBridge(port);
 } else {
+  const dataWriteLease=(()=>{try{return openProfileWriter('desktop');}catch(e){const reason=e instanceof Error?e.message:String(e);dialog.showErrorBox('Vectrail 数据保护 / Data protected',reason+'\n\n若另一个备份或资料切换正在运行，请先等待完成。若系统曾异常退出，请先核实所有 Vectrail、CLI 及后台写入进程均停止，保留原资料及写锁记录，再进行人工诊断恢复。软件不会自动删除任何锁、工程或资料。');app.exit(1);throw e;}})();
+  // Every existing renderer command is covered, including future channels by default.
+  const registerDataIpc:typeof ipcMain.handle=(channel,handler)=>ipcMain.handle(channel,(event,...args)=>runGuardedIpc(dataWriteLease,channel,()=>handler(event,...args)));
+  const registerDataEvent=(channel:string,handler:(event:Electron.IpcMainEvent,...args:any[])=>void)=>ipcMain.on(channel,(event,...args)=>{
+    try{runGuardedIpc(dataWriteLease,channel,()=>handler(event,...args));}
+    catch(e){event.returnValue={ok:false,message:e instanceof Error?e.message:String(e)};}
+  });
+  let pluginInitializationComplete=false;
   const isolatedCache = process.env.VECTRAIL_CACHE_DIR ?? process.env.EDITROOM_CACHE_DIR;
-  if (isolatedCache) {
-    const userDataDir = path.join(isolatedCache, 'ElectronUserData');
+  // Writer registration above pins active profile before any mutable service.
+  const selectedDataProfile=activeDataProfile();
+  if (selectedDataProfile.mode!=='default') {
+    const userDataDir = path.join(selectedDataProfile.dataRoot, 'ElectronUserData');
     fs.mkdirSync(userDataDir, { recursive: true });
     app.setPath('userData', userDataDir);
   }
@@ -129,6 +146,7 @@ if (process.argv.includes('--mcp')) {
 
   const store = new ProjectStore();
   const mcpServer = new MCPServer(store);
+  mcpServer.setDataWriteAdmission(()=>dataWriteLease.enter());
   const dependencyManager = new DependencyManager();
   const agentConnectorPlugin = new AgentConnectorPlugin();
   const agentManager = new AgentSessionManager(store, mcpServer, agentConnectorPlugin);
@@ -137,13 +155,15 @@ if (process.argv.includes('--mcp')) {
   // One main-owned workbench instance. Lazily opened by explicit editor IPC,
   // never starts a background worker or reads history at process startup.
   let workbench:SupervisorWorkbench|undefined;
+  let workbenchPermissions:WorkbenchPermissionGate|undefined;
   let workbenchLease=false;
   let specialistWorkbench:SpecialistWorkbench|undefined;
-  const assertNoWorkbench=()=>{if(workbenchLease||workbench?.isBusy()||specialistWorkbench?.isBusy())throw Error('Finish or stop the Workbench task before changing this project.');};
+  const assertNoWorkbench=()=>{if(workbenchLease||workbench?.isBusy()||specialistWorkbench?.isBusy()||workbenchPermissions?.isPending()||dataWriteLease.busy||dataWriteLease.writesSealed)throw Error('Finish or stop the Workbench task before changing this project.');};
   const workbenchHostIdle=()=>!workbenchLease&&!store.isDirty&&!agentManager.hasWorkspaceLock()&&!hasActiveMagicRun()&&!store.replayCapture.active&&!store.exports.list().some(x=>x.status==='waiting'||x.status==='running');
   const getWorkbench=()=>{if(workbench)return workbench;
-  const host:{isIdle:()=>boolean;prepareForSession:(target:import('../shared/projectWorkspace').ProjectWorkspaceRef)=>void;acquire:(target:import('./magic/supervisor/dispatchBridge').WorkspaceTarget)=>import('./magic/supervisor/dispatchBridge').WorkspaceGuard}={
+  const host:{isIdle:()=>boolean;isCurrentWorkspace:(target:import('../shared/projectWorkspace').ProjectWorkspaceRef)=>boolean;prepareForSession:(target:import('../shared/projectWorkspace').ProjectWorkspaceRef)=>void;acquire:(target:import('./magic/supervisor/dispatchBridge').WorkspaceTarget)=>import('./magic/supervisor/dispatchBridge').WorkspaceGuard}={
     isIdle:workbenchHostIdle,
+    isCurrentWorkspace:target=>store.filePath===target.canonicalProjectPath,
     prepareForSession(target){
       if(!workbenchHostIdle())throw Error('Project is busy or unsaved.');
       const current=projectWorkspaces.resolveProject(target.workspaceId);
@@ -254,7 +274,7 @@ if (process.argv.includes('--mcp')) {
       );
       if (openArg) {
         try {
-          store.openFromFile(openArg);
+          dataWriteLease.run(()=>store.openFromFile(openArg));
         } catch {
           // ignore invalid project arg
         }
@@ -390,6 +410,10 @@ if (process.argv.includes('--mcp')) {
     });
     mainWindow.on('close', (e) => {
       if (!mainWindow || mainWindow.isDestroyed()) return;
+      if(dataWriteLease.busy||dataWriteLease.inFlight||dataWriteLease.writesSealed||store.exports.hasPendingWrites()||mediaImportPlugin.hasPendingWrites()||djiPlugin.hasPendingWrites()||iosImport.hasPendingWrites()||agentManager.hasWorkspaceLock()||hasActiveMagicRun()||workbench?.isBusy()||specialistWorkbench?.isBusy()||workbenchPermissions?.isPending()||replayRecorder.isActive()){
+        e.preventDefault();
+        dialog.showMessageBoxSync(mainWindow,{type:'info',title:'Vectrail',message:'Finish the active backup, import, Agent or export before closing.'});return;
+      }
       if (process.env.VECTRAIL_CDP_PORT || process.env.VECTRAIL_SKIP_CLOSE_PROMPT === '1') return;
       if (!store.isDirty) return;
       const choice = dialog.showMessageBoxSync(mainWindow, {
@@ -609,7 +633,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     const parsedMcpPort = rawMcpPort !== undefined ? Number.parseInt(rawMcpPort, 10) : Number.NaN;
     const startupMcpPort = Number.isFinite(parsedMcpPort) && parsedMcpPort >= 0 ? parsedMcpPort : MCP_DEFAULT_PORT;
     mcpServer.start(startupMcpPort);
-    void pluginManager.initAll();
+    void dataWriteLease.run(()=>pluginManager.initAll()).then(()=>{pluginInitializationComplete=true;}).catch(()=>{pluginInitializationComplete=false;});
     if (process.env.VECTRAIL_DISABLE_A11Y !== '1') {
       app.setAccessibilitySupportEnabled(true);
     }
@@ -620,7 +644,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     );
     if (openArg) {
       try {
-        store.openFromFile(openArg);
+        dataWriteLease.run(()=>store.openFromFile(openArg));
       } catch {
         // ignore invalid project arg
       }
@@ -631,74 +655,124 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     });
   });
 
-  app.on('before-quit', () => { void iosImport.dispose(); });
-  app.on('window-all-closed', () => {
-    store.dispose();
-    void pluginManager.disposeAll();
-    mcpServer.stop();
-    if (process.platform !== 'darwin') app.quit();
+  // The exclusive admission is granted only with main-owned, synchronous idle
+  // evidence. No status probes, network or renderer busy hint as authority.
+  const proveDataWritesIdle=()=>{
+    const reasons:string[]=[];
+    if(!pluginInitializationComplete)reasons.push('Plugin startup has not settled.');
+    if(store.isDirty)reasons.push('Save the current project first.');
+    if(store.playing||store.hasPendingStorageWrites())reasons.push('Wait for preview, autosave, export or media warmup to finish.');
+    if(workbenchLease||workbench?.isBusy()||specialistWorkbench?.isBusy()||workbenchPermissions?.isPending()||agentManager.hasWorkspaceLock()||hasActiveMagicRun()||mcpServer.hasPendingDataWrites())reasons.push('Finish the Agent or pending draft first.');
+    if(store.replayCapture.active||pendingReplayRequest||pendingReplayWaiter||replayRecorder.isActive())reasons.push('Finish replay capture first.');
+    if(mediaImportPlugin.hasPendingWrites()||hasPendingMcpDataWrites())reasons.push('Finish media-link import first.');
+    if(djiPlugin.hasPendingWrites())reasons.push('Finish transfers and disconnect the DJI camera first.');
+    if(iosImport.hasPendingWrites())reasons.push('Close iPhone import and finish transfers first.');
+    if(voiceDubbingPlugin.getHealth().state==='busy'||highlightClipperPlugin.getHealth().state==='busy'||rembgPlugin.getHealth().state==='busy')reasons.push('Finish voice, highlight or cutout work first.');
+    if(dataWriteLease.inFlight)reasons.push('Another application command is running.');
+    return {verified:reasons.length===0,reasons};
+  };
+  const idleForData=()=>{const proof=proveDataWritesIdle();return proof.verified&&proof.reasons.length===0;};
+  const trustedDataWindow=()=>{if(!mainWindow||mainWindow.isDestroyed()||!mainWindow.isVisible())throw Error('Only the editor window may manage data');return mainWindow;};
+  const trustDataSender=(event:unknown)=>{const e=event as Electron.IpcMainInvokeEvent,w=trustedDataWindow();if(e.sender!==w.webContents||e.senderFrame!==w.webContents.mainFrame)throw Error('Untrusted data IPC sender');};
+  registerDataManagementHost({dataRoot:resolveAppDataRoot(),window:()=>mainWindow,defaultProjectRoot:projectWorkspaces.defaultParent,electronPreferencesRoot:()=>app.getPath('userData'),
+    resolveProject:id=>projectWorkspaces.resolveProject(id),registeredPlugins:()=>pluginManager.list(),isIdle:idleForData,
+    recoveryAvailable:()=>dataWriteLease.run(()=>!!store.getRecoveryInfo()),
+    acquire:()=>dataWriteLease.acquireExclusive(proveDataWritesIdle),
+    openProject:file=>dataWriteLease.run(()=>openExplicitProject(file))});
+  const profileService=new ProfileActivationService(new ProfilePointerStore(resolveVectrailAppDataRoot()),{
+    acquireExclusive:()=>dataWriteLease.acquireExclusive(proveDataWritesIdle),proveIdle:idleForData,
+    sealWrites:async()=>dataWriteLease.sealWrites(),
+    verificationProgress:progress=>{if(mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('vectrail:profile-verification-progress',progress);},
+    restart:release=>{void (async()=>{
+      // All new IPC/MCP writes are sealed; wait for the old services to settle
+      // before releasing the fixed-root gate and letting the new process start.
+      mcpServer.stop();store.dispose();await store.waitForIdle();await pluginManager.disposeAll();
+      if(store.hasPendingStorageWrites()||hasPendingMcpDataWrites()||mediaImportPlugin.hasPendingWrites()||djiPlugin.hasPendingWrites()||iosImport.hasPendingWrites()||agentManager.hasWorkspaceLock()||hasActiveMagicRun()||workbench?.isBusy()||specialistWorkbench?.isBusy()||workbenchPermissions?.isPending()||replayRecorder.isActive())throw Error('A background writer has not settled.');
+      const portable=process.env.PORTABLE_EXECUTABLE_FILE;
+      if(portable&&fs.existsSync(portable))app.relaunch({execPath:portable});else app.relaunch();
+      release();dataWriteLease.close();app.exit(0);
+    })().catch(e=>{console.error('Profile restart blocked',e);dialog.showErrorBox('Restart blocked','New profile selection was saved but the previous process could not safely settle. Current writes remain blocked; close all Vectrail instances and restart only after resolving the writer.');});}
+    },selectedDataProfile.mode==='isolated');
+  registerProfileActivationIpc(profileService,{handle:(channel,fn)=>ipcMain.handle(channel,event=>fn(event)),assertTrustedSender:trustDataSender,status:()=>activeDataProfile(),
+    pickRestoredRoot:async()=>{const res=await dialog.showOpenDialog(trustedDataWindow(),{title:'Choose completed restored profile folder',properties:['openDirectory']});return res.canceled?undefined:res.filePaths[0];},
+    confirm:async preview=>{const activated=preview.action==='activate';const res=await dialog.showMessageBox(trustedDataWindow(),{type:'warning',title:activated?'Use restored profile and restart':'Return to previous profile and restart',message:activated?'Activate this verified restored data after restarting?':'Restart using the previous data profile?',detail:['Data directory: '+preview.dataRoot,'Restored projects: '+preview.projects,'Existing data is retained; no overwrite.','Models require reauthorization. Restored history is read-only. Plugins and skills require review.','Verify files before committing the profile pointer.'].join('\n'),buttons:['Cancel','Confirm and restart'],cancelId:0,defaultId:0});return res.response===1;}});
+  let shutdownComplete=false,shuttingDown=false;
+  app.on('before-quit',event=>{if(!shutdownComplete&&(dataWriteLease.busy||dataWriteLease.inFlight)){event.preventDefault();}});
+  app.on('window-all-closed', () => {if(process.platform!=='darwin')app.quit();});
+  app.on('will-quit',event=>{
+    if(shutdownComplete)return;
+    event.preventDefault();if(shuttingDown)return;
+    if(dataWriteLease.busy||dataWriteLease.inFlight)return;
+    // After all windows close, no new mutating IPC or live tool may start.
+    const unseal=dataWriteLease.writesSealed?undefined:dataWriteLease.sealWrites();shuttingDown=true;
+    void (async()=>{
+      mcpServer.stop();store.dispose();await store.waitForIdle();await pluginManager.disposeAll();
+      // A detached worker that cannot prove settlement retains the writer marker.
+      if(store.hasPendingStorageWrites()||hasPendingMcpDataWrites()||mediaImportPlugin.hasPendingWrites()||djiPlugin.hasPendingWrites()||iosImport.hasPendingWrites()||agentManager.hasWorkspaceLock()||hasActiveMagicRun()||workbench?.isBusy()||specialistWorkbench?.isBusy()||workbenchPermissions?.isPending()||replayRecorder.isActive())throw Error('A background writer has not settled.');
+      dataWriteLease.close();shutdownComplete=true;app.quit();
+    })().catch(e=>{shuttingDown=false;unseal?.();console.error('Data writer shutdown blocked:',e);});
   });
 
-  ipcMain.handle('vectrail:get-snapshot', () => store.snapshot());
-  ipcMain.handle('vectrail:mutate-project', (_e, nextProject: Project, recordHistory = true) => {
+  registerDataIpc('vectrail:get-snapshot', () => store.snapshot());
+  registerDataIpc('vectrail:mutate-project', (_e, nextProject: Project, recordHistory = true) => {
     assertNoWorkbench();
     store.replaceProject(nextProject, recordHistory);
     return store.snapshot();
   });
-  ipcMain.handle('vectrail:undo', () => {
+  registerDataIpc('vectrail:undo', () => {
     assertNoWorkbench();
     store.undo();
     return store.snapshot();
   });
-  ipcMain.handle('vectrail:redo', () => {
+  registerDataIpc('vectrail:redo', () => {
     assertNoWorkbench();
     store.redo();
     return store.snapshot();
   });
-  ipcMain.handle('vectrail:undo-to', (_e, targetIndex: number) => {
+  registerDataIpc('vectrail:undo-to', (_e, targetIndex: number) => {
     assertNoWorkbench();
     store.undoTo(targetIndex);
     return store.snapshot();
   });
-  ipcMain.handle('vectrail:get-replay-pair', (_e, fromIndex = 0, toIndex?: number) => {
+  registerDataIpc('vectrail:get-replay-pair', (_e, fromIndex = 0, toIndex?: number) => {
     return store.getReplayPair(fromIndex, toIndex);
   });
-  ipcMain.handle('vectrail:poll-replay', () => {
+  registerDataIpc('vectrail:poll-replay', () => {
     const next = pendingReplayRequest;
     pendingReplayRequest = null;
     return next;
   });
-  ipcMain.handle('vectrail:start-replay-capture', async (_e, fps = 30) => {
+  registerDataIpc('vectrail:start-replay-capture', async (_e, fps = 30) => {
     if (!mainWindow || mainWindow.isDestroyed()) throw new Error('Main window unavailable.');
     const outputPath = await replayRecorder.start(mainWindow, fps);
     return { ok: true, outputPath };
   });
-  ipcMain.handle('vectrail:stop-replay-capture', async (_e, importResult = false) => {
+  registerDataIpc('vectrail:stop-replay-capture', async (_e, importResult = false) => {
     const res = await replayRecorder.stop();
     if (res.ok && res.filePath && importResult) {
       await store.importFiles([res.filePath]).catch(() => undefined);
     }
     return res;
   });
-  ipcMain.handle(
+  registerDataIpc(
     'vectrail:replay-finished',
     (_e, payload: { ok: boolean; error?: string; capture?: ReplayCaptureResult }) => {
       if (pendingReplayWaiter) pendingReplayWaiter(payload);
     }
   );
-  ipcMain.handle('vectrail:set-playhead', (_e, t: number) => {
+  registerDataIpc('vectrail:set-playhead', (_e, t: number) => {
     store.setPlayhead(t);
   });
-  ipcMain.handle('vectrail:set-playing', (_e, playing: boolean) => {
+  registerDataIpc('vectrail:set-playing', (_e, playing: boolean) => {
     store.setPlaying(playing);
   });
-  ipcMain.handle('vectrail:report-ui-state', (_e, patch: Partial<EditorUiState>) => {
+  registerDataIpc('vectrail:report-ui-state', (_e, patch: Partial<EditorUiState>) => {
     return store.updateUiState(patch);
   });
-  ipcMain.handle('vectrail:get-ui-state', () => {
+  registerDataIpc('vectrail:get-ui-state', () => {
     return store.uiState;
   });
-  ipcMain.handle('vectrail:import-dialog', async () => {
+  registerDataIpc('vectrail:import-dialog', async () => {
     if (!mainWindow) return store.snapshot();
     const res = await dialog.showOpenDialog(mainWindow, {
       title: 'Import Media',
@@ -715,11 +789,11 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     }
     return store.snapshot();
   });
-  ipcMain.handle('vectrail:import-paths', async (_e, paths: string[]) => {
+  registerDataIpc('vectrail:import-paths', async (_e, paths: string[]) => {
     await store.importFiles(paths);
     return store.snapshot();
   });
-  ipcMain.handle('vectrail:import-folder-dialog', async () => {
+  registerDataIpc('vectrail:import-folder-dialog', async () => {
     if (!mainWindow) return store.snapshot();
     const res = await dialog.showOpenDialog(mainWindow, {
       title: 'Import Folder',
@@ -730,20 +804,20 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     }
     return store.snapshot();
   });
-  ipcMain.handle('vectrail:show-in-explorer', (_e, filePath: string) => {
+  registerDataIpc('vectrail:show-in-explorer', (_e, filePath: string) => {
     if (filePath && fs.existsSync(filePath)) shell.showItemInFolder(filePath);
   });
-  ipcMain.handle('vectrail:reload-asset', async (_e, assetID: string) => {
+  registerDataIpc('vectrail:reload-asset', async (_e, assetID: string) => {
     assertNoWorkbench();
     await store.reloadAsset(assetID);
     return store.snapshot();
   });
-  ipcMain.handle('vectrail:delete-asset', (_e, assetID: string) => {
+  registerDataIpc('vectrail:delete-asset', (_e, assetID: string) => {
     assertNoWorkbench();
     store.deleteAsset(assetID);
     return store.snapshot();
   });
-  ipcMain.handle('vectrail:open-dialog', async () => {
+  registerDataIpc('vectrail:open-dialog', async () => {
     if (!mainWindow) return store.snapshot();
     const res = await dialog.showOpenDialog(mainWindow, {
       title: 'Open Vectrail Project',
@@ -755,22 +829,33 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     }
     return store.snapshot();
   });
-  ipcMain.handle('vectrail:open-path', (_e, filePath: string) => openExplicitProject(filePath));
-  ipcMain.handle('vectrail:project-workspace-context', ()=>({defaultParent:projectWorkspaces.defaultParent}));
-  ipcMain.handle('vectrail:project-workspace-list', ()=>projectWorkspaces.list());
-  ipcMain.handle('vectrail:project-workspace-resolve', (_e,key:string)=>projectWorkspaces.resolveProject(key));
-  ipcMain.handle('vectrail:project-workspace-artifacts', (_e,id:string)=>projectWorkspaces.listProjectArtifacts(id));
-  ipcMain.handle('vectrail:project-workspace-parent', async()=>{
+  registerDataIpc('vectrail:open-path', (_e, filePath: string) => openExplicitProject(filePath));
+  // Register exactly one user-picked project's managed root. No recursive
+  // discovery, sibling inspection, or replacing existing data.
+  registerDataIpc('vectrail:open-project-directory', async(event)=>{
+    if(!mainWindow||event.sender!==mainWindow.webContents||event.senderFrame!==mainWindow.webContents.mainFrame)return store.snapshot();
+    const result=await dialog.showOpenDialog(mainWindow,{title:'选择已有 Vectrail 工程目录 / Open project directory',properties:['openDirectory']});
+    if(result.canceled||!result.filePaths[0])return store.snapshot();
+    const candidate=path.join(result.filePaths[0],'project.vectrail');
+    try{projectWorkspaces.inspectExplicitProject(candidate);}catch{throw Error('所选目录没有可打开的 project.vectrail，请选择具体工程目录或打开工程文件。 / No valid project.vectrail in this folder.');}
+    return openExplicitProject(candidate);
+  });
+
+  registerDataIpc('vectrail:project-workspace-context', ()=>({defaultParent:projectWorkspaces.defaultParent}));
+  registerDataIpc('vectrail:project-workspace-list', ()=>projectWorkspaces.list());
+  registerDataIpc('vectrail:project-workspace-resolve', (_e,key:string)=>projectWorkspaces.resolveProject(key));
+  registerDataIpc('vectrail:project-workspace-artifacts', (_e,id:string)=>projectWorkspaces.listProjectArtifacts(id));
+  registerDataIpc('vectrail:project-workspace-parent', async()=>{
     if(!mainWindow)return null;
     const result=await dialog.showOpenDialog(mainWindow,{title:'Choose project parent folder',properties:['openDirectory','createDirectory']});
     return result.canceled||!result.filePaths[0]?null:projectWorkspaces.authorizeParent(result.filePaths[0]);
   });
-  ipcMain.handle('vectrail:project-workspace-create', (_e,request:ProjectCreateRequest)=>{
+  registerDataIpc('vectrail:project-workspace-create', (_e,request:ProjectCreateRequest)=>{
     assertProjectIdle(true);
     const ref=projectWorkspaces.createProject(request);
     store.openFromFile(ref.canonicalProjectPath);return store.snapshot();
   });
-  ipcMain.handle('vectrail:project-workspace-rename', (_e,request:ProjectRenameRequest)=>{
+  registerDataIpc('vectrail:project-workspace-rename', (_e,request:ProjectRenameRequest)=>{
     assertProjectIdle(false);
     const ref=projectWorkspaces.renameProject(request);
     if(store.filePath&&path.resolve(store.filePath)===ref.canonicalProjectPath){
@@ -778,25 +863,25 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     }
     return ref;
   });
-  ipcMain.handle('vectrail:project-workspace-open', (_e,key:string)=>{
+  registerDataIpc('vectrail:project-workspace-open', (_e,key:string)=>{
     const ref=projectWorkspaces.resolveProject(key);
     return openExplicitProject(ref.canonicalProjectPath);
   });
-  ipcMain.handle('vectrail:project-workspace-reveal', async(_e,key:string)=>{
+  registerDataIpc('vectrail:project-workspace-reveal', async(_e,key:string)=>{
     const ref=projectWorkspaces.resolveProject(key);const error=await shell.openPath(ref.rootPath);
     if(error)throw new Error('Could not open the project folder. '+error);
   });
-  ipcMain.handle('vectrail:get-recovery-info', () => store.getRecoveryInfo());
-  ipcMain.handle('vectrail:restore-recovery', () => {
+  registerDataIpc('vectrail:get-recovery-info', () => store.getRecoveryInfo());
+  registerDataIpc('vectrail:restore-recovery', () => {
     assertNoWorkbench();
     store.restoreRecoverySnapshot();
     return store.snapshot();
   });
-  ipcMain.handle('vectrail:discard-recovery', () => {
-    store.clearRecoverySnapshot();
+  registerDataIpc('vectrail:discard-recovery', () => {
+    store.discardLatestRecoverySnapshot();
     return null;
   });
-  ipcMain.handle('vectrail:relink-asset-dialog', async (_e, assetID: string) => {
+  registerDataIpc('vectrail:relink-asset-dialog', async (_e, assetID: string) => {
     if (!mainWindow) return store.snapshot();
     const res = await dialog.showOpenDialog(mainWindow, {
       title: 'Locate Missing Media File',
@@ -813,14 +898,14 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     }
     return store.snapshot();
   });
-  ipcMain.handle('vectrail:relink-asset', async (_e, assetID: string, nextPath: string) => {
+  registerDataIpc('vectrail:relink-asset', async (_e, assetID: string, nextPath: string) => {
     await store.relinkAsset(assetID, nextPath);
     return store.snapshot();
   });
-  ipcMain.handle('vectrail:get-recents', () => getRecentProjects());
-  ipcMain.handle('vectrail:get-recent-cards', () => projectWorkspaces.list(getRecentProjects()));
-  ipcMain.handle('vectrail:clear-recents', () => clearRecentProjects());
-  ipcMain.handle('vectrail:save-dialog', async (_e, saveAs = false) => {
+  registerDataIpc('vectrail:get-recents', () => getRecentProjects());
+  registerDataIpc('vectrail:get-recent-cards', () => projectWorkspaces.list(getRecentProjects()));
+  registerDataIpc('vectrail:clear-recents', () => clearRecentProjects());
+  registerDataIpc('vectrail:save-dialog', async (_e, saveAs = false) => {
     if (!mainWindow) return store.snapshot();
     if (!saveAs && store.filePath) {
       store.saveToFile();
@@ -836,12 +921,12 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     }
     return store.snapshot();
   });
-  ipcMain.handle('vectrail:new-project', () => {
+  registerDataIpc('vectrail:new-project', () => {
     assertProjectIdle(true);
     store.newProject();
     return store.snapshot();
   });
-  ipcMain.handle('vectrail:pick-cube', async () => {
+  registerDataIpc('vectrail:pick-cube', async () => {
     if (!mainWindow) return undefined;
     const res = await dialog.showOpenDialog(mainWindow, {
       title: 'Choose 3D LUT (.cube)',
@@ -850,14 +935,14 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     });
     return res.canceled ? undefined : res.filePaths[0];
   });
-  ipcMain.handle('vectrail:read-text', (_e, filePath: string) => {
+  registerDataIpc('vectrail:read-text', (_e, filePath: string) => {
     try {
       return fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : undefined;
     } catch {
       return undefined;
     }
   });
-  ipcMain.handle('vectrail:start-export', async (_e, settings: ExportSettings) => {
+  registerDataIpc('vectrail:start-export', async (_e, settings: ExportSettings) => {
     if (!mainWindow) return;
     const ext = settings.format === 'audio' ? 'wav' : 'mp4';
     const size = computeExportRenderSize(store.project, settings.shape, settings.height);
@@ -873,10 +958,10 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     if (res.canceled || !res.filePath) return;
     void store.exports.startExport(store.project, settings, res.filePath, store.transcripts, store.waveforms);
   });
-  ipcMain.handle('vectrail:cancel-export', (_e, id: string) => {
+  registerDataIpc('vectrail:cancel-export', (_e, id: string) => {
     store.exports.cancel(id);
   });
-  ipcMain.handle('vectrail:export-nle', async (_e, format: 'fcpxml' | 'jianying', name?: string) => {
+  registerDataIpc('vectrail:export-nle', async (_e, format: 'fcpxml' | 'jianying', name?: string) => {
     if (!mainWindow) return { canceled: true };
     const title = (name || store.title || 'Vectrail-Project').replace(/[\\/:*?"<>|]/g, '-').trim() || 'Vectrail-Project';
     const defaultDir = store.filePath ? path.dirname(store.filePath) : path.join(os.homedir(), 'Videos');
@@ -899,7 +984,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     const out = exportJianyingDraft(store.project, title, path.join(res.filePaths[0], `${title}-draft`), store.transcripts);
     return { canceled: false, path: out.dir };
   });
-  ipcMain.handle('vectrail:export-captions', async (_e, format: 'srt' | 'ass', name?: string) => {
+  registerDataIpc('vectrail:export-captions', async (_e, format: 'srt' | 'ass', name?: string) => {
     if (!mainWindow) return { canceled: true };
     const blocks = buildCaptionBlocks(store.project, store.transcripts);
     if (!blocks.length) throw new Error('No caption blocks found. Transcribe and enable captions first.');
@@ -922,7 +1007,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     fs.writeFileSync(res.filePath, content, 'utf8');
     return { canceled: false, path: res.filePath };
   });
-  ipcMain.handle(
+  registerDataIpc(
     'vectrail:find-highlights',
     async (event, assetID: string, options?: { minDuration?: number; maxDuration?: number; maxClips?: number; preferCloud?:boolean }) => {
       if (!pluginManager.isEnabled(highlightClipperPlugin.id)) {
@@ -941,11 +1026,11 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
       return highlightClipperPlugin.extractHighlightsCloudFirst(assetID, options);
     }
   );
-  ipcMain.handle('vectrail:highlight-transcribe-local', (_e, assetID:string)=>{
+  registerDataIpc('vectrail:highlight-transcribe-local', (_e, assetID:string)=>{
     if(!pluginManager.isEnabled(highlightClipperPlugin.id)) throw new Error('Highlight Clipper plugin is disabled.');
     return store.transcribeAsset(assetID,'auto',{localOnly:true});
   });
-  ipcMain.handle('vectrail:highlight-transcribe-cloud', async(event,assetID:string)=>{
+  registerDataIpc('vectrail:highlight-transcribe-cloud', async(event,assetID:string)=>{
     if(!pluginManager.isEnabled(highlightClipperPlugin.id))throw new Error('Highlight Clipper plugin is disabled.');
     if(!mainWindow||event.sender!==mainWindow.webContents||event.senderFrame!==mainWindow.webContents.mainFrame)throw new Error('Cloud transcription requires confirmation in the visible editor.');
     const cfg=getCloudAiConfig(); const projectBefore=store.project;
@@ -957,17 +1042,17 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     if(!pluginManager.isEnabled(highlightClipperPlugin.id))throw new Error('Highlight Clipper plugin is disabled.');
     return highlightClipperPlugin.transcribeCloud(assetID);
   });
-  ipcMain.handle('vectrail:highlight-cancel-cloud', ()=>highlightClipperPlugin.cancelCloud());
-  ipcMain.handle(
+  registerDataIpc('vectrail:highlight-cancel-cloud', ()=>highlightClipperPlugin.cancelCloud());
+  registerDataIpc(
     'vectrail:detect-speech-cuts',
     async (
       _e,
       options?: { removeSilence?: boolean; removeFillers?: boolean; removeRetakes?: boolean; minGapSec?: number }
     ) => detectSpeechCutsCloudFirst(store.project, store.transcripts, { ...options, preferCloud: true })
   );
-  ipcMain.handle('vectrail:voice-dubbing-status',()=>voiceDubbingPlugin.getStatus());
-  ipcMain.handle('vectrail:voice-dubbing-cancel',()=>voiceDubbingPlugin.cancel());
-  ipcMain.handle(
+  registerDataIpc('vectrail:voice-dubbing-status',()=>voiceDubbingPlugin.getStatus());
+  registerDataIpc('vectrail:voice-dubbing-cancel',()=>voiceDubbingPlugin.cancel());
+  registerDataIpc(
     'vectrail:generate-voiceover',
     async (
       _e,
@@ -988,7 +1073,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
       return voiceDubbingPlugin.generateVoiceover(req);
     }
   );
-  ipcMain.handle(
+  registerDataIpc(
     'vectrail:translate-captions',
     async (
       _e,
@@ -1000,7 +1085,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
       return voiceDubbingPlugin.translateProjectCaptions(req);
     }
   );
-  ipcMain.handle(
+  registerDataIpc(
     'vectrail:insert-highlights',
     (
       _e,
@@ -1014,30 +1099,30 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
       return highlightClipperPlugin.insertHighlightsToTimeline(assetID, segments, options);
     }
   );
-  ipcMain.handle('vectrail:rembg-status', () => rembgPlugin.getStatus());
-  ipcMain.handle('vectrail:rembg-install', () => {
+  registerDataIpc('vectrail:rembg-status', () => rembgPlugin.getStatus());
+  registerDataIpc('vectrail:rembg-install', () => {
     if (!pluginManager.isEnabled(rembgPlugin.id)) {
       throw new Error('AI Cutout (rembg) plugin is disabled.');
     }
     return rembgPlugin.installRuntime();
   });
-  ipcMain.handle('vectrail:rembg-prepare-model', (_e, model:RembgModel) => {
+  registerDataIpc('vectrail:rembg-prepare-model', (_e, model:RembgModel) => {
     if (!pluginManager.isEnabled(rembgPlugin.id)) throw new Error('AI Cutout (rembg) plugin is disabled.');
     return rembgPlugin.prepareModel(model);
   });
-  ipcMain.handle('vectrail:rembg-cancel', () => rembgPlugin.cancel());
-  ipcMain.handle('vectrail:rembg-cutout', (_e, req: RembgCutoutRequest) => {
+  registerDataIpc('vectrail:rembg-cancel', () => rembgPlugin.cancel());
+  registerDataIpc('vectrail:rembg-cutout', (_e, req: RembgCutoutRequest) => {
     if (!pluginManager.isEnabled(rembgPlugin.id)) {
       throw new Error('AI Cutout (rembg) plugin is disabled.');
     }
     return rembgPlugin.removeBackground(req);
   });
-  ipcMain.handle('vectrail:mcp-status', () => getMcpStatus());
-  ipcMain.handle('vectrail:mcp-enabled', (_e, enabled: boolean) => {
+  registerDataIpc('vectrail:mcp-status', () => getMcpStatus());
+  registerDataIpc('vectrail:mcp-enabled', (_e, enabled: boolean) => {
     mcpServer.setEnabled(enabled);
     return getMcpStatus();
   });
-  ipcMain.handle(
+  registerDataIpc(
     'vectrail:run-magic',
     (
       _e,
@@ -1059,47 +1144,47 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
         },
       })
   );
-  ipcMain.handle('vectrail:cancel-magic', (_e, runId?: string) => cancelMagicRun(runId));
-  ipcMain.handle('vectrail:commit-magic', (_e, nextProject: Project, prompt?: string, tab?: string) => {
+  registerDataIpc('vectrail:cancel-magic', (_e, runId?: string) => cancelMagicRun(runId));
+  registerDataIpc('vectrail:commit-magic', (_e, nextProject: Project, prompt?: string, tab?: string) => {
     store.commitMagicProject(nextProject, prompt, tab);
     return store.snapshot();
   });
-  ipcMain.handle('vectrail:get-magic-animated', () => getMagicAnimated());
-  ipcMain.handle('vectrail:set-magic-animated', (_e, enabled: boolean) => setMagicAnimated(enabled));
-  ipcMain.handle('vectrail:agent-discover-provider', (_e, provider: AgentProviderId, forceRefresh = false) =>
+  registerDataIpc('vectrail:get-magic-animated', () => getMagicAnimated());
+  registerDataIpc('vectrail:set-magic-animated', (_e, enabled: boolean) => setMagicAnimated(enabled));
+  registerDataIpc('vectrail:agent-discover-provider', (_e, provider: AgentProviderId, forceRefresh = false) =>
     agentManager.discoverProvider(provider, forceRefresh)
   );
-  ipcMain.handle('vectrail:agent-discover-all', (_e, forceRefresh = false) =>
+  registerDataIpc('vectrail:agent-discover-all', (_e, forceRefresh = false) =>
     agentManager.discoverAllProviders(forceRefresh)
   );
-  ipcMain.handle('vectrail:agent-get-connector-state', () => ({
+  registerDataIpc('vectrail:agent-get-connector-state', () => ({
     enabled: agentConnectorPlugin.isEnabled(),
     pluginId: agentConnectorPlugin.id,
     providers: agentConnectorPlugin.runtimeMeta(),
   }));
-  ipcMain.handle('vectrail:agent-get-model-catalog', () => agentConnectorPlugin.catalog());
-  ipcMain.handle('vectrail:agent-test-model', (_e, provider: AgentProviderId, model?: string, effort?: string) =>
+  registerDataIpc('vectrail:agent-get-model-catalog', () => agentConnectorPlugin.catalog());
+  registerDataIpc('vectrail:agent-test-model', (_e, provider: AgentProviderId, model?: string, effort?: string) =>
     agentConnectorPlugin.testModel(provider, model, effort)
   );
-  ipcMain.handle('vectrail:agent-list-sessions', (_e, projectOnly = false) =>
+  registerDataIpc('vectrail:agent-list-sessions', (_e, projectOnly = false) =>
     agentManager.listSessions(projectOnly)
   );
-  ipcMain.handle('vectrail:agent-get-session', (_e, sessionId: string) =>
+  registerDataIpc('vectrail:agent-get-session', (_e, sessionId: string) =>
     agentManager.getSession(sessionId)
   );
-  ipcMain.handle('vectrail:agent-create-session', (_e, provider: AgentProviderId, model?: string, effort?: string) =>
+  registerDataIpc('vectrail:agent-create-session', (_e, provider: AgentProviderId, model?: string, effort?: string) =>
     agentManager.createSession(provider, model, effort)
   );
-  ipcMain.handle('vectrail:agent-delete-session', (_e, sessionId: string) =>
+  registerDataIpc('vectrail:agent-delete-session', (_e, sessionId: string) =>
     agentManager.deleteSession(sessionId)
   );
-  ipcMain.handle('vectrail:agent-send-turn', (_e, input: AgentSendTurnInput) => {
+  registerDataIpc('vectrail:agent-send-turn', (_e, input: AgentSendTurnInput) => {
     assertNoWorkbench();return agentManager.sendTurn(input);
   });
   // Safe entry point for a future homepage UI. Only the visible editor may
   // call; a single confirmation authorizes at most the selected two turns
   // and the explicitly selected workspace create/brief scope, no fallback.
-  const registerWorkbench=(name:string,handler:(...args:any[])=>unknown)=>ipcMain.handle('vectrail:workbench-'+name,(event,...args)=>{
+  const registerWorkbench=(name:string,handler:(...args:any[])=>unknown)=>registerDataIpc('vectrail:workbench-'+name,(event,...args)=>{
     if(!mainWindow||event.sender!==mainWindow.webContents||event.senderFrame!==mainWindow.webContents.mainFrame)throw Error('Only editor may control Workbench');
     return handler(...args);
   });
@@ -1109,27 +1194,33 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   registerWorkbench('get-active',()=>getWorkbench().getActive());
   registerWorkbench('get-draft-preview',(taskId:string)=>getWorkbench().getDraftPreview(taskId));
   registerWorkbench('get-task',(id:string)=>getWorkbench().getTask(id));
-  registerWorkbench('send',async(input:WorkbenchInput)=>{
-    if(!input||typeof input.sessionId!=='string'||typeof input.prompt!=='string'||!input.prompt.trim()||input.prompt.length>8000||
-      (input.selectedWorkspaceId!==undefined&&typeof input.selectedWorkspaceId!=='string')||
-      typeof input.allowCreate!=='boolean'||typeof input.allowBrief!=='boolean'||typeof input.allowHandoff!=='boolean'||(input.allowReferenceImport!==undefined&&typeof input.allowReferenceImport!=='boolean'))throw Error('Invalid workbench request');
-    if(input.allowReferenceImport&&(!input.selectedWorkspaceId||!extractUserSourceUrls(input.prompt).length))throw Error('Reference import requires selected project and the literal HTTPS URL.');
-    if(specialistWorkbench?.isBusy())throw Error('Finish specialist workbench first');
-    const wb=getWorkbench(),home=wb.getHomeSession(input.sessionId);
-    if(!home||wb.isBusy())throw Error('Workbench is unavailable or busy.');
-    const workspaceName=input.selectedWorkspaceId?projectWorkspaces.resolveProject(input.selectedWorkspaceId).displayName:input.allowCreate?'One new project in the default Vectrail workspace directory':'No selected project';
-    const detail=['Model: '+home.binding.model,'Project: '+workspaceName,input.allowBrief?'Allow one new brief file.':'Do not write a brief.',input.allowHandoff?'Allow one follow-up project Agent turn on this same provider.':'Home turn only.',input.allowReferenceImport?'Reference URL may be imported only after an independent exact-network authorization.':'Reference import not enabled.','No model fallback.','Request: '+input.prompt.slice(0,500)].join('\n');
-    const decided=await dialog.showMessageBox(mainWindow!,{type:'question',buttons:['Cancel','Continue'],defaultId:0,cancelId:0,title:'Run Workbench request',message:'Run the selected Agent? This may use model credits.',detail});
-    if(decided.response!==1)return {ok:false,homeSessionId:home.id,summary:'User declined the workbench turn.',state:'cancelled'};
-    return wb.run(input);
+  registerWorkbench('get-linked-project-session',(homeId:string,workspaceId:string)=>getWorkbench().getLinkedProjectSession(homeId,workspaceId));
+  const getWorkbenchPermissions=()=>workbenchPermissions??=new WorkbenchPermissionGate({
+    getHome:id=>getWorkbench().getHomeSession(id),
+    assertBinding:binding=>{bindNativeProvider(undefined,binding);},
+    resolveWorkspace:id=>projectWorkspaces.resolveProject(id),
+    isIdle:()=>workbenchHostIdle()&&!getWorkbench().isBusy()&&!specialistWorkbench?.isBusy(),
+    approve:async card=>{
+      if(!mainWindow||mainWindow.isDestroyed()||!mainWindow.isVisible())return false;
+      const labels={create:'仅新建一个项目（不写稿、不剪辑）',brief:'仅在指定项目新建一份简稿（不启动剪辑）',handoff:'仅交给指定项目导演执行一个剪辑回合（草稿需审阅）','reference-import':'仅导入本轮明确提供的链接（解析与下载另行确认）'};
+      const detail=['操作：'+labels[card.scope],'供应商：'+card.providerId,'模型：'+card.model,'范围：'+(card.projectName??'默认项目目录中的一个新项目'),
+        '最多 '+card.maxTurns+' 个模型回合；每回合可能包含多次工具请求，实际计费以供应商为准。','不切换供应商，不自动重试。','请求：'+card.prompt].join('\n');
+      const result=await dialog.showMessageBox(mainWindow,{type:'question',title:'确认工作台操作',message:labels[card.scope],detail,buttons:['取消','确认本次范围'],defaultId:0,cancelId:0});
+      return result.response===1;
+    },
+    run:input=>getWorkbench().run(input)
+  });
+  registerWorkbench('send',(input:WorkbenchRequest)=>{
+    if(input?.mode==='reference-import'&&(typeof input.prompt!=='string'||!extractUserSourceUrls(input.prompt).length))throw Error('请输入本轮明确授权的 HTTPS 链接');
+    return getWorkbenchPermissions().submit(input);
   });
   registerWorkbench('review',(taskId:string,decision:'commit'|'discard')=>{if(decision!=='commit'&&decision!=='discard')throw Error('Invalid review decision');return getWorkbench().review(taskId,decision);});
-  registerWorkbench('stop',(sessionId:string)=>getWorkbench().stop(sessionId));
+  registerWorkbench('stop',(sessionId:string)=>workbenchPermissions?.revoke(sessionId)||getWorkbench().stop(sessionId));
   // Separate opt-in specialist group; regular project Agent turns do not launch
   // these roles. Shares the same main process resource lease.
   const getSpecialists=()=>{
     if(specialistWorkbench)return specialistWorkbench;
-    const idle=()=>workbenchHostIdle()&&!workbench?.isBusy();
+    const idle=()=>workbenchHostIdle()&&!workbench?.isBusy()&&!workbenchPermissions?.isPending();
     specialistWorkbench=new SpecialistWorkbench(store,projectWorkspaces,agentManager,{
       isIdle:idle,
       acquire:()=>{if(!idle())throw Error('Another edit is active');workbenchLease=true;return()=>{workbenchLease=false;};},
@@ -1137,7 +1228,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
         if(!mainWindow||mainWindow.isDestroyed()||!mainWindow.isVisible())return false;
         const target=projectWorkspaces.resolveProject(input.workspaceId);
         const choice=await dialog.showMessageBox(mainWindow,{type:'warning',title:'Run specialist group',message:'Authorize the selected role agents on this provider?',defaultId:0,cancelId:0,buttons:['Cancel','Run selected roles'],
-          detail:['Project: '+target.displayName,'Provider: '+binding.providerId,'Model: '+binding.model,'Roles: '+input.roles.join(', '),
+          detail:['Project: '+target.displayName,'Provider: '+binding.providerId,'Model: '+binding.model,'Roles: '+input.roles.join(', '),input.directorSessionId?'Director conversation: '+input.directorSessionId:'Explicit manual specialist group',
             'Approved clips: '+input.clipIds.length+'; approved assets: '+input.assetIds.length,
             input.userBrief?'User request (sent to selected roles; do not include secrets): '+input.userBrief.slice(0,280)+(input.userBrief.length>280?'…':''):'No additional user request.',
             'Maximum workers: '+input.maxParallel+'; total specialist attempts: '+input.maxTasks,
@@ -1149,7 +1240,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     specialistWorkbench.onEvent(event=>{if(mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('vectrail:specialist-event',event);});
     return specialistWorkbench;
   };
-  const registerSpecialist=(name:string,handler:(...args:any[])=>unknown)=>ipcMain.handle('vectrail:specialist-'+name,(event,...args)=>{
+  const registerSpecialist=(name:string,handler:(...args:any[])=>unknown)=>registerDataIpc('vectrail:specialist-'+name,(event,...args)=>{
     if(!mainWindow||event.sender!==mainWindow.webContents||event.senderFrame!==mainWindow.webContents.mainFrame)throw Error('Only editor may control specialist group');
     return handler(...args);
   });
@@ -1169,47 +1260,47 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     return sw.review(groupId,planId,revision,decision);
   });
 
-  ipcMain.handle('vectrail:agent-cancel-run', (_e, sessionId?: string) =>
+  registerDataIpc('vectrail:agent-cancel-run', (_e, sessionId?: string) =>
     agentManager.cancelActiveRun(sessionId)
   );
-  ipcMain.handle(
+  registerDataIpc(
     'vectrail:agent-resolve-approval',
     (_e, sessionId: string, requestId: string, decision: AgentApprovalDecision) =>
       agentManager.resolveApproval(sessionId, requestId, decision)
   );
-  ipcMain.handle('vectrail:agent-commit-draft', (_e, sessionId: string) => {assertNoWorkbench();return {...agentManager.commitDraft(sessionId),snapshot:store.snapshot()};});
-  ipcMain.handle('vectrail:agent-discard-draft', (_e, sessionId: string) => {assertNoWorkbench();return {...agentManager.discardDraft(sessionId),snapshot:store.snapshot()};});
-  ipcMain.handle('vectrail:auto-edit', async () => {
+  registerDataIpc('vectrail:agent-commit-draft', (_e, sessionId: string) => {assertNoWorkbench();return {...agentManager.commitDraft(sessionId),snapshot:store.snapshot()};});
+  registerDataIpc('vectrail:agent-discard-draft', (_e, sessionId: string) => {assertNoWorkbench();return {...agentManager.discardDraft(sessionId),snapshot:store.snapshot()};});
+  registerDataIpc('vectrail:auto-edit', async () => {
     assertNoWorkbench();
     await callMCPTool('auto_edit', {}, store, 'Vectrail');
   });
-  ipcMain.handle('vectrail:transcribe-asset', async (_e, assetID: string, language?: string) => {
+  registerDataIpc('vectrail:transcribe-asset', async (_e, assetID: string, language?: string) => {
     return store.transcribeAsset(assetID, language);
   });
-  ipcMain.handle('vectrail:whisper-status', async (): Promise<WhisperStatus> => {
+  registerDataIpc('vectrail:whisper-status', async (): Promise<WhisperStatus> => {
     return getWhisperStatus();
   });
-  ipcMain.handle('vectrail:download-whisper', async (_e, size: 'tiny' | 'base' = 'tiny') => {
+  registerDataIpc('vectrail:download-whisper', async (_e, size: 'tiny' | 'base' = 'tiny') => {
     return downloadWhisperModel(size);
   });
-  ipcMain.handle('vectrail:ffmpeg-status', async (): Promise<FfmpegStatus> => {
+  registerDataIpc('vectrail:ffmpeg-status', async (): Promise<FfmpegStatus> => {
     return getFfmpegStatus();
   });
-  ipcMain.handle('vectrail:install-ffmpeg', async () => {
+  registerDataIpc('vectrail:install-ffmpeg', async () => {
     return installFfmpegWithWinget();
   });
-  ipcMain.handle('vectrail:deps-doctor', () => dependencyManager.runDoctor());
-  ipcMain.handle('vectrail:deps-probe-speed', () => dependencyManager.probeSourcesSpeed());
-  ipcMain.handle('vectrail:deps-install', (_e, sourceId: DependencySourceId) =>
+  registerDataIpc('vectrail:deps-doctor', () => dependencyManager.runDoctor());
+  registerDataIpc('vectrail:deps-probe-speed', () => dependencyManager.probeSourcesSpeed());
+  registerDataIpc('vectrail:deps-install', (_e, sourceId: DependencySourceId) =>
     dependencyManager.installFromSource(sourceId, (ev) => {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('vectrail:deps-progress', ev);
       }
     })
   );
-  ipcMain.handle('vectrail:deps-cancel', () => dependencyManager.cancelInstall());
-  ipcMain.handle('vectrail:deps-use-system', () => dependencyManager.useSystemFfmpeg());
-  ipcMain.handle('vectrail:deps-import-offline', async (_e, localPath?: string) => {
+  registerDataIpc('vectrail:deps-cancel', () => dependencyManager.cancelInstall());
+  registerDataIpc('vectrail:deps-use-system', () => dependencyManager.useSystemFfmpeg());
+  registerDataIpc('vectrail:deps-import-offline', async (_e, localPath?: string) => {
     let chosen = localPath;
     if (!chosen) {
       if (!mainWindow) return null;
@@ -1230,7 +1321,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
       }
     });
   });
-  ipcMain.handle('vectrail:deps-import-offline-dir', async () => {
+  registerDataIpc('vectrail:deps-import-offline-dir', async () => {
     if (!mainWindow) return null;
     const res = await dialog.showOpenDialog(mainWindow, {
       title: 'Select Folder Containing ffmpeg & ffprobe',
@@ -1243,8 +1334,18 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
       }
     });
   });
-  ipcMain.handle('vectrail:get-shortcuts', () => loadSavedShortcuts());
-  ipcMain.handle('vectrail:save-shortcuts', (_e, map: Record<string, string>) => {
+  // Main renderer only, fixed harmless preference keys. Sync read once at
+  // renderer boot and sync flush on unload; ordinary batched writes are async.
+  const trustedPreferences=(event:Electron.IpcMainEvent|Electron.IpcMainInvokeEvent)=>!!mainWindow&&!mainWindow.isDestroyed()&&event.sender===mainWindow.webContents&&event.senderFrame===mainWindow.webContents.mainFrame;
+  registerDataEvent('vectrail:ui-preferences-read',event=>{
+    event.returnValue=trustedPreferences(event)?readUiPreferences():{ok:false,message:'Preference access denied.'};
+  });
+  registerDataIpc('vectrail:ui-preferences-patch',(event,patch:unknown)=>trustedPreferences(event)?patchUiPreferences(patch):{ok:false,message:'Preference access denied.'});
+  registerDataEvent('vectrail:ui-preferences-flush',(event,patch:unknown)=>{
+    event.returnValue=trustedPreferences(event)?patchUiPreferences(patch):{ok:false,message:'Preference access denied.'};
+  });
+  registerDataIpc('vectrail:get-shortcuts', () => loadSavedShortcuts());
+  registerDataIpc('vectrail:save-shortcuts', (_e, map: Record<string, string>) => {
     saveShortcutsConfig(map);
     return loadSavedShortcuts();
   });
@@ -1257,20 +1358,20 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     ...cfg, apiKeyConfigured: Boolean(cfg.apiKey), asrApiKeyConfigured: Boolean(cfg.asrApiKey),
     apiKey: '', asrApiKey: '',
   });
-  ipcMain.handle('vectrail:get-cloud-ai', () => redactCloud(getCloudAiConfig()));
-  ipcMain.handle('vectrail:provider-list', () => listProviders());
-  ipcMain.handle('vectrail:provider-models', (e,draft:ProviderDraft,requestId:string) => {
+  registerDataIpc('vectrail:get-cloud-ai', () => redactCloud(getCloudAiConfig()));
+  registerDataIpc('vectrail:provider-list', () => listProviders());
+  registerDataIpc('vectrail:provider-models', (e,draft:ProviderDraft,requestId:string) => {
     if(!mainWindow||e.sender!==mainWindow.webContents||e.senderFrame!==mainWindow.webContents.mainFrame) throw Error('Only the editor can request model catalogs.');
     return listProviderModels(draft,requestId);
   });
-  ipcMain.handle('vectrail:provider-models-cancel', (e,requestId:string) => {
+  registerDataIpc('vectrail:provider-models-cancel', (e,requestId:string) => {
     if(!mainWindow||e.sender!==mainWindow.webContents||e.senderFrame!==mainWindow.webContents.mainFrame) throw Error('Only the editor can cancel model catalogs.');
     return cancelProviderModels(requestId);
   });
-  ipcMain.handle('vectrail:provider-save', (_e, draft: ProviderDraft) => saveProvider(draft));
-  ipcMain.handle('vectrail:provider-delete', (_e, id: string) => deleteProvider(id));
-  ipcMain.handle('vectrail:provider-select', (_e, id: string, model: string) => selectProvider(id, model));
-  ipcMain.handle('vectrail:provider-test', async (_e, id: string, model: string) => {
+  registerDataIpc('vectrail:provider-save', (_e, draft: ProviderDraft) => saveProvider(draft));
+  registerDataIpc('vectrail:provider-delete', (_e, id: string) => deleteProvider(id));
+  registerDataIpc('vectrail:provider-select', (_e, id: string, model: string) => selectProvider(id, model));
+  registerDataIpc('vectrail:provider-test', async (_e, id: string, model: string) => {
     const binding = bindNativeProvider(providerModelOptionId(id, model));
     const lease = acquireNativeProvider(binding);
     try {
@@ -1280,20 +1381,20 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
       return { ok: result.ok, message: result.ok ? 'Native function calling verified.' : 'Connection or function-calling test failed.' };
     } finally { lease.release(); }
   });
-  ipcMain.handle('vectrail:save-cloud-ai', (_e, cfg: Partial<CloudAiConfig>) => redactCloud(saveCloudAiConfig({ asrProvider: cfg.asrProvider, asrModel: cfg.asrModel, asrBaseUrl: cfg.asrBaseUrl, asrApiKey: cfg.asrApiKey })));
-  ipcMain.handle('vectrail:test-cloud-ai', () => { throw new Error('Use the explicit Native Agent provider connection test.'); });
-  ipcMain.handle('vectrail:get-auto-save', () => getAutoSaveEnabled());
-  ipcMain.handle('vectrail:set-auto-save', (_e, enabled: boolean) => setAutoSaveEnabled(enabled));
-  ipcMain.handle('vectrail:check-updates', () => checkForAppUpdates(app.getVersion()));
-  ipcMain.handle('vectrail:open-external', (_e, url: string) => {
+  registerDataIpc('vectrail:save-cloud-ai', (_e, cfg: Partial<CloudAiConfig>) => redactCloud(saveCloudAiConfig({ asrProvider: cfg.asrProvider, asrModel: cfg.asrModel, asrBaseUrl: cfg.asrBaseUrl, asrApiKey: cfg.asrApiKey })));
+  registerDataIpc('vectrail:test-cloud-ai', () => { throw new Error('Use the explicit Native Agent provider connection test.'); });
+  registerDataIpc('vectrail:get-auto-save', () => getAutoSaveEnabled());
+  registerDataIpc('vectrail:set-auto-save', (_e, enabled: boolean) => setAutoSaveEnabled(enabled));
+  registerDataIpc('vectrail:check-updates', () => checkForAppUpdates(app.getVersion()));
+  registerDataIpc('vectrail:open-external', (_e, url: string) => {
     if (url.startsWith('https://')) void shell.openExternal(url);
   });
-  ipcMain.handle('vectrail:list-plugins', () => pluginManager.list());
-  ipcMain.handle('vectrail:set-plugin-enabled', (_e, pluginId: string, enabled: boolean) =>
+  registerDataIpc('vectrail:list-plugins', () => pluginManager.list());
+  registerDataIpc('vectrail:set-plugin-enabled', (_e, pluginId: string, enabled: boolean) =>
     pluginManager.setEnabled(pluginId, enabled)
   );
   // Device reads / LAN listening require the visible editor's explicit UI invocation.
-  const registerIos = (name:string,handler:(...args:any[])=>unknown)=>ipcMain.handle('vectrail:ios-'+name,(event,...args)=>{
+  const registerIos = (name:string,handler:(...args:any[])=>unknown)=>registerDataIpc('vectrail:ios-'+name,(event,...args)=>{
     if(!mainWindow||event.sender!==mainWindow.webContents||event.senderFrame!==mainWindow.webContents.mainFrame)throw new Error('Only the editor may control device import');
     return handler(...args);
   });
@@ -1318,24 +1419,24 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     if(!res.canceled&&res.filePaths[0])return iosImport.startNekodrop(res.filePaths[0]);
     return iosImport.snapshot();
   });
-  ipcMain.handle('vectrail:dji-get-state', () => djiPlugin.snapshot());
-  ipcMain.handle('vectrail:dji-refresh-env', () => djiPlugin.refreshEnvironment());
-  ipcMain.handle('vectrail:dji-install-bleak', () => djiPlugin.installBleakDependency());
-  ipcMain.handle('vectrail:dji-scan', (_e, includeSimulated = false) => djiPlugin.scanCameras(includeSimulated));
-  ipcMain.handle('vectrail:dji-connect', (_e, cameraId: string) => djiPlugin.connectCamera(cameraId));
-  ipcMain.handle('vectrail:dji-connect-wifi', (_e, port = 9004, cameraIp = '192.168.2.1') =>
+  registerDataIpc('vectrail:dji-get-state', () => djiPlugin.snapshot());
+  registerDataIpc('vectrail:dji-refresh-env', () => djiPlugin.refreshEnvironment());
+  registerDataIpc('vectrail:dji-install-bleak', () => djiPlugin.installBleakDependency());
+  registerDataIpc('vectrail:dji-scan', (_e, includeSimulated = false) => djiPlugin.scanCameras(includeSimulated));
+  registerDataIpc('vectrail:dji-connect', (_e, cameraId: string) => djiPlugin.connectCamera(cameraId));
+  registerDataIpc('vectrail:dji-connect-wifi', (_e, port = 9004, cameraIp = '192.168.2.1') =>
     djiPlugin.connectDirectWifi(port, cameraIp)
   );
-  ipcMain.handle('vectrail:dji-refresh-media', () => djiPlugin.refreshMedia());
-  ipcMain.handle('vectrail:dji-disconnect', () => djiPlugin.disconnectCamera());
-  ipcMain.handle('vectrail:dji-enqueue-downloads', (_e, mediaIds: string[]) => djiPlugin.enqueueDownloads(mediaIds));
-  ipcMain.handle('vectrail:dji-cancel-download', (_e, taskId: string) => djiPlugin.cancelDownload(taskId));
-  ipcMain.handle('vectrail:dji-retry-download', (_e, taskId: string) => djiPlugin.retryDownload(taskId));
-  ipcMain.handle('vectrail:dji-clear-downloads', () => djiPlugin.clearFinishedDownloads());
-  ipcMain.handle('vectrail:dji-update-settings', (_e, patch: Partial<DjiPluginSettings>) =>
+  registerDataIpc('vectrail:dji-refresh-media', () => djiPlugin.refreshMedia());
+  registerDataIpc('vectrail:dji-disconnect', () => djiPlugin.disconnectCamera());
+  registerDataIpc('vectrail:dji-enqueue-downloads', (_e, mediaIds: string[]) => djiPlugin.enqueueDownloads(mediaIds));
+  registerDataIpc('vectrail:dji-cancel-download', (_e, taskId: string) => djiPlugin.cancelDownload(taskId));
+  registerDataIpc('vectrail:dji-retry-download', (_e, taskId: string) => djiPlugin.retryDownload(taskId));
+  registerDataIpc('vectrail:dji-clear-downloads', () => djiPlugin.clearFinishedDownloads());
+  registerDataIpc('vectrail:dji-update-settings', (_e, patch: Partial<DjiPluginSettings>) =>
     djiPlugin.updateSettings(patch)
   );
-  ipcMain.handle('vectrail:dji-pick-download-dir', async () => {
+  registerDataIpc('vectrail:dji-pick-download-dir', async () => {
     if (!mainWindow) return djiPlugin.snapshot();
     const res = await dialog.showOpenDialog(mainWindow, {
       title: 'Choose DJI Download Directory',
@@ -1347,37 +1448,37 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     }
     return djiPlugin.snapshot();
   });
-  ipcMain.handle('vectrail:dji-list-usb', () => djiPlugin.listUsbVolumes());
-  ipcMain.handle('vectrail:dji-import-usb', (_e, fileIds: string[]) => djiPlugin.importUsbFiles(fileIds));
-  ipcMain.handle('vectrail:dji-cancel-usb', (_e, taskId: string) => djiPlugin.cancelUsbImport(taskId));
-  ipcMain.handle('vectrail:dji-clear-usb', () => djiPlugin.clearFinishedUsbImports());
-  ipcMain.handle('vectrail:media-import-health', () => mediaImportPlugin.healthCheck());
-  ipcMain.handle('vectrail:media-import-resolve', (_e, input: string) => mediaImportPlugin.resolveLink(input));
-  ipcMain.handle('vectrail:media-import-resolved', (_e, media: VideoImportMedia, formatId: string) =>
+  registerDataIpc('vectrail:dji-list-usb', () => djiPlugin.listUsbVolumes());
+  registerDataIpc('vectrail:dji-import-usb', (_e, fileIds: string[]) => djiPlugin.importUsbFiles(fileIds));
+  registerDataIpc('vectrail:dji-cancel-usb', (_e, taskId: string) => djiPlugin.cancelUsbImport(taskId));
+  registerDataIpc('vectrail:dji-clear-usb', () => djiPlugin.clearFinishedUsbImports());
+  registerDataIpc('vectrail:media-import-health', () => mediaImportPlugin.healthCheck());
+  registerDataIpc('vectrail:media-import-resolve', (_e, input: string) => mediaImportPlugin.resolveLink(input));
+  registerDataIpc('vectrail:media-import-resolved', (_e, media: VideoImportMedia, formatId: string) =>
     mediaImportPlugin.importResolved(media, formatId)
   );
-  ipcMain.handle('vectrail:media-import-links', (_e, input: string, formatId?: string) =>
+  registerDataIpc('vectrail:media-import-links', (_e, input: string, formatId?: string) =>
     mediaImportPlugin.importLinks(input, formatId)
   );
-  ipcMain.handle('vectrail:media-import-tasks', () => mediaImportPlugin.listTasks());
-  ipcMain.handle('vectrail:media-import-cancel', (_e, taskId: string) => {
+  registerDataIpc('vectrail:media-import-tasks', () => mediaImportPlugin.listTasks());
+  registerDataIpc('vectrail:media-import-cancel', (_e, taskId: string) => {
     mediaImportPlugin.cancelTask(taskId);
     return mediaImportPlugin.listTasks();
   });
-  ipcMain.handle('vectrail:media-import-retry', (_e, taskId: string) => mediaImportPlugin.retryTask(taskId));
-  ipcMain.handle('vectrail:media-import-clear', () => {
+  registerDataIpc('vectrail:media-import-retry', (_e, taskId: string) => mediaImportPlugin.retryTask(taskId));
+  registerDataIpc('vectrail:media-import-clear', () => {
     mediaImportPlugin.clearFinishedTasks();
     return mediaImportPlugin.listTasks();
   });
-  ipcMain.handle('vectrail:media-import-settings-get', () => mediaImportPlugin.getSettings());
-  ipcMain.handle('vectrail:media-import-settings-save', (_e, patch: Partial<MediaImportPluginSettings>) =>
+  registerDataIpc('vectrail:media-import-settings-get', () => mediaImportPlugin.getSettings());
+  registerDataIpc('vectrail:media-import-settings-save', (_e, patch: Partial<MediaImportPluginSettings>) =>
     mediaImportPlugin.saveSettings(patch)
   );
-  ipcMain.handle('vectrail:media-import-logs', () => mediaImportPlugin.getLogs());
-  ipcMain.handle('vectrail:media-import-logs-clear', () => mediaImportPlugin.clearLogs());
-  ipcMain.handle('vectrail:media-import-install-dtk', () => mediaImportPlugin.installDtkDependencies());
-  ipcMain.handle('vectrail:media-import-update-ytdlp', () => mediaImportPlugin.updateYtDlp());
-  ipcMain.handle('vectrail:media-import-pick-cookies', async () => {
+  registerDataIpc('vectrail:media-import-logs', () => mediaImportPlugin.getLogs());
+  registerDataIpc('vectrail:media-import-logs-clear', () => mediaImportPlugin.clearLogs());
+  registerDataIpc('vectrail:media-import-install-dtk', () => mediaImportPlugin.installDtkDependencies());
+  registerDataIpc('vectrail:media-import-update-ytdlp', () => mediaImportPlugin.updateYtDlp());
+  registerDataIpc('vectrail:media-import-pick-cookies', async () => {
     if (!mainWindow) return mediaImportPlugin.getSettings();
     const res = await dialog.showOpenDialog(mainWindow, {
       title: 'Select cookies.txt (Netscape format)',
@@ -1390,7 +1491,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     if (res.canceled || !res.filePaths[0]) return mediaImportPlugin.getSettings();
     return mediaImportPlugin.saveSettings({ cookiesFilePath: res.filePaths[0] });
   });
-  ipcMain.handle('vectrail:media-import-pick-dir', async () => {
+  registerDataIpc('vectrail:media-import-pick-dir', async () => {
     if (!mainWindow) return mediaImportPlugin.getSettings();
     const res = await dialog.showOpenDialog(mainWindow, {
       title: 'Select Media Import Download Folder',
@@ -1399,10 +1500,10 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     if (res.canceled || !res.filePaths[0]) return mediaImportPlugin.getSettings();
     return mediaImportPlugin.saveSettings({ downloadDir: res.filePaths[0] });
   });
-  ipcMain.handle('vectrail:list-user-templates', () => listUserTemplates());
-  ipcMain.handle('vectrail:save-user-template', (_e, raw: unknown) => saveUserTemplate(raw));
-  ipcMain.handle('vectrail:delete-user-template', (_e, id: string) => deleteUserTemplate(id));
-  ipcMain.handle('vectrail:export-user-templates-dialog', async () => {
+  registerDataIpc('vectrail:list-user-templates', () => listUserTemplates());
+  registerDataIpc('vectrail:save-user-template', (_e, raw: unknown) => saveUserTemplate(raw));
+  registerDataIpc('vectrail:delete-user-template', (_e, id: string) => deleteUserTemplate(id));
+  registerDataIpc('vectrail:export-user-templates-dialog', async () => {
     if (!mainWindow) return { canceled: true };
     const templates = listUserTemplates();
     const res = await dialog.showSaveDialog(mainWindow, {
@@ -1418,7 +1519,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     );
     return { canceled: false, filePath: res.filePath };
   });
-  ipcMain.handle('vectrail:import-user-templates-dialog', async () => {
+  registerDataIpc('vectrail:import-user-templates-dialog', async () => {
     if (!mainWindow) return { canceled: true, importedCount: 0, templates: listUserTemplates() };
     const res = await dialog.showOpenDialog(mainWindow, {
       title: 'Import Vectrail Templates',
@@ -1432,33 +1533,33 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     const out = importUserTemplates(parsed);
     return { canceled: false, ...out };
   });
-  ipcMain.handle('vectrail:apply-reference-tutorial-full', (_e, options: ReferenceTutorialFullInput) => applyReferenceTutorialFull(store, options));
-  ipcMain.handle('vectrail:apply-reference-tool', (_e, options: ReferenceToolInput) => applyReferenceTool(store, options));
-  ipcMain.handle('vectrail:preview-reference-sound', (_e, sound: ReferenceSound) => previewReferenceSound(sound));
-  ipcMain.handle('vectrail:apply-zhou-reference', (_e, options: ZhouReferenceOptions) => applyZhouReference(store, options));
-  ipcMain.handle('vectrail:preview-zhou-backdrop', (_e, options: ZhouReferenceOptions) => {
+  registerDataIpc('vectrail:apply-reference-tutorial-full', (_e, options: ReferenceTutorialFullInput) => applyReferenceTutorialFull(store, options));
+  registerDataIpc('vectrail:apply-reference-tool', (_e, options: ReferenceToolInput) => applyReferenceTool(store, options));
+  registerDataIpc('vectrail:preview-reference-sound', (_e, sound: ReferenceSound) => previewReferenceSound(sound));
+  registerDataIpc('vectrail:apply-zhou-reference', (_e, options: ZhouReferenceOptions) => applyZhouReference(store, options));
+  registerDataIpc('vectrail:preview-zhou-backdrop', (_e, options: ZhouReferenceOptions) => {
     const { width, height } = store.project;
     const k = Math.min(1, 480 / Math.max(width, height));
     return previewZhouBackdrop(Math.max(2, Math.round(width * k)), Math.max(2, Math.round(height * k)), options).toString('base64');
   });
-  ipcMain.handle('vectrail:apply-reference-pointer', (_e, options: ReferencePointerOptions) => applyReferencePointer(store, options));
-  ipcMain.handle('vectrail:apply-reference-title', (_e, options: ReferenceTitleOptions) => applyReferenceTitle(store, options));
-  ipcMain.handle('vectrail:preview-reference-grid', (_e, grid: ReferenceGrid, time?: number) => {
+  registerDataIpc('vectrail:apply-reference-pointer', (_e, options: ReferencePointerOptions) => applyReferencePointer(store, options));
+  registerDataIpc('vectrail:apply-reference-title', (_e, options: ReferenceTitleOptions) => applyReferenceTitle(store, options));
+  registerDataIpc('vectrail:preview-reference-grid', (_e, grid: ReferenceGrid, time?: number) => {
     const { width, height } = store.project;
     const k = Math.min(1, 480 / Math.max(width, height));
     return referenceGridPng(Math.max(2, Math.round(width * k)), Math.max(2, Math.round(height * k)), grid, Number.isFinite(time) ? time : 0).toString('base64');
   });
-  ipcMain.handle('vectrail:place-reference-grid', (_e, grid: ReferenceGrid, duration: number, name: string, updateClipId?: string) =>
+  registerDataIpc('vectrail:place-reference-grid', (_e, grid: ReferenceGrid, duration: number, name: string, updateClipId?: string) =>
     placeReferenceGrid(store, grid, duration, typeof name === 'string' ? name : 'Grid',
       typeof updateClipId === 'string' ? updateClipId : undefined));
-  ipcMain.handle('vectrail:preview-open-design-motion', (_e, settings: OpenDesignClipSettings) => previewOpenDesignMotion(store, settings));
-  ipcMain.handle('vectrail:open-design-preview-document', (_e, settings: OpenDesignClipSettings) => openDesignPreviewDocument(store, settings));
-  ipcMain.handle('vectrail:apply-editing-resource', async (_e, args: Record<string, unknown>, zh?:boolean) => {
+  registerDataIpc('vectrail:preview-open-design-motion', (_e, settings: OpenDesignClipSettings) => previewOpenDesignMotion(store, settings));
+  registerDataIpc('vectrail:open-design-preview-document', (_e, settings: OpenDesignClipSettings) => openDesignPreviewDocument(store, settings));
+  registerDataIpc('vectrail:apply-editing-resource', async (_e, args: Record<string, unknown>, zh?:boolean) => {
     const result=await applyEditingResource(store,args,zh===true);
     return {snapshot:store.snapshot(),clipId:result.clip_id};
   });
-  ipcMain.handle('vectrail:render-open-design-motion', (_e, settings: OpenDesignClipSettings, options?: { start?: number; replaceClipId?: string }) => placeOpenDesignMotion(store, settings, options));
-  ipcMain.handle('vectrail:preview-code-motion', async (_e, spec: CodeMotionSpec) => {
+  registerDataIpc('vectrail:render-open-design-motion', (_e, settings: OpenDesignClipSettings, options?: { start?: number; replaceClipId?: string }) => placeOpenDesignMotion(store, settings, options));
+  registerDataIpc('vectrail:preview-code-motion', async (_e, spec: CodeMotionSpec) => {
     const p = store.project;
     return previewCodeMotionFrames({
       ...spec,
@@ -1467,7 +1568,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
       fps: spec.fps ?? p.fps,
     });
   });
-  ipcMain.handle(
+  registerDataIpc(
     'vectrail:render-code-motion',
     async (_e, spec: CodeMotionSpec, options?: { start?: number; trackIndex?: number }) => {
       const p = store.project;
@@ -1504,11 +1605,11 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
       return { snapshot: store.snapshot(), rendered, assetId: asset.id, clipId };
     }
   );
-  ipcMain.on('vectrail:win-minimize', () => mainWindow?.minimize());
-  ipcMain.on('vectrail:win-maximize', () => {
+  registerDataEvent('vectrail:win-minimize', () => mainWindow?.minimize());
+  registerDataEvent('vectrail:win-maximize', () => {
     if (!mainWindow) return;
     if (mainWindow.isMaximized()) mainWindow.unmaximize();
     else mainWindow.maximize();
   });
-  ipcMain.on('vectrail:win-close', () => mainWindow?.close());
+  registerDataEvent('vectrail:win-close', () => mainWindow?.close());
 }

@@ -134,6 +134,8 @@ export class DjiWirelessImportService implements VectrailPlugin {
     this.emit();
   }
 
+  hasPendingWrites():boolean {return Boolean(this.status.connected||this.liveChecking||this.queue.hasPendingWrites()||this.usb.hasPendingWrites());}
+
   snapshot(): DjiPluginStateSnapshot {
     const settings = getDjiPluginSettings();
     const media: DjiRemoteMediaItem[] = this.rawMedia.map((m) => {

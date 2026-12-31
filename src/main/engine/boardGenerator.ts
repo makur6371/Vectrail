@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { getCacheDir } from './ffmpeg';
+import { getDurableDataDir } from './ffmpeg';
 
 export type ExplainerBoardStyle =
   | 'xuan_paper'
@@ -121,7 +121,7 @@ export function ensureExplainerBoardPng(
 ): string {
   const w = Math.max(160, Math.min(3840, Math.round(width / 2) * 2));
   const h = Math.max(160, Math.min(3840, Math.round(height / 2) * 2));
-  const dir = getCacheDir('Boards');
+  const dir = getDurableDataDir('Boards');
   const outPath = path.join(dir, `board-${style}-v2-${w}x${h}.png`);
   if (fs.existsSync(outPath) && fs.statSync(outPath).size > 256) {
     return outPath;

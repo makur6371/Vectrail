@@ -64,11 +64,11 @@ const list=()=>evaluate('window.vectrail.listProviders()');
 const row=(data,name)=>data.profiles.find(x=>x.name===name);
 async function waitFor(fn,label){for(let i=0;i<120;i++){if(await fn())return;await sleep(150)}throw Error('Timed out: '+label)}
 async function showSettings(theme='dark',width=1440,height=900){
-  await evaluate(`localStorage.setItem('vectrail.locale.v1','zh');localStorage.setItem('vectrail.theme.v1',${JSON.stringify(theme)});true`);
+  await evaluate(`window.vectrail.patchUiPreferences({'vectrail.locale.v1':'zh','vectrail.theme.v1':${JSON.stringify(theme)}})`);
   await send('Page.reload');await sleep(1800);
   await send('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:false});
   await waitFor(()=>evaluate('!!document.querySelector("[data-testid=vectrail-app]")'),'app');
-  if(!await evaluate('!!document.querySelector("[data-testid=agent-workspace]")'))await (async()=>{if(await evaluate('!!document.querySelector("[data-testid=workspace-home]")')){await click('home-nav-home');await evaluate('document.querySelector("[data-testid=home-project-card-current] button").click(); true');await new Promise(r=>setTimeout(r,350));}else await click('btn-mode-agent');})();
+  if(!await evaluate('!!document.querySelector("[data-testid=agent-workspace]")'))await (async()=>{if(await evaluate('!!document.querySelector("[data-testid=workspace-home]")')){await click('home-nav-home');if(await evaluate('!!document.querySelector("[data-testid=home-project-card-current]")')){await evaluate('document.querySelector("[data-testid=home-project-card-current] button").click(); true');await new Promise(r=>setTimeout(r,350));}else{await click('btn-home-open-timeline');await click('btn-mode-agent');}}else await click('btn-mode-agent');})();
   await click('btn-titlebar-more');await click('btn-settings');await click('settings-nav-providers');
   await waitFor(()=>evaluate('!!document.querySelector("[data-testid=native-providers-panel]")'),'settings provider panel');
   await sleep(400);

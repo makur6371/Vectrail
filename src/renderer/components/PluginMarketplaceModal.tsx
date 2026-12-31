@@ -1,3 +1,4 @@
+import { durableLocalStorage as localStorage } from '../uiPreferences';
 import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,

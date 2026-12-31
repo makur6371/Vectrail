@@ -1169,6 +1169,8 @@ function buildDuckVolumeFilter(
 }
 
 export class ExportManager {
+  private pendingWrites=0;
+  hasPendingWrites():boolean {return this.pendingWrites>0;}
   private jobs = new Map<string, { info: ExportJobInfo; proc?: ChildProcess; cancelled?: boolean }>();
   private onUpdate: (jobs: ExportJobInfo[]) => void;
 
@@ -1193,7 +1195,11 @@ export class ExportManager {
     this.onUpdate(this.list());
   }
 
-  async startExport(
+  async startExport(...args:Parameters<ExportManager['runExport']>):Promise<ExportJobInfo> {
+    this.pendingWrites++;try{return await this.runExport(...args);}finally{this.pendingWrites--;}
+  }
+
+  private async runExport(
     rawProject: Project,
     settings: ExportSettings,
     targetFile: string,

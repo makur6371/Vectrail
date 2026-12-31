@@ -8,7 +8,7 @@ import { normalizeReferenceGrid, ReferenceGrid } from '../../shared/referenceGri
 import { snapFrame, addTrack, makeClipsForAsset } from '../../shared/project';
 import type { ProjectStore } from '../state';
 import { encodeRgbaPng } from './boardGenerator';
-import { FFMPEG_BIN, getCacheDir } from './ffmpeg';
+import { FFMPEG_BIN, getDurableDataDir } from './ffmpeg';
 
 const rgb = (hex: string) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
 
@@ -110,7 +110,7 @@ export async function placeReferenceGrid(store: ProjectStore, raw: ReferenceGrid
   const height = Math.max(2, Math.round(p.height * scale / 2) * 2);
   const signature = [width, height, spec, label, moving ? [fps, timeNeeded] : undefined];
   const name = 'reference-grid-' + createHash('sha256').update(JSON.stringify(signature)).digest('hex').slice(0, 18) + (moving ? '.mp4' : '.png');
-  const filePath = path.join(getCacheDir('Boards'), name);
+  const filePath = path.join(getDurableDataDir('Boards'), name);
   if (!fs.existsSync(filePath)) {
     if (moving) await writeAnimatedGrid(filePath, width, height, spec, fps, timeNeeded + 1 / fps);
     else fs.writeFileSync(filePath, referenceGridPng(width, height, spec));

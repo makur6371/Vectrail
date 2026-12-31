@@ -30,7 +30,7 @@ const args=process.platform==='linux'&&process.env.VECTRAIL_QA_HEADLESS==='1'?['
 const log=fs.createWriteStream(path.join(run,'electron.log'));
 const child=spawn(exe,args,{env,stdio:['ignore','pipe','pipe'],windowsHide:true});
 child.stdout.pipe(log);child.stderr.pipe(log);
-let ws,lastExit,spawnError;
+let ws,lastExit,spawnError,discussionServer;
 child.on('error',err=>{spawnError=err;});
 child.on('exit',(code,signal)=>{lastExit={code,signal};});
 const exec=promisify(execFile);
@@ -54,20 +54,32 @@ try{
  const input=async value=>{assert(await ev('(()=>{const e=document.querySelector("[data-testid=project-name-input]");if(!e)return false;Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(e,'+JSON.stringify(value)+');e.dispatchEvent(new Event("input",{bubbles:true}));return true})()'));await sleep(100);};
  const homeProjects=async()=>{if(!await exists(q('workspace-home')))await click(q('btn-mode-home'));await click(q('home-nav-projects'));};
  await mustWait(()=>ev('!!window.vectrail&&!!document.querySelector("[data-testid=vectrail-app]")'),'renderer/preload');
- await ev("localStorage.setItem('vectrail.locale.v1','zh');localStorage.setItem('vectrail.workspaceMode.v1','home');true");
+ await ev("window.vectrail.patchUiPreferences({'vectrail.locale.v1':'zh','vectrail.workspaceMode.v1':'home'})");
  await send('Page.reload');await mustWait(()=>exists(q('home-workbench')),'Home workbench');
  for(const [w,h] of [[1440,900],[910,680]]){
    await viewport(w,h);await sleep(200);
-   assert(await exists(q('home-task-input')));assert(await exists(q('workbench-history')));
+   assert(await exists(q('home-task-input')));assert(await exists(q('workbench-history-list')));
    assert(await exists(q('workbench-model')));assert(await exists(q('home-nav-settings')));
    assert(!await exists(q('agent-workspace')));await shot('home-'+w);
  }
  pass('native home responsive and workbench conversation controls');
  await click(q('home-nav-settings'));assert(await exists(q('settings-dialog')));await shot('settings');
+ await click(q('settings-nav-storage'));await mustWait(()=>exists(q('data-management-panel')),'native data storage panel');
+ await mustWait(()=>ev('!document.querySelector("[data-testid=data-refresh]").disabled'),'bounded data overview');
+ assert(await ev('!!document.querySelector("[data-testid=data-backup-open]")&&!!document.querySelector("[data-testid=data-restore-open]")&&!!document.querySelector("[data-testid=settings-autosave]")'));assert(!await exists(q('data-error')));await shot('data-storage');
+ await click(q('data-backup-open'));assert(await exists(q('data-backup-form')));assert(await ev('document.querySelector("[data-testid=data-plan]").disabled&&!document.querySelector("[data-testid=data-include-history]").checked'));await click(q('data-plan-dismiss'));
+ pass('actual packaged data settings and explicit scope; no data operation without native selection');
+ // Prove the actual packaged preload and main process reject forged folder/plan grants.
+ // These calls must reject without triggering a native picker or writing files.
+ const refused=await ev(`(async()=>{const v=window.vectrail;const trials=[()=>v.backupPlan({projects:[],categories:['settings']},'qa-forged-destination'),()=>v.restorePlan('qa-forged-bundle','qa-forged-destination'),()=>v.backupRun('qa-forged-plan'),()=>v.restoreRun('qa-forged-plan')];const out=[];for(const call of trials){try{await call();out.push(false)}catch(e){out.push(/Choose files or folders again|No matching approved preview/.test(String(e)))}}return out})()`);
+ assert.deepEqual(refused,[true,true,true,true]);
+ pass('actual packaged main/preload deny fabricated backup folder/restore bundle/plan grants');
+
  await send('Input.dispatchKeyEvent',{type:'keyDown',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
  await send('Input.dispatchKeyEvent',{type:'keyUp',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
  await mustWait(async()=>!await exists(q('settings-dialog')),'settings close');
  await viewport(1440,900);await click(q('home-nav-explore'));
+
  assert(await exists(q('resource-gallery')));
  const before=JSON.stringify((await snap()).project);
  assert(await ev("[...document.querySelectorAll('[data-testid=resource-gallery] button')].find(x=>x.textContent==='转场')?.click();true"));await sleep(200);
@@ -116,10 +128,41 @@ try{
  assert.equal(await ev('document.querySelector("[data-testid=agent-timeline-dock]").dataset.open'),'false');
  await click('[data-testid=agent-panel-collapsed] button');await mustWait(()=>ev('document.querySelector("[data-testid=agent-workspace]").dataset.viewMode==="create"'),'create mode');
  assert.equal(await ev('document.querySelector("[data-testid=agent-timeline-dock]").dataset.open'),'true');pass('packaged specialist chat-first opt-in, no automatic model/scope approval, create/watch two-state layout');
+ await click(q('btn-mode-home'));await mustWait(()=>exists(q('home-workbench')),'return Home for scoped discussion');
+ // Actual bundled native Pi worker and UI: ordinary Home discussion is scoped
+ // read-only. The localhost responder cannot acquire write permissions, and
+ // a native approval dialog would prevent the bounded turn from completing.
+ let discussionCalls=0,discussionToolNames=[];
+ discussionServer=http.createServer(async(req,res)=>{
+   if(req.method!=='POST'||req.url!=='/v1/chat/completions'){res.writeHead(404).end();return;}
+   try{let raw='';for await(const chunk of req)raw+=chunk;const body=JSON.parse(raw);discussionCalls++;discussionToolNames=(body.tools??[]).map(t=>t.function.name);
+     res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-cache'});
+     const packet=(delta,reason=null)=>res.write('data: '+JSON.stringify({id:'qa-read-only',object:'chat.completion.chunk',created:1,model:'qa-home-local',choices:[{index:0,delta,finish_reason:reason}]})+'\n\n');
+     packet({role:'assistant',content:'QA read-only discussion complete.'});packet({},'stop');res.end('data: [DONE]\n\n');
+   }catch(e){res.writeHead(500).end();}
+ });
+ await new Promise((resolve,reject)=>{discussionServer.once('error',reject);discussionServer.listen(0,'127.0.0.1',resolve);});
+ const mockEndpoint='http://127.0.0.1:'+discussionServer.address().port+'/v1';
+ const saved=await ev('window.vectrail.saveProvider('+JSON.stringify({name:'QA Home Local',baseUrl:mockEndpoint,protocol:'openai-chat',models:['qa-home-local'],authKind:'none-loopback',source:'manual',enabled:true})+')');
+ const native=await ev("window.vectrail.agentDiscoverProvider('cloud',true)");const option=native.models.find(m=>m.id.includes(saved.id));assert(option);
+ const beforeDiscussion=JSON.stringify((await snap()).project);
+ const beforeSessions=await ev('window.vectrail.workbenchListSessions()');
+ await mustWait(()=>ev(`Array.from(document.querySelector('[data-testid=workbench-model]').options).some(o=>o.value===${JSON.stringify(option.id)})`),'actual Home model option');
+ await ev(`(()=>{const e=document.querySelector('[data-testid=workbench-model]');Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,'value').set.call(e,${JSON.stringify(option.id)});e.dispatchEvent(new Event('change',{bubbles:true}));return true})()`);
+ await ev(`(()=>{const e=document.querySelector('[data-testid=home-task-input]');Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(e,'Discuss synthetic workspace only');e.dispatchEvent(new Event('input',{bubbles:true}));return true})()`);
+ await mustWait(()=>ev('!document.querySelector("[data-testid=btn-home-start-agent]").disabled'),'actual ordinary discussion enabled');
+ await click(q('btn-home-start-agent'));
+ await mustWait(async()=>{const sessions=await ev('window.vectrail.workbenchListSessions()');if(sessions.length!==beforeSessions.length+1)return false;const created=sessions.find(s=>!beforeSessions.some(old=>old.id===s.id));if(!created)return false;const current=await ev('window.vectrail.workbenchGetSession('+JSON.stringify(created.id)+')');return !!current?.messages?.some(m=>m.role==='assistant'&&m.content.includes('QA read-only discussion complete.'))&&!await ev('window.vectrail.workbenchGetActive()');},'read-only discussion completes without native approval',60000);
+ assert(discussionCalls>=1);assert(discussionToolNames.includes('workspace_list'));
+ assert(!discussionToolNames.some(n=>['workspace_create','workspace_write_brief','workspace_handoff','workspace_import_reference','add_title','download_media'].includes(n)));
+ assert.equal(JSON.stringify((await snap()).project),beforeDiscussion);
+ pass('actual packaged bundled Pi ordinary read-only Home turn completed without native approval, write tools or project mutation');
+ discussionServer.closeAllConnections();await new Promise(r=>discussionServer.close(r));discussionServer=undefined;
  result.ok=true;
 }catch(e){console.error(e.stack||e);process.exitCode=1;result.ok=false;}
 finally{
   ws?.close();
+  if(discussionServer){discussionServer.closeAllConnections();await new Promise(r=>discussionServer.close(r));}
   if(!lastExit&&child.pid){
     if(process.platform==='win32'){try{await exec('taskkill',['/PID',String(child.pid),'/T','/F'],{windowsHide:true,timeout:5000});}catch{child.kill();}}
     else child.kill('SIGTERM');

@@ -13,7 +13,7 @@ import type {
   VideoImportPlatform,
 } from '../../../shared/mediaImportTypes';
 import { FFPROBE_BIN } from '../../engine/ffmpeg';
-import { getCacheDir } from '../../engine/ffmpeg';
+import { getDurableDataDir } from '../../engine/ffmpeg';
 import { detectPythonAndBleak } from '../dji-wireless-import/wifiManager';
 
 const execFileAsync = promisify(execFile);
@@ -73,7 +73,7 @@ export async function expandShortUrl(url: string): Promise<string> {
 }
 
 export function writableYtDlpBinaryPath(): string {
-  const dir = getCacheDir('Plugins/media-import/bin');
+  const dir = getDurableDataDir('Plugins/media-import/bin');
   return path.join(dir, process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp');
 }
 
@@ -158,7 +158,7 @@ function resolveDtkRoot(): string | null {
 const DTK_PYTHON_DEPS = ['httpx', 'pydantic', 'pydantic-settings', 'structlog'];
 
 function dtkVenvPythonPath(): string {
-  const target = path.join(getCacheDir('Plugins/media-import'), 'dtk-venv');
+  const target = path.join(getDurableDataDir('Plugins/media-import'), 'dtk-venv');
   return process.platform === 'win32'
     ? path.join(target, 'Scripts', 'python.exe')
     : path.join(target, 'bin', 'python');
@@ -184,7 +184,7 @@ async function ensureDtkDependencies(pythonPath: string, installIfMissing = true
   if (!installIfMissing) {
     throw new Error('DTK Python runtime dependencies (httpx, pydantic, pydantic-settings, structlog) are missing.');
   }
-  const target = path.join(getCacheDir('Plugins/media-import'), 'dtk-venv');
+  const target = path.join(getDurableDataDir('Plugins/media-import'), 'dtk-venv');
   if (!fs.existsSync(venvPython)) {
     await execFileAsync(pythonPath, ['-m', 'venv', target], { windowsHide: true, timeout: 120000 });
   }

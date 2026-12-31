@@ -275,7 +275,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
       data-testid="agent-studio-panel"
       role="region"
       aria-hidden={collapsed}
-      aria-label={L('原生 Agent 对话工作台', 'Native Agent Chat Panel')}
+      aria-label={L('项目导演与专项协作', 'Project Director and Specialists')}
       className="agent-chat-content flex flex-col h-full shrink-0 min-w-0 overflow-hidden rounded-[20px]"
       style={{
         width: widthValue,
@@ -289,17 +289,17 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
       >
         <div className="flex items-center gap-1.5 min-w-0">
           <Sparkles size={13} style={{ color: 'var(--accent)' }} className="shrink-0" />
-          {specialistOpen?<span className="text-[11.5px] font-semibold truncate">{L('协作会话','Team session')}</span>:<button
+          {specialistOpen?<span className="text-[11.5px] font-semibold truncate">{L('专项协作会话','Specialist team')}</span>:<button
             type="button"
             onClick={() => { setSessionsOpen((v) => !v); setAgentOptionsOpen(false); }}
             aria-expanded={sessionsOpen}
             data-testid="btn-agent-sessions"
             className="vt-hover inline-flex items-center gap-1 px-1.5 py-1 rounded-md text-[11.5px] font-semibold min-w-0 max-w-[165px]"
             style={{ color: 'var(--text)' }}
-            title={L('切换或恢复会话', 'Switch or resume session')}
+            title={L('切换或恢复项目导演会话', 'Switch or resume director conversation')}
           >
             <span className="truncate">
-              {activeSession?.title || L('新剪辑会话', 'New Session')}
+              {activeSession?.title || L('项目导演 · 新会话', 'Director · New conversation')}
             </span>
             <ChevronDown size={11} className="shrink-0 opacity-70" />
           </button>}

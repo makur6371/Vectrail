@@ -1,7 +1,8 @@
+import { readDurableJson,writeDurableJson,isRecord } from '../../storage/durableJson';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { getCacheDir } from '../../engine/ffmpeg';
+import { getDurableDataDir } from '../../engine/ffmpeg';
 
 export interface TransferHistoryEntry {
   mediaPath: string;
@@ -13,28 +14,19 @@ export interface TransferHistoryEntry {
 }
 
 function historyFilePath(): string {
-  return path.join(getCacheDir('Plugins'), 'dji-wireless-import', 'history.json');
+  return path.join(getDurableDataDir('Plugins'), 'dji-wireless-import', 'history.json');
 }
 
+const validTransferHistory=(value:unknown):value is TransferHistoryEntry[]=>Array.isArray(value)&&value.every(v=>isRecord(v)&&typeof v.mediaPath==='string'&&(v.storage===0||v.storage===1)&&typeof v.size==='number'&&typeof v.hashHex==='string'&&typeof v.localPath==='string'&&typeof v.importedAt==='number');
 export function loadTransferHistory(): TransferHistoryEntry[] {
-  const file = historyFilePath();
-  if (!fs.existsSync(file)) return [];
-  try {
-    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
-    return Array.isArray(raw) ? (raw as TransferHistoryEntry[]) : [];
-  } catch {
-    return [];
-  }
+  return readDurableJson(historyFilePath(),[],validTransferHistory,'DJI transfer history');
 }
 
 export function recordTransferSuccess(entry: TransferHistoryEntry): void {
   const file = historyFilePath();
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const prev = loadTransferHistory().filter(
-    (x) => !(x.mediaPath === entry.mediaPath && x.storage === entry.storage)
-  );
+  const prev = loadTransferHistory().filter(x=>!(x.mediaPath===entry.mediaPath&&x.storage===entry.storage));
   prev.unshift(entry);
-  fs.writeFileSync(file, JSON.stringify(prev.slice(0, 2000), null, 2), 'utf8');
+  writeDurableJson(file,prev);
 }
 
 export function findAlreadyImportedPath(

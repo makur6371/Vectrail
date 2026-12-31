@@ -1,3 +1,4 @@
+import { durableLocalStorage as localStorage } from '../uiPreferences';
 import React, { useEffect, useMemo, useState } from 'react';
 import { CheckCircle2, ChevronDown, ChevronRight, Loader2, PlugZap, RefreshCw, XCircle } from 'lucide-react';
 import type { AgentProviderId, AgentProviderStatus } from '../../shared/agentTypes';

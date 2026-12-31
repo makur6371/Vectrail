@@ -84,11 +84,10 @@ describe('Real Pi worker + project workspace + manager workbench, loopback mock 
       expect(wb.review(result.taskId!,'commit').state).toBe('succeeded');
       expect(locked).toBe(false);expect(wb.getActive()).toBeUndefined();expect(wb.getDraftPreview(result.taskId!)).toBeUndefined();expect(store.project.clips[0].text?.string).toBe('Episode 01');store.saveToFile();
       const firstId=result.projectSessionId;
-      // Simulate the old manager's 40-item index eviction in this synthetic
-      // cache only. Archive must restore the actual same conversation ID.
+      // Legacy index changes do not erase new authoritative session pages.
       const legacy=path.join(tmp,'cache','AgentSessions','sessions.json');
       fs.writeFileSync(legacy,'[]');manager=new AgentSessionManager(store);
-      expect(manager.getSession(firstId!)).toBeUndefined();
+      expect(manager.getSession(firstId!)?.id).toBe(firstId);
       wb=new SupervisorWorkbench(workspace,manager,host,durable);turn=2;
       const second=await wb.run({sessionId:home.id,prompt:'Continue same project, edit the title',selectedWorkspaceId:result.workspaceId,allowCreate:false,allowBrief:false,allowHandoff:true});
       expect(second.state,JSON.stringify(second)).toBe('review');expect(second.projectSessionId).toBe(firstId);

@@ -1,3 +1,6 @@
+import {DataManagementPanel} from './DataManagementPanel';
+import type {RecoverySnapshotInfo} from '../../main/state';
+import { durableLocalStorage as localStorage } from '../uiPreferences';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -1534,7 +1537,7 @@ const SETTINGS_CATEGORIES: Array<{
   { id: 'general', label: 'General', labelZh: '通用', desc: 'Appearance, language, workspace', descZh: '外观、语言、工作区' },
   { id: 'providers', label: 'Models & Providers', labelZh: '模型与提供商', desc: 'Local agents and API providers', descZh: '本机 Agent 与 API 供应商' },
   { id: 'audio', label: 'Audio & Subtitles', labelZh: '音频与字幕', desc: 'ASR service and local models', descZh: 'ASR 服务与本地模型' },
-  { id: 'storage', label: 'Project & Storage', labelZh: '项目与存储', desc: 'Auto-save and recovery', descZh: '自动保存与恢复' },
+  { id: 'storage', label: 'Data & Storage', labelZh: '数据与存储', desc: 'Backup, storage and recovery', descZh: '备份、存储与恢复' },
   { id: 'dependencies', label: 'Dependencies & Performance', labelZh: '依赖与性能', desc: 'FFmpeg, fonts and toolchain', descZh: 'FFmpeg、字体与工具链' },
   { id: 'advanced', label: 'Advanced Connections', labelZh: '高级连接', desc: 'MCP and external agents', descZh: 'MCP 与外部 Agent' },
   { id: 'shortcuts', label: 'Shortcuts', labelZh: '快捷键', desc: 'Keyboard operations', descZh: '键盘操作' },
@@ -1573,6 +1576,9 @@ export const SettingsModal: React.FC<{
   onUpdateShortcuts: (next: Record<string, string>) => void;
   onChangeTheme: (t: AppThemeName) => void;
   onFfmpegChange?: (status: FfmpegStatus) => void;
+  onDataBusy?: (busy:boolean)=>void;
+  onShowRecovery?: (info:RecoverySnapshotInfo)=>void;
+  onOpenRestoredProject?: (snapshot:EditorSnapshot)=>void;
   onClose: () => void;
 }> = ({
   theme,
@@ -1585,10 +1591,12 @@ export const SettingsModal: React.FC<{
   onUpdateShortcuts,
   onChangeTheme,
   onFfmpegChange,
+  onDataBusy, onShowRecovery, onOpenRestoredProject,
   onClose,
 }) => {
   const { locale, setLocale, L } = useI18n();
   const [category, setCategory] = useState<SettingsCategoryId>(initialCategory);
+  const [dataBusy,setDataBusy]=useState(false);
   const [mcp, setMcp] = useState<MCPStatusInfo | null>(null);
   const [whisper, setWhisper] = useState<WhisperStatus | null>(null);
   const [cloudAi, setCloudAi] = useState<CloudAiConfig>({
@@ -1691,7 +1699,7 @@ export const SettingsModal: React.FC<{
         >
           <span className="text-[14px] font-semibold">{L('设置', 'Settings')}</span>
           <button
-            onClick={onClose}
+            onClick={onClose} disabled={dataBusy}
             aria-label={L('关闭设置窗口', 'Close Settings Dialog')}
             className="vt-hover p-1 rounded"
             style={{ color: 'var(--text-dim)' }}
@@ -1712,7 +1720,7 @@ export const SettingsModal: React.FC<{
               return (
                 <button
                   key={c.id}
-                  onClick={() => setCategory(c.id)}
+                  onClick={() => setCategory(c.id)} disabled={dataBusy}
                   aria-current={isActive ? 'page' : undefined}
                   data-testid={`settings-nav-${c.id}`}
                   className="w-full text-left px-2.5 py-2 rounded-lg"
@@ -1970,6 +1978,8 @@ export const SettingsModal: React.FC<{
               )}
 
               {category === 'storage' && (
+                <>
+                <DataManagementPanel onBusy={busy=>{setDataBusy(busy);onDataBusy?.(busy);}} onShowRecovery={info=>onShowRecovery?.(info)} onOpenProject={snapshot=>onOpenRestoredProject?.(snapshot)}/>
                 <SettingsGroup title={L('自动保存与恢复', 'Auto-save & recovery')}>
                   <label
                     className="flex items-center justify-between px-2.5 py-2 rounded cursor-pointer"
@@ -1988,7 +1998,7 @@ export const SettingsModal: React.FC<{
                     </div>
                     <input
                       type="checkbox"
-                      checked={autoSave}
+                      checked={autoSave} disabled={dataBusy}
                       data-testid="settings-autosave"
                       onChange={async (e) => setAutoSave(await window.vectrail.setAutoSave(e.target.checked))}
                     />
@@ -2006,6 +2016,7 @@ export const SettingsModal: React.FC<{
                     </div>
                   </div>
                 </SettingsGroup>
+                </>
               )}
 
               {category === 'dependencies' && (

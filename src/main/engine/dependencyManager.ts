@@ -23,7 +23,7 @@ import {
   checkHardwareEncoders,
   FFMPEG_BIN,
   FFPROBE_BIN,
-  getCacheDir,
+  getDurableDataDir,
   hasFfmpegFilter,
   installFfmpegWithWinget,
   refreshFfmpegBinaries,
@@ -550,7 +550,7 @@ export class DependencyManager {
   private activeInstallAbort: AbortController | null = null;
 
   private toolchainRoot(): string {
-    return path.join(getCacheDir('Toolchain'), 'ffmpeg');
+    return path.join(getDurableDataDir('Toolchain'), 'ffmpeg');
   }
 
   private activePointerPath(): string {
@@ -615,7 +615,7 @@ export class DependencyManager {
   async runDoctor(): Promise<DoctorReport> {
     refreshFfmpegBinaries();
     const platform = currentPlatformKey();
-    const cacheDir = getCacheDir('Config');
+    const cacheDir = getDurableDataDir('Config');
     let appDataWritable = true;
     try {
       const probeFile = path.join(cacheDir, `.write-probe-${process.pid}`);

@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import {
   AgentApprovalDecision,
@@ -14,7 +13,8 @@ import {
 } from '../../shared/agentTypes';
 import { cloneProject, projectDuration } from '../../shared/project';
 import { Project } from '../../shared/types';
-import { getCacheDir } from '../engine/ffmpeg';
+import { resolveAppDataRoot } from '../engine/ffmpeg';
+import { OrdinarySessionArchive } from './ordinarySessionArchive';
 import { MCPServer, type McpDraftCapability } from '../mcp/server';
 import { bindNativeProvider, acquireNativeProvider, listProviders } from '../providerProfiles';
 import { providerModelOptionId, providerDisplayName, LEGACY_PROFILE_ID } from '../../shared/providerProfiles';
@@ -191,7 +191,8 @@ export class AgentSessionManager {
   private activeRun: { sessionId: string; runId: string; provider:AgentProviderId; abort: AbortController } | null = null;
   private pendingApproval: PendingApprovalWaiter | null = null;
   private pendingDraft: PendingDraftState | null = null;
-  private loaded = false;
+  private archive?:OrdinarySessionArchive;
+  private storageFailure?:string;
 
   constructor(
     private readonly store: ProjectStore,
@@ -200,7 +201,11 @@ export class AgentSessionManager {
   ) {
     // Apply the same session identity transition to GUI, MCP and command saves.
     // This runs before the new file-path snapshot is published to the renderer.
-    this.store.onProjectSaved((oldKey, newKey) => this.rebindProjectKey(oldKey, newKey));
+    this.store.onProjectSaved((oldKey, newKey) => {
+      // The project file may already have saved successfully. Do not report
+      // that save as failed merely because the separate history disk failed.
+      try{this.rebindProjectKey(oldKey,newKey);}catch{console.warn('Agent session history rebind failed; existing history preserved.');}
+    });
     // Release the old runtime promptly on actual project replacement.
     this.store.onProjectReplacing(()=>{this.cancelActiveRun();this.clearPendingDraft();});
   }
@@ -218,20 +223,7 @@ export class AgentSessionManager {
     for (const fn of this.listeners) fn(ev);
   }
 
-  private sessionsFilePath(): string {
-    return path.join(getCacheDir('AgentSessions'), 'sessions.json');
-  }
-
-  private ensureLoaded(): void {
-    if (this.loaded) return;
-    this.loaded = true;
-    try {
-      const fp = this.sessionsFilePath();
-      if (!fs.existsSync(fp)) return;
-      const parsed = JSON.parse(fs.readFileSync(fp, 'utf8')) as AgentSession[];
-      if (!Array.isArray(parsed)) return;
-      for (const s of parsed) {
-        if (!s || typeof s.id !== 'string') continue;
+  private normalize(s:AgentSession):AgentSession {
         let previousUser = '';
         const interrupted = s.status === 'running' || s.status === 'waiting_approval';
         const items = Array.isArray(s.items) ? s.items.map((item): AgentSessionItem => {
@@ -243,6 +235,8 @@ export class AgentSessionManager {
           if (item.kind === 'tool' && item.status === 'running') {
             return { ...item, status: 'unknown', resultSummary: item.resultSummary ?? 'Tool completion was not recorded before the session ended.' };
           }
+          if (item.kind === 'approval' && item.approval.status==='pending') return {...item,approval:{...item.approval,status:'declined'}};
+          if (item.kind === 'draft' && item.draft.status==='previewing') return {...item,draft:{...item.draft,status:'discarded'}};
           if (item.kind === 'progress' && !item.done && interrupted) {
             return { ...item, done: true, statusText: 'Interrupted' };
           }
@@ -253,28 +247,40 @@ export class AgentSessionManager {
           status: s.status === 'running' || s.status === 'waiting_approval' ? 'idle' : s.status,
           activeRunId: undefined,
           draft: s.draft?.status === 'previewing'
-            ? s.provider === 'local' ? { ...s.draft, status: 'discarded' } : emptyDraft()
+            ? { ...s.draft, status: 'discarded' }
             : s.draft ?? emptyDraft(),
           items,
         };
-        this.sessions.set(cleaned.id, cleaned);
-      }
+        if(s.provider!=='local'&&(interrupted||s.draft?.status==='previewing'))cleaned.items.push({id:'interrupted-'+s.id+'-'+s.updatedAt,kind:'cancelled',timestamp:s.updatedAt,message:'Previous turn or uncommitted preview was interrupted. No draft was reapplied and no model was called.'});
+        return cleaned;
+  }
+  private ensureLoaded(): void {
+    if(this.storageFailure)throw Error(this.storageFailure);
+    if(this.archive)return;
+    try {
+      const root=resolveAppDataRoot();
+      this.archive=new OrdinarySessionArchive(path.join(root,'AgentSessions'),s=>this.normalize(s));
     } catch {
-      // ignore corrupt session cache
+      this.storageFailure='Agent session history cannot be opened safely. Existing history was preserved; check app data permissions or restore backup.';
+      throw Error(this.storageFailure);
     }
   }
-
-  private persist(): void {
-    try {
-      const fp = this.sessionsFilePath();
-      fs.mkdirSync(path.dirname(fp), { recursive: true });
-      const list = [...this.sessions.values()]
-        .sort((a, b) => b.updatedAt - a.updatedAt)
-        .slice(0, 40);
-      fs.writeFileSync(fp, JSON.stringify(list, null, 2), 'utf8');
-    } catch {
-      // non-fatal
-    }
+  private cache(s:AgentSession):AgentSession{
+    this.sessions.delete(s.id);this.sessions.set(s.id,s);
+    // Do not evict a mutable in-flight session or pending draft; all other
+    // objects are reloaded from authoritative pages, not deleted on disk.
+    for(const id of this.sessions.keys()){if(this.sessions.size<=40)break;if(id!==this.activeRun?.sessionId&&id!==this.pendingDraft?.sessionId&&id!==s.id)this.sessions.delete(id);}
+    return s;
+  }
+  private loadSession(id:string):AgentSession|undefined{
+    const cached=this.sessions.get(id);if(cached)return this.cache(cached);
+    this.ensureLoaded();const stored=this.archive!.load(id);
+    return stored?this.cache(this.normalize(stored)):undefined;
+  }
+  private persist(session:AgentSession):void {
+    this.ensureLoaded();
+    try{this.archive!.save(session);this.cache(session);}
+    catch{this.storageFailure='Agent session history could not be saved safely. Existing disk history was preserved; fix storage before starting another run.';throw Error(this.storageFailure);}
   }
 
   private currentProjectKey(): string {
@@ -285,14 +291,14 @@ export class AgentSessionManager {
     if (!oldKey || !newKey || oldKey === newKey) return;
     this.ensureLoaded();
     let changed = false;
-    for (const s of this.sessions.values()) {
-      if (s.projectKey === oldKey) {
+    for (const meta of this.archive!.list(oldKey)) {
+      const s=this.loadSession(meta.id);
+      if (s && s.projectKey === oldKey) {
         s.projectKey = newKey;
-        changed = true;
+        this.persist(s);changed = true;
       }
     }
     if (changed) {
-      this.persist();
       this.emit({ type: 'session_updated', session: this.listSessions(true)[0] });
     }
   }
@@ -311,31 +317,30 @@ export class AgentSessionManager {
     }
   }
 
-  listSessions(projectOnly = true): AgentSession[] {
+  listSessions(projectOnly = true, offset=0, limit?:number): AgentSession[] {
     this.ensureLoaded();
     const key = this.currentProjectKey();
-    const list = [...this.sessions.values()];
-    const filtered = projectOnly ? list.filter((s) => s.projectKey === key) : list;
-    return filtered.sort((a, b) => b.updatedAt - a.updatedAt).map((s) => structuredClone(s));
+    if(!Number.isSafeInteger(offset)||offset<0||(limit!==undefined&&(!Number.isSafeInteger(limit)||limit<1||limit>100)))throw Error('Invalid session page');
+    const index=this.archive!.list(projectOnly?key:undefined);
+    return index.slice(offset,limit===undefined?undefined:offset+limit).map(meta=>structuredClone(this.loadSession(meta.id)!));
   }
 
   getSession(sessionId: string): AgentSession | undefined {
     this.ensureLoaded();
-    const s = this.sessions.get(sessionId);
+    const s = this.loadSession(sessionId);
     return s ? structuredClone(s) : undefined;
   }
 
   /** Main-owned workbench archive only; never expose as a renderer IPC. */
   restoreWorkbenchSession(saved:AgentSession):AgentSession {
     this.ensureLoaded();
-    const old=this.sessions.get(saved.id);
+    const old=this.loadSession(saved.id);
     if(old)return structuredClone(old);
     if(!saved.id||saved.projectKey!==this.currentProjectKey()||saved.provider!=='cloud'||!saved.nativeBinding||!Array.isArray(saved.items))
       throw Error('Archived workbench session does not match this project.');
     bindNativeProvider(undefined,saved.nativeBinding);
-    const restored:AgentSession={...structuredClone(saved),status:'idle',activeRunId:undefined,draft:emptyDraft(),
-      items:saved.items.map(item=>item.kind==='assistant'?{...item,streaming:false}:item.kind==='tool'&&item.status==='running'?{...item,status:'unknown'}:item.kind==='progress'&&!item.done?{...item,done:true,statusText:'Interrupted'}:item)};
-    this.sessions.set(restored.id,restored);this.persist();return structuredClone(restored);
+    const restored=this.normalize(structuredClone(saved));
+    this.persist(restored);return structuredClone(restored);
   }
 
   createSession(provider: AgentProviderId, model?: string, effort?: string): AgentSession {
@@ -357,8 +362,7 @@ export class AgentSessionManager {
       items: [],
       draft: emptyDraft(),
     };
-    this.sessions.set(session.id, session);
-    this.persist();
+    this.persist(session);
     this.emit({ type: 'session_updated', session: structuredClone(session) });
     return structuredClone(session);
   }
@@ -370,8 +374,8 @@ export class AgentSessionManager {
       this.pendingDraft = null;
       this.emit({ type: 'draft_preview', draftProject: undefined });
     }
-    const removed = this.sessions.delete(sessionId);
-    if (removed) this.persist();
+    const removed=this.archive!.delete(sessionId);
+    if(removed)this.sessions.delete(sessionId);
     return removed;
   }
 
@@ -438,7 +442,7 @@ export class AgentSessionManager {
     if (!this.pendingApproval || this.pendingApproval.sessionId !== sessionId || this.pendingApproval.requestId !== requestId) {
       return false;
     }
-    const session = this.sessions.get(sessionId);
+    const session = this.loadSession(sessionId);
     if (session) {
       for (const item of session.items) {
         if (item.kind === 'approval' && item.approval.requestId === requestId) {
@@ -447,7 +451,7 @@ export class AgentSessionManager {
       }
       session.status = 'running';
       session.updatedAt = Date.now();
-      this.persist();
+      try{this.persist(session!);}catch(e){this.cancelActiveRun(session.id);throw e;}
       this.emit({ type: 'session_updated', session: structuredClone(session) });
     }
     const waiter = this.pendingApproval;
@@ -480,7 +484,7 @@ export class AgentSessionManager {
 
   commitDraft(sessionId: string): { ok: boolean; message: string } {
     this.ensureLoaded();
-    const session = this.sessions.get(sessionId);
+    const session = this.loadSession(sessionId);
     if (!this.pendingDraft || this.pendingDraft.sessionId !== sessionId) {
       return { ok: false, message: 'No pending draft for this session.' };
     }
@@ -502,7 +506,7 @@ export class AgentSessionManager {
         }
       }
       session.updatedAt = Date.now();
-      this.persist();
+      this.persist(session!);
       this.emit({ type: 'session_updated', session: structuredClone(session) });
     }
     return { ok: true, message: 'Draft committed to timeline.' };
@@ -510,7 +514,7 @@ export class AgentSessionManager {
 
   discardDraft(sessionId: string): { ok: boolean; message: string } {
     this.ensureLoaded();
-    const session = this.sessions.get(sessionId);
+    const session = this.loadSession(sessionId);
     if (!this.pendingDraft || this.pendingDraft.sessionId !== sessionId) {
       return { ok: false, message: 'No pending draft for this session.' };
     }
@@ -527,7 +531,7 @@ export class AgentSessionManager {
         }
       }
       session.updatedAt = Date.now();
-      this.persist();
+      this.persist(session!);
       this.emit({ type: 'session_updated', session: structuredClone(session) });
     }
     return { ok: true, message: 'Draft discarded; timeline unchanged.' };
@@ -537,7 +541,7 @@ export class AgentSessionManager {
     this.ensureLoaded();
     // Retained legacy sessions are read-only. Never reinterpret a local turn
     // as a paid provider or external runtime, even if a caller changes provider.
-    if (input.provider === 'local' || (input.sessionId && this.sessions.get(input.sessionId)?.provider === 'local')) {
+    if (input.provider === 'local' || (input.sessionId && this.loadSession(input.sessionId)?.provider === 'local')) {
       throw new Error(RETIRED_LOCAL_AGENT_MESSAGE);
     }
     if (this.activeRun) {
@@ -562,10 +566,11 @@ export class AgentSessionManager {
       }
     }
 
-    let session = input.sessionId ? this.sessions.get(input.sessionId) : undefined;
+    let session = input.sessionId ? this.loadSession(input.sessionId) : undefined;
+    if (!session && input.sessionId)throw Error('Agent session history is missing; choose an existing session or explicitly create a new one.');
     if (!session) {
       const created = this.createSession(input.provider, input.model, input.effort);
-      session = this.sessions.get(created.id)!;
+      session = this.loadSession(created.id)!;
     }
 
     if (session.projectKey !== this.currentProjectKey()) throw new Error('This Agent session belongs to a different project.');
@@ -652,7 +657,7 @@ export class AgentSessionManager {
       done: false,
     };
     session.items.push(userItem, progressItem);
-    this.persist();
+    try{this.persist(session!);}catch(e){this.activeRun=null;baseStore.dispose();throw e;}
     this.emit({ type: 'session_updated', session: structuredClone(session) });
 
     const emitUpdate = () => {
@@ -754,7 +759,7 @@ export class AgentSessionManager {
           session.status = 'idle'; session.activeRunId = undefined;
           session.items.push({ id: `item-${Date.now()}-c`, kind: 'cancelled', timestamp: Date.now(), message: 'Turn stopped by user. Project unchanged.' });
           this.emit({ type: 'draft_preview', draftProject: undefined });
-          this.persist(); emitUpdate(); return structuredClone(session);
+          this.persist(session!); emitUpdate(); return structuredClone(session);
         }
         if (!outcome.ok || !isCurrentProject()) throw new Error(outcome.ok ? 'Project changed during Agent turn. Nothing committed.' : outcome.summary);
         if (!assistantCreated) appendAssistantDelta(outcome.summary);
@@ -828,7 +833,7 @@ export class AgentSessionManager {
         callbacks: {
           onExternalSessionId: (extId) => {
             session!.externalSessionId = extId;
-            this.persist();
+            this.persist(session!);
           },
           onResolvedModel: (resolvedModel) => {
             if (!session!.model) {
@@ -862,7 +867,7 @@ export class AgentSessionManager {
                 requestId: approval.requestId,
                 resolve: resolveApproval,
               };
-              this.persist();
+              this.persist(session!);
               emitUpdate();
             });
           },
@@ -888,7 +893,7 @@ export class AgentSessionManager {
           message: 'Turn cancelled. Project state was not modified.',
         });
         this.emit({ type: 'draft_preview', draftProject: undefined });
-        this.persist();
+        this.persist(session!);
         this.emit({ type: 'session_updated', session: structuredClone(session) });
         return structuredClone(session);
       }
@@ -905,7 +910,7 @@ export class AgentSessionManager {
           message: errText,
         });
         this.emit({ type: 'draft_preview', draftProject: undefined });
-        this.persist();
+        this.persist(session!);
         this.emit({ type: 'session_updated', session: structuredClone(session) });
         return structuredClone(session);
       }
@@ -937,7 +942,7 @@ export class AgentSessionManager {
         message: errMsg,
       });
       this.emit({ type: 'draft_preview', draftProject: undefined });
-      this.persist();
+      this.persist(session!);
       this.emit({ type: 'session_updated', session: structuredClone(session) });
       return structuredClone(session);
     } finally {
@@ -965,7 +970,7 @@ export class AgentSessionManager {
     session.activeRunId = undefined;
     if (!changed) {
       this.emit({ type: 'draft_preview', draftProject: undefined });
-      this.persist();
+      this.persist(session!);
       this.emit({ type: 'session_updated', session: structuredClone(session) });
       return structuredClone(session);
     }
@@ -1020,7 +1025,7 @@ export class AgentSessionManager {
       this.emit({ type: 'draft_preview', draftProject: undefined });
     }
 
-    this.persist();
+    this.persist(session!);
     this.emit({ type: 'session_updated', session: structuredClone(session) });
     return structuredClone(session);
   }

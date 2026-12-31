@@ -1,3 +1,4 @@
+import { durableLocalStorage as localStorage,getUiPreferenceError } from './uiPreferences';
 import { providerModelOptionId, decodeProviderModelOptionId } from '../shared/providerProfiles';
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
@@ -223,6 +224,7 @@ export const App: React.FC = () => {
   const [copiedGrade, setCopiedGrade] = useState<ColorGrade | undefined>();
   const [clipClipboard, setClipClipboard] = useState<Clip[]>([]);
   const [modal, setModal] = useState<EditorModalKind | null>(null);
+  const dataSettingsBusy=useRef(false);
   const [settingsInitialCategory, setSettingsInitialCategory] = useState<'general' | 'providers'>('general');
   const [magicOpen, setMagicOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
@@ -344,6 +346,13 @@ export const App: React.FC = () => {
     toastTimerRef.current = window.setTimeout(() => setToast(null), kind === 'error' ? 5000 : 2600);
   };
 
+  useEffect(()=>{
+    const warn=(event:Event)=>showToast(String((event as CustomEvent).detail??'Preferences unavailable.'),'error');
+    const initial=getUiPreferenceError();if(initial)showToast(initial,'error');
+    window.addEventListener('vectrail-preference-error',warn);
+    return()=>window.removeEventListener('vectrail-preference-error',warn);
+  },[]);
+
   // The disconnected DJI monitor no longer broadcasts periodic snapshots.
   // Refresh USB discovery/state once when the user opens its import panel;
   // the existing Check Env action can explicitly re-probe Wi-Fi/Bluetooth.
@@ -377,7 +386,7 @@ export const App: React.FC = () => {
       }
     });
     void window.vectrail.getMcpStatus().then((m) => setMcpRunning(m.running));
-    void window.vectrail.getShortcuts().then(setShortcutMap);
+    void window.vectrail.getShortcuts().then(setShortcutMap).catch(error=>showToast(error instanceof Error?error.message:String(error),'error'));
     void window.vectrail.getMagicAnimated().then(setMagicAnimated);
     void window.vectrail.getRecentProjects().then(setRecentProjects);
     void window.vectrail.getRecentProjectCards().then(setRecentCards);
@@ -922,6 +931,7 @@ export const App: React.FC = () => {
         }
         if (modal) {
           e.preventDefault();
+          if(modal==='settings'&&dataSettingsBusy.current)return;
           setModal(null);
           return;
         }
@@ -1142,26 +1152,39 @@ export const App: React.FC = () => {
   const openKnownProject=async(fp:string,mode:'agent'|'edit'='agent')=>{
     const next=await window.vectrail.openProjectWorkspace(fp);setSnap(next);refreshProjectIndex();changeWorkspaceMode(mode);return next;
   };
-  const openWorkbenchProject=async(workspaceId:string,sessionId?:string,reviewTaskId?:string)=>{
+  const openWorkbenchProject=async(workspaceId:string,sessionId?:string,reviewTaskId?:string,homeId?:string)=>{
+    if(homeId&&homeWorkbench.session?.id!==homeId)throw Error(L('总 Agent 会话已切换，请重新选择项目。','The supervisor conversation changed; select the project again.'));
     const cards=await window.vectrail.listProjectWorkspaces();setAllProjectCards(cards);
-    const card=cards.find(c=>c.exists&&c.workspaceId===workspaceId);
-    if(!card)throw Error(L('关联项目已不可用。','The related project is unavailable.'));
+    const matches=cards.filter(c=>c.exists&&c.workspaceId===workspaceId);
+    if(matches.length!==1)throw Error(L('关联项目不可用或存在重复标识，请在项目列表明确打开。','Linked project unavailable or identity ambiguous; open it explicitly from Projects.'));
+    const card=matches[0];
+    const current=await window.vectrail.getSnapshot();
+    const samePath=(a?:string,b?:string)=>!!a&&!!b&&(/^[a-z]:/i.test(a)?a.replace(/\\/g,'/').toLowerCase()===b.replace(/\\/g,'/').toLowerCase():a===b);
     if(reviewTaskId){
       const task=await window.vectrail.workbenchGetTask(reviewTaskId);
       const active=await window.vectrail.workbenchGetActive();
-      const current=await window.vectrail.getSnapshot();
-      if(active?.phase!=='review'||active.taskId!==reviewTaskId||task?.workspace.workspaceId!==workspaceId||task.sessionId!==sessionId||current.filePath!==card.filePath)
-        throw Error(L('草稿已变化或项目不匹配，请返回工作台刷新。','The draft or project changed; return to Workbench.'));
+      if(active?.phase!=='review'||active.taskId!==reviewTaskId||task?.workspace.workspaceId!==workspaceId||task.sessionId!==sessionId||!samePath(current.filePath,card.filePath))
+        throw Error(L('草稿已变化或项目不匹配，请返回总 Agent 刷新。','The draft or project changed; return to the supervisor.'));
+      const linked= await window.vectrail.agentGetSession(task.sessionId);
+      if(!linked||linked.id!==task.sessionId)throw Error(L('原剪辑会话不可用，不能审阅。','The original editing session is unavailable; cannot review.'));
       const draft=await window.vectrail.workbenchGetDraftPreview(reviewTaskId);
       if(!draft)throw Error(L('当前草稿不可预览，不能提交。','The draft is not available to preview.'));
       setSnap(current);setAgentDraftProject(draft);
-    }else await openKnownProject(card.filePath,'agent');
-    if(sessionId){
-      const linked=await window.vectrail.agentGetSession(sessionId);
-      if(linked){setAgentSessions(prev=>[linked,...prev.filter(s=>s.id!==linked.id)]);setActiveAgentSessionId(linked.id);}
-      else if(reviewTaskId)throw Error(L('剪辑会话不存在，不能审阅。','Editing session unavailable; cannot review.'));
+      setAgentSessions(prev=>[linked,...prev.filter(s=>s.id!==linked.id)]);setActiveAgentSessionId(linked.id);
+    }else{
+      // Do not reopen an already-current project just to navigate from its
+      // supervisor task card. A different project still uses native idle/dirty checks.
+      if(!samePath(current.filePath,card.filePath)){
+        const next=await window.vectrail.openProjectWorkspace(card.filePath);setSnap(next);refreshProjectIndex();
+      }else setSnap(current);
+      if(sessionId){
+        if(!homeId)throw Error(L('缺少总 Agent 会话标识，不能替换原项目导演。','Missing supervisor conversation; cannot replace the original director.'));
+        const linked=await window.vectrail.workbenchGetLinkedProjectSession(homeId,workspaceId);
+        if(!linked||linked.id!==sessionId)throw Error(L('原项目导演会话暂不可用，不会创建替代会话。','The original director conversation is unavailable. No replacement is created.'));
+        setAgentSessions(prev=>[linked,...prev.filter(s=>s.id!==linked.id)]);setActiveAgentSessionId(linked.id);
+      }
     }
-    changeWorkspaceMode('agent');
+    setAgentSidebarCollapsed(false);setTimelineCollapsed(false);changeWorkspaceMode('agent');
   };
   const resolveWorkbenchDraft=async(sid:string,decision:'commit'|'discard')=>{
     if(homeWorkbench.active?.phase==='review'&&homeWorkbench.task?.sessionId===sid){
@@ -2036,9 +2059,10 @@ export const App: React.FC = () => {
       </div>}
       {workspaceMode === 'home' ? (
         <WorkspaceHome
-          workbench={<HomeWorkbench controller={homeWorkbench} status={agentProviderStatuses.cloud} cards={allProjectCards}
+          workbenchController={homeWorkbench}
+          workbench={welcomeProjects=><HomeWorkbench controller={homeWorkbench} status={agentProviderStatuses.cloud} cards={allProjectCards}
             isDirty={snap.isDirty} onSettings={()=>{setSettingsInitialCategory('providers');setModal('settings');}}
-            onOpenProject={openWorkbenchProject}/>}
+            onOpenProject={openWorkbenchProject} welcomeProjects={welcomeProjects}/>}
           project={snap.project}
           projectTitle={snap.title}
           projectFilePath={snap.filePath}
@@ -2074,6 +2098,9 @@ export const App: React.FC = () => {
           onEnterProject={mode=>changeWorkspaceMode(mode)}
           onNewProject={(mode='agent')=>setProjectDialog({kind:'create',mode})}
           onOpenProjectDialog={()=>void window.vectrail.openProjectDialog().then(next=>{
+            const changed=next.filePath!==snap.filePath;setSnap(next);refreshProjectIndex();if(changed&&next.filePath)changeWorkspaceMode('agent');
+          }).catch(projectError)}
+          onOpenProjectDirectory={()=>void window.vectrail.openProjectDirectory().then(next=>{
             const changed=next.filePath!==snap.filePath;setSnap(next);refreshProjectIndex();if(changed&&next.filePath)changeWorkspaceMode('agent');
           }).catch(projectError)}
           onOpenProjectPath={(fp,mode='agent')=>void openKnownProject(fp,mode).catch(projectError)}
@@ -2130,6 +2157,7 @@ export const App: React.FC = () => {
             specialistOpen={specialistOpen}
             onOpenSpecialists={()=>{setSpecialistOpen(true);void refreshAgentProvider('cloud');}}
             specialistPanel={<SpecialistCollaboration controller={specialist} project={snap.project} selectedIds={selectedIds} isDirty={snap.isDirty}
+              directorSession={activeAgentSession?.provider==='local'?null:activeAgentSession}
               blocked={homeWorkbench.busy||!!agentDraftProject||!!magicPreviewProj||activeAgentSession?.status==='running'||activeAgentSession?.status==='waiting_approval'}
               status={agentProviderStatuses.cloud} onRefresh={()=>void refreshAgentProvider('cloud')} onSettings={()=>{setSettingsInitialCategory('providers');setModal('settings');}}
               onShowTimeline={()=>setTimelineCollapsed(false)} onClose={()=>setSpecialistOpen(false)}/>}
@@ -2957,11 +2985,13 @@ export const App: React.FC = () => {
             showToast(`已选择 ${provider}${model ? ` · ${model}` : ''}${effort ? ` · ${effort}` : ''}`, 'info');
           }}
           onUpdateShortcuts={(next) => {
-            setShortcutMap(next);
-            void window.vectrail.saveShortcuts(next);
+            void window.vectrail.saveShortcuts(next).then(setShortcutMap).catch(error=>showToast(error instanceof Error?error.message:String(error),'error'));
           }}
           onChangeTheme={setTheme}
           onFfmpegChange={setFfmpegStatus}
+          onDataBusy={busy=>{dataSettingsBusy.current=busy;}}
+          onShowRecovery={info=>{setRecoveryInfo(info);setModal(null);}}
+          onOpenRestoredProject={next=>{setSnap(next);setModal(null);changeWorkspaceMode('agent');refreshProjectIndex();}}
           onClose={() => { setSettingsInitialCategory('general'); setModal(null); refreshAgentProvider('cloud'); }}
         />
       )}

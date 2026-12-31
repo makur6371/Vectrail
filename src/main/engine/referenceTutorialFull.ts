@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { ensureExplainerBoardPng } from './boardGenerator';
 import { ensureSfxWav } from './sfxGenerator';
-import { getCacheDir } from './ffmpeg';
+import { getDurableDataDir } from './ffmpeg';
 import { renderPointerImage } from './referenceLaunchEffects';
 import { addTrack, makeClipsForAsset, newId, projectDuration, snapFrame } from '../../shared/project';
 import type { Clip, MediaAsset, Project, RGBA } from '../../shared/types';
@@ -51,7 +51,7 @@ export async function applyReferenceTutorialFull(store:ProjectStore,input:Refere
   const width=needsCanvas?1920:Math.min(1920,project.width);
   const height=needsCanvas?1080:Math.round(width*project.height/project.width);
   const boardFile=ensureExplainerBoardPng(input.board==='dark'?'blackboard':'grid_light',width,height);
-  const ringFile=path.join(getCacheDir('Boards'),'tutorial-native-click-ring-v1.png');
+  const ringFile=path.join(getDurableDataDir('Boards'),'tutorial-native-click-ring-v1.png');
   if(!fs.existsSync(ringFile))fs.writeFileSync(ringFile,renderPointerImage('#76f1ac'));
   const files=[boardFile,ringFile,...(input.sound?[ensureSfxWav('click')]:[])];
   const [board,ring,sfx]=await store.importFiles(files);

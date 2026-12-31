@@ -1,24 +1,12 @@
 import http from 'node:http';
 import fs from 'node:fs';
-import os from 'node:os';
+import {resolveAppDataRoot} from '../engine/ffmpeg';
 import path from 'node:path';
 import readline from 'node:readline';
 
 const MCP_DEFAULT_PORT = 47920;
 
-function resolveRuntimeDir(): string {
-  const override = process.env.VECTRAIL_CACHE_DIR ?? process.env.EDITROOM_CACHE_DIR;
-  if (override) return path.join(override, 'Runtime');
-  if (process.platform === 'win32') {
-    const appData = process.env.APPDATA ?? path.join(os.homedir(), 'AppData', 'Roaming');
-    return path.join(appData, 'Vectrail', 'Runtime');
-  }
-  if (process.platform === 'darwin') {
-    return path.join(os.homedir(), 'Library', 'Application Support', 'Vectrail', 'Runtime');
-  }
-  const xdgData = process.env.XDG_DATA_HOME?.trim() || path.join(os.homedir(), '.local', 'share');
-  return path.join(xdgData, 'Vectrail', 'Runtime');
-}
+function resolveRuntimeDir(): string { return path.join(resolveAppDataRoot(),'Runtime'); }
 
 function resolveActivePort(explicitPort?: number): number {
   if (explicitPort && explicitPort > 0) return explicitPort;

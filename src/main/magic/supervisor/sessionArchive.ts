@@ -9,7 +9,7 @@ const MAX=16*1024*1024;
 const tops=new Set(['id','title','provider','externalSessionId','nativeBinding','projectKey','model','effort','reviewBeforeCommit','status','createdAt','updatedAt','activeRunId','items','draft']);
 const notCredentialFields=/^(?:apiKey|api_key|secret|password|token|accessToken|refreshToken|authorization|credentialRef)$/i;
 function textId(s:unknown){if(typeof s!=='string'||!s.trim()||s.length>200)throw Error('Invalid archive identity');return s;}
-function validate(page:SessionArchivePage):SessionArchivePage{
+export function validateSessionArchivePage(page:SessionArchivePage):SessionArchivePage{
   const workspaceId=textId(page.workspaceId),sessionId=textId(page.sessionId);
   const p=page.payload;
   if(!p||typeof p!=='object'||Array.isArray(p)||p.id!==sessionId||typeof p.projectKey!=='string'||typeof p.provider!=='string'||
@@ -38,7 +38,7 @@ export class SessionHistoryArchive {
   }
   private file(workspaceId:string,sessionId:string){return path.join(this.dir,this.historyRef(workspaceId,sessionId)+'.json');}
   save(page:SessionArchivePage):string{
-    const clean=validate(page),filename=this.file(clean.workspaceId,clean.sessionId),text=JSON.stringify({version:1,...clean});
+    const clean=validateSessionArchivePage(page),filename=this.file(clean.workspaceId,clean.sessionId),text=JSON.stringify({version:1,...clean});
     if(Buffer.byteLength(text)>MAX)throw Error('Session exceeds archive limit; must retain existing page');
     if(fs.realpathSync(this.dir)!==this.dir)throw Error('Archive directory changed');
     try{const meta=fs.lstatSync(filename);if(!meta.isFile()||meta.isSymbolicLink())throw Error('Unsafe page target');}
@@ -51,6 +51,23 @@ export class SessionHistoryArchive {
     }finally{try{fs.unlinkSync(tmp);}catch{/* gone */}}
     return this.historyRef(clean.workspaceId,clean.sessionId);
   }
+  /** Enumerate authoritative pages, one at a time. Invalid/corrupt page
+   * is an error, not permission to recreate an empty history. */
+  *scan(workspaceId:string):Generator<SessionArchivePage> {
+    for(const entry of fs.readdirSync(this.dir).filter(name=>/^session-page-[0-9a-f]{64}\.json$/.test(name))){
+      const file=path.join(this.dir,entry),meta=fs.lstatSync(file);
+      if(meta.isSymbolicLink()||!meta.isFile()||meta.size>MAX)throw Error('Unsafe archive page');
+      const raw=JSON.parse(fs.readFileSync(file,'utf8'));
+      if(raw.version!==1||raw.workspaceId!==workspaceId||this.historyRef(workspaceId,raw.sessionId)+'.json'!==entry)throw Error('Archive page identity mismatch');
+      yield validateSessionArchivePage(raw);
+    }
+  }
+  remove(workspaceId:string,sessionId:string):boolean{
+    const ref=this.historyRef(workspaceId,sessionId);
+    if(!this.load(workspaceId,sessionId,ref))return false;
+    fs.unlinkSync(this.file(workspaceId,sessionId));
+    return true;
+  }
   load(workspaceId:string,sessionId:string,historyRef:string):SessionArchivePage|undefined{
     if(historyRef!==this.historyRef(workspaceId,sessionId))throw Error('History reference does not belong to this workspace/session');
     const f=this.file(workspaceId,sessionId);let fd:number;
@@ -61,7 +78,7 @@ export class SessionHistoryArchive {
       const buf=Buffer.alloc(st.size+1);const n=fs.readSync(fd,buf,0,buf.length,0);if(n!==st.size)throw Error('Archive changed');
       const data=JSON.parse(buf.subarray(0,n).toString('utf8'));
       if(data.version!==1||data.workspaceId!==workspaceId||data.sessionId!==sessionId)throw Error('Archive identity mismatch');
-      return validate(data);
+      return validateSessionArchivePage(data);
     }finally{fs.closeSync(fd);}
   }
 }

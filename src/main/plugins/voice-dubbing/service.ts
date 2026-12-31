@@ -3,7 +3,7 @@ import {createHash} from 'node:crypto';
 import path from 'node:path';
 import type { ProjectStore } from '../../state';
 import type { VectrailPlugin } from '../types';
-import { getCacheDir, probeMediaAsset } from '../../engine/ffmpeg';
+import { getDurableDataDir, probeMediaAsset } from '../../engine/ffmpeg';
 import { getCloudAiConfig, resolveCloudAsrConfig } from '../../settings';
 import { callCloudJsonCompletion } from '../../engine/cloudSpeech';
 import { addTrack, cloneProject, makeClipsForAsset, newId, snapFrame } from '../../../shared/project';
@@ -167,7 +167,7 @@ export class VoiceDubbingService implements VectrailPlugin {
   }
   private async prepareVoice(req:VoiceoverRequest,route:VoiceRoute,signal:AbortSignal):Promise<PreparedVoice>{
     const buffer=await this.synthesizeSpeechAudio(req,route,signal);signal.throwIfAborted();
-    const dir=getCacheDir('Voiceovers');fs.mkdirSync(dir,{recursive:true});
+    const dir=getDurableDataDir('Voiceovers');fs.mkdirSync(dir,{recursive:true});
     const filePath=path.join(dir,`vo-${newId()}.mp3`),tempPath=path.join(dir,`.${newId()}.tmp.mp3`);
     try{
       fs.writeFileSync(tempPath,buffer,{flag:'wx'});

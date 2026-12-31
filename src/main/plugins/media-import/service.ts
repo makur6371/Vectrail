@@ -95,6 +95,8 @@ export class MediaImportService implements VectrailPlugin {
   private readonly logListeners = new Set<(logs: MediaImportLogEntry[]) => void>();
   private readonly pendingQueue: string[] = [];
   private readonly activeTaskIds = new Set<string>();
+  private unsettledJobs=0;
+  hasPendingWrites():boolean {return Boolean(this.unsettledJobs||this.pendingQueue.length||this.checking||this.publicRequests.size||this.scopedImports.size);}
   private logs: MediaImportLogEntry[] = [];
 
   constructor(private readonly store: ProjectStore) {
@@ -428,9 +430,11 @@ export class MediaImportService implements VectrailPlugin {
       const task = this.tasks.get(nextId);
       if (!task || this.cancelledIds.has(nextId)) continue;
       this.activeTaskIds.add(nextId);
+      this.unsettledJobs++;
       void this.runTask(task)
         .catch(() => undefined)
         .finally(() => {
+          this.unsettledJobs--;
           this.activeTaskIds.delete(nextId);
           void this.pumpQueue();
         });

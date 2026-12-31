@@ -6,7 +6,7 @@ import path from 'node:path';
 import { AppUpdateInfo, CloudAiConfig } from '../shared/types';
 import type { DjiPluginSettings } from '../shared/djiTypes';
 import type { MediaImportPluginSettings } from '../shared/mediaImportTypes';
-import { getCacheDir } from './engine/ffmpeg';
+import { getDurableDataDir,activeDataProfile } from './engine/ffmpeg';
 
 import type { ProviderStorage } from './providerProfiles';
 
@@ -29,15 +29,37 @@ const DEFAULT_CLOUD_AI: CloudAiConfig = {
 };
 
 function settingsFilePath(): string {
-  return path.join(getCacheDir('Config'), 'settings.json');
+  return path.join(getDurableDataDir('Config'), 'settings.json');
 }
 
-function readSettingsFile(): PersistedSettings {
-  const file = settingsFilePath();
-  if (!fs.existsSync(file)) return {};
+/** Read defaults for compatibility when storage is unavailable. Every mutation
+ * uses strict mode and refuses to replace the existing unreadable file. */
+let warnedSettingsRead = false;
+let settingsReadFailed = false;
+function readSettingsFile(strict = false): PersistedSettings {
   try {
-    return JSON.parse(fs.readFileSync(file, 'utf8')) as PersistedSettings;
+    const file = settingsFilePath();
+    let raw: string;
+    try { raw = fs.readFileSync(file, 'utf8'); }
+    catch (err) { if ((err as NodeJS.ErrnoException).code === 'ENOENT') { settingsReadFailed = false; warnedSettingsRead = false; return {}; } throw err; }
+    const value: unknown = JSON.parse(raw);
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid settings object');
+    const data = value as Record<string, unknown>;
+    // Only validate known containers, not unknown keys or legacy model names.
+    // We preserve unknown fields rather than migrating by destructive normalization.
+    for (const key of ['cloudAi','providerDirectory','pluginsEnabled','djiImport','mediaImport'])
+      if (data[key] !== undefined && (!data[key] || typeof data[key] !== 'object' || Array.isArray(data[key]))) throw new Error('Invalid settings container');
+    if (data.providerDirectory !== undefined && !Array.isArray((data.providerDirectory as Record<string,unknown>).profiles)) throw new Error('Invalid provider directory');
+    for (const key of ['recentProjects','workspaceProjects'])
+      if (data[key] !== undefined && !Array.isArray(data[key])) throw new Error('Invalid project index');
+    warnedSettingsRead = false;
+    settingsReadFailed = false;
+    return value as PersistedSettings;
   } catch {
+    settingsReadFailed = true;
+    const message = 'Vectrail settings are unreadable. Check permissions or restore a known-good backup. Existing settings were not overwritten.';
+    if (strict) throw new Error(message);
+    if (!warnedSettingsRead) { console.warn(message); warnedSettingsRead = true; }
     return {};
   }
 }
@@ -115,7 +137,7 @@ export function readProviderStorage(): ProviderStorage | undefined {
 }
 export function updateProviderStorage(update: (state?: ProviderStorage) => ProviderStorage): ProviderStorage {
   return withSettingsLock(() => {
-    const current = readSettingsFile();
+    const current = readSettingsFile(true);
     const next = update(current.providerDirectory);
     writeSettingsFile({ ...current, providerDirectory: next });
     return next;
@@ -137,7 +159,7 @@ export function getCloudAiConfig(): CloudAiConfig {
 
 export function saveCloudAiConfig(config: Partial<CloudAiConfig>): CloudAiConfig {
   return withSettingsLock(() => {
-    const current = readSettingsFile();
+    const current = readSettingsFile(true);
     const next: CloudAiConfig = {
       baseUrl: (config.baseUrl ?? current.cloudAi?.baseUrl ?? DEFAULT_CLOUD_AI.baseUrl).trim() || DEFAULT_CLOUD_AI.baseUrl,
       apiKey: (config.apiKey ?? current.cloudAi?.apiKey ?? '').trim(),
@@ -171,12 +193,13 @@ export function resolveCloudAsrConfig(cfg = getCloudAiConfig()): {
 }
 
 export function getAutoSaveEnabled(): boolean {
-  return readSettingsFile().autoSave ?? true;
+  const value = readSettingsFile().autoSave;
+  return settingsReadFailed ? false : value ?? true;
 }
 
 export function setAutoSaveEnabled(enabled: boolean): boolean {
   return withSettingsLock(() => {
-    const current = readSettingsFile();
+    const current = readSettingsFile(true);
     writeSettingsFile({ ...current, autoSave: enabled });
     return enabled;
   });
@@ -188,7 +211,7 @@ export function getMagicAnimated(): boolean {
 
 export function setMagicAnimated(enabled: boolean): boolean {
   return withSettingsLock(() => {
-    const current = readSettingsFile();
+    const current = readSettingsFile(true);
     writeSettingsFile({ ...current, magicAnimated: enabled });
     return enabled;
   });
@@ -196,13 +219,14 @@ export function setMagicAnimated(enabled: boolean): boolean {
 
 export function getPluginEnabledState(pluginId: string, defaultEnabled = true): boolean {
   const map = readSettingsFile().pluginsEnabled;
-  if (!map || typeof map[pluginId] !== 'boolean') return defaultEnabled;
+  if (settingsReadFailed) return false;
+  if (!map || typeof map[pluginId] !== 'boolean') return activeDataProfile().mode==='restored'?false:defaultEnabled;
   return map[pluginId];
 }
 
 export function setPluginEnabledState(pluginId: string, enabled: boolean): boolean {
   return withSettingsLock(() => {
-    const current = readSettingsFile();
+    const current = readSettingsFile(true);
     const nextMap = { ...(current.pluginsEnabled ?? {}), [pluginId]: enabled };
     writeSettingsFile({ ...current, pluginsEnabled: nextMap });
     return enabled;
@@ -226,7 +250,7 @@ export function getDjiPluginSettings(): DjiPluginSettings {
 
 export function saveDjiPluginSettings(patch: Partial<DjiPluginSettings>): DjiPluginSettings {
   return withSettingsLock(() => {
-    const current = readSettingsFile();
+    const current = readSettingsFile(true);
     const merged = {
       ...getDjiPluginSettings(),
       ...patch,
@@ -270,7 +294,7 @@ export function getMediaImportSettings(): MediaImportPluginSettings {
 
 export function saveMediaImportSettings(patch: Partial<MediaImportPluginSettings>): MediaImportPluginSettings {
   return withSettingsLock(() => {
-    const current = readSettingsFile();
+    const current = readSettingsFile(true);
     const merged = {
       ...getMediaImportSettings(),
       ...patch,
@@ -311,7 +335,7 @@ export function getRecentProjects(): string[] {
 export function addRecentProject(filePath: string): string[] {
   return withSettingsLock(() => {
     const resolved = path.resolve(filePath);
-    const current = readSettingsFile();
+    const current = readSettingsFile(true);
     const next = [resolved, ...(current.recentProjects ?? []).filter((p) => p !== resolved)].slice(0, 8);
     const workspaceProjects = [...new Set([resolved, ...(current.workspaceProjects ?? []), ...(current.recentProjects ?? [])].filter(p=>typeof p==='string'&&path.isAbsolute(p)))];
     writeSettingsFile({ ...current, recentProjects: next, workspaceProjects });
@@ -321,7 +345,7 @@ export function addRecentProject(filePath: string): string[] {
 
 export function clearRecentProjects(): string[] {
   return withSettingsLock(() => {
-    const current = readSettingsFile();
+    const current = readSettingsFile(true);
     const workspaceProjects = [...new Set([...(current.workspaceProjects ?? []), ...(current.recentProjects ?? [])].filter(p=>typeof p==='string'&&path.isAbsolute(p)))];
     writeSettingsFile({ ...current, recentProjects: [], workspaceProjects });
     return [];

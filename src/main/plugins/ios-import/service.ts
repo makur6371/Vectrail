@@ -80,6 +80,7 @@ export class IosImportPlugin implements VectrailPlugin {
     if(this.usbJobId||this.receiving||this.wireless.getStatus().running||this.nekodrop.isWatching()||this.busyImport)return {healthy:true,state:'busy'};
     return {healthy:true,state:this.driverAvailable&&this.devices.length?'ready':'unverified'};
   }
+  hasPendingWrites():boolean {return Boolean(this.opened||this.usbJobId||this.receiving||this.wifiStarting||this.nekodropStarting||this.wireless.getStatus().running||this.nekodrop.isWatching()||this.busyImport);}
   private requireOpen(){if(!this.enabled||!this.opened)throw new Error('Open the enabled iPhone import plugin first');}
   private transferDir(){fs.mkdirSync(this.root,{recursive:true});const dir=path.join(this.root,randomUUID());fs.mkdirSync(dir);return dir;}
   private publish(){this.onState(this.snapshot());}

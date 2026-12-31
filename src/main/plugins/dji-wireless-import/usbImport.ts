@@ -35,6 +35,8 @@ async function driveType(root: string): Promise<string | null> {
 }
 
 export class DjiUsbImporter {
+  private pendingWrites=0;
+  hasPendingWrites():boolean{return this.pendingWrites>0;}
   private readonly tasks = new Map<string, DjiUsbImportTask>();
   private cancelled = new Set<string>();
   async listVolumes(): Promise<DjiUsbVolume[]> {
@@ -146,7 +148,8 @@ export class DjiUsbImporter {
       tasks.push(task);
     }
     for (const task of tasks) this.tasks.set(task.id, task);
-    void this.runQueue(tasks);
+    this.pendingWrites++;
+    void this.runQueue(tasks).finally(()=>{this.pendingWrites--;});
     return tasks;
   }
 

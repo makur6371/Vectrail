@@ -1,3 +1,4 @@
+import { durableLocalStorage as localStorage } from './uiPreferences';
 import React, { createContext, useCallback, useContext, useMemo, useState } from 'react';
 
 export type AppLocale = 'zh' | 'en';

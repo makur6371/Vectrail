@@ -1,3 +1,5 @@
+import {hasPendingMcpDataWrites} from '../main/mcp/tools';
+import type {BackupWriteLease} from '../main/storage/backupWriteLease';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -149,7 +151,9 @@ export class VectrailReviewDaemon {
   private stopped = false;
   port = 0;
 
-  constructor(options: { runtimeDir?: string; distDir?: string } = {}) {
+  private readonly dataWriter?:BackupWriteLease;
+  constructor(options: { runtimeDir?: string; distDir?: string; dataWriter?:BackupWriteLease } = {}) {
+    this.dataWriter=options.dataWriter;
     this.runtimeDir = resolveCliRuntimeDir(options.runtimeDir);
     this.distDir = options.distDir ?? resolveDistDir();
   }
@@ -297,7 +301,9 @@ export class VectrailReviewDaemon {
   }
 
   private enqueueWrite<T>(fn: () => Promise<T>): Promise<T> {
-    const next = this.writeQueue.then(fn, fn);
+    if(this.stopped)return Promise.reject(Error('CLI daemon is shutting down.'));
+    const release=this.dataWriter?.enter();
+    const next = this.writeQueue.then(fn, fn).finally(()=>release?.());
     this.writeQueue = next.then(
       () => undefined,
       () => undefined
@@ -401,6 +407,8 @@ export class VectrailReviewDaemon {
   async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
+    // Prevent new requests and await every admitted queued command before release.
+    await this.writeQueue;
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = undefined;
@@ -418,6 +426,7 @@ export class VectrailReviewDaemon {
       }
     }
     this.store.dispose();
+    await this.store.waitForIdle();
     for (const client of [...this.sseClients]) {
       try {
         client.end();
@@ -439,6 +448,8 @@ export class VectrailReviewDaemon {
         anySrv.closeAllConnections?.();
       });
     }
+    if(!this.store.hasPendingStorageWrites()&&!hasPendingMcpDataWrites())this.dataWriter?.close();
+    else throw Error('CLI background writer still pending; admission retained.');
   }
 
   private isAllowedHost(hostHeader: string | undefined): boolean {
@@ -565,7 +576,7 @@ export class VectrailReviewDaemon {
       if (req.method === 'POST' && pathname === '/api/cli/shutdown') {
         this.sendJson(res, 200, { ok: true, stoppingPid: process.pid });
         setTimeout(() => {
-          void this.stop().finally(() => process.exit(0));
+          void this.stop().then(()=>process.exit(0),()=>process.exit(1));
         }, 30);
         return;
       }

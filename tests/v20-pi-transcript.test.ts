@@ -136,8 +136,8 @@ describe('Pi transcript role and event routing', () => {
     expect(isLegacyPiTranscript(prompt+' single quote only',actual)).toBe(false);
     expect(isLegacyPiTranscript(prompt+prompt,'different request')).toBe(false);
     const store = new ProjectStore();
-    const m = new AgentSessionManager(store,new MCPServer(store));
-    const sess = m.createSession('pi');
+    fs.mkdirSync(path.join(dir,'AgentSessions'),{recursive:true});
+    const sess:AgentSession={id:'legacy-pi-session',title:'old',provider:'pi',projectKey:store.sessionProjectKey,createdAt:1,updatedAt:2,status:'idle',items:[],draft:{status:'none',summary:'',changedClips:0,changedAssets:0}};
     const old:AgentSession = {...sess,status:'running',items:[
       {kind:'user',id:'u',timestamp:1,text:actual}, 
       {kind:'assistant',id:'a',timestamp:2,text:prompt+prompt+'Script completed.',streaming:true},

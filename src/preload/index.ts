@@ -1,3 +1,8 @@
+import type {WorkbenchRequest} from '../main/magic/supervisor/permissionGate';
+import type {ProfileStatus,ProfileVerificationProgress} from '../main/storage/profileActivation';
+import type {BackupSelection,BackupPlanSummary,BackupProgress,BackupOperationResult,DataOverview,BackupPickerGrant,DataLocationId,RestoredHistoryEntry} from '../shared/userDataBackup';
+import type {UserDataDirectoryInfo} from '../main/storage/userDataPolicy';
+import type { UiPreferenceSnapshot,UiPreferenceValues } from '../shared/uiPreferences';
 import type { SpecialistRequest,GroupRecord,GroupEvent } from '../main/magic/specialists/workbench';
 import type { HomeSession, WorkbenchInput, WorkbenchResult, WorkbenchEvent } from '../main/magic/supervisor/workbench';
 import type { AgentTask } from '../main/magic/supervisor/kernel';
@@ -89,6 +94,33 @@ export interface MCPStatusInfo {
 }
 
 export interface VectrailBridgeAPI {
+  getProfileStatus:()=>Promise<ProfileStatus>;
+  activateRestoredProfile:()=>Promise<boolean>;
+  rollbackDataProfile:()=>Promise<boolean>;
+  cancelProfileVerification:()=>Promise<boolean>;
+  onProfileVerification:(cb:(event:ProfileVerificationProgress)=>void)=>()=>void;
+  getDataOverview:()=>Promise<DataOverview>;
+  getDataDirectoryPolicy:()=>Promise<{root:string;directories:UserDataDirectoryInfo[];defaultUninstallPolicy:'preserve-app-data';actualUninstallVerified:boolean;cleanupRequiresIndexedReferenceCheck:true}>;
+  openDataLocation:(id:DataLocationId)=>Promise<void>;
+  backupPickDestination:()=>Promise<BackupPickerGrant|undefined>;
+  backupPickBundle:()=>Promise<BackupPickerGrant|undefined>;
+  backupPickExternal:()=>Promise<BackupPickerGrant|undefined>;
+  backupPickRestored:()=>Promise<BackupPickerGrant|undefined>;
+  backupPlan:(selection:BackupSelection,destinationId:string)=>Promise<BackupPlanSummary>;
+  backupRun:(planId:string)=>Promise<BackupOperationResult>;
+  restorePlan:(bundleId:string,destinationId:string)=>Promise<BackupPlanSummary>;
+  restoreRun:(planId:string)=>Promise<BackupOperationResult>;
+  backupCancelPlan:(planId:string)=>Promise<boolean>;
+  backupCancel:(operationId:string)=>Promise<boolean>;
+  backupOpenResult:(operationId:string)=>Promise<void>;
+  backupOpenRestoredProject:(operationId:string,index:number)=>Promise<EditorSnapshot>;
+  backupHistoryList:(restoredId:string)=>Promise<RestoredHistoryEntry[]>;
+  backupHistoryRead:(restoredId:string,name:string)=>Promise<unknown>;
+  onBackupProgress:(cb:(event:BackupProgress)=>void)=>()=>void;
+
+  readUiPreferences:()=>UiPreferenceSnapshot;
+  patchUiPreferences:(patch:UiPreferenceValues)=>Promise<UiPreferenceSnapshot>;
+  flushUiPreferences:(patch:UiPreferenceValues)=>UiPreferenceSnapshot;
   getSnapshot: () => Promise<EditorSnapshot>;
   onSnapshot: (cb: (snap: EditorSnapshot) => void) => () => void;
   mutateProject: (nextProject: Project, recordHistory?: boolean) => Promise<EditorSnapshot>;
@@ -121,6 +153,7 @@ export interface VectrailBridgeAPI {
   restoreRecovery: () => Promise<EditorSnapshot>;
   discardRecovery: () => Promise<null>;
   openProjectDialog: () => Promise<EditorSnapshot>;
+  openProjectDirectory: () => Promise<EditorSnapshot>;
   openProjectPath: (filePath: string) => Promise<EditorSnapshot>;
   getProjectWorkspaceContext: () => Promise<ProjectLifecycleContext>;
   listProjectWorkspaces: () => Promise<RecentProjectCard[]>;
@@ -202,7 +235,8 @@ export interface VectrailBridgeAPI {
   workbenchGetActive:()=>Promise<WorkbenchEvent|undefined>;
   workbenchGetDraftPreview:(taskId:string)=>Promise<Project|undefined>;
   workbenchGetTask: (id:string)=>Promise<AgentTask|undefined>;
-  workbenchSend: (input:WorkbenchInput)=>Promise<WorkbenchResult>;
+  workbenchSend: (input:WorkbenchRequest|WorkbenchInput)=>Promise<WorkbenchResult>;
+  workbenchGetLinkedProjectSession:(homeId:string,workspaceId:string)=>Promise<AgentSession|undefined>;
   workbenchReview: (taskId:string,decision:'commit'|'discard')=>Promise<AgentTask>;
   workbenchStop: (sessionId:string)=>Promise<boolean>;
   specialistStart:(input:SpecialistRequest)=>Promise<GroupRecord|undefined>;
@@ -333,6 +367,32 @@ export interface VectrailBridgeAPI {
 }
 
 const api: VectrailBridgeAPI = {
+  getProfileStatus:()=>ipcRenderer.invoke('vectrail:profile-status'),
+  activateRestoredProfile:()=>ipcRenderer.invoke('vectrail:profile-activate'),
+  rollbackDataProfile:()=>ipcRenderer.invoke('vectrail:profile-rollback'),
+  cancelProfileVerification:()=>ipcRenderer.invoke('vectrail:profile-cancel-verification'),
+  onProfileVerification:cb=>{const listener=(_e:Electron.IpcRendererEvent,progress:ProfileVerificationProgress)=>cb(progress);ipcRenderer.on('vectrail:profile-verification-progress',listener);return()=>ipcRenderer.removeListener('vectrail:profile-verification-progress',listener);},
+  getDataOverview:()=>ipcRenderer.invoke('vectrail:data-overview'),
+  getDataDirectoryPolicy:()=>ipcRenderer.invoke('vectrail:data-policy'),
+  openDataLocation:id=>ipcRenderer.invoke('vectrail:data-open-location',id),
+  backupPickDestination:()=>ipcRenderer.invoke('vectrail:backup-pick-destination'),
+  backupPickBundle:()=>ipcRenderer.invoke('vectrail:backup-pick-bundle'),
+  backupPickExternal:()=>ipcRenderer.invoke('vectrail:backup-pick-external'),
+  backupPickRestored:()=>ipcRenderer.invoke('vectrail:backup-pick-restored'),
+  backupPlan:(selection,id)=>ipcRenderer.invoke('vectrail:backup-plan',selection,id),
+  backupRun:id=>ipcRenderer.invoke('vectrail:backup-run',id),
+  restorePlan:(bundle,destination)=>ipcRenderer.invoke('vectrail:restore-plan',bundle,destination),
+  restoreRun:id=>ipcRenderer.invoke('vectrail:restore-run',id),
+  backupCancelPlan:id=>ipcRenderer.invoke('vectrail:backup-cancel-plan',id),
+  backupCancel:id=>ipcRenderer.invoke('vectrail:backup-cancel',id),
+  backupOpenResult:id=>ipcRenderer.invoke('vectrail:backup-open-result',id),
+  backupOpenRestoredProject:(id,index)=>ipcRenderer.invoke('vectrail:backup-open-restored-project',id,index),
+  backupHistoryList:id=>ipcRenderer.invoke('vectrail:backup-history-list',id),
+  backupHistoryRead:(id,name)=>ipcRenderer.invoke('vectrail:backup-history-read',id,name),
+  onBackupProgress:cb=>{const listener=(_e:Electron.IpcRendererEvent,progress:BackupProgress)=>cb(progress);ipcRenderer.on('vectrail:backup-progress',listener);return()=>ipcRenderer.removeListener('vectrail:backup-progress',listener);},
+  readUiPreferences:()=>ipcRenderer.sendSync('vectrail:ui-preferences-read'),
+  patchUiPreferences:patch=>ipcRenderer.invoke('vectrail:ui-preferences-patch',patch),
+  flushUiPreferences:patch=>ipcRenderer.sendSync('vectrail:ui-preferences-flush',patch),
   getSnapshot: () => ipcRenderer.invoke('vectrail:get-snapshot'),
   onSnapshot: (cb) => {
     const listener = (_e: Electron.IpcRendererEvent, snap: EditorSnapshot) => cb(snap);
@@ -375,6 +435,7 @@ const api: VectrailBridgeAPI = {
   restoreRecovery: () => ipcRenderer.invoke('vectrail:restore-recovery'),
   discardRecovery: () => ipcRenderer.invoke('vectrail:discard-recovery'),
   openProjectDialog: () => ipcRenderer.invoke('vectrail:open-dialog'),
+  openProjectDirectory: () => ipcRenderer.invoke('vectrail:open-project-directory'),
   openProjectPath: (filePath) => ipcRenderer.invoke('vectrail:open-path', filePath),
   getProjectWorkspaceContext: () => ipcRenderer.invoke('vectrail:project-workspace-context'),
   listProjectWorkspaces: () => ipcRenderer.invoke('vectrail:project-workspace-list'),
@@ -460,6 +521,7 @@ const api: VectrailBridgeAPI = {
   workbenchGetDraftPreview:taskId=>ipcRenderer.invoke('vectrail:workbench-get-draft-preview',taskId),
   workbenchGetTask:id=>ipcRenderer.invoke('vectrail:workbench-get-task',id),
   workbenchSend:input=>ipcRenderer.invoke('vectrail:workbench-send',input),
+  workbenchGetLinkedProjectSession:(homeId,workspaceId)=>ipcRenderer.invoke('vectrail:workbench-get-linked-project-session',homeId,workspaceId),
   workbenchReview:(id,decision)=>ipcRenderer.invoke('vectrail:workbench-review',id,decision),
   workbenchStop:id=>ipcRenderer.invoke('vectrail:workbench-stop',id),
   specialistStart:input=>ipcRenderer.invoke('vectrail:specialist-start',input),

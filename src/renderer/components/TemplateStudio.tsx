@@ -123,7 +123,7 @@ export const TemplateStudio: React.FC<{
     void window.vectrail
       .listUserTemplates()
       .then(setUserTemplates)
-      .catch(() => undefined);
+      .catch((error: unknown) => onNotify?.(error instanceof Error ? error.message : String(error), 'error'));
   }, []);
 
   const selectMotionPreset = (preset: CodeMotionPresetMeta) => {

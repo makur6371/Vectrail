@@ -46,6 +46,8 @@ export class DjiDownloadQueue {
     return [...new Set(candidates)];
   }
 
+  hasPendingWrites():boolean {return Boolean(this.active||this.tasks.some(t=>t.status==='queued'));}
+
   list(): DjiDownloadTask[] {
     return this.tasks.map((t) => ({ ...t }));
   }

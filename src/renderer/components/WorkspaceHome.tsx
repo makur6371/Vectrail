@@ -10,6 +10,8 @@ import {
   Home,
   Image as ImageIcon,
   Music,
+  MessageSquare,
+  MessageSquarePlus,
   Paperclip,
   Plus,
   Send,
@@ -30,13 +32,15 @@ import type { Project } from '../../shared/types';
 import { useI18n } from '../i18n';
 import type { ResourcePreset } from './resourceCatalog';
 import { ResourceGallery } from './ResourceGallery';
+import type { HomeWorkbenchController } from './HomeWorkbench';
 
 const sameProjectPath=(a?:string,b?:string)=>!!a&&!!b&&(/^[a-z]:/i.test(a)?a.replace(/\\/g,'/').toLowerCase()===b.replace(/\\/g,'/').toLowerCase():a===b);
 
 type HomeSection = 'home' | 'projects' | 'explore' | 'assets' | 'plugins';
 
 interface WorkspaceHomeProps {
-  workbench?: React.ReactNode;
+  workbench?: (welcomeProjects:React.ReactNode)=>React.ReactNode;
+  workbenchController?:HomeWorkbenchController;
   project: Project;
   projectTitle: string;
   projectFilePath?: string;
@@ -63,6 +67,7 @@ interface WorkspaceHomeProps {
   onEnterProject: (mode: 'edit' | 'agent') => void;
   onNewProject: (enterMode?: 'edit' | 'agent') => void;
   onOpenProjectDialog: () => void;
+  onOpenProjectDirectory?:()=>void;
   onOpenProjectPath: (filePath: string, enterMode?: 'edit' | 'agent') => void;
   onImportMedia: () => void;
   onRelinkAsset?: (assetId: string) => void;
@@ -88,7 +93,7 @@ function formatUpdatedAt(ts: number, zh: boolean): string {
 }
 
 export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
-  workbench,
+  workbench,workbenchController,
   project,
   projectTitle,
   projectFilePath,
@@ -108,7 +113,7 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
   onStartAgentTask,
   onEnterProject,
   onNewProject,
-  onOpenProjectDialog,
+  onOpenProjectDialog,onOpenProjectDirectory,
   onOpenProjectPath,
   onImportMedia,
   onRelinkAsset,
@@ -135,7 +140,7 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
   const canStartTask = !launchBusy && agentSelectionReady(provider, providerStatuses, selectedModel, connectorEnabled) && !incompatibleAttachments && Boolean(taskPrompt.trim() || attachments.length);
 
   const navItems: Array<{ id: HomeSection; label: string; icon: React.ReactNode }> = [
-    { id: 'home', label: L('首页', 'Home'), icon: <Home size={16} /> },
+    { id: 'home', label: L('总 Agent', 'Supervisor'), icon: <Home size={16} /> },
     { id: 'projects', label: L('项目', 'Projects'), icon: <FolderKanban size={16} /> },
     { id: 'explore', label: L('素材库', 'Resources'), icon: <Compass size={16} /> },
   ];
@@ -227,6 +232,81 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
     );
   };
 
+  // An empty unsaved editor is not an indexed project. It remains reachable
+  // via the explicit manual editing entry, not as a fake "recent project".
+  const hasCurrentProject=Boolean(projectFilePath||project.assets.length||project.clips.length||isDirty);
+  const renderRecentProjects=()=>(
+              <section data-testid="home-recent-projects" className="space-y-3">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <h2 className="text-[13px] font-semibold" style={{ color: 'var(--text)' }}>
+                    {L('最近工程', 'Recent Projects')}
+                  </h2>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={onOpenProjectDialog}
+                      className="vt-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px]"
+                      style={{ background: 'var(--raised)', color: 'var(--text-dim)', border: '1px solid var(--stroke)' }}
+                    >
+                      <FolderOpen size={12} />
+                      <span>{L('打开工程文件', 'Open File')}</span>
+                    </button>
+                    {onOpenProjectDirectory&&<button type="button" data-testid="home-open-project-directory" onClick={onOpenProjectDirectory}
+                      className="vt-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px]" style={{background:'var(--raised)',color:'var(--text-dim)',border:'1px solid var(--stroke)'}}><FolderOpen size={12}/>{L('打开工程目录','Open project folder')}</button>}
+                    <button
+                      type="button"
+                      onClick={() => onEnterProject('edit')}
+                      data-testid="btn-home-open-timeline"
+                      className="vt-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px]"
+                      style={{ background: 'var(--raised)', color: 'var(--text)', border: '1px solid var(--stroke)' }}
+                    >
+                      <span>{L('直接剪辑','Open Timeline')}</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                  {hasCurrentProject&&renderProjectCard({
+                    key: 'current',
+                    title: `${projectTitle}${isDirty ? ' *' : ''}`,
+                    subtitle: projectFilePath ? projectFilePath.split(/[\\/]/).pop() || projectTitle : L('当前会话工程', 'Current workspace'),
+                    width: project.width,
+                    height: project.height,
+                    fps: project.fps,
+                    duration: curDuration,
+                    clipCount: project.clips.length,
+                    assetCount: project.assets.length,
+                    isCurrent: true,
+                    record:allCards.find(rc=>sameProjectPath(rc.filePath,projectFilePath)),
+                    onOpenAgent: () => onEnterProject('agent'),
+                    onOpenEdit: () => onEnterProject('edit'),
+                  })}
+
+                  {!hasCurrentProject&&recentCards.length===0&&<div className="col-span-full rounded-xl p-5 text-center text-[12px]" style={{border:'1px dashed var(--stroke)',color:'var(--text-dim)'}}>
+                    {L('暂无已登记工程。可打开已有工程文件或具体工程目录。','No registered projects. Open an existing project file or its exact folder.')}
+                  </div>}
+                  {recentCards
+                    .filter((rc) => !sameProjectPath(rc.filePath,projectFilePath))
+                    .map((rc) =>
+                      renderProjectCard({
+                        key: rc.filePath,
+                        title: rc.title,
+                        subtitle: formatUpdatedAt(rc.updatedAt, locale === 'zh'),
+                        width: rc.width,
+                        height: rc.height,
+                        fps: rc.fps,
+                        duration: rc.duration,
+                        clipCount: rc.clipCount,
+                        assetCount: rc.assetCount,
+                        record:rc,
+                        onOpenAgent: () => onOpenProjectPath(rc.filePath, 'agent'),
+                        onOpenEdit: () => onOpenProjectPath(rc.filePath, 'edit'),
+                      })
+                    )}
+                </div>
+              </section>
+  );
+
   return (
     <div
       data-testid="workspace-home"
@@ -277,45 +357,41 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
               <span>{L('插件', 'Plugins')}</span>
             </button>
           </div>
-          <div className="pt-2" style={{borderTop:'1px solid var(--stroke)'}}>
-            <div className="px-3 py-1.5 text-[11.5px] font-medium truncate" style={{color:'var(--text-faint)'}} title={projectTitle}>
-              {L('当前工程','Current project')} · {projectTitle}
-            </div>
-            <button type="button" onClick={() => setSection('assets')} data-testid="home-nav-assets"
-                    aria-current={section === 'assets' ? 'page' : undefined}
-                    className="w-full flex items-center gap-3 px-3 py-2.5 min-h-[36px] rounded-lg text-[14px] font-medium vt-hover"
-                    style={{background: section === 'assets' ? 'var(--raised)' : 'transparent',color: section === 'assets' ? 'var(--text)' : 'var(--text-dim)'}}>
-              <Film size={16}/><span className="flex-1 text-left">{L('项目媒体','Project Media')}</span>
-              <span className="mono-num text-[11px]">{project.assets.length}</span>
-            </button>
-
-          </div>
-
-          <div className="pt-2 flex-1 min-h-0 flex flex-col" style={{ borderTop: '1px solid var(--stroke)' }}>
-            <div className="px-3 py-1.5 text-[11.5px] font-semibold uppercase tracking-wider" style={{ color: 'var(--text-faint)' }}>
-              {L('最近项目', 'Recent Projects')}
-            </div>
-            <div className="flex-1 overflow-y-auto space-y-0.5 mt-1">
-              {recentCards.length === 0 ? (
-                <div className="px-3 py-2 text-[12px]" style={{ color: 'var(--text-faint)' }}>
-                  {L('暂无最近项目', 'No recent projects')}
-                </div>
-              ) : (
-                recentCards.slice(0, 8).map((rc) => (
-                  <button
-                    key={rc.filePath}
-                    type="button"
-                    onClick={() => onOpenProjectPath(rc.filePath, 'agent')}
-                    disabled={!rc.exists}
-                    className="w-full text-left px-3 py-2 rounded-lg text-[13px] truncate vt-hover"
-                    style={{ color: 'var(--text-dim)' }}
-                    title={rc.filePath}
-                  >
-                    {rc.title}
-                  </button>
-                ))
-              )}
-            </div>
+          <div className="flex-1 min-h-0 overflow-y-auto pr-1 space-y-3" data-testid="home-sidebar-scroll">
+            {workbenchController&&<section className="pt-2 space-y-1" style={{borderTop:'1px solid var(--stroke)'}}>
+              <div className="flex items-center justify-between gap-1 px-2 py-1">
+                <span className="text-[11px] font-semibold" style={{color:'var(--text-faint)'}}>{L('总 Agent 会话','Supervisor chats')}</span>
+                <button type="button" data-testid="workbench-new-chat" title={L('新会话','New conversation')} aria-label={L('新会话','New conversation')}
+                  disabled={workbenchController.busy||workbenchController.loading} onClick={()=>{void workbenchController.selectSession('');setSection('home');}}
+                  className="vt-hover p-1.5 rounded-md disabled:opacity-40"><MessageSquarePlus size={15}/></button>
+              </div>
+              <div data-testid="workbench-history-list">
+                {workbenchController.history.length===0&&<p className="px-2 py-1 text-[11px]" style={{color:'var(--text-faint)'}}>{L('暂无历史会话','No conversations yet')}</p>}
+                {[...workbenchController.history].reverse().map(h=><button key={h.id} type="button" data-testid={'workbench-history-'+h.id}
+                  disabled={workbenchController.busy||workbenchController.loading}
+                  aria-current={section==='home'&&workbenchController.session?.id===h.id?'page':undefined}
+                  onClick={()=>{void workbenchController.selectSession(h.id);setSection('home');}}
+                  title={h.title}
+                  className="w-full flex items-center gap-2 px-2 py-2 text-left rounded-md text-[12px] vt-hover disabled:opacity-60 min-w-0"
+                  style={{background:section==='home'&&workbenchController.session?.id===h.id?'var(--raised)':'transparent',color:'var(--text-dim)'}}>
+                  <MessageSquare size={13} className="shrink-0"/><span className="truncate">{h.title}</span>
+                </button>)}
+              </div>
+            </section>}
+            {hasCurrentProject&&<section className="pt-2" style={{borderTop:'1px solid var(--stroke)'}}>
+              <div className="px-2 py-1.5 text-[11px] font-semibold truncate" style={{color:'var(--text-faint)'}} title={projectTitle}>{L('当前工程','Current project')} · {projectTitle}</div>
+              <button type="button" onClick={()=>onEnterProject('agent')} data-testid="home-enter-current-project"
+                className="w-full flex items-center gap-2 px-2 py-2 rounded-md text-[12px] vt-hover" style={{color:'var(--text-dim)'}}><Clapperboard size={14}/>{L('进入项目导演','Open project director')}</button>
+              <button type="button" onClick={()=>setSection('assets')} data-testid="home-nav-assets" aria-current={section==='assets'?'page':undefined}
+                className="w-full flex items-center gap-2 px-2 py-2 rounded-md text-[12px] vt-hover" style={{background:section==='assets'?'var(--raised)':'transparent',color:'var(--text-dim)'}}><Film size={14}/><span className="flex-1 text-left">{L('项目媒体','Project media')}</span><span className="mono-num text-[11px]">{project.assets.length}</span></button>
+            </section>}
+            {!hasCurrentProject&&<button type="button" onClick={()=>setSection('assets')} data-testid="home-nav-assets" className="w-full flex items-center gap-2 px-2 py-2 rounded-md text-[12px] vt-hover" style={{color:'var(--text-dim)'}}><Film size={14}/>{L('项目媒体','Project media')}</button>}
+            <section className="pt-2 space-y-1" style={{borderTop:'1px solid var(--stroke)'}}>
+              <div className="flex items-center justify-between px-2 py-1 text-[11px] font-semibold" style={{color:'var(--text-faint)'}}><span>{L('最近项目','Recent projects')}</span><span>{recentCards.length}</span></div>
+              {recentCards.length===0&&<button type="button" onClick={onOpenProjectDialog} className="w-full flex items-center gap-2 px-2 py-1.5 rounded text-[11px] vt-hover" style={{color:'var(--text-dim)'}}><FolderOpen size={13}/>{L('打开已有工程','Open existing project')}</button>}
+              {recentCards.slice(0,8).map(rc=><button key={rc.filePath} type="button" onClick={()=>onOpenProjectPath(rc.filePath,'agent')} disabled={!rc.exists} title={rc.title}
+                className="w-full text-left px-2 py-2 rounded-md text-[12px] truncate vt-hover disabled:opacity-40" style={{color:'var(--text-dim)'}}>{rc.title}</button>)}
+            </section>
           </div>
         </div>
 
@@ -342,13 +418,16 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
         </div>
       </aside>
 
-      {/* Right Spacious Canvas */}
-      <main className="flex-1 min-w-0 overflow-y-auto px-8 py-7">
+      {/* A conversation owns its own fixed header/composer and scroll area.
+          Other catalogue/project screens retain normal page scrolling. */}
+      {section==='home'&&workbench ? (
+        <main data-testid="home-conversation-space" className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">{workbench(renderRecentProjects())}</main>
+      ) : <main className="flex-1 min-w-0 overflow-y-auto px-5 xl:px-8 py-7">
         <div className="max-w-5xl mx-auto space-y-8">
           {section === 'home' && (
             <>
               {/* ToonFlow + OpenDesign Inspired Central Task Input */}
-              {workbench ?? <section className="w-full max-w-[704px] 2xl:max-w-[740px] mx-auto space-y-5 pt-3">
+              {<section className="w-full max-w-[704px] 2xl:max-w-[740px] mx-auto space-y-5 pt-3">
                 <div className="text-center space-y-2">
                   <h1 className="text-[29px] xl:text-[31px] font-semibold tracking-tight" style={{ color: 'var(--text)' }}>
                     {L('今天想剪辑什么视频？', 'What would you like to edit today?')}
@@ -487,78 +566,15 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
                 </div>
               </section>}
 
-              {/* Recent & Current Projects Grid */}
-              <section className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <h2 className="text-[13px] font-semibold" style={{ color: 'var(--text)' }}>
-                    {L('最近工程', 'Recent Projects')}
-                  </h2>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={onOpenProjectDialog}
-                      className="vt-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px]"
-                      style={{ background: 'var(--raised)', color: 'var(--text-dim)', border: '1px solid var(--stroke)' }}
-                    >
-                      <FolderOpen size={12} />
-                      <span>{L('打开工程...', 'Open File...')}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onEnterProject('edit')}
-                      className="vt-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px]"
-                      style={{ background: 'var(--raised)', color: 'var(--text)', border: '1px solid var(--stroke)' }}
-                    >
-                      <span>{L('打开时间线','Open Timeline')}</span>
-                    </button>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                  {renderProjectCard({
-                    key: 'current',
-                    title: `${projectTitle}${isDirty ? ' *' : ''}`,
-                    subtitle: projectFilePath ? projectFilePath.split(/[\\/]/).pop() || projectTitle : L('当前会话工程', 'Current workspace'),
-                    width: project.width,
-                    height: project.height,
-                    fps: project.fps,
-                    duration: curDuration,
-                    clipCount: project.clips.length,
-                    assetCount: project.assets.length,
-                    isCurrent: true,
-                    record:allCards.find(rc=>sameProjectPath(rc.filePath,projectFilePath)),
-                    onOpenAgent: () => onEnterProject('agent'),
-                    onOpenEdit: () => onEnterProject('edit'),
-                  })}
-
-                  {recentCards
-                    .filter((rc) => !sameProjectPath(rc.filePath,projectFilePath))
-                    .map((rc) =>
-                      renderProjectCard({
-                        key: rc.filePath,
-                        title: rc.title,
-                        subtitle: formatUpdatedAt(rc.updatedAt, locale === 'zh'),
-                        width: rc.width,
-                        height: rc.height,
-                        fps: rc.fps,
-                        duration: rc.duration,
-                        clipCount: rc.clipCount,
-                        assetCount: rc.assetCount,
-                        record:rc,
-                        onOpenAgent: () => onOpenProjectPath(rc.filePath, 'agent'),
-                        onOpenEdit: () => onOpenProjectPath(rc.filePath, 'edit'),
-                      })
-                    )}
-                </div>
-              </section>
+              {renderRecentProjects()}
             </>
           )}
 
           {section === 'projects' && (
             <section className="space-y-4">
-              <div className="flex items-center justify-between">
-                <h2 className="text-[15px] font-semibold">{L('全部工程', 'All Projects')}</h2>
-                <div className="flex items-center gap-2">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <h2 className="text-[15px] font-semibold">{L('全部工程', 'All Projects')} · {allCards.length}</h2>
+                <div className="flex items-center gap-2 flex-wrap">
                   <button
                     type="button"
                     onClick={onOpenProjectDialog}
@@ -566,8 +582,10 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
                     style={{ background: 'var(--raised)', color: 'var(--text)', border: '1px solid var(--stroke)' }}
                   >
                     <FolderOpen size={13} />
-                    <span>{L('打开 .vectrail', 'Open .vectrail')}</span>
+                    <span>{L('打开工程文件', 'Open project file')}</span>
                   </button>
+                  {onOpenProjectDirectory&&<button type="button" data-testid="project-open-directory" onClick={onOpenProjectDirectory}
+                    className="vt-btn inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-[11.5px]" style={{background:'var(--raised)',color:'var(--text-dim)',border:'1px solid var(--stroke)'}}><FolderOpen size={13}/>{L('打开工程目录','Open project folder')}</button>}
                   <button
                     type="button"
                     data-testid="project-new-button"
@@ -581,7 +599,7 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
                 </div>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                {renderProjectCard({
+                {hasCurrentProject&&renderProjectCard({
                   key: 'current-all',
                   title: `${projectTitle}${isDirty ? ' *' : ''}`,
                   subtitle: L('当前工程', 'Current workspace'),
@@ -596,6 +614,7 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
                   onOpenAgent: () => onEnterProject('agent'),
                   onOpenEdit: () => onEnterProject('edit'),
                 })}
+                {!hasCurrentProject&&allCards.length===0&&<div className="col-span-full p-7 rounded-xl text-center text-[13px]" style={{border:'1px dashed var(--stroke)',color:'var(--text-dim)'}}>{L('暂无已登记工程。请选择已有工程文件或目录。','No registered projects. Choose an existing project file or folder.')}</div>}
                 {allCards
                   .filter((rc) => !sameProjectPath(rc.filePath,projectFilePath))
                   .map((rc) =>
@@ -771,7 +790,7 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
             </section>
           )}
         </div>
-      </main>
+      </main>}
     </div>
   );
 };

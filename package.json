@@ -20,7 +20,7 @@
   "scripts": {
     "dev": "vite",
     "build:renderer": "vite build",
-    "build:main": "tsc -p tsconfig.main.json",
+    "build:main": "tsc -p tsconfig.main.json && node scripts/copy-backup-runtime.cjs",
     "build:three": "node scripts/build-three-runtime.mjs",
     "build": "npm run build:native-agent && npm run build:three && npm run build:renderer && npm run build:main",
     "start": "npm run build && electron .",

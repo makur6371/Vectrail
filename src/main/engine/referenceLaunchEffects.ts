@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { getCacheDir, probeHasAlpha } from './ffmpeg';
+import { getDurableDataDir, probeHasAlpha } from './ffmpeg';
 import { encodeRgbaPng } from './boardGenerator';
 import { addTrack, makeClipsForAsset, newId, snapFrame } from '../../shared/project';
 import { layoutReferenceTitle, normalizeReferencePointer, normalizeReferenceTitle, ReferencePointerOptions, ReferenceTitleOptions } from '../../shared/referenceLaunchEffects';
@@ -73,7 +73,7 @@ function addText(draft: Project, start: number, duration: number, string: string
 
 export async function applyReferencePointer(store: ProjectStore, input: Partial<ReferencePointerOptions>) {
   const opts = normalizeReferencePointer(input);
-  const cache = getCacheDir('Boards');
+  const cache = getDurableDataDir('Boards');
   const suffix = opts.accent.slice(1) + '-v1.png';
   const ringPath = path.join(cache, 'pointer-ring-' + suffix);
   const plotPath = path.join(cache, 'pointer-plot-' + suffix);

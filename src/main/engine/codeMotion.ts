@@ -10,7 +10,7 @@ import {
   buildVectrailRuntimeBootstrapJs,
   CodeMotionSpec,
 } from '../../shared/codeMotionTemplates';
-import { FFMPEG_BIN, getCacheDir } from './ffmpeg';
+import { FFMPEG_BIN, getDurableDataDir } from './ffmpeg';
 import { buildThreePreloadJs, threeSceneHelperJs } from './threeRuntime';
 
 const execFileAsync = promisify(execFile);
@@ -522,7 +522,7 @@ export async function renderCodeMotionVideo(spec: CodeMotionSpec): Promise<Rende
     htmlContent
   );
   const ext = transparent ? 'webm' : 'mp4';
-  const cacheDir = getCacheDir('CodeMotion');
+  const cacheDir = getDurableDataDir('CodeMotion');
   const tag = spec.htmlPath ? 'html_file' : spec.template;
   const outPath = path.join(cacheDir, `motion-${tag}-${key}.${ext}`);
   if (fs.existsSync(outPath) && fs.statSync(outPath).size > 512) {

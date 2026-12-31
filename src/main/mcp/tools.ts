@@ -106,7 +106,7 @@ import {
   extractFrameJpeg,
   extractWaveform,
   measureAudioLoudness,
-  resolveVectrailAppDataRoot,
+  getDurableDataDir,
 } from '../engine/ffmpeg';
 import { MediaImportService } from '../plugins/media-import/service';
 import { HighlightClipperService } from '../plugins/highlight-clipper/service';
@@ -1068,6 +1068,11 @@ let registeredVoiceDubbingService: VoiceDubbingService | null = null;
 let registeredRembgMattingService: RembgMattingService | null = null;
 let registeredReplayDispatcher: ((req: ReplayRequest) => Promise<{ ok: boolean; error?: string; outputPath?: string }>) | null = null;
 
+/** Includes fallback services constructed by the standalone/headless CLI. */
+export function hasPendingMcpDataWrites():boolean {
+  return Boolean(registeredMediaImportService?.hasPendingWrites()||registeredHighlightClipperService?.getHealth().state==='busy'||registeredVoiceDubbingService?.getHealth().state==='busy'||registeredRembgMattingService?.getHealth().state==='busy');
+}
+
 export function registerMediaImportServiceForMcp(service: MediaImportService | null): void {
   registeredMediaImportService = service;
 }
@@ -1497,7 +1502,7 @@ const textOut = (text: string): MCPContentBlock[] => [{ type: 'text', text }];
 const jsonOut = (val: unknown): MCPContentBlock[] => textOut(JSON.stringify(val, null, 2));
 
 function userSkillsDir(): string {
-  return path.join(resolveVectrailAppDataRoot(), 'Skills');
+  return getDurableDataDir('Skills');
 }
 
 function describeMcpAction(

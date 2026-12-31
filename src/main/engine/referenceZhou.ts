@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { getCacheDir } from './ffmpeg';
+import { getDurableDataDir } from './ffmpeg';
 import { encodeRgbaPng } from './boardGenerator';
 import { addTrack, makeClipsForAsset, newId, snapFrame } from '../../shared/project';
 import { normalizeZhouReference, zhouChapterLabels, zhouRecordingPan, type ZhouReferenceOptions } from '../../shared/referenceZhou';
@@ -116,7 +116,7 @@ function renderChapterBoard(n: number, index: number, accent: string, inactive: 
 
 function pngCache(name: string, params: unknown, draw: () => Buffer) {
   const key = createHash('sha256').update(JSON.stringify(params)).digest('hex').slice(0,16);
-  const file = path.join(getCacheDir('Boards'), 'zhou-' + name + '-v1-' + key + '.png');
+  const file = path.join(getDurableDataDir('Boards'), 'zhou-' + name + '-v1-' + key + '.png');
   if (!fs.existsSync(file)) fs.writeFileSync(file, draw());
   return file;
 }

@@ -1,14 +1,15 @@
 import fs from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import {
   EditingTemplateRecipe,
   sanitizeUserTemplate,
   sanitizeUserTemplateList,
 } from '../../shared/editingTemplates';
-import { getCacheDir } from './ffmpeg';
+import { getDurableDataDir } from './ffmpeg';
 
 function userTemplatesFile(): string {
-  return path.join(getCacheDir('Templates'), 'user-templates.json');
+  return path.join(getDurableDataDir('Templates'), 'user-templates.json');
 }
 
 /**
@@ -17,18 +18,32 @@ function userTemplatesFile(): string {
 export function listUserTemplates(): EditingTemplateRecipe[] {
   try {
     const file = userTemplatesFile();
-    if (!fs.existsSync(file)) return [];
-    const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
-    return sanitizeUserTemplateList(raw).sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
+    let text: string;
+    try { text = fs.readFileSync(file,'utf8'); }
+    catch (err) { if ((err as NodeJS.ErrnoException).code === 'ENOENT') return []; throw err; }
+    const raw: unknown = JSON.parse(text);
+    const items = Array.isArray(raw) ? raw : raw && typeof raw === 'object' && Array.isArray((raw as {templates?:unknown[]}).templates) ? (raw as {templates:unknown[]}).templates : undefined;
+    if (!items) throw new Error('Invalid user template list');
+    const sanitized = sanitizeUserTemplateList(items);
+    if (sanitized.length !== items.length) throw new Error('Invalid or duplicate existing template record');
+    return sanitized.sort((a,b)=>(b.createdAt??0)-(a.createdAt??0));
   } catch {
-    return [];
+    throw new Error('Vectrail user templates are unreadable. Check permissions or restore a known-good backup. Existing templates were not overwritten.');
   }
 }
 
 function writeUserTemplates(items: EditingTemplateRecipe[]): EditingTemplateRecipe[] {
-  const file = userTemplatesFile();
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify(items, null, 2), 'utf8');
+  const file = userTemplatesFile(), tmp = file + '.tmp-' + process.pid + '-' + randomBytes(8).toString('hex');
+  let fd: number|undefined;
+  try {
+    fd=fs.openSync(tmp,'wx',0o600);
+    fs.writeFileSync(fd,JSON.stringify(items,null,2),'utf8');
+    fs.fsyncSync(fd); fs.closeSync(fd); fd=undefined;
+    fs.renameSync(tmp,file);
+  } finally {
+    if(fd!==undefined)fs.closeSync(fd);
+    try{fs.unlinkSync(tmp);}catch{/* never delete existing records */}
+  }
   return items;
 }
 

@@ -157,11 +157,13 @@ describe('Production specialist workbench entry with real manager, workspace ser
    else answer(res);
   });
   const host={isIdle:()=>!lease,acquire(){if(lease)throw Error('busy');lease=true;return()=>{lease=false;}},approve:async()=>{approvals++;return approve;}};
-  const req:SpecialistRequest={workspaceId:f.ref.workspaceId,revision:f.revision(),model:'mock-model',roles:['subtitle','audio'],clipIds:['v1','a1'],assetIds:['video-1','audio-1'],visualBrief:'grid',userBrief:'Make speech clear and readable',maxParallel:2,maxTasks:2};
+  const director=manager.createSession('cloud','mock-model');
+  const req:SpecialistRequest={workspaceId:f.ref.workspaceId,revision:f.revision(),model:'mock-model',directorSessionId:director.id,roles:['subtitle','audio'],clipIds:['v1','a1'],assetIds:['video-1','audio-1'],visualBrief:'grid',userBrief:'Make speech clear and readable',maxParallel:2,maxTasks:2};
   try{
    const history=path.join(f.root,'groups'),wb=new SpecialistWorkbench(f.store,f.workspaces,manager,host,history),events:any[]=[];wb.onEvent(e=>events.push(e));
    await expect(wb.start({...req,userBrief:'bad\u0000brief'})).rejects.toThrow();
    await expect(wb.start({...req,userBrief:'x'.repeat(1501)})).rejects.toThrow();
+   await expect(wb.start({...req,directorSessionId:'not-the-director'})).rejects.toThrow(/director/);
    approve=false;expect(await wb.start(req)).toBeUndefined();expect(requests).toBe(0);approve=true;
    await expect(wb.start({...req,workspaceId:'other'})).rejects.toThrow();expect(approvals).toBe(1);
    const result=(await wb.start(req))!;expect(peak).toBe(2);expect([...roleBriefs].sort()).toEqual(['audio','subtitle']);expect(result.request.userBrief).toBe(req.userBrief);expect(result.status).toBe('review');expect(lease).toBe(true);
@@ -171,7 +173,7 @@ describe('Production specialist workbench entry with real manager, workspace ser
    expect(()=>wb.review(result.groupId,result.plan!.planId,req.revision,'commit')).toThrow();
    expect(events.filter(e=>e.type==='timeline'&&e.event.stage==='committed').length).toBe(2);
    expect(JSON.parse(fs.readFileSync(f.ref.canonicalProjectPath,'utf8')).clips.length).toBe(3);
-   const before=requests,reopened=new SpecialistWorkbench(f.store,f.workspaces,manager,host,history),past=reopened.list(req.workspaceId)[0];expect(past.status).toBe('committed');expect(past.request.userBrief).toBe(req.userBrief);expect(past.attempts.map(a=>a.sessionId)).toEqual(result.attempts.map(a=>a.sessionId));expect(requests).toBe(before);
+   const before=requests,reopened=new SpecialistWorkbench(f.store,f.workspaces,manager,host,history),past=reopened.list(req.workspaceId)[0];expect(past.status).toBe('committed');expect(past.request.userBrief).toBe(req.userBrief);expect(past.request.directorSessionId).toBe(director.id);expect(past.attempts.map(a=>a.sessionId)).toEqual(result.attempts.map(a=>a.sessionId));expect(requests).toBe(before);
    expect(JSON.stringify(past)).not.toContain('fake-local-specialists');expect(JSON.stringify(past)).not.toContain('/private/path/');
   }finally{await local.close();f.close();}
  },45000);

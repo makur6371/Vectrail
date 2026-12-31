@@ -1,5 +1,11 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import {hasPendingMcpDataWrites} from '../main/mcp/tools';
+import {openProfileWriter} from '../main/storage/profileWriterAdmission';
+import type {BackupWriteLease} from '../main/storage/backupWriteLease';
+let cliWriter:BackupWriteLease|undefined;
+let daemonOwnsWriter=false;
+let cliStore:ProjectStore|undefined;
 import http from 'node:http';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -136,6 +142,11 @@ function httpJsonRequest(
 }
 
 function printJson(obj: unknown, exitCode = 0): never {
+  // Only the foreground daemon may release its own long-lived admission.
+  if(cliWriter&&!daemonOwnsWriter){
+    cliStore?.dispose();
+    if(!cliStore?.hasPendingStorageWrites()&&!hasPendingMcpDataWrites())try{cliWriter.close();}catch{/* leave interrupted record, fail closed */}
+  }
   process.stdout.write(`${JSON.stringify(obj, null, 2)}\n`);
   process.exit(exitCode);
 }
@@ -149,7 +160,8 @@ async function runForegroundDaemon(
   redactTokenInLog = false
 ): Promise<void> {
   const runtimeDir = resolveCliRuntimeDir(flagStr(flags, 'runtime-dir'));
-  const daemon = new VectrailReviewDaemon({ runtimeDir });
+  daemonOwnsWriter=true;
+  const daemon = new VectrailReviewDaemon({ runtimeDir, dataWriter:cliWriter });
   const state = await daemon.start({
     port: flagNum(flags, 'port') ?? 0,
     runtimeDir,
@@ -492,6 +504,8 @@ function buildCommandPayload(positionals: string[], flags: Record<string, string
 async function main(): Promise<void> {
   const { positionals, flags } = parseArgv(process.argv.slice(2));
   const first = (positionals[0] ?? 'help').toLowerCase();
+  // Before resolving runtime directories, active profile or creating a store.
+  cliWriter=openProfileWriter('cli');
   const runtimeDir = resolveCliRuntimeDir(flagStr(flags, 'runtime-dir'));
 
   if (first === 'daemon') {
@@ -511,7 +525,7 @@ async function main(): Promise<void> {
   if (first === 'status') {
     const state = readDaemonState(runtimeDir);
     if (!state) {
-      const envRes = await executeCliCommand({ store: new ProjectStore(), getRevision: () => 0 }, 'env', {});
+      const envRes = await executeCliCommand({ store: (cliStore=new ProjectStore()), getRevision: () => 0 }, 'env', {});
       printJson({ ok: true, running: false, runtimeDir, env: envRes.data }, 0);
     }
     try {
@@ -565,8 +579,9 @@ async function main(): Promise<void> {
       ['tools', 'resources', 'resource', 'templates', 'looks', 'skills'].includes(String(params.target)));
 
   if (isStatelessCatalog) {
-    const store = new ProjectStore();
-    const res = await executeCliCommand({ store, getRevision: () => 0 }, command, params);
+    const store = (cliStore=new ProjectStore());
+    const res = await cliWriter.run(()=>executeCliCommand({ store, getRevision: () => 0 }, command, params));
+    await store.waitForIdle();
     printJson({ ok: true, ...res.data }, 0);
   }
 
@@ -587,7 +602,7 @@ async function main(): Promise<void> {
     );
   }
 
-  const store = new ProjectStore();
+  const store = (cliStore=new ProjectStore());
   if (standaloneProj) {
     const resolved = path.resolve(standaloneProj);
     if (fs.existsSync(resolved)) {
@@ -595,7 +610,8 @@ async function main(): Promise<void> {
       await store.waitForIdle();
     }
   }
-  const res = await executeCliCommand({ store, getRevision: () => 1 }, command, params);
+  const res = await cliWriter.run(()=>executeCliCommand({ store, getRevision: () => 1 }, command, params));
+  await store.waitForIdle();
   printJson({ ok: true, standalone: true, ...res.data }, 0);
 }
 

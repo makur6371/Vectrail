@@ -1,7 +1,8 @@
 import {useEffect,useRef,useState} from 'react';
 import {Users,Square,Check,AlertCircle,Layers,Volume2,Type,Film,ArrowUp,Clock3,ChevronDown,SlidersHorizontal,Sparkles,ChevronLeft} from 'lucide-react';
 import type {Project} from '../../shared/types';
-import type {AgentProviderStatus} from '../../shared/agentTypes';
+import {providerModelOptionId} from '../../shared/providerProfiles';
+import type {AgentProviderStatus,AgentSession} from '../../shared/agentTypes';
 import type {GroupEvent,GroupRecord,SpecialistRequest} from '../../main/magic/specialists/workbench';
 import type {SpecialistRole} from '../../main/magic/specialists/roles';
 import type {DirectorEvent,TimelineMutation} from '../../main/magic/specialists/director';
@@ -111,7 +112,7 @@ function progressText(value:string|undefined,L:(a:string,b:string)=>string){
  if(value.startsWith('propose_'))return L('正在提交专项提案','Submitting specialist proposal');
  return value;
 }
-type TeamProps={controller:SpecialistController;project:Project;selectedIds:string[];isDirty:boolean;blocked:boolean;status?:AgentProviderStatus;onRefresh:()=>void;onSettings:()=>void;onShowTimeline:()=>void;onClose:()=>void};
+type TeamProps={controller:SpecialistController;project:Project;selectedIds:string[];isDirty:boolean;blocked:boolean;directorSession?:AgentSession|null;status?:AgentProviderStatus;onRefresh:()=>void;onSettings:()=>void;onShowTimeline:()=>void;onClose:()=>void};
 const suggestRoles=(brief:string):SpecialistRole[]=>{
  const roles:SpecialistRole[]=[];
  if(/字幕|口播文字|caption|subtitle/i.test(brief))roles.push('subtitle');
@@ -120,7 +121,7 @@ const suggestRoles=(brief:string):SpecialistRole[]=>{
  if(/素材|画面|插入视频|b-roll|media|footage/i.test(brief))roles.push('material');
  return roles.length?roles:['subtitle','audio'];
 };
-export function SpecialistCollaboration({controller:c,project,selectedIds,isDirty,blocked,status,onRefresh,onSettings,onShowTimeline,onClose}:TeamProps){
+export function SpecialistCollaboration({controller:c,project,selectedIds,isDirty,blocked,directorSession,status,onRefresh,onSettings,onShowTimeline,onClose}:TeamProps){
  const {L}=useI18n();
  const [roles,setRoles]=useState<SpecialistRole[]>(['subtitle','audio']);
  const [clipIds,setClipIds]=useState<string[]>([]),[assetIds,setAssetIds]=useState<string[]>([]),[model,setModel]=useState(''),[brief,setBrief]=useState(''),[parallel,setParallel]=useState(2),[historyId,setHistoryId]=useState(''),[scopeError,setScopeError]=useState('');
@@ -131,7 +132,9 @@ export function SpecialistCollaboration({controller:c,project,selectedIds,isDirt
  const current=c.group?.workspaceId===workspaceId?c.group:undefined;
  const archive=c.history.find(x=>x.groupId===historyId);
  const displayed=c.busy?current:archive??current;
- const actualModel=status?.models.find(x=>x.id===model);
+ const boundDirectorModel=directorSession?.nativeBinding?providerModelOptionId(directorSession.nativeBinding.providerId,directorSession.nativeBinding.model):undefined;
+ const selectedModel=boundDirectorModel||model;
+ const actualModel=status?.models.find(x=>x.id===selectedModel);
  const ready=!!workspaceId&&!!project.workspace?.layoutVersion&&!isDirty&&!blocked&&!c.busy&&!localPending&&!!brief.trim()&&roles.length>0&&!!realClips.length&&!!realAssets.length&&status?.availability==='available'&&status.turnSupported!==false&&!!actualModel;
  const toggle=<T,>(v:T,items:T[],set:(v:T[])=>void)=>set(items.includes(v)?items.filter(x=>x!==v):[...items,v]);
  function begin(){
@@ -148,7 +151,7 @@ export function SpecialistCollaboration({controller:c,project,selectedIds,isDirt
      if(ref.workspaceId!==workspaceId||!ref.managed)throw Error('Select a managed workspace.');
      const userBrief=brief.replace(/[\r\n\t]+/g,' ').trim();
      onShowTimeline();
-     const accepted=await c.start({workspaceId,revision:ref.revision,model,roles,clipIds:realClips,assetIds:realAssets,userBrief,visualBrief:roles.includes('motion')?userBrief:'',maxParallel:Math.min(parallel,roles.length),maxTasks:roles.length});
+     const accepted=await c.start({workspaceId,revision:ref.revision,model:selectedModel,...(directorSession?.id?{directorSessionId:directorSession.id}:{}),roles,clipIds:realClips,assetIds:realAssets,userBrief,visualBrief:roles.includes('motion')?userBrief:'',maxParallel:Math.min(parallel,roles.length),maxTasks:roles.length});
      if(accepted){setBrief('');setPreparing(false);setScopeOpen(false);setAdvanced(false);setClipIds([]);setAssetIds([]);}
    }catch(e){setScopeError(errorText(e));}
    finally{setLocalPending(false);}
@@ -180,7 +183,8 @@ export function SpecialistCollaboration({controller:c,project,selectedIds,isDirt
    {showPreparation&&<div data-testid="specialist-preparation" className="overflow-auto rounded-xl p-3 space-y-2" style={{background:'var(--raised)',border:'1px solid var(--stroke)'}}>
      <div className="flex items-center justify-between"><strong className="text-[12px]">{L('本次协作','This collaboration')}</strong><button data-testid="specialist-prepare-back" onClick={()=>setPreparing(false)} className="vt-hover rounded px-2 py-1 text-[11px]"><ChevronLeft size={12} className="inline"/>{L('返回','Back')}</button></div>
      <div className="flex flex-wrap gap-1">{(Object.keys(specialistRoleVisual) as SpecialistRole[]).map(r=>{const v=specialistRoleVisual[r];return <button data-testid={'specialist-select-role-'+r} key={r} aria-pressed={roles.includes(r)} onClick={()=>toggle(r,roles,setRoles)} className="rounded-md px-2 py-1 text-[11px] flex items-center gap-1" style={{color:roles.includes(r)?v.color:'var(--text-dim)',background:'var(--field)',border:'1px solid '+(roles.includes(r)?v.color:'var(--stroke)')}}><v.Icon size={12}/>{L(v.zh,v.en)}{roles.includes(r)&&<Check size={11}/>}</button>})}</div>
-     <div className="flex items-center gap-1"><span className="text-[11px] shrink-0" style={{color:'var(--text-dim)'}}>{L('模型','Model')}</span><select data-testid="specialist-model" value={model} onChange={e=>setModel(e.target.value)} className="min-w-0 flex-1 rounded px-2 py-1.5 text-[12px]" style={{background:'var(--field)',border:'1px solid var(--stroke)'}}><option value="">{L('选择模型','Select model')}</option>{status?.models.map(m=><option key={m.id} value={m.id}>{m.displayName}</option>)}</select>{model&&<ModelBrandIcon modelId={model} displayName={actualModel?.displayName} group={actualModel?.group} size={18}/>}<button title={L('刷新模型','Refresh models')} onClick={onRefresh} className="vt-hover rounded px-1 py-1 text-[11px]">{L('刷新','Refresh')}</button><button title={L('配置模型','Configure models')} onClick={onSettings} className="vt-hover rounded px-1 py-1 text-[11px]">{L('设置','Settings')}</button></div>
+     <div className="flex items-center gap-1"><span className="text-[11px] shrink-0" style={{color:'var(--text-dim)'}}>{L('模型','Model')}</span><select data-testid="specialist-model" value={selectedModel} disabled={!!boundDirectorModel} onChange={e=>setModel(e.target.value)} className="min-w-0 flex-1 rounded px-2 py-1.5 text-[12px]" style={{background:'var(--field)',border:'1px solid var(--stroke)'}}><option value="">{L('选择模型','Select model')}</option>{status?.models.map(m=><option key={m.id} value={m.id}>{m.displayName}</option>)}</select>{selectedModel&&<ModelBrandIcon modelId={selectedModel} displayName={actualModel?.displayName} group={actualModel?.group} size={18}/>}<button title={L('刷新模型','Refresh models')} onClick={onRefresh} className="vt-hover rounded px-1 py-1 text-[11px]">{L('刷新','Refresh')}</button><button title={L('配置模型','Configure models')} onClick={onSettings} className="vt-hover rounded px-1 py-1 text-[11px]">{L('设置','Settings')}</button></div>
+     {boundDirectorModel&&<p className="text-[11px]" style={{color:'var(--text-dim)'}}>{actualModel?L('沿用当前项目导演模型','Using the current project director model'):L('当前导演模型不可用；请检查配置后重试。','The current director model is unavailable; check settings and try again.')}</p>}
      <button data-testid="specialist-scope-toggle" aria-expanded={scopeOpen} onClick={()=>setScopeOpen(v=>!v)} className="w-full flex items-center gap-1.5 justify-between text-[12px] px-2 py-1.5 rounded-md" style={{background:'var(--field)',border:'1px solid var(--stroke)'}}><span>{L('授权范围','Authorized scope')} · {realClips.length} {L('片段','clips')} / {realAssets.length} {L('素材','media')}</span><ChevronDown size={13}/></button>
      {scopeOpen&&<div className="rounded-lg px-2 py-2 text-[12px]" style={{border:'1px solid var(--stroke)'}}><span className="text-[11px]" style={{color:'var(--text-dim)'}}>{L('仅选择本次所需的片段与素材；未选项目不会发送。','Select only the clips and media needed for this round.')}</span><div className="max-h-28 overflow-auto mt-2 space-y-1">{project.clips.length===0&&<span>{L('请先放入素材到时间线','Add media to the timeline first')}</span>}{project.clips.map(x=><label key={x.id} className="flex items-center gap-2 text-[11px]"><input type="checkbox" data-specialist-clip={x.id} checked={realClips.includes(x.id)} onChange={()=>toggle(x.id,clipIds,setClipIds)}/><span className="truncate">{project.assets.find(a=>a.id===x.assetID)?.name||x.kind} · {x.start.toFixed(1)}–{(x.start+x.duration).toFixed(1)}s</span></label>)}</div><button type="button" className="vt-hover mt-2 text-[11px] rounded px-1.5 py-1" data-testid="specialist-authorize-clip-assets" disabled={!realClips.length} onClick={()=>{const ids=project.clips.filter(x=>realClips.includes(x.id)).map(x=>x.assetID).filter((x):x is string=>!!x&&project.assets.some(a=>a.id===x));setAssetIds(prev=>[...new Set([...prev,...ids])]);}}>{L('授权所选片段的源素材','Authorize selected clip sources')}</button><div className="max-h-20 overflow-auto mt-1 space-y-1">{project.assets.map(x=><label key={x.id} className="flex gap-2 items-center text-[11px]"><input data-specialist-asset={x.id} type="checkbox" checked={realAssets.includes(x.id)} onChange={()=>toggle(x.id,assetIds,setAssetIds)}/><span className="truncate">{x.name}</span></label>)}</div></div>}
      <button type="button" data-testid="specialist-budget-toggle" aria-expanded={advanced} className="vt-hover rounded text-[11px] flex gap-1 items-center" onClick={()=>setAdvanced(v=>!v)} style={{color:'var(--text-dim)'}}><SlidersHorizontal size={12}/>{roles.length} {L('任务','tasks')} · {Math.min(parallel,roles.length)} {L('并行','parallel')} · {L('额度与预算','Credits and budget')}</button>

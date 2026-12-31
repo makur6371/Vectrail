@@ -30,7 +30,7 @@ export function extractUserSourceUrls(prompt:string):string[]{
 type ImportFactory=(scope:ActiveWorkbenchImportScope,progress:(state:string)=>void)=>SupervisorImportCapabilityHandler;
 type TurnMessage={role:'user'|'assistant';content:string};
 export type HomeSession={id:string;binding:NativeProviderBinding;messages:TurnMessage[];workspaceSessions:Record<string,string>};
-export type WorkbenchInput={sessionId:string;prompt:string;selectedWorkspaceId?:string;allowCreate:boolean;allowBrief:boolean;allowHandoff:boolean;allowReferenceImport?:boolean};
+export type WorkbenchInput={sessionId:string;prompt:string;selectedWorkspaceId?:string;expectedRevision?:string;allowCreate:boolean;allowBrief:boolean;allowHandoff:boolean;allowReferenceImport?:boolean};
 /** Calls are accepted from a trusted explicit user action, not another tool. */
 export type WorkbenchResult={ok:boolean;homeSessionId:string;summary:string;workspaceId?:string;taskId?:string;projectSessionId?:string;importedAssetIds?:string[];state:'complete'|'review'|'failed'|'cancelled'};
 export type WorkbenchEvent={homeSessionId:string;phase:string;taskId?:string};
@@ -40,6 +40,7 @@ interface WorkbenchHost extends WorkspaceLeasePort {
   // already authorized target. Called before actual AgentSession creation.
   prepareForSession(target:ProjectWorkspaceRef):void;
   isIdle():boolean;
+  isCurrentWorkspace?:(target:ProjectWorkspaceRef)=>boolean;
 }
 const bounded=(s:unknown,n:number):s is string=>typeof s==='string'&&!!s.trim()&&s.length<=n;
 const tool=(name:string,description:string,properties:Record<string,unknown>,required:string[],readOnlyHint=false):MCPToolDefinition=>({
@@ -117,6 +118,18 @@ export class SupervisorWorkbench{
   }
   getHomeSession(id:string){const s=this.homes.get(id);return s&&structuredClone(s);}
   getTask(id:string){return this.kernel.get(id);}
+  /** Trusted editor navigation only. No external model turn, no new session
+   * and no project switch. Restore only an exact existing linked archive. */
+  getLinkedProjectSession(homeId:string,workspaceId:string):AgentSession|undefined{
+    const home=this.homes.get(homeId),id=home?.workspaceSessions[workspaceId];if(!id)return;
+    const target=this.workspace.resolveProject(workspaceId);
+    if(!this.host.isCurrentWorkspace?.(target))throw Error('Open the exact linked workspace before restoring its director conversation');
+    if(this.operation||this.manager.hasWorkspaceLock())throw Error('Finish the current workbench task before restoring a director');
+    const old=this.manager.getSession(id);if(old){if(old.projectKey!==target.canonicalProjectPath)throw Error('Linked conversation belongs to a different workspace');return old;}
+    const page=this.archive.load(workspaceId,id,this.archive.historyRef(workspaceId,id));if(!page)throw Error('Linked conversation archive missing; no new session substituted');
+    return this.manager.restoreWorkbenchSession(page.payload as unknown as AgentSession);
+  }
+
   isBusy(){return !!this.operation;}
   private persistProjectSession(workspaceId:string,sessionId:string){
     const session=this.manager.getSession(sessionId);if(!session)throw Error('Project conversation missing.');
@@ -126,6 +139,7 @@ export class SupervisorWorkbench{
     if(this.operation||!this.host.isIdle()||this.manager.hasWorkspaceLock())throw Error('Workbench or editor busy; finish current work.');
     const home=this.homes.get(input.sessionId);if(!home||!bounded(input.prompt,8000))throw Error('Home session or prompt missing.');
     const initial=input.selectedWorkspaceId?this.workspace.resolveProject(input.selectedWorkspaceId):undefined;
+    if(input.expectedRevision!==undefined&&initial?.revision!==input.expectedRevision)throw Error('Project revision changed before workbench turn');
     const op:Operation={abort:new AbortController(),homeId:home.id};this.operation=op;
     this.emit(home.id,'planning');
     let target=initial,handoff:string|undefined,created=false,briefWritten=false;
@@ -211,6 +225,14 @@ export class SupervisorWorkbench{
         return {ok:false,homeSessionId:home.id,summary,workspaceId:target?.workspaceId,state:op.abort.signal.aborted?'cancelled':'failed'};
       }
       if(importedAssetIds.length)summary='Imported and saved '+importedAssetIds.length+' authorized reference asset(s). '+summary;
+      // The model's success prose is not an execution receipt. Each typed
+      // write action must actually perform its one permitted operation.
+      if(result.ok&&!op.abort.signal.aborted&&((input.allowCreate&&!created)||(input.allowBrief&&!briefWritten)||(input.allowHandoff&&!handoff))){
+        summary='The authorized action was not performed; no unverified edit is reported as complete.';
+        home.messages.push({role:'assistant',content:summary});this.persistHomes();
+        return {ok:false,homeSessionId:home.id,summary,workspaceId:target?.workspaceId,importedAssetIds,state:'failed'};
+      }
+
 home.messages.push({role:'assistant',content:summary.slice(0,16000)});this.persistHomes();
       if(!result.ok||op.abort.signal.aborted)return {ok:false,homeSessionId:home.id,summary,workspaceId:target?.workspaceId,importedAssetIds,state:op.abort.signal.aborted?'cancelled':'failed'};
       if(!target||!handoff)return {ok:true,homeSessionId:home.id,summary,workspaceId:target?.workspaceId,importedAssetIds,state:'complete'};
@@ -218,13 +240,20 @@ home.messages.push({role:'assistant',content:summary.slice(0,16000)});this.persi
       const fresh=this.workspace.resolveProject(target.workspaceId);
       if(fresh.revision!==target.revision)throw Error('Project changed after home planning; review before editing.');
       this.host.prepareForSession(fresh);
-      let sessionId=home.workspaceSessions[fresh.workspaceId];
+      // Reuse one existing director across global conversations, without
+      // silently merging legacy homes that reference distinct sessions.
+      const linked=[...new Set([...this.homes.values()].map(h=>h.workspaceSessions[fresh.workspaceId]).filter(Boolean))];
+      if(linked.length>1)throw Error('Multiple existing project directors; choose the original conversation');
+      let sessionId=home.workspaceSessions[fresh.workspaceId]||linked[0];
       if(sessionId){
         if(!this.manager.getSession(sessionId)){
           const page=this.archive.load(fresh.workspaceId,sessionId,this.archive.historyRef(fresh.workspaceId,sessionId));
           if(!page)throw Error('Existing project conversation history unavailable, no new session substituted.');
           this.manager.restoreWorkbenchSession(page.payload as unknown as AgentSession);
         }
+        const existing=this.manager.getSession(sessionId);
+        if(!existing||existing.projectKey!==fresh.canonicalProjectPath||existing.nativeBinding?.providerId!==home.binding.providerId||existing.nativeBinding.model!==home.binding.model||existing.nativeBinding.revision!==home.binding.revision)throw Error('Project director belongs to a different provider or workspace');
+        home.workspaceSessions[fresh.workspaceId]=sessionId;this.persistHomes();
       }else{
         const session=this.manager.createSession('cloud',providerModelOptionId(home.binding.providerId,home.binding.model));
         sessionId=session.id;home.workspaceSessions[fresh.workspaceId]=sessionId;

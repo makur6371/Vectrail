@@ -49,6 +49,8 @@ export class ScrubCacheManager {
   }
 
   /** Wait for queued thumbnail writes and their FFmpeg workers to finish. */
+  hasPendingWrites():boolean {return Boolean(this.workingId||this.queue.length);}
+
   waitForIdle(): Promise<void> {
     if (!this.workingId && this.queue.length === 0) return Promise.resolve();
     return new Promise<void>((resolve) => this.idleWaiters.push(resolve));

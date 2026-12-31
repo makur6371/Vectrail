@@ -6,6 +6,7 @@ import crypto from 'node:crypto';
 import { promisify } from 'node:util';
 import { MediaAsset, MediaKind } from '../../shared/types';
 import { newId, standardFPS } from '../../shared/project';
+import {processProfile} from '../storage/profileActivation';
 
 const execFileAsync = promisify(execFile);
 
@@ -25,10 +26,11 @@ export function resolveVectrailAppDataRoot(
   return path.join(xdgData, 'Vectrail');
 }
 
-function resolveAppDataRoot(): string {
+export function activeDataProfile(){return processProfile(resolveVectrailAppDataRoot(),process.env.VECTRAIL_CACHE_DIR??process.env.EDITROOM_CACHE_DIR);}
+
+export function resolveAppDataRoot(): string {
   const override = process.env.VECTRAIL_CACHE_DIR ?? process.env.EDITROOM_CACHE_DIR;
-  if (override && override.trim()) return override.trim();
-  return resolveVectrailAppDataRoot();
+  return processProfile(resolveVectrailAppDataRoot(),override).dataRoot;
 }
 
 function readManagedToolchainBinDir(): { mode?: string; binDir?: string } | undefined {
@@ -41,10 +43,10 @@ function readManagedToolchainBinDir(): { mode?: string; binDir?: string } | unde
   }
 }
 
-export function findFfmpegBinary(name: 'ffmpeg' | 'ffprobe'): string {
+export function findFfmpegBinary(name: 'ffmpeg' | 'ffprobe',includeManaged=true): string {
   const exe = process.platform === 'win32' ? `${name}.exe` : name;
   const candidates: string[] = [];
-  const active = readManagedToolchainBinDir();
+  const active = includeManaged?readManagedToolchainBinDir():undefined;
   if (active?.mode !== 'system' && active?.binDir) {
     candidates.push(path.join(active.binDir, exe));
   }
@@ -102,8 +104,8 @@ export function findFfmpegBinary(name: 'ffmpeg' | 'ffprobe'): string {
   return exe;
 }
 
-export let FFMPEG_BIN = findFfmpegBinary('ffmpeg');
-export let FFPROBE_BIN = findFfmpegBinary('ffprobe');
+export let FFMPEG_BIN = findFfmpegBinary('ffmpeg',false);
+export let FFPROBE_BIN = findFfmpegBinary('ffprobe',false);
 
 export function refreshFfmpegBinaries(): { ffmpegPath: string; ffprobePath: string } {
   FFMPEG_BIN = findFfmpegBinary('ffmpeg');
@@ -229,6 +231,19 @@ export async function installFfmpegWithWinget(): Promise<{ ok: boolean; message:
   }
 }
 
+/** Durable user records must never silently fork into the generic temp/cache
+ * fallback. Existing app-data paths remain byte-for-byte compatible. */
+export function getDurableDataDir(sub: string): string {
+  try {
+    const dir = path.join(resolveAppDataRoot(), sub);
+    fs.mkdirSync(dir, { recursive: true });
+    if (!fs.statSync(dir).isDirectory()) throw new Error('Not a directory');
+    return dir;
+  } catch {
+    throw new Error('Vectrail user data directory is unavailable. Check storage permissions and space; existing data was not replaced.');
+  }
+}
+
 export function getCacheDir(sub: string): string {
   const override = process.env.VECTRAIL_CACHE_DIR ?? process.env.EDITROOM_CACHE_DIR;
   if (override) {
@@ -236,7 +251,7 @@ export function getCacheDir(sub: string): string {
     fs.mkdirSync(dir, { recursive: true });
     return dir;
   }
-  const primary = path.join(resolveVectrailAppDataRoot(), sub);
+  const primary = path.join(resolveAppDataRoot(), sub);
   try {
     fs.mkdirSync(primary, { recursive: true });
     return primary;

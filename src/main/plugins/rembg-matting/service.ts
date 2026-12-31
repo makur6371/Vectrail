@@ -6,7 +6,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import type { ProjectStore } from '../../state';
 import type { VectrailPlugin } from '../types';
-import { getCacheDir, FFMPEG_BIN } from '../../engine/ffmpeg';
+import { getDurableDataDir, FFMPEG_BIN } from '../../engine/ffmpeg';
 import { ensureExplainerBoardPng, ExplainerBoardStyle, VALID_BOARD_STYLES } from '../../engine/boardGenerator';
 import {
   addTrack,
@@ -196,7 +196,7 @@ if __name__ == "__main__":
 `;
 
 function ensureWorkerScriptPath(): string {
-  const dir = getCacheDir('Plugins');
+  const dir = getDurableDataDir('Plugins');
   const scriptPath = path.join(dir, 'rembg_worker.py');
   const cur = fs.existsSync(scriptPath) ? fs.readFileSync(scriptPath, 'utf8') : '';
   if (cur !== REMBG_WORKER_PY) {
@@ -206,7 +206,7 @@ function ensureWorkerScriptPath(): string {
 }
 
 function managedVenvDir(): string {
-  return path.join(getCacheDir('Plugins'), 'rembg-venv');
+  return path.join(getDurableDataDir('Plugins'), 'rembg-venv');
 }
 
 function managedPythonBin(): string {
@@ -534,7 +534,7 @@ export class RembgMattingService implements VectrailPlugin {
       throw new Error('Selected rembg model not cached. Open AI Cutout and explicitly Prepare Model before running.');
     }
     const workerPy = ensureWorkerScriptPath();
-    const cutoutsDir = getCacheDir('Cutouts');
+    const cutoutsDir = getDurableDataDir('Cutouts');
     fs.mkdirSync(cutoutsDir, { recursive: true });
 
     const borderWidth = Math.max(0, Math.min(24, Number(req.borderWidth ?? 0) || 0));

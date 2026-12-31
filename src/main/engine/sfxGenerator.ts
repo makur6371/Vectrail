@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { getCacheDir } from './ffmpeg';
+import { getDurableDataDir } from './ffmpeg';
 
 export type SfxKind =
   | 'whoosh'
@@ -58,7 +58,7 @@ function pseudoNoise(i: number): number {
  * Synthesizes and caches clean broadcast-ready 48kHz stereo WAV sound effects for talking-head beats.
  */
 export function ensureSfxWav(kind: SfxKind): string {
-  const dir = getCacheDir('SFX');
+  const dir = getDurableDataDir('SFX');
   const outPath = path.join(dir, `sfx-${kind}-v1.wav`);
   if (fs.existsSync(outPath) && fs.statSync(outPath).size > 256) {
     return outPath;

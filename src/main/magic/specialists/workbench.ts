@@ -12,7 +12,7 @@ import {bindNativeProvider} from '../../providerProfiles';
 import {ROLE_SKILLS,captureSpecialistSnapshot,projectSignature,type SpecialistRole} from './roles';
 import {SpecialistCoordinator,type SpecialistAttempt,type SpecialistEvent} from './coordinator';
 import {SpecialistDirector,type DirectorPlan,type DirectorEvent} from './director';
-export interface SpecialistRequest {workspaceId:string;revision:string;model:string;roles:SpecialistRole[];clipIds:string[];assetIds:string[];visualBrief:string;userBrief?:string;maxParallel:number;maxTasks:number;previousGroupId?:string}
+export interface SpecialistRequest {workspaceId:string;revision:string;model:string;directorSessionId?:string;roles:SpecialistRole[];clipIds:string[];assetIds:string[];visualBrief:string;userBrief?:string;maxParallel:number;maxTasks:number;previousGroupId?:string}
 export type GroupStatus='running'|'review'|'proposed-only'|'blocked'|'cancelled'|'interrupted'|'committing'|'committed'|'save-required'|'failed';
 export interface GroupRecord {groupId:string;workspaceId:string;revision:string;request:SpecialistRequest;binding:NativeProviderBinding;status:GroupStatus;attempts:SpecialistAttempt[];plan?:DirectorPlan;updatedAt:number;savedRevision?:string}
 export type GroupEvent={type:'attempt';event:SpecialistEvent}|{type:'timeline';groupId:string;event:DirectorEvent}|{type:'group';record:GroupRecord};
@@ -20,11 +20,11 @@ export interface SpecialistHost {isIdle():boolean;acquire():()=>void;approve(req
 const states=new Set<GroupStatus>(['running','review','proposed-only','blocked','cancelled','interrupted','committing','committed','save-required','failed']);
 const validId=(s:unknown):s is string=>typeof s==='string'&&s.length>0&&s.length<=200;
 function validate(input:SpecialistRequest):SpecialistRequest{
- if(!input||!validId(input.workspaceId)||!validId(input.revision)||!validId(input.model)||!Array.isArray(input.roles)||!input.roles.length||input.roles.length>4||new Set(input.roles).size!==input.roles.length||input.roles.some(r=>!Object.prototype.hasOwnProperty.call(ROLE_SKILLS,r))||
+ if(!input||!validId(input.workspaceId)||!validId(input.revision)||!validId(input.model)||(input.directorSessionId!==undefined&&!validId(input.directorSessionId))||!Array.isArray(input.roles)||!input.roles.length||input.roles.length>4||new Set(input.roles).size!==input.roles.length||input.roles.some(r=>!Object.prototype.hasOwnProperty.call(ROLE_SKILLS,r))||
  !Number.isInteger(input.maxTasks)||input.maxTasks!==input.roles.length||!Number.isInteger(input.maxParallel)||input.maxParallel<1||input.maxParallel>2||
  !Array.isArray(input.clipIds)||!Array.isArray(input.assetIds)||[input.clipIds,input.assetIds].some(xs=>xs.length>100||xs.some(x=>!validId(x))||new Set(xs).size!==xs.length)||
  typeof input.visualBrief!=='string'||input.visualBrief.length>1500||(input.userBrief!==undefined&&(typeof input.userBrief!=='string'||input.userBrief.length>1500||/[\p{Cc}\p{Cf}]/u.test(input.userBrief)))||(input.previousGroupId!==undefined&&!validId(input.previousGroupId)))throw Error('Invalid specialist scope');
- return {workspaceId:input.workspaceId,revision:input.revision,model:input.model,roles:[...input.roles],clipIds:[...input.clipIds],assetIds:[...input.assetIds],visualBrief:input.visualBrief,...(input.userBrief!==undefined?{userBrief:input.userBrief}:{}),maxParallel:input.maxParallel,maxTasks:input.maxTasks,...(input.previousGroupId?{previousGroupId:input.previousGroupId}:{})};
+ return {workspaceId:input.workspaceId,revision:input.revision,model:input.model,...(input.directorSessionId?{directorSessionId:input.directorSessionId}:{}),roles:[...input.roles],clipIds:[...input.clipIds],assetIds:[...input.assetIds],visualBrief:input.visualBrief,...(input.userBrief!==undefined?{userBrief:input.userBrief}:{}),maxParallel:input.maxParallel,maxTasks:input.maxTasks,...(input.previousGroupId?{previousGroupId:input.previousGroupId}:{})};
 }
 /** Atomic per-group records. No credentials, raw facts, arbitrary paths, grants
  * or executable runtime objects. A crash in review/commit is interrupted, never
@@ -48,7 +48,7 @@ class GroupHistory{
 export class SpecialistWorkbench {
  private history:GroupHistory;private active?:{record:GroupRecord;coordinator:SpecialistCoordinator;director:SpecialistDirector;release:()=>void;stop:boolean;preview?:Project};private pending=false;
  private listeners=new Set<(e:GroupEvent)=>void>();
- constructor(private store:ProjectStore,private workspaces:ProjectWorkspaceService,private manager:Pick<AgentSessionManager,'hasWorkspaceLock'>,private host:SpecialistHost,directory:string){this.history=new GroupHistory(directory);this.history.recover();}
+ constructor(private store:ProjectStore,private workspaces:ProjectWorkspaceService,private manager:Pick<AgentSessionManager,'hasWorkspaceLock'|'getSession'>,private host:SpecialistHost,directory:string){this.history=new GroupHistory(directory);this.history.recover();}
  onEvent(fn:(e:GroupEvent)=>void){this.listeners.add(fn);return()=>this.listeners.delete(fn);}
  private emit(e:GroupEvent){for(const fn of this.listeners)try{fn(structuredClone(e));}catch{}}
  private persist(record:GroupRecord){record.updatedAt=Date.now();this.history.save(record);this.emit({type:'group',record});}
@@ -62,10 +62,15 @@ export class SpecialistWorkbench {
   this.ensureScope(input);
   if(input.previousGroupId){const prior=this.history.read(input.previousGroupId);if(prior.workspaceId!==input.workspaceId||!['interrupted','failed','blocked','cancelled'].includes(prior.status))throw Error('No retryable same-workspace history');}
   const binding=bindNativeProvider(input.model); // configuration only, no requests
+  const assertDirector=()=>{if(!input.directorSessionId)return;const session=this.manager.getSession(input.directorSessionId);
+   if(!session||session.projectKey!==this.store.filePath||session.status!=='idle'||session.draft.status==='previewing')throw Error('Select an idle director session in the current project');
+   if(session.provider==='cloud'&&(!session.nativeBinding||session.nativeBinding.providerId!==binding.providerId||session.nativeBinding.model!==binding.model||session.nativeBinding.revision!==binding.revision))throw Error('Native director and specialist provider binding differ');
+  };
+  assertDirector();
   this.pending=true;let active:typeof this.active;
   try{
    if(!await this.host.approve(Object.freeze(structuredClone(input)),Object.freeze({...binding})))return undefined;
-   const ref=this.ensureScope(input);bindNativeProvider(undefined,binding);const release=this.host.acquire();
+   const ref=this.ensureScope(input);assertDirector();bindNativeProvider(undefined,binding);const release=this.host.acquire();
    try{
     const currentRevision=()=>this.workspaces.resolveProject(input.workspaceId).revision;
     const snapshot=captureSpecialistSnapshot(this.store,input);
