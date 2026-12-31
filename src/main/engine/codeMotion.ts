@@ -92,9 +92,10 @@ function findElectronBinary(): string | undefined {
   if (process.versions.electron && process.execPath) {
     candidates.push(process.execPath);
   }
+  const relativeBinary = process.platform === 'darwin' ? 'Electron.app/Contents/MacOS/Electron' : process.platform === 'win32' ? 'electron.exe' : 'electron';
   candidates.push(
-    path.resolve(process.cwd(), 'node_modules', 'electron', 'dist', process.platform === 'win32' ? 'electron.exe' : 'electron'),
-    path.resolve(__dirname, '../../../node_modules/electron/dist', process.platform === 'win32' ? 'electron.exe' : 'electron')
+    path.resolve(process.cwd(), 'node_modules', 'electron', 'dist', relativeBinary),
+    path.resolve(__dirname, '../../../node_modules/electron/dist', relativeBinary)
   );
   for (const c of candidates) {
     if (fs.existsSync(c)) return c;

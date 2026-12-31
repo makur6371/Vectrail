@@ -239,7 +239,7 @@ export function listSourceCandidates(
     );
   } else if (platform !== 'win32-arm64') {
     const m = B611_GZ_MANIFEST[platform];
-    const verifiedHere = platform === hostKey && hostPlatform !== 'win32';
+    const verifiedHere = platform === hostKey && platform === 'linux-x64';
     // Verified on a real linux-x64 host: the ffmpeg-static b6.1.1 asset is
     // FFmpeg 7.0.2-static built WITHOUT libfreetype, so it exposes no
     // `drawtext` filter and cannot render text clips. The win32-x64 asset of
