@@ -11,7 +11,7 @@ export interface UserDataDirectoryInfo {
 }
 const entries:ReadonlyArray<readonly [string,string,Retention]>=[
   ['Config','配置与提供商','preserve'],['Templates','自定义模板','preserve'],['Skills','用户Skills','preserve'],['Notes','素材笔记','preserve'],
-  ['AgentSessions','项目对话','preserve'],['SupervisorWorkbench','总Agent历史与任务','preserve'],['SpecialistWorkbench','专项协作历史','preserve'],
+  ['WorkMemory','长线目标与工作任务','preserve'],['AgentSessions','项目对话','preserve'],['SupervisorWorkbench','总Agent历史与任务','preserve'],['SpecialistWorkbench','专项协作历史','preserve'],
   ['Recovery','未保存工程恢复','preserve'],['Plugins','插件依赖与记录','preserve'],['Toolchain','工具链','preserve'],['Models','本地模型','preserve'],
   ['Voiceovers','项目生成配音','preserve'],['Cutouts','项目抠像素材','preserve'],['CodeMotion','项目生成动效','preserve'],['Boards','项目生成图板','preserve'],['SFX','项目音效素材','preserve'],
   ['Analysis','转写与分析','expensive-recompute'],['Thumbs','缩略图','regenerable-reference-check'],['Scrub','拖动预览','regenerable-reference-check'],

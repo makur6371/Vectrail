@@ -78,6 +78,7 @@ interface AgentStudioPanelProps {
   onToggleCollapse?: () => void;
   onClose?: () => void;
   specialistPanel?: React.ReactNode;
+  workMemoryPanel?: React.ReactNode;
   specialistOpen?: boolean;
   onOpenSpecialists?: () => void;
   suggestedPrompt?: string;
@@ -91,7 +92,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
   playhead,
   width = 368,
   collapsed = false,
-  specialistPanel, specialistOpen=false, onOpenSpecialists,
+  specialistPanel, workMemoryPanel, specialistOpen=false, onOpenSpecialists,
   provider,
   providerStatuses,
   sessions,
@@ -441,6 +442,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
       </div>
 
       {specialistOpen&&specialistPanel?specialistPanel:<>
+      {workMemoryPanel}
       <div className="flex-1 min-h-0 overflow-y-auto px-4 py-4 space-y-4">
         {items.length === 0 ? (
           <div className="min-h-[48%] flex flex-col items-center justify-center text-center px-3 gap-2">

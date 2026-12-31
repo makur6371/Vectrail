@@ -176,7 +176,7 @@ const modes:Array<{id:WorkbenchMode;zh:string;en:string;description:[string,stri
   {id:'reference-import',zh:'导入参考链接',en:'Import reference link',description:['仅导入本消息的授权 HTTPS 链接；需独立网络确认。','Import only the authorized HTTPS link in this message after separate network approval.']},
 ];
 
-export function HomeWorkbench({controller:wb,status,cards,onSettings,onOpenProject,isDirty,welcomeProjects}:{controller:HomeWorkbenchController;status?:AgentProviderStatus;cards:RecentProjectCard[];onSettings:()=>void;onOpenProject:OpenProject;isDirty:boolean;welcomeProjects?:ReactNode}){
+export function HomeWorkbench({controller:wb,status,cards,onSettings,onOpenProject,isDirty,welcomeProjects,workMemoryPanel}:{controller:HomeWorkbenchController;status?:AgentProviderStatus;cards:RecentProjectCard[];onSettings:()=>void;onOpenProject:OpenProject;isDirty:boolean;welcomeProjects?:ReactNode;workMemoryPanel?:ReactNode}){
   const {L}=useI18n();
   const {prompt,model,mode}=wb.composer;
   const [navigationError,setNavigationError]=useState('');
@@ -275,6 +275,7 @@ export function HomeWorkbench({controller:wb,status,cards,onSettings,onOpenProje
         <h1 className="text-[29px] xl:text-[31px] font-semibold tracking-tight">{L('今天想创作什么视频？','What would you like to create today?')}</h1>
         <p className="text-[13px] xl:text-[14px]" style={{color:'var(--text-dim)'}}>{L('总 Agent 帮你规划、组织工程，与项目导演协作。','Plan and organize projects with the supervisor, then work with a project director.')}</p>
       </header>
+      {workMemoryPanel}
       {composer}
       {welcomeProjects}
     </div>
@@ -287,6 +288,7 @@ export function HomeWorkbench({controller:wb,status,cards,onSettings,onOpenProje
       </div>
       {option&&<div className="flex items-center gap-2 text-[11px] max-w-[40%]" style={{color:'var(--text-dim)'}} title={option.displayName}><ModelBrandIcon modelId={option.id} displayName={option.displayName} group={option.group} size={17}/><span className="truncate">{option.displayName}</span></div>}
     </header>
+    {workMemoryPanel&&<div className="shrink-0 min-w-0 mx-2 xl:mx-5">{workMemoryPanel}</div>}
     <div data-testid="workbench-conversation-scroll" ref={messages} onScroll={e=>{const el=e.currentTarget;nearBottom.current=el.scrollHeight-el.scrollTop-el.clientHeight<72;wb.scrollPositions.set(wb.composerKey,el.scrollTop);}}
       className="flex-1 min-h-0 min-w-0 overflow-y-auto overscroll-contain px-5 xl:px-8 py-5">
       <div data-testid="workbench-conversation" className="max-w-[820px] mx-auto space-y-5">

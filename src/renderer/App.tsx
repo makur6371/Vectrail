@@ -63,6 +63,7 @@ import { AudioMixer } from './engine/audioMixer';
 import { useI18n } from './i18n';
 import { TitleBar } from './components/TitleBar';
 import { AgentStudioPanel } from './components/AgentStudioPanel';
+import { WorkMemoryHostPanel } from './components/WorkMemoryHostPanel';
 import { SpecialistCollaboration, useSpecialistCollaboration } from './components/SpecialistCollaboration';
 import { SpecialistTimelineOverlay } from './components/SpecialistTimelineOverlay';
 import { LinkedAgentDock } from './components/LinkedAgentDock';
@@ -2062,7 +2063,10 @@ export const App: React.FC = () => {
           workbenchController={homeWorkbench}
           workbench={welcomeProjects=><HomeWorkbench controller={homeWorkbench} status={agentProviderStatuses.cloud} cards={allProjectCards}
             isDirty={snap.isDirty} onSettings={()=>{setSettingsInitialCategory('providers');setModal('settings');}}
-            onOpenProject={openWorkbenchProject} welcomeProjects={welcomeProjects}/>}
+            onOpenProject={openWorkbenchProject} welcomeProjects={welcomeProjects}
+            workMemoryPanel={<WorkMemoryHostPanel scope={{kind:'home',homeId:'supervisor'}} busy={homeWorkbench.busy||specialist.busy}
+              onOpenHandoff={async(target)=>{await openWorkbenchProject(target.workspaceId);if(target.sessionId){const linked=await window.vectrail.agentGetSession(target.sessionId);const current=await window.vectrail.getSnapshot();if(!linked||linked.projectKey!==current.filePath)throw Error('Original project director unavailable.');setAgentSessions(prev=>[linked,...prev.filter(x=>x.id!==linked.id)]);setActiveAgentSessionId(linked.id);}}}/>}
+          />}
           project={snap.project}
           projectTitle={snap.title}
           projectFilePath={snap.filePath}
@@ -2154,6 +2158,9 @@ export const App: React.FC = () => {
           <div className="agent-chat-dock flex shrink-0 h-full min-h-0" data-side={agentPreviewLeft ? 'right' : 'left'}
                data-collapsed={String(agentSidebarCollapsed)}>
           <AgentStudioPanel
+            workMemoryPanel={snap.project.workspace?.layoutVersion===1&&snap.filePath?<WorkMemoryHostPanel scope={{kind:'project',workspaceId:snap.project.workspace.id}} filePath={snap.filePath} dirty={snap.isDirty}
+              busy={homeWorkbench.busy||specialist.busy||activeAgentSession?.status==='running'||activeAgentSession?.status==='waiting_approval'}
+              onProjectSession={session=>{setAgentSessions(prev=>[session,...prev.filter(x=>x.id!==session.id)]);setActiveAgentSessionId(session.id);}}/>:undefined}
             specialistOpen={specialistOpen}
             onOpenSpecialists={()=>{setSpecialistOpen(true);void refreshAgentProvider('cloud');}}
             specialistPanel={<SpecialistCollaboration controller={specialist} project={snap.project} selectedIds={selectedIds} isDirty={snap.isDirty}

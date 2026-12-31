@@ -1,3 +1,4 @@
+import type {WorkMemoryScope,WorkMemorySnapshot} from '../shared/workMemory';
 import type {WorkbenchRequest} from '../main/magic/supervisor/permissionGate';
 import type {ProfileStatus,ProfileVerificationProgress} from '../main/storage/profileActivation';
 import type {BackupSelection,BackupPlanSummary,BackupProgress,BackupOperationResult,DataOverview,BackupPickerGrant,DataLocationId,RestoredHistoryEntry} from '../shared/userDataBackup';
@@ -228,6 +229,11 @@ export interface VectrailBridgeAPI {
   agentCreateSession: (provider: AgentProviderId, model?: string, effort?: string) => Promise<AgentSession>;
   agentDeleteSession: (sessionId: string) => Promise<boolean>;
   agentSendTurn: (input: AgentSendTurnInput) => Promise<AgentSession>;
+  workMemoryGet:(scope:WorkMemoryScope)=>Promise<WorkMemorySnapshot>;
+  workMemoryRemember:(scope:WorkMemoryScope,expectedVersion:number,goal:string)=>Promise<WorkMemorySnapshot>;
+  workMemoryPause:(scope:WorkMemoryScope,taskId:string,expectedVersion:number)=>Promise<boolean>;
+  workMemoryContinue:(scope:WorkMemoryScope,taskId:string,expectedVersion:number)=>Promise<AgentSession|undefined>;
+  onWorkMemoryEvent:(cb:(scope:WorkMemoryScope)=>void)=>()=>void;
   workbenchCreateSession: (modelSelection:string)=>Promise<HomeSession>;
   workbenchListSessions:()=>Promise<Array<{id:string;title:string;binding:HomeSession['binding']}>>;
   onWorkbenchEvent:(cb:(event:WorkbenchEvent)=>void)=>()=>void;
@@ -513,6 +519,11 @@ const api: VectrailBridgeAPI = {
     ipcRenderer.invoke('vectrail:agent-delete-session', sessionId),
   agentSendTurn: (input) =>
     ipcRenderer.invoke('vectrail:agent-send-turn', input),
+  workMemoryGet:scope=>ipcRenderer.invoke('vectrail:workbench-memory-get',scope),
+  workMemoryRemember:(scope,version,goal)=>ipcRenderer.invoke('vectrail:workbench-memory-remember',scope,version,goal),
+  workMemoryPause:(scope,id,version)=>ipcRenderer.invoke('vectrail:workbench-memory-pause',scope,id,version),
+  workMemoryContinue:(scope,id,version)=>ipcRenderer.invoke('vectrail:workbench-memory-continue',scope,id,version),
+  onWorkMemoryEvent:cb=>{const listener=(_e:Electron.IpcRendererEvent,scope:WorkMemoryScope)=>cb(scope);ipcRenderer.on('vectrail:work-memory-event',listener);return()=>ipcRenderer.removeListener('vectrail:work-memory-event',listener);},
   workbenchCreateSession:model=>ipcRenderer.invoke('vectrail:workbench-create-session',model),
   workbenchListSessions:()=>ipcRenderer.invoke('vectrail:workbench-list-sessions'),
   onWorkbenchEvent:cb=>{const listener=(_e:Electron.IpcRendererEvent,event:WorkbenchEvent)=>cb(event);ipcRenderer.on('vectrail:workbench-event',listener);return()=>ipcRenderer.removeListener('vectrail:workbench-event',listener);},

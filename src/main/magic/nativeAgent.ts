@@ -1,4 +1,5 @@
 import { providerConnection } from '../providerConnection';
+import { boundedWorkHistory } from './workContext';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -185,6 +186,6 @@ export async function runNativeAgentScope(input: NativeAgentScope): Promise<Nati
         })();
       }
     });
-    write({ type: 'run', config: { ...connection, apiKey:key, model: input.config.model }, tools, prompt: input.prompt, history: input.history, systemPrompt: input.systemPrompt });
+    write({ type: 'run', config: { ...connection, apiKey:key, model: input.config.model }, tools, prompt: input.prompt, history: boundedWorkHistory(input.history ?? []), systemPrompt: input.systemPrompt });
   });
 }

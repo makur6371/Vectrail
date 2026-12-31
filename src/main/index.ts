@@ -1,6 +1,8 @@
 import {registerDataManagementHost} from './backup/dataManagementHost';
 import {ProfilePointerStore,ProfileActivationService} from './storage/profileActivation';
 import {registerProfileActivationIpc} from './storage/profileActivationIpc';
+import { WorkMemoryRuntime } from './magic/workMemoryRuntime';
+import type {WorkMemoryScope} from '../shared/workMemory';
 import {WorkbenchPermissionGate,type WorkbenchRequest} from './magic/supervisor/permissionGate';
 import {openProfileWriter,runGuardedIpc} from './storage/profileWriterAdmission';
 import { classifyCloseReadiness, waitForCloseReadiness } from './storage/closeReadiness';
@@ -156,6 +158,11 @@ if (process.argv.includes('--mcp')) {
   const agentManager = new AgentSessionManager(store, mcpServer, agentConnectorPlugin);
   agentConnectorPlugin.setOnDisabled(()=>agentManager.cancelExternalRun());
   const projectWorkspaces = new ProjectWorkspaceService(path.join(app.getPath('documents'), 'Vectrail Projects'));
+  const workMemory=new WorkMemoryRuntime(store,projectWorkspaces);
+  agentManager.setWorkMemory(workMemory);
+  store.onProjectPersisted(()=>{try{workMemory.reconcileSaved();}catch{console.warn('Saved project retained; working memory receipt could not be recorded.');}});
+  workMemory.onChange(scope=>{if(mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('vectrail:work-memory-event',scope);});
+
   // One main-owned workbench instance. Lazily opened by explicit editor IPC,
   // never starts a background worker or reads history at process startup.
   let workbench:SupervisorWorkbench|undefined;
@@ -204,7 +211,7 @@ if (process.argv.includes('--mcp')) {
         return result.response===1;
       },
       progress:event=>progress(event.status.state)
-    },mediaImportLinkFactory(mediaImportPlugin),iosImport));
+    },mediaImportLinkFactory(mediaImportPlugin),iosImport),workMemory);
 
   workbench.onEvent(event=>{if(mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('vectrail:workbench-event',event);});
   return workbench;};
@@ -1221,6 +1228,38 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     if(!mainWindow||event.sender!==mainWindow.webContents||event.senderFrame!==mainWindow.webContents.mainFrame)throw Error('Only editor may control Workbench');
     return handler(...args);
   });
+  // Trusted editor-only working-memory mutations. No ledger write/receipt
+  // method is exposed as a runtime tool; starts reuse native scope checks.
+  registerWorkbench('memory-get',(scope:WorkMemoryScope)=>workMemory.get(scope));
+  registerWorkbench('memory-remember',(scope:WorkMemoryScope,expectedVersion:number,goal:string)=>{
+    assertNoWorkbench();if(agentManager.hasWorkspaceLock())throw Error('Finish or stop the current edit before changing the goal.');
+    return workMemory.remember(scope,expectedVersion,goal);
+  });
+  registerWorkbench('memory-pause',(scope:WorkMemoryScope,id:string,expectedVersion:number)=>{
+    const sid=workMemory.pause(scope,id,expectedVersion),active=workbench?.getActive();
+    if(active)return workbench!.stop(active.homeSessionId);
+    return agentManager.cancelActiveRun(sid);
+  });
+  registerWorkbench('memory-continue',async(scope:WorkMemoryScope,id:string,expectedVersion:number)=>{
+    assertNoWorkbench();if(agentManager.hasWorkspaceLock()||store.isDirty)throw Error('Save the current project and finish other work first.');
+    const task=workMemory.getTask(scope,id,expectedVersion);
+    if(scope.kind!=='project'||!task.handoff?.sessionId||!['paused','interrupted','failed'].includes(task.status)||task.attempt>=3)throw Error('Task cannot resume.');
+    const session=agentManager.getSession(task.handoff.sessionId);
+    if(!session?.nativeBinding||session.provider!=='cloud')throw Error('The original native director is unavailable.');
+    const target=projectWorkspaces.resolveProject(scope.workspaceId);
+    if(target.revision!==task.baseRevision||target.canonicalProjectPath!==store.filePath||session.projectKey!==target.canonicalProjectPath)throw Error('Project revision changed. Refresh and create a new task.');
+    bindNativeProvider(undefined,session.nativeBinding);
+    const result=await dialog.showMessageBox(mainWindow!,{type:'question',title:'确认继续项目任务 / Continue project task',message:'Resume the same project task?',detail:[
+      'Project: '+target.displayName,'Model: '+session.nativeBinding.model,'Attempt: '+(task.attempt+1)+' / 3',
+      'Maximum this attempt: 12 model requests / 48 tool calls; provider billing may apply. No fallback or background retry.',
+      'Task: '+task.brief.slice(0,500)
+    ].join('\n'),buttons:['取消 / Cancel','确认继续 / Continue'],defaultId:0,cancelId:0});
+    if(result.response!==1)return undefined;
+    assertNoWorkbench();bindNativeProvider(undefined,session.nativeBinding);
+    const prompt=workMemory.prepareResume(scope,id,expectedVersion,session);
+    try{return await agentManager.sendTurn({sessionId:session.id,provider:'cloud',prompt,selectedClipIds:[],reviewBeforeCommit:true,autoApprove:false});}
+    finally{workMemory.cancelReservation();}
+  });
   registerWorkbench('create-session',(model:string)=>getWorkbench().createHomeSession(model));
   registerWorkbench('list-sessions',()=>getWorkbench().listHomeSessions());
   registerWorkbench('get-session',(id:string)=>getWorkbench().getHomeSession(id));
@@ -1270,7 +1309,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
         return choice.response===1;
       }
     },getCacheDir('SpecialistWorkbench'));
-    specialistWorkbench.onEvent(event=>{if(mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('vectrail:specialist-event',event);});
+    specialistWorkbench.onEvent(event=>{try{if(event.type==='group')workMemory.specialist(event.record);else if(event.type==='timeline')workMemory.specialistTimeline(event.groupId,event.event);}catch{console.warn('Specialist result preserved; work memory could not record it.');}if(mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('vectrail:specialist-event',event);});
     return specialistWorkbench;
   };
   const registerSpecialist=(name:string,handler:(...args:any[])=>unknown)=>registerDataIpc('vectrail:specialist-'+name,(event,...args)=>{

@@ -8,7 +8,39 @@ $qa=Join-Path ([IO.Path]::GetFullPath($env:RUNNER_TEMP)) ('VectrailNsisQA-'+[gui
 if([IO.Path]::GetFullPath($roaming) -ne [IO.Path]::GetFullPath($env:APPDATA)){throw 'Unexpected redirected AppData'}
 foreach($p in @($profile,(Join-Path $roaming 'vectrail'),(Join-Path $roaming 'editroom'),(Join-Path $env:LOCALAPPDATA 'Programs\Vectrail'),(Join-Path $env:ProgramFiles 'Vectrail'))){if(Test-Path -LiteralPath $p){throw 'Existing product/profile found; refuse to run.'}}
 if(Get-Process -Name Vectrail -ErrorAction SilentlyContinue){throw 'Existing Vectrail running; refuse.'}
-if(Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object {$_.DisplayName -eq 'Vectrail'}){throw 'Existing registered Vectrail found; refuse.'}
+# electron-builder 25.1.8: UUIDv5(appId, namespace 50e065bc-3134-11e6-9bab-38c9862bdaf3).
+$guid='16dcd50e-de66-51cd-a5ad-18f0bf1e81c3'
+$installKey='Software\'+$guid
+$uninstallRoot='Software\Microsoft\Windows\CurrentVersion\Uninstall'
+$uninstallKey=$uninstallRoot+'\'+$guid
+function Get-RegistrationViews {
+ foreach($hive in @([Microsoft.Win32.RegistryHive]::CurrentUser,[Microsoft.Win32.RegistryHive]::LocalMachine)){
+  foreach($view in @([Microsoft.Win32.RegistryView]::Registry64,[Microsoft.Win32.RegistryView]::Registry32)){
+   $root=[Microsoft.Win32.RegistryKey]::OpenBaseKey($hive,$view)
+   try{
+    $app=$root.OpenSubKey($uninstallKey,$false);$install=$root.OpenSubKey($installKey,$false)
+    try{
+     if($null -ne $app -or $null -ne $install){
+      [pscustomobject]@{Hive=$hive;View=$view;HasUninstall=($null -ne $app);HasInstall=($null -ne $install);
+       DisplayName=$(if($app){$app.GetValue('DisplayName')});DisplayVersion=$(if($app){$app.GetValue('DisplayVersion')});
+       UninstallString=$(if($app){$app.GetValue('UninstallString')});QuietUninstallString=$(if($app){$app.GetValue('QuietUninstallString')});
+       InstallLocation=$(if($install){$install.GetValue('InstallLocation')})}
+     }
+    }finally{if($app){$app.Dispose()};if($install){$install.Dispose()}}
+   }finally{$root.Dispose()}
+  }
+ }
+}
+# An exact GUID match in either view or hive is a pre-existing product. Shared HKCU views
+# may show the same registered record twice; do not interpret them as two installations.
+if(@(Get-RegistrationViews).Count -ne 0){throw 'Existing Vectrail product GUID registration found; refuse.'}
+# Also guard a prior Vectrail installation with an alternate GUID/custom display name.
+foreach($hive in @([Microsoft.Win32.RegistryHive]::CurrentUser,[Microsoft.Win32.RegistryHive]::LocalMachine)){
+ foreach($view in @([Microsoft.Win32.RegistryView]::Registry64,[Microsoft.Win32.RegistryView]::Registry32)){
+  $root=[Microsoft.Win32.RegistryKey]::OpenBaseKey($hive,$view)
+  try{$list=$root.OpenSubKey($uninstallRoot,$false);if($list){try{foreach($name in $list.GetSubKeyNames()){$entry=$list.OpenSubKey($name,$false);if($entry){try{if([string]$entry.GetValue('DisplayName') -match '^Vectrail(?:$|\s)'){throw 'Existing Vectrail display-name registration found; refuse.'}}finally{$entry.Dispose()}}}}finally{$list.Dispose()}}}finally{$root.Dispose()}
+ }
+}
 Write-Host ('Runner image={0} version={1}; ImageOS={2}' -f $env:ImageOS,$env:ImageVersion,$env:RUNNER_OS)
 $principal=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent());Write-Host ('OS={0}; 64-bit={1}; elevated={2}; scope=currentuser; tempLen={3}; destLen={4}; space={5}; nonASCII={6}' -f [Environment]::OSVersion.Version,[Environment]::Is64BitOperatingSystem,$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator),$env:TEMP.Length,$dest.Length,($dest -match '\s'),($dest -match '[^\x00-\x7F]'))
 function Test-Exe([string]$Path,[string]$Expected){
@@ -34,14 +66,23 @@ function Invoke-Exact([string]$Exe,[string]$Arguments,[string]$Label){
  try{if(-not $child.WaitForExit(180000)){& taskkill.exe /PID $child.Id /T /F | Out-Null;throw "$Label timeout; owned process tree stopped"};$exit=$child.ExitCode;$hex=[BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$exit),0).ToString('X8');Write-Host "$Label exit=$exit (0x$hex) durationMs=$([int]((Get-Date)-$start).TotalMilliseconds)";if($exit -ne 0){Start-Sleep -Seconds 5;Show-Fault $Exe $start;throw "$Label failed; no automatic retry"}}finally{$child.Dispose()}
 }
 function Assert-NoApp { if(Get-Process -Name Vectrail -ErrorAction SilentlyContinue){throw 'Vectrail process still running; stop gate'} }
-function RegisteredApp { return @(Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object {$_.DisplayName -eq 'Vectrail'}) }
+function RegisteredApp { return @(Get-RegistrationViews) }
 function Install([string]$Exe,[string]$Label,[string]$Version){
  Assert-NoApp
  # NSIS /D must be last and unquoted (even when the path includes spaces).
  Invoke-Exact $Exe "/S /currentuser /D=$dest" $Label;if(-not(Test-Path -LiteralPath (Join-Path $dest 'Vectrail.exe'))){throw 'No installed Vectrail executable'}
- $registered=@(RegisteredApp);if($registered.Count -ne 1 -or $registered[0].DisplayVersion -notlike "$Version*"){throw 'Unexpected actual per-user uninstall registration/version'}
- $uninstallers=@(Get-ChildItem -LiteralPath $dest -File -Filter 'Uninstall*.exe');if($uninstallers.Count -ne 1 -or $registered[0].UninstallString -ine ('"'+$uninstallers[0].FullName+'" /currentuser')){throw 'Actual HKCU uninstaller path/scope mismatch'}
- $versionInfo=(Get-Item -LiteralPath (Join-Path $dest 'Vectrail.exe')).VersionInfo;if($versionInfo.ProductVersion -notlike "$Version*" -and $versionInfo.FileVersion -notlike "$Version*"){throw 'Installed binary version mismatch'}
+ $registered=@(RegisteredApp)
+ $uninstallers=@(Get-ChildItem -LiteralPath $dest -File -Filter 'Uninstall*.exe');if($uninstallers.Count -ne 1){throw 'Expected exactly one installed uninstaller'}
+ $expectedUninstall='"'+$uninstallers[0].FullName+'" /currentuser'
+ if($registered.Count -lt 1){throw 'Expected exact product GUID registration not found in either registry view'}
+ foreach($reg in $registered){
+  # Log comparisons, never raw registry paths or values.
+  Write-Host ("Registration hive={0}; view={1}; uninstall={2}; install={3}; displayNameMatches={4}; displayVersionMatches={5}; locationMatches={6}; uninstallerMatches={7}; quietUninstallerMatches={8}" -f $reg.Hive,$reg.View,$reg.HasUninstall,$reg.HasInstall,($reg.DisplayName -ceq "Vectrail $Version"),($reg.DisplayVersion -ceq $Version),($reg.InstallLocation -ieq $dest),($reg.UninstallString -ieq $expectedUninstall),($reg.QuietUninstallString -ieq ($expectedUninstall+' /S')))
+  if($reg.Hive -ne [Microsoft.Win32.RegistryHive]::CurrentUser -or -not $reg.HasUninstall -or -not $reg.HasInstall -or $reg.DisplayName -cne "Vectrail $Version" -or $reg.DisplayVersion -cne $Version){throw 'Unexpected actual product GUID registration, scope or version'}
+  if($reg.InstallLocation -ine $dest -or $reg.UninstallString -ine $expectedUninstall -or $reg.QuietUninstallString -ine ($expectedUninstall+' /S')){throw 'Actual HKCU install/uninstaller path or scope mismatch'}
+ }
+ if(-not($registered | Where-Object {$_.View -eq [Microsoft.Win32.RegistryView]::Registry64})){throw 'Expected x64 NSIS registration absent from native 64-bit view'}
+ $versionInfo=(Get-Item -LiteralPath (Join-Path $dest 'Vectrail.exe')).VersionInfo;$expectedBinary=@($Version,($Version+'.0'));if($versionInfo.ProductVersion -notin $expectedBinary -and $versionInfo.FileVersion -notin $expectedBinary){throw 'Installed binary version mismatch'}
  $f=[IO.File]::OpenRead((Join-Path $dest 'Vectrail.exe'));$r=[IO.BinaryReader]::new($f);try{if($r.ReadUInt16() -ne 0x5a4d){throw 'Installed executable not MZ'};[void]$f.Seek(60,[IO.SeekOrigin]::Begin);$off=$r.ReadInt32();if($off -lt 64 -or $off -gt $f.Length-6){throw 'Installed executable PE offset invalid'};[void]$f.Seek($off,[IO.SeekOrigin]::Begin);if($r.ReadUInt32() -ne 0x4550 -or $r.ReadUInt16() -ne 0x8664){throw 'Installed executable not Windows x64'}}finally{$r.Dispose();$f.Dispose()}
  Write-Host "PASS actual HKCU registration/scope/path, Windows x64 executable version $Version"
  Assert-NoApp

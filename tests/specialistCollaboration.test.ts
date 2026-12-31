@@ -13,6 +13,7 @@ import {SpecialistCoordinator,type UserGroupGrant} from '../src/main/magic/speci
 import {SpecialistDirector} from '../src/main/magic/specialists/director';
 import {SpecialistWorkbench,type SpecialistRequest} from '../src/main/magic/specialists/workbench';
 import {AgentSessionManager} from '../src/main/magic/agentSessionManager';
+import {WorkMemoryRuntime} from '../src/main/magic/workMemoryRuntime';
 import {validateArtifact,findConflicts} from '../src/main/magic/specialists/plans';
 
 function scene(){
@@ -160,16 +161,19 @@ describe('Production specialist workbench entry with real manager, workspace ser
   const director=manager.createSession('cloud','mock-model');
   const req:SpecialistRequest={workspaceId:f.ref.workspaceId,revision:f.revision(),model:'mock-model',directorSessionId:director.id,roles:['subtitle','audio'],clipIds:['v1','a1'],assetIds:['video-1','audio-1'],visualBrief:'grid',userBrief:'Make speech clear and readable',maxParallel:2,maxTasks:2};
   try{
-   const history=path.join(f.root,'groups'),wb=new SpecialistWorkbench(f.store,f.workspaces,manager,host,history),events:any[]=[];wb.onEvent(e=>events.push(e));
+   const history=path.join(f.root,'groups'),wb=new SpecialistWorkbench(f.store,f.workspaces,manager,host,history),events:any[]=[];
+   const mem=new WorkMemoryRuntime(f.store,f.workspaces),memoryScope={kind:'project' as const,workspaceId:f.ref.workspaceId};
+   wb.onEvent(e=>{events.push(e);if(e.type==='group')mem.specialist(e.record);else if(e.type==='timeline')mem.specialistTimeline(e.groupId,e.event);});
+
    await expect(wb.start({...req,userBrief:'bad\u0000brief'})).rejects.toThrow();
    await expect(wb.start({...req,userBrief:'x'.repeat(1501)})).rejects.toThrow();
    await expect(wb.start({...req,directorSessionId:'not-the-director'})).rejects.toThrow(/director/);
    approve=false;expect(await wb.start(req)).toBeUndefined();expect(requests).toBe(0);approve=true;
    await expect(wb.start({...req,workspaceId:'other'})).rejects.toThrow();expect(approvals).toBe(1);
-   const result=(await wb.start(req))!;expect(peak).toBe(2);expect([...roleBriefs].sort()).toEqual(['audio','subtitle']);expect(result.request.userBrief).toBe(req.userBrief);expect(result.status).toBe('review');expect(lease).toBe(true);
+   const result=(await wb.start(req))!;expect(peak).toBe(2);expect([...roleBriefs].sort()).toEqual(['audio','subtitle']);expect(result.request.userBrief).toBe(req.userBrief);expect(result.status).toBe('review');expect(lease).toBe(true);expect(mem.get(memoryScope).tasks.find(t=>t.id===result.groupId)?.status).toBe('review');
    expect(wb.getPreview(result.groupId)?.clips.length).toBe(3);expect(f.store.project.clips).toHaveLength(2);expect(wb.getPreview('unrelated')).toBeUndefined();
    await expect(wb.start(req)).rejects.toThrow(/busy/);expect(()=>wb.review(result.groupId,'unknown',req.revision,'commit')).toThrow();
-   const committed=wb.review(result.groupId,result.plan!.planId,req.revision,'commit');expect(committed.status).toBe('committed');expect(committed.savedRevision).not.toBe(req.revision);expect(lease).toBe(false);expect(f.store.isDirty).toBe(false);
+   const committed=wb.review(result.groupId,result.plan!.planId,req.revision,'commit');expect(committed.status).toBe('committed');const ledger=mem.get(memoryScope).tasks.find(t=>t.id===result.groupId)!;expect(ledger.status).toBe('completed');expect(ledger.receipt?.revision).toBe(committed.savedRevision);expect(ledger.receipt?.artifactRefs.filter(r=>r.kind==='clip')).toHaveLength(2);expect(committed.savedRevision).not.toBe(req.revision);expect(lease).toBe(false);expect(f.store.isDirty).toBe(false);
    expect(()=>wb.review(result.groupId,result.plan!.planId,req.revision,'commit')).toThrow();
    expect(events.filter(e=>e.type==='timeline'&&e.event.stage==='committed').length).toBe(2);
    expect(JSON.parse(fs.readFileSync(f.ref.canonicalProjectPath,'utf8')).clips.length).toBe(3);

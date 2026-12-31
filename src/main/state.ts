@@ -301,6 +301,7 @@ export class ProjectStore {
   readonly scrubCache: ScrubCacheManager;
   private listeners = new Set<(snap: EditorSnapshot) => void>();
   private projectSavedListeners = new Set<(oldKey: string, newKey: string) => void>();
+  private projectPersistedListeners = new Set<()=>void>();
   private projectReplacingListeners = new Set<() => void>();
   private uiCommandListeners = new Set<(cmd: EditorUiCommand) => void>();
   private agentClearTimer?: NodeJS.Timeout;
@@ -344,6 +345,9 @@ export class ProjectStore {
     this.listeners.add(fn);
     return () => this.listeners.delete(fn);
   }
+
+  /** Actual successful disk save notification, including the same project path. */
+  onProjectPersisted(fn:()=>void):()=>void{this.projectPersistedListeners.add(fn);return()=>this.projectPersistedListeners.delete(fn);}
 
   /** A successful Save/Save As is distinct from opening or creating a project. */
   onProjectSaved(fn: (oldKey: string, newKey: string) => void): () => void {
@@ -823,6 +827,7 @@ export class ProjectStore {
       if (oldKey !== newKey) {
         for (const fn of this.projectSavedListeners) fn(oldKey, newKey);
       }
+      for(const fn of this.projectPersistedListeners)try{fn();}catch{console.warn('Project saved; independent work memory receipt was not recorded.');}
       this.emit();
       return this.filePath;
     } catch (err) {
@@ -835,6 +840,7 @@ export class ProjectStore {
   dispose(): void {
     this.cancelProjectWarmups();
     this.projectSavedListeners.clear();
+    this.projectPersistedListeners.clear();
     this.projectReplacingListeners.clear();
     if (this.autoSaveTimer) {
       clearTimeout(this.autoSaveTimer);

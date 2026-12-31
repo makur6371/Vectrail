@@ -105,8 +105,19 @@ jobs:
       - name: Native targeted regression (no external model)
         shell: bash
         run: |
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            export TMPDIR="$(node -e 'process.stdout.write(require("node:fs").realpathSync(require("node:os").tmpdir()))')"
+          fi
           node --test --test-concurrency=1 scripts/test-native-agent-license-hook.cjs src/main/backup/userDataBackup.test.mjs tests/backupWriteLease.node.mjs tests/profile-integrity.test.mjs
-          npx vitest run --no-file-parallelism tests/v20-*.test.ts tests/specialistCollaboration.test.ts tests/durable-agent-sessions.test.ts tests/upgrade-user-data.test.ts tests/restored-profile-activation.test.ts tests/workbenchPermissionGate.test.ts tests/supervisor*.test.ts tests/workbenchReferenceImportE2E.test.ts tests/resource-agent-contract.test.ts tests/resource-mcp.test.ts tests/scrub-cache-idle.test.ts tests/v14-agent-connector-plugin.test.ts tests/v14-agent-registry.test.ts tests/v14-agent-session.test.ts tests/v14-desktop-safety-and-deps.test.ts tests/core-safety-p0-p1.test.ts tests/dji-idle-monitor.test.ts tests/magic-overlay-activity.test.ts tests/dji-plugin-and-templates.test.ts tests/ios-import-qa.test.ts tests/ios-import-ui.test.ts tests/ios-usb-service.test.ts tests/ios-wireless.test.ts tests/rembg-matting.test.ts tests/media-import-plugin.test.ts tests/speech-nle-highlights.test.ts tests/cli-daemon.test.ts tests/cli-json-flags.test.ts tests/cli-sequence-lock.test.ts
+          npx vitest run --no-file-parallelism tests/v20-*.test.ts tests/specialistCollaboration.test.ts tests/durable-agent-sessions.test.ts tests/upgrade-user-data.test.ts tests/restored-profile-activation.test.ts tests/workbenchPermissionGate.test.ts tests/supervisor*.test.ts tests/workbenchReferenceImportE2E.test.ts tests/resource-agent-contract.test.ts tests/resource-mcp.test.ts tests/scrub-cache-idle.test.ts tests/v14-agent-connector-plugin.test.ts tests/v14-agent-registry.test.ts tests/v14-agent-session.test.ts tests/v14-desktop-safety-and-deps.test.ts tests/core-safety-p0-p1.test.ts tests/dji-idle-monitor.test.ts tests/magic-overlay-activity.test.ts tests/dji-plugin-and-templates.test.ts tests/ios-import-qa.test.ts tests/ios-import-ui.test.ts tests/ios-usb-service.test.ts tests/ios-wireless.test.ts tests/rembg-matting.test.ts tests/media-import-plugin.test.ts tests/speech-nle-highlights.test.ts tests/cli-daemon.test.ts tests/cli-json-flags.test.ts tests/cli-sequence-lock.test.ts tests/workContext.test.ts
+      - name: macOS actual native source backup and restore
+        if: runner.os == 'macOS' && success()
+        shell: bash
+        run: node scripts/qa-native-data-source.mjs
+      - name: macOS actual native source longline workbench
+        if: runner.os == 'macOS' && success()
+        shell: bash
+        run: node scripts/qa-native-longline-source.mjs
       - name: Independent CLI distribution and real installed bin
         if: success()
         run: npm run pack:cli && npm run qa:cli-package
@@ -302,7 +313,10 @@ jobs:
         shell: bash
         run: |
           node --test --test-concurrency=1 scripts/test-native-agent-license-hook.cjs src/main/backup/userDataBackup.test.mjs tests/backupWriteLease.node.mjs tests/profile-integrity.test.mjs scripts/test-native-qa-clean-exit.mjs
-          npx vitest run --no-file-parallelism tests/v20-provider-protocols.test.ts tests/v20-opencode-transcript.test.ts tests/v20-antigravity-discovery.test.ts tests/v20-agent-resolver.test.ts tests/specialistCollaboration.test.ts tests/durable-agent-sessions.test.ts tests/upgrade-user-data.test.ts tests/restored-profile-activation.test.ts tests/workbenchPermissionGate.test.ts tests/supervisor*.test.ts tests/workbenchReferenceImportE2E.test.ts tests/resource-agent-contract.test.ts tests/v20-import-capability-bridge.test.ts tests/v20-project-workspaces.test.ts tests/v20-workspace-capability-tools.test.ts tests/v20-scoped-link-import.test.ts tests/v20-warmup-lifecycle.test.ts tests/ios-import-ui.test.ts tests/v20-runtime-project-scope.test.ts tests/v20-export-cancel-before-encoder.test.ts tests/v20-ffmpeg-warmup-cancel.test.ts tests/v20-durable-user-data.test.ts tests/v20-persistence-p1.test.ts tests/v20-backup-admission.test.ts tests/scrub-cache-idle.test.ts
+          npx vitest run --no-file-parallelism tests/v20-provider-protocols.test.ts tests/v20-opencode-transcript.test.ts tests/v20-antigravity-discovery.test.ts tests/v20-agent-resolver.test.ts tests/specialistCollaboration.test.ts tests/durable-agent-sessions.test.ts tests/upgrade-user-data.test.ts tests/restored-profile-activation.test.ts tests/workbenchPermissionGate.test.ts tests/supervisor*.test.ts tests/workbenchReferenceImportE2E.test.ts tests/resource-agent-contract.test.ts tests/v20-import-capability-bridge.test.ts tests/v20-project-workspaces.test.ts tests/v20-workspace-capability-tools.test.ts tests/v20-scoped-link-import.test.ts tests/v20-warmup-lifecycle.test.ts tests/ios-import-ui.test.ts tests/v20-runtime-project-scope.test.ts tests/v20-export-cancel-before-encoder.test.ts tests/v20-ffmpeg-warmup-cancel.test.ts tests/v20-durable-user-data.test.ts tests/v20-persistence-p1.test.ts tests/v20-backup-admission.test.ts tests/scrub-cache-idle.test.ts tests/v20-work-memory.test.ts tests/workContext.test.ts tests/v20-close-readiness.test.ts
+      - name: Windows actual native source longline workbench
+        shell: bash
+        run: node scripts/qa-native-longline-source.mjs
       - name: Independent CLI creates synthetic project
         run: npm run pack:cli && npm run qa:cli-package
       - name: Select synthetic project
@@ -388,7 +402,7 @@ jobs:
           node scripts/qa-v20-package-home-ui.mjs
           if ($LASTEXITCODE -ne 0) {throw 'Portable Home/workspace/gallery UI failed'}
           Write-Host 'PORTABLE REVIEW ONLY PASS (NSIS install explicitly NOT TESTED; not an installer or official release).'
-      - name: Prepare only reviewed portable EXE and SHA256
+      - name: Prepare reviewed portable EXE and independently verified CLI
         shell: pwsh
         run: |
           $portable=Get-ChildItem release -Filter 'Vectrail-Windows-Portable-*.exe'
@@ -398,7 +412,11 @@ jobs:
           $name='Vectrail-Windows-x64-Review.exe'
           Copy-Item -LiteralPath $portable.FullName -Destination (Join-Path $dir $name)
           $hash=(Get-FileHash (Join-Path $dir $name) -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $name" | Set-Content (Join-Path $dir 'SHA256SUMS.txt') -Encoding ascii
+          $cli=Get-Item -LiteralPath (Join-Path $PWD "qa-cache/cli-release/makur-vectrail-cli-2.0.0.tgz")
+          Copy-Item -LiteralPath $cli.FullName -Destination (Join-Path $dir $cli.Name)
+          $cliHash=(Get-FileHash (Join-Path $dir $cli.Name) -Algorithm SHA256).Hash.ToLowerInvariant()
+          @("$hash  $name", "$cliHash  $($cli.Name)") | Set-Content (Join-Path $dir 'SHA256SUMS.txt') -Encoding ascii
+          Write-Host "CLI artifact: $($cli.Name) bytes=$($cli.Length) sha256=$cliHash"
           Write-Host "REVIEW artifact: $name bytes=$($portable.Length) sha256=$hash"
       - name: Temporary Windows candidate artifact (not Release)
         uses: actions/upload-artifact@v4
@@ -406,6 +424,8 @@ jobs:
           name: ${{ contains(github.event.head_commit.message, '[v20-portable-review]') && 'vectrail-windows-x64-portable-only-review' || 'vectrail-windows-x64-review' }}
           path: |
             qa-cache/review-artifact/Vectrail-Windows-x64-Review.exe
+            qa-cache/review-artifact/makur-vectrail-cli-2.0.0.tgz
             qa-cache/review-artifact/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 1
+

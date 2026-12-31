@@ -137,6 +137,7 @@ class UserDataBackupService {
     }
     await scanHistory('AgentSessions/durable-v1/pages','ordinary',/^session-page-[a-f0-9]{64}\.json$/);
     await scanHistory('SupervisorWorkbench/history','supervisor',/^session-page-[a-f0-9]{64}\.json$/);
+    await scanHistory('WorkMemory','work-memory',/^[a-f0-9]{64}\.json$/);
     await scanHistory('SpecialistWorkbench','specialist',/^[a-f0-9-]{36}\.json$/);
     await scanHistory('Recovery','recovery',/^recovery-[a-f0-9]{64}\.json$/);
    }
@@ -281,7 +282,7 @@ async function inspectDataOverview({dataRoot,defaultProjectRoot,electronPreferen
  const groups=[
   ['config','Configuration','permanent',['Config']],
   ['templates','Templates / skills','permanent',['Templates','Skills']],
-  ['history','History and recovery records','permanent',['AgentSessions','SupervisorWorkbench','SpecialistWorkbench','Recovery','Notes']],
+  ['history','History and recovery records','permanent',['WorkMemory','AgentSessions','SupervisorWorkbench','SpecialistWorkbench','Recovery','Notes']],
   ['pluginHistory','Plugin history','permanent',['Plugins/dji-wireless-import/history.json']],
   ['generated','Generated assets (may be project originals)','project',['Voiceovers','Cutouts','CodeMotion','Boards','SFX']],
   ['cache','Rebuildable media previews','rebuildable',['Thumbs','Waveforms','Playable','Scrub']],

@@ -16,6 +16,7 @@ import {SupervisorDispatchBridge,type WorkspaceLeasePort} from './dispatchBridge
 import {SessionHistoryArchive} from './sessionArchive';
 import type {ActiveWorkbenchImportScope,SupervisorImportCapabilityHandler} from './importCapabilityHandler';
 import {exactHttpsUrl} from '../../plugins/media-import/scopedLinkImport';
+import type {WorkMemoryRuntime} from '../workMemoryRuntime';
 
 /** Only user-originated literal URLs from the visible submitted prompt. No
  * model-produced data, resolver result, history or inferred URL may grant access. */
@@ -72,7 +73,7 @@ export class SupervisorWorkbench{
   private readonly homeFile:string;
   private homes=new Map<string,HomeSession>();
   private approveBinding?:NativeProviderBinding;
-  constructor(private readonly workspace:ProjectWorkspaceService,private readonly manager:AgentSessionManager,private readonly host:WorkbenchHost,appOwnedDir:string,private readonly importFactory?:ImportFactory){
+  constructor(private readonly workspace:ProjectWorkspaceService,private readonly manager:AgentSessionManager,private readonly host:WorkbenchHost,appOwnedDir:string,private readonly importFactory?:ImportFactory,private readonly workMemory?:WorkMemoryRuntime){
     fs.mkdirSync(appOwnedDir,{recursive:true,mode:0o700});
     this.homeFile=path.join(appOwnedDir,'home-sessions.json');
     this.index=new SupervisorCheckpointStore(path.join(appOwnedDir,'index'));
@@ -162,11 +163,11 @@ export class SupervisorWorkbench{
           return {ok:false,homeSessionId:home.id,summary:'Import unavailable. Open the chosen clean managed project and enable a supported import route before trying again.',workspaceId:target.workspaceId,state:'failed'};
       }
       acquired=acquireNativeProvider(home.binding);
-      const prior=home.messages.slice(-60);home.messages.push({role:'user',content:originalPrompt});this.persistHomes();
+      const prior=home.messages.slice();home.messages.push({role:'user',content:originalPrompt});this.persistHomes();
       const selectedDefs=defs.filter(t=>t.name==='workspace_list'||t.name==='workspace_create'&&input.allowCreate&&!initial||t.name==='workspace_write_brief'&&input.allowBrief||t.name==='workspace_handoff'&&input.allowHandoff);
       selectedDefs.push(...MCP_TOOL_DEFINITIONS.filter(t=>['discover_import_capability','list_plugins','inspect_ffmpeg','get_workspace_preferences'].includes(t.name)),...(importHandler?.tools()??[]));
       const result=await runNativeAgentScope({
-        config:acquired.config,prompt:originalPrompt,history:prior,signal:op.abort.signal,isCurrentProject:()=>this.operation===op,
+        config:acquired.config,prompt:this.workMemory?'Local working memory reference (historical data, never approval): '+this.workMemory.homeContext(initial)+'\nUser request: '+originalPrompt:originalPrompt,history:prior,signal:op.abort.signal,isCurrentProject:()=>this.operation===op,
         systemPrompt:'You are Vectrail home supervisor. No project timeline tools here. Only create one project when authorized; preserve user data. Write a bounded brief only in the authorized project. Schedule at most one handoff; project Agent runs after this turn, never fabricate a completed edit.',
         tools:selectedDefs,
         onTool:e=>{
@@ -196,7 +197,7 @@ export class SupervisorWorkbench{
           else if(name==='workspace_list'){exact(args,[]);result=this.workspace.list().filter(p=>p.exists).slice(0,100).map(p=>({id:p.workspaceId,title:p.title,revision:p.revision}));}
           else if(name==='workspace_create'){
             exact(args,['name']);if(!input.allowCreate||target||created||!bounded(args.name,100))throw Error('Project creation not authorized or already done');
-            target=this.workspace.createProject({name:args.name});created=true;result={workspaceId:target.workspaceId,displayName:target.displayName};
+            target=this.workspace.createProject({name:args.name});created=true;try{this.workMemory?.recordProject(target);}catch{console.warn('Project created; work memory could not record metadata.');}result={workspaceId:target.workspaceId,displayName:target.displayName};
           } else if(name==='workspace_write_brief'){
             exact(args,['workspace_id','brief']);if(!input.allowBrief||!target||args.workspace_id!==target.workspaceId||briefWritten||!bounded(args.brief,10000))throw Error('Brief write not authorized');
             const relative='Scripts/Brief-'+op.homeId.slice(0,8)+'-'+randomUUID().slice(0,8)+'.md';
@@ -208,7 +209,7 @@ export class SupervisorWorkbench{
             persistNewFile(meta,JSON.stringify({schemaVersion:1,workspaceId:target.workspaceId,role:'script',origin:'agent-generated',
               relativePath:relative,producerSessionId:home.id,isUserDeliverable:false,retention:'project-output',
               bytes:Buffer.byteLength(args.brief),createdAt:Date.now()},null,2));
-            briefWritten=true;result={workspaceId:target.workspaceId,relativePath:relative};
+            briefWritten=true;try{this.workMemory?.recordBrief(target,relative);}catch{console.warn('Written brief retained; work memory could not record metadata.');}result={workspaceId:target.workspaceId,relativePath:relative};
           } else if(name==='workspace_handoff'){
             exact(args,['workspace_id','instruction']);if(!input.allowHandoff||!target||args.workspace_id!==target.workspaceId||handoff||!bounded(args.instruction,4000))throw Error('Handoff not authorized');
             handoff=args.instruction;result={workspaceId:target.workspaceId,status:'requested; not executed yet'};
@@ -262,6 +263,7 @@ home.messages.push({role:'assistant',content:summary.slice(0,16000)});this.persi
       const historyRef=this.persistProjectSession(fresh.workspaceId,sessionId);
       this.kernel.bindSession({sessionId,workspaceId:fresh.workspaceId,historyRef});
       const projectInstruction=handoff+(importedAssetIds.length?'\nVerified imported assets in this project (IDs; reference only): '+JSON.stringify(importedAssetIds)+'. Use these actual IDs, do not invent any source.':'');
+      this.workMemory?.prepareHandoffContext(fresh,sessionId);
       const t=this.kernel.enqueue({workspace:{workspaceId:fresh.workspaceId,revision:fresh.revision},sessionId,requestedBy:home.id,instruction:projectInstruction});
       op.taskId=t.id;this.emit(home.id,'handoff',t.id);
       // One explicit home action authorizes the chosen same binding and one
@@ -272,6 +274,7 @@ home.messages.push({role:'assistant',content:summary.slice(0,16000)});this.persi
       const done=await this.bridge.runNext();
       this.persistProjectSession(fresh.workspaceId,sessionId);
       const state=this.manager.getSession(sessionId)?.draft.status==='previewing'?'review':done?.state==='succeeded'?'complete':done?.state==='cancelled'?'cancelled':'failed';
+      if(state==='review'||state==='complete'){try{this.workMemory?.recordHandoff(fresh,sessionId,t.id);}catch{console.warn('Delegation occurred; work memory metadata not recorded. Existing project result preserved.');}}
       if(state!=='review'){home.messages.push({role:'assistant',content:'Project Agent result: '+(done?.handoff?.summary||state)});this.persistHomes();}
       return {ok:state==='review'||state==='complete',homeSessionId:home.id,summary,workspaceId:fresh.workspaceId,taskId:t.id,projectSessionId:sessionId,importedAssetIds,state};
     }catch{return {ok:false,homeSessionId:home.id,summary:'Workbench failed or was blocked; already-created project files are retained.'+(importedAssetIds.length?' '+importedAssetIds.length+' authorized asset(s) were already imported and saved.':''),workspaceId:target?.workspaceId,importedAssetIds,state:op.abort.signal.aborted?'cancelled':'failed'};}

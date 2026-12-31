@@ -1,4 +1,4 @@
-# Vectrail CLI candidate distribution
+# Vectrail 2.0 CLI distribution
 
 This package is a separate headless command line entry point for an existing AI agent. It does not include the Desktop Pi Agent sidecar and never opens an editing window. Its loopback HTTP service serves the same compiled preview, project state, editing tools and resource catalog as Desktop.
 
@@ -9,10 +9,10 @@ This package is a separate headless command line entry point for an existing AI 
 - Electron 33.4.11 is installed by npm as a pinned dependency, solely as the hidden Chromium worker for Code Motion. The tarball contains the small compiled app/assets, not the platform-specific Electron binary; npm needs network or a previously populated cache for the one-time dependency and binary downloads.
 - Linux needs the normal Electron system libraries. No model API key, Codex CLI, desktop client or source build is needed for local timeline operations.
 
-Install the local candidate tarball (not an npm registry package):
+Install the actual downloaded, SHA-256 verified tarball listed for your platform in the Release (not an npm registry package):
 
 ```sh
-npm install -g ./makur-vectrail-cli-1.3.2.tgz
+npm install -g ./makur-vectrail-cli-2.0.0.tgz
 vectrail env --json
 vectrail serve --create ./demo.vectrail --port 0 --json
 ```
@@ -20,13 +20,15 @@ vectrail serve --create ./demo.vectrail --port 0 --json
 Use the review URL from `serve` in a browser; the daemon is loopback-only and has separate view/admin tokens. If preferred, install in a dedicated folder without modifying the global npm environment:
 
 ```sh
-npm install ./makur-vectrail-cli-1.3.2.tgz
+npm install ./makur-vectrail-cli-2.0.0.tgz
 npx --no-install vectrail --help
 ```
 
-Run `vectrail --help` and `vectrail inspect env --json` for current syntax. Agent applications can call `vectrail import`, `apply`, `cut`, `export`, `undo`, `save`, then `stop`. Use an explicit `--runtime-dir` to isolate concurrent projects. Optional media download, ASR, and phone/device features remain dependent on their own tools, provider credentials and permissions; they are not part of the core installation smoke test.
+Multiple native platform builds may produce different archive hashes; do not substitute a different platform package unless identical bytes or explicitly tested. Linux needs a system FFmpeg build with drawtext; the legacy static mirror candidate lacks drawtext.
 
-## Building the local candidate
+Run `vectrail --help` and `vectrail inspect env --json` for current syntax. Agent applications can call `vectrail import`, `apply`, `cut`, `export`, `undo`, `save`, then `stop`. Use an explicit `--runtime-dir` to isolate concurrent project services. Close other Desktop/CLI writers before backup or profile activation. Do not expose local view/admin tokens. Optional media download, ASR, and phone/device features remain dependent on their own tools, provider credentials and permissions; they are not part of the core installation smoke test.
+
+## Building locally
 
 In the development repository, with locked dependencies installed:
 

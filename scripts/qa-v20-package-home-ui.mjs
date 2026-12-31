@@ -158,6 +158,16 @@ try{
  assert(!discussionToolNames.some(n=>['workspace_create','workspace_write_brief','workspace_handoff','workspace_import_reference','add_title','download_media'].includes(n)));
  assert.equal(JSON.stringify((await snap()).project),beforeDiscussion);
  pass('actual packaged bundled Pi ordinary read-only Home turn completed without native approval, write tools or project mutation');
+ const beforeGoalCalls=discussionCalls,goal='Synthetic packaged QA goal';
+ await mustWait(()=>exists(q('work-memory-toggle')),'packaged durable memory panel');
+ await click(q('work-memory-toggle'));await click(q('work-memory-edit-goal'));
+ await ev(`(()=>{const e=document.querySelector('[data-testid=work-memory-goal-input]');Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(e,${JSON.stringify(goal)});e.dispatchEvent(new Event('input',{bubbles:true}));return true})()`);
+ await mustWait(()=>ev('!document.querySelector("[data-testid=work-memory-save-goal]").disabled'),'explicit goal save');
+ await click(q('work-memory-save-goal'));
+ await mustWait(()=>ev('window.vectrail.workMemoryGet({kind:"home",homeId:"supervisor"}).then(m=>m?.goal?.value==='+JSON.stringify(goal)+')'),'actual durable goal readback');
+ assert.equal(discussionCalls,beforeGoalCalls);assert.equal(JSON.stringify((await snap()).project),beforeDiscussion);
+ await shot('packaged-longline-goal');pass('actual packaged longline durable goal and explicit save without additional model or write request');
+
  discussionServer.closeAllConnections();await new Promise(r=>discussionServer.close(r));discussionServer=undefined;
  await closeNativeQaApp({child,cache,evaluate:ev,exe,projects:[first.filePath]});
  result.ok=true;

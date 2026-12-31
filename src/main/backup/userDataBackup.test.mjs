@@ -10,6 +10,7 @@ async function fixture(t){
  await putData('Skills/demo.md','# Demo skill');await putData('Skills/.env.md','DO_NOT_COPY_ENV');await putData('Toolchain/ffmpeg/active.json',{mode:'managed',version:'8.0',binDir:'/home/private/ffmpeg'});
  await putData('AgentSessions/sessions.json',[{id:'s',status:'running',projectKey:'/home/private/a',externalSessionId:'external-123',items:[{kind:'user',text:'apiKey=sk-DO_NOT_COPY_12345678'}]}]);
  await putData('AgentSessions/durable-v1/pages/session-page-'+'a'.repeat(64)+'.json',{version:1,payload:{status:'waiting_approval',apiKey:'DO_NOT_COPY'}});
+ await putData('WorkMemory/'+('a'.repeat(64))+'.json',{scope:{kind:'home',homeId:'supervisor'},tasks:[{status:'running',brief:'Synthetic long task'}]});
  await putData('SupervisorWorkbench/home-sessions.json',[{id:'home',binding:{providerId:'p'},messages:[{content:'See /home/private/image.png'}]}]);
  await putData('SupervisorWorkbench/index/supervisor-index.json',{tasks:[{state:'running',instruction:'token=DO_NOT_COPY'}]});
  await putData('Recovery/recovery-'+'b'.repeat(64)+'.json',{filePath:'/home/private/project.vectrail',project:{assets:[]},title:'Recovery'});await putData('SpecialistWorkbench/12345678-1234-1234-1234-123456789abc.json',{status:'committing'});
@@ -93,7 +94,7 @@ test('bounded data overview and actual read-only restored history',async t=>{
  const f=await fixture(t),{inspectDataOverview,listRestoredHistory,readRestoredHistory}=await import('./userDataBackup.cjs');
  const overview=await inspectDataOverview({dataRoot:f.data,defaultProjectRoot:f.root,electronPreferencesRoot:f.data});assert(overview.usage.some(x=>x.id==='generated'&&x.kind==='project'&&x.bytes>0));assert(overview.usage.some(x=>x.id==='projects'&&x.status==='unknown'));
  const p=await f.service.planBackup(f.args),b=await f.service.runBackup(p.planId),rp=await f.service.planRestore({bundle:b.directory,destinationParent:f.dest}),r=await f.service.runRestore(rp.planId);
- const records=await listRestoredHistory(r.directory);assert(records.some(x=>x.name==='ordinary-legacy.json'));const page=await readRestoredHistory(r.directory,'ordinary-legacy.json');assert.equal(page[0].status,'interrupted');await assert.rejects(readRestoredHistory(r.directory,'../../settings.json'),/Invalid history/);
+ const records=await listRestoredHistory(r.directory);assert(records.some(x=>x.name==='ordinary-legacy.json'));assert(records.some(x=>x.name==='work-memory-'+('a'.repeat(64))+'.json'));const work=await readRestoredHistory(r.directory,'work-memory-'+('a'.repeat(64))+'.json');assert.equal(work.tasks[0].status,'interrupted');await assert.rejects(fs.stat(path.join(r.directory,'Data/WorkMemory')),/ENOENT/);const page=await readRestoredHistory(r.directory,'ordinary-legacy.json');assert.equal(page[0].status,'interrupted');await assert.rejects(readRestoredHistory(r.directory,'../../settings.json'),/Invalid history/);
 });
 test('IPC opaque native grants, untrusted sender refusal, explicit confirm',async t=>{
  const f=await fixture(t);const {registerBackupIpc,BACKUP_IPC}=await import('./backupIpc.ts');

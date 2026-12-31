@@ -1,0 +1,252 @@
+import {assertQaProfileReady,cleanupFailedNativeQaApp} from './qa-native-clean-exit.mjs';
+import fs from 'node:fs';
+import path from 'node:path';
+import http from 'node:http';
+import {spawn,execFileSync} from 'node:child_process';
+import assert from 'node:assert/strict';
+// Actual native Electron source-level longline workflow, disposable fixture only.
+const hosted=(process.platform==='win32'||process.platform==='darwin')&&process.env.GITHUB_ACTIONS==='true'&&process.env.RUNNER_ENVIRONMENT==='github-hosted'&&process.env.GITHUB_REF==='refs/heads/qa/v20-final-native-20261231';
+const dotLinux=process.platform==='linux'&&process.env.VECTRAIL_DOT_LINUX_QA==='1';
+assert(hosted||dotLinux,'Explicit isolated native QA only');
+const root=fs.realpathSync(process.cwd()),out=path.join(root,'qa-cache');fs.mkdirSync(out,{recursive:true});const run=fs.mkdtempSync(path.join(fs.realpathSync(out),'workbench-gui-'));
+const home=path.join(run,'home'),cache=path.join(run,'qa-cache'),documents=path.join(run,'docs');
+fs.mkdirSync(home,{recursive:true});fs.mkdirSync(documents,{recursive:true});
+const projectRoot=path.join(documents,'Vectrail Projects');
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+const portOf=()=>new Promise(r=>{const s=http.createServer();s.listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p))})});
+const port=await portOf(),mcp=await portOf();
+let n=0,firstWorkspace,phase=1,homeRequests=0,projectRequests=0,secondHistory=false,held=false,scopeBad=false,longEarly=false,longGoal=false,longCompact=false;
+const specialistHeld=[];let specialistPeak=0,specialistRequests=0,roleLeak=false;
+const EARLY='QA-FIRST-FACT: orange title, keep live footage unchanged';
+const GOAL='QA explicit long-term goal: truthful technology demo, preserve original media';
+const chunk=(res,delta,finish=null)=>res.write('data: '+JSON.stringify({id:'local-fixture',object:'chat.completion.chunk',created:1,model:'mock-model',choices:[{index:0,delta,finish_reason:finish}]})+'\n\n');
+function tool(res,name,args){chunk(res,{role:'assistant',tool_calls:[{index:0,id:'fixture_'+(++n),type:'function',function:{name,arguments:JSON.stringify(args)}}]});chunk(res,{},'tool_calls');res.end('data: [DONE]\n\n');}
+function answer(res,text){chunk(res,{role:'assistant',content:text});chunk(res,{},'stop');res.end('data: [DONE]\n\n');}
+const workspace=(name)=>JSON.parse(fs.readFileSync(path.join(projectRoot,name,'.vectrail-workspace.json'),'utf8')).workspaceId;
+const server=http.createServer(async(req,res)=>{
+ try{
+  let raw='';for await(const b of req)raw+=String(b);
+  if(req.method!=='POST'||req.url!=='/v1/chat/completions'){res.writeHead(404).end();return;}
+  const data=JSON.parse(raw),names=(data.tools??[]).map(t=>t.function.name),isHome=names.includes('workspace_list');
+  if(phase===10&&(names.includes('read_material_facts')||names.includes('read_audio_facts'))){
+   specialistRequests++;res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-cache'});
+   const material=names.includes('read_material_facts'),count=data.messages.filter(m=>m.role==='tool').length;
+   roleLeak ||= names.length!==2||names.includes('workspace_list')||names.includes('add_clip');
+   if(!count){specialistHeld.push(()=>tool(res,material?'read_material_facts':'read_audio_facts',{}));specialistPeak=Math.max(specialistPeak,specialistHeld.length);if(specialistHeld.length===2)for(const fn of specialistHeld.splice(0))fn();return;}
+   if(count===1){const f=JSON.parse(data.messages.at(-1).content);if(material){roleLeak||=('clips'in f)||('segments'in f);return tool(res,'propose_material_plan',{summary:'Use selected source only',operations:[{assetId:f.assets[0].assetId,start:1,end:2,sourceStart:0}]});}roleLeak||=('assets'in f)||('segments'in f);return tool(res,'propose_audio_plan',{summary:'Reduce fixture tone',operations:[{clipId:f.clips[0].clipId,gainDb:-2}]});}
+   return answer(res,'Scoped proposal returned; no timeline writes.');
+  }
+  if(phase===7&&isHome){homeRequests++;res.writeHead(400,{'Content-Type':'application/json'}).end(JSON.stringify({error:{message:'Synthetic provider failure; no retry',type:'invalid_request_error'}}));return;}
+  res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-cache'});
+  if(isHome){
+   homeRequests++;
+   scopeBad ||= names.includes('add_title')||names.includes('download_media');
+   if(phase===0){
+    assert(names.includes('workspace_list')&&!names.some(n=>['workspace_create','workspace_write_brief','workspace_handoff','workspace_import_reference'].includes(n)));
+    if(homeRequests>=25){const actual=JSON.stringify(data.messages);longEarly||=actual.includes(EARLY);longGoal||=actual.includes(GOAL);longCompact||=actual.includes('Historical user conversation excerpts')&&actual.includes('Local working memory reference');}
+    if(data.messages.at(-1)?.role!=='tool' && homeRequests===1)return tool(res,'workspace_list',{});
+    return answer(res,'真实模拟模型的普通讨论。'+('这是为了验证长对话独立滚动的完整句子。'.repeat(homeRequests<=6?50:3)));
+   }
+   if(data.messages.at(-1)?.role==='tool')return answer(res,'已完成本轮授权的实际动作。');
+   if(phase===1){assert(names.includes('workspace_create'));assert(!names.includes('workspace_handoff'));return tool(res,'workspace_create',{name:'Workbench Tech'});}
+   if(phase===4){firstWorkspace=workspace('Workbench Tech');assert(names.includes('workspace_write_brief'));assert(!names.includes('workspace_handoff'));return tool(res,'workspace_write_brief',{workspace_id:firstWorkspace,brief:'# 开头，用标题介绍科技内容。'});}
+   if(phase===5||phase===2){assert(names.includes('workspace_handoff'));assert(!names.includes('workspace_create'));return tool(res,'workspace_handoff',{workspace_id:firstWorkspace,instruction:'Add title Episode 0'+(phase===5?1:2)});}
+   if(phase===3){held=true;return;}
+
+  }
+  projectRequests++;if(phase===8){held=true;return;}if(phase===9)return answer(res,'Resumed task verified read-only, no timeline change.');scopeBad ||= names.includes('workspace_create')||names.includes('download_media');
+  if(data.messages.at(-1)?.role==='tool')return answer(res,'实际标题草稿已生成，待审阅。');
+  if(phase===2)secondHistory=data.messages.some(m=>m.role==='user'&&JSON.stringify(m.content).includes('Add title Episode 01'));
+  return tool(res,'add_title',{text:phase===5?'Episode 01':'Episode 02',start:phase===5?0:4,duration:3,track:'V1'});
+ } catch(e){console.error('Fixture error',e.message);res.end();}
+});
+await new Promise(r=>server.listen(0,'127.0.0.1',r));
+const modelUrl='http://127.0.0.1:'+server.address().port+'/v1';
+const env={...process.env,HOME:home,USERPROFILE:home,APPDATA:path.join(home,'AppData','Roaming'),LOCALAPPDATA:path.join(home,'AppData','Local'),XDG_CONFIG_HOME:path.join(home,'.config'),XDG_DATA_HOME:path.join(home,'.data'),XDG_CACHE_HOME:path.join(home,'.cache'),VECTRAIL_CACHE_DIR:cache,VECTRAIL_CDP_PORT:String(port),VECTRAIL_MCP_PORT:String(mcp),VECTRAIL_SKIP_CLOSE_PROMPT:'1',VECTRAIL_DISABLE_A11Y:'1',WB_QA_DOCUMENTS:documents,WB_QA_MAIN:path.join(root,'dist-electron/main/index.js'),WB_QA_CONFIRM_LOG:path.join(run,'confirmations.log')};
+const launcher=path.join(run,'qa-workbench-launch.cjs');
+// A disposable test-only launcher accepts ONLY the native Workbench confirmation
+// carrying the local synthetic model name; all other dialogs retain normal behavior.
+fs.writeFileSync(launcher,`const {app,dialog}=require('electron');const fs=require('fs');const path=require('path');if(!process.env.WB_QA_DOCUMENTS||!process.env.VECTRAIL_CACHE_DIR.includes('qa-cache'))throw Error('QA isolation required');app.setPath('documents',process.env.WB_QA_DOCUMENTS);const userData=path.join(process.env.VECTRAIL_CACHE_DIR,'ElectronUserData');fs.mkdirSync(userData,{recursive:true});app.setPath('userData',userData);if(process.platform==='darwin')app.on('window-all-closed',()=>app.quit());const original=dialog.showMessageBox.bind(dialog),picker=dialog.showOpenDialog.bind(dialog);dialog.showOpenDialog=(win,opts)=>{if(String(opts?.title).startsWith('选择已有 Vectrail 工程目录')){const folder=path.join(process.env.WB_QA_DOCUMENTS,'Vectrail Projects','Workbench Tech');if(!fs.existsSync(path.join(folder,'project.vectrail')))throw Error('No fixture file');return Promise.resolve({canceled:false,filePaths:[folder]});}return picker(win,opts);};dialog.showMessageBox=(win,opts)=>{if(['Run specialist group','Commit specialist draft'].includes(String(opts?.title))){if(opts.title==='Run specialist group'&&!opts.detail.includes('Model: mock-model'))throw Error('Refusing non-fixture specialist');fs.appendFileSync(process.env.WB_QA_CONFIRM_LOG+'.specialists',opts.title+'\\n');return Promise.resolve({response:1,checkboxChecked:false});}if(String(opts?.title).includes('Continue project task')){if(!opts.detail.includes('Model: mock-model'))throw Error('Refusing non-fixture continuation');fs.appendFileSync(process.env.WB_QA_CONFIRM_LOG+'.resume','approved local fixture\\n');return Promise.resolve({response:1,checkboxChecked:false});}if(opts?.title==='确认工作台操作'){if(!opts.detail.includes('模型：mock-model'))throw Error('Refusing non-fixture model');const denied=fs.existsSync(process.env.WB_QA_CONFIRM_LOG+'.deny');fs.appendFileSync(process.env.WB_QA_CONFIRM_LOG,(denied?'denied':'approved')+' local fixture\\n');return Promise.resolve({response:denied?0:1,checkboxChecked:false});}return original(win,opts)};require(process.env.WB_QA_MAIN);`);
+let child,log,ws,send,ev,serial=0;
+async function until(fn,label,ms=30000){const end=Date.now()+ms;let last;while(Date.now()<end){try{last=await fn();if(last)return last;}catch(e){last=e.message}await wait(100);}throw Error('timeout '+label+' '+JSON.stringify(last));}
+const q=id=>'[data-testid="'+id+'"]';
+async function stopApp(){
+ if(child&&child.exitCode===null){
+  const dir=path.join(cache,'.vectrail-writer-admission-v1');const files=fs.readdirSync(dir);
+  try{assert.equal(files.length,1);assert.equal(JSON.parse(fs.readFileSync(path.join(dir,files[0]),'utf8')).pid,child.pid);
+   // On macOS the source-only bootstrap requests normal app.quit after the
+   // actual last-window close. Product before-/will-quit and lease checks remain.
+   await Promise.race([ev('window.vectrail.closeWindow();true').catch(()=>false),wait(3000)]);
+   await until(()=>child.exitCode!==null||child.signalCode!==null,'normal native source app exit',45000);
+   assert.equal(child.exitCode,0);assert.equal(child.signalCode,null);assertQaProfileReady(cache,[path.join(projectRoot,'Workbench Tech','project.vectrail')]);
+   console.log('PASS actual native source app normal exit and writer/project lock release');
+  }catch(e){process.exitCode=1;try{await cleanupFailedNativeQaApp(child)}catch{};throw e;}
+  child=undefined;
+ }
+ if(ws){ws.close();ws=undefined;}log?.end();await wait(400);
+}
+async function startApp(label,project){
+ log=fs.createWriteStream(path.join(run,label+'.log'));
+ assertQaProfileReady(cache);const exe=path.join(root,process.platform==='win32'?'node_modules/electron/dist/electron.exe':process.platform==='darwin'?'node_modules/electron/dist/Electron.app/Contents/MacOS/Electron':'node_modules/electron/dist/electron');child=spawn(exe,[...(dotLinux?['--ozone-platform=headless','--headless']:[]),launcher,...(project?[project]:[])],{env,stdio:['ignore','pipe','pipe']});child.stdout.pipe(log);child.stderr.pipe(log);
+ const target=await until(async()=>{try{return(await(await fetch('http://127.0.0.1:'+port+'/json/list')).json()).find(t=>t.type==='page')}catch{return false}},'CDP');
+ ws=new WebSocket(target.webSocketDebuggerUrl);await new Promise((r,j)=>{ws.onopen=r;ws.onerror=j});const pending=new Map();
+ ws.onmessage=e=>{const msg=JSON.parse(e.data),h=pending.get(msg.id);if(h){pending.delete(msg.id);msg.error?h.j(Error(JSON.stringify(msg.error))):h.r(msg.result)}};
+ send=(method,params={})=>new Promise((r,j)=>{const id=++serial;pending.set(id,{r,j});ws.send(JSON.stringify({id,method,params}));setTimeout(()=>{if(pending.delete(id))j(Error('CDP timeout '+method))},30000).unref()});
+ ev=async expression=>{const x=await send('Runtime.evaluate',{expression,awaitPromise:true,returnByValue:true});if(x.exceptionDetails)throw Error(x.exceptionDetails.exception?.description||x.exceptionDetails.text);return x.result.value};
+ await until(()=>ev('!!window.vectrail&&!!document.querySelector("[data-testid=vectrail-app]")'),'app');
+ await send('Emulation.setDeviceMetricsOverride',{width:1440,height:900,deviceScaleFactor:1,mobile:false});
+ await ev("window.vectrail.patchUiPreferences({'vectrail.locale.v1':'zh','vectrail.workspaceMode.v1':'home'})");await send('Page.reload');await until(()=>ev('!!document.querySelector("[data-testid=home-workbench]")'),'home');
+}
+async function click(id){await until(()=>ev('!!document.querySelector('+JSON.stringify(q(id))+')'),id);await ev('document.querySelector('+JSON.stringify(q(id))+').click();true');await wait(180);}
+async function input(id,val){await ev(`(()=>{const e=document.querySelector(${JSON.stringify(q(id))});Object.getOwnPropertyDescriptor(e.tagName==='SELECT'?HTMLSelectElement.prototype:HTMLTextAreaElement.prototype,'value').set.call(e,${JSON.stringify(val)});e.dispatchEvent(new Event(e.tagName==='SELECT'?'change':'input',{bubbles:true}));return true})()`);await wait(150);}
+const snap=()=>ev('window.vectrail.getSnapshot()');
+const shot=async name=>{let s=await send('Page.captureScreenshot',{format:'png',captureBeyondViewport:false});fs.writeFileSync(path.join(run,name+'.png'),Buffer.from(s.data,'base64'))};
+async function key(key,code,vk,modifiers=0){await send('Input.dispatchKeyEvent',{type:'keyDown',key,code,windowsVirtualKeyCode:vk,modifiers});await send('Input.dispatchKeyEvent',{type:'keyUp',key,code,windowsVirtualKeyCode:vk,modifiers});await wait(400);}
+const active=()=>ev('window.vectrail.workbenchGetActive()');
+async function submit(text){await input('home-task-input',text);await until(()=>ev('!document.querySelector("[data-testid=btn-home-start-agent]").disabled'),'send enabled');await click('btn-home-start-agent');}
+try{
+ await startApp('electron-first');await ev('window.vectrail.setAutoSave(false)');
+ assert(await ev('document.querySelector("[data-testid=btn-home-start-agent]").disabled'),'model not configured should block');
+ await shot('01-unconfigured');
+ const profile=await ev(`window.vectrail.saveProvider({name:'QA loopback',baseUrl:${JSON.stringify(modelUrl)},protocol:'openai-chat',models:['mock-model'],authKind:'none-loopback',source:'manual',enabled:true})`);
+ const status=await ev("window.vectrail.agentDiscoverProvider('cloud',true)");
+ const model=status.models.find(m=>m.id.includes(profile.id)).id;
+ await until(()=>ev(`Array.from(document.querySelector('[data-testid=workbench-model]').options).some(o=>o.value===${JSON.stringify(model)})`),'model visible');
+ await input('workbench-model',model);assert(!(await snap()).filePath);
+ phase=0;
+ assert.equal(await ev("document.querySelector('[data-testid=home-workbench]').dataset.state"),'welcome');
+ assert(!await ev("!!document.querySelector('[data-testid=home-project-card-current]')"),'no fake recent');
+ for(let i=0;i<25;i++){
+  const before=homeRequests;
+  await submit(i===0?EARLY:'普通讨论第'+i+'轮；有哪些项目？');
+  await until(()=>homeRequests>before,'actual model request');
+  await until(async()=>!(await active())&&(await ev('window.vectrail.workbenchListSessions()')).length===1,'discussion complete');
+  await until(()=>ev("document.querySelector('[data-testid=home-task-input]').value===''" ),'composer cleared');
+  await wait(150);
+  if(i===0){
+    const calls=homeRequests+projectRequests;
+    await until(()=>ev('!!document.querySelector("[data-testid=work-memory-toggle]")'),'actual memory panel');
+    await click('work-memory-toggle');await click('work-memory-edit-goal');await input('work-memory-goal-input',GOAL);await click('work-memory-save-goal');
+    await until(async()=>{const m=await ev("window.vectrail.workMemoryGet({kind:'home',homeId:'supervisor'})");return m?.goal?.value===GOAL},'explicit goal persisted');
+    assert.equal(homeRequests+projectRequests,calls,'saving memory must not call model');
+    await shot('01b-goal-saved');await click('work-memory-toggle');
+  }
+ }
+ const list=await ev('window.vectrail.workbenchListSessions()'),longHome=list[0].id;
+ const history=await ev('window.vectrail.workbenchGetSession('+JSON.stringify(longHome)+')');
+ assert(history.messages.length>=50,'full visible transcript retained across 25 turns');
+ assert(longEarly&&longGoal&&longCompact,'actual outbound 25th turn included historical first user fact and explicit saved goal, with marked historical context');
+ assert.equal(homeRequests,26,'25 turns + first read-only workspace_list tool; no paid compaction call');
+ console.log('PASS 50+ messages, verified transport context contains earliest user excerpt and explicit remembered goal, no extra compaction call');
+ assert(!fs.existsSync(path.join(run,'confirmations.log')),'ordinary conversation no native dialogs');
+ assert.equal(await ev("document.querySelector('[data-testid=home-workbench]').dataset.state"),'conversation');
+ await until(()=>ev('!!document.querySelector("[data-testid=work-memory-panel]")'),'actual memory panel');
+ const homeScope={kind:'home',homeId:'supervisor'};
+ const getMemory=scope=>ev('window.vectrail.workMemoryGet('+JSON.stringify(scope)+')');
+ const geom=()=>ev("(()=>{let el=document.querySelector('[data-testid=workbench-conversation-scroll]'),c=document.querySelector('[data-testid=workbench-fixed-composer]'),r=c.getBoundingClientRect();return {top:r.top,bottom:r.bottom,w:window.innerWidth,h:window.innerHeight,client:el.clientHeight,scroll:el.scrollHeight,doc:document.documentElement.scrollHeight};})()");
+ let g=await geom();assert(g.scroll>g.client&&g.bottom<=g.h&&g.doc<=g.h+2);await shot('02-long-conversation');
+ await send('Emulation.setDeviceMetricsOverride',{width:910,height:680,deviceScaleFactor:1,mobile:false});await wait(250);g=await geom();assert(g.scroll>g.client&&g.bottom<=g.h&&g.doc<=g.h+2);await shot('03-narrow-fixed-composer');
+ await send('Emulation.setDeviceMetricsOverride',{width:1440,height:900,deviceScaleFactor:1,mobile:false});await wait(250);
+ phase=1;await input('workbench-mode','create');await submit('创建科技口播工程');
+ await until(()=>fs.existsSync(path.join(projectRoot,'Workbench Tech','project.vectrail')),'real creation');
+ await until(async()=>!(await active()),'create finished');await wait(500);
+ firstWorkspace=workspace('Workbench Tech');
+ await click('home-nav-projects');await click('project-open-directory');await until(async()=>!!(await snap()).filePath,'exact folder open');assert.equal((await snap()).project.workspace.id,firstWorkspace);
+ await click('btn-mode-home');
+ await until(()=>ev('!!document.querySelector("[data-testid=workbench-history-list]")'),'back home');
+ await until(()=>ev(`Array.from(document.querySelector('[data-testid=workbench-project]').options).some(o=>o.value===${JSON.stringify(firstWorkspace)})`),'target registered');
+ await input('workbench-project',firstWorkspace);phase=4;await input('workbench-mode','brief');await submit('写口播稿');
+ await until(()=>fs.readdirSync(path.join(projectRoot,'Workbench Tech','Scripts')).some(f=>f.endsWith('.md')),'brief on disk');await until(async()=>!(await active()),'brief finished');await wait(500);
+ phase=5;await input('workbench-mode','handoff');await submit('添加第一段真实标题');
+
+ await until(async()=>{const a=await active();return a?.phase==='review'&&a.taskId},'real review',50000);
+ await until(()=>ev('!!document.querySelector("[data-testid=workbench-preview-draft]")'),'review UI');
+ const first=await active(),task=await ev(`window.vectrail.workbenchGetTask(${JSON.stringify(first.taskId)})`),firstSession=task.sessionId;
+ assert.equal(task.workspace.workspaceId,firstWorkspace);assert.equal((await snap()).project.clips.length,0);
+ assert(fs.readdirSync(path.join(projectRoot,'Workbench Tech','Scripts')).some(f=>f.endsWith('.md')));
+ await shot('02-home-review');
+ // Rerender during the same in-flight review; authoritative active/preview
+ // IPC must restore the real task without opening or committing another file.
+ await send('Page.reload');await until(()=>ev('!!document.querySelector("[data-testid=workbench-preview-draft]")'),'review restored after renderer reload');
+ await click('workbench-preview-draft');await until(()=>ev('!!document.querySelector("[data-testid=agent-workspace]")&&!!document.querySelector("[data-testid=btn-agent-commit-draft]")'),'actual project preview');
+ await shot('03-project-review');assert.equal((await snap()).project.clips.length,0);
+ await click('btn-agent-commit-draft');await until(async()=>!(await active())&&(await snap()).project.clips.length===1,'review committed');
+ assert.equal((await snap()).project.clips[0].text.string,'Episode 01');
+ const projectScope={kind:'project',workspaceId:firstWorkspace};
+ await until(async()=>{const m=await getMemory(projectScope);return m?.tasks.some(t=>t.status==='save-required')},'committed but unsaved ledger stage');
+ await until(()=>ev('!!document.querySelector("[data-testid=work-memory-toggle]")'),'project memory panel');await click('work-memory-toggle');await shot('03b-committed-save-required');
+ await ev('window.vectrail.saveProjectDialog()');
+ await until(async()=>!(await snap()).isDirty,'saved project');
+ await until(async()=>{const m=await getMemory(projectScope);return m?.tasks.some(t=>t.status==='completed'&&t.receipt?.source?.kind==='verified-host')},'actual saved revision verified');
+ const projectPath=(await snap()).filePath;
+ await click('btn-mode-home');const homes=await ev('window.vectrail.workbenchListSessions()');assert.equal(homes.length,1);
+ const homeId=homes[0].id;const beforeRestartCalls=homeRequests+projectRequests;await stopApp();await startApp('electron-restart',projectPath);await until(async()=>{const m=await getMemory(homeScope);return m?.goal?.value===GOAL},'goal durable restart');assert.equal(homeRequests+projectRequests,beforeRestartCalls,'restart cannot send a model call');
+ await until(()=>ev(`!!document.querySelector('[data-testid=workbench-history-'+${JSON.stringify(homeId)}+']')&&document.querySelector('[data-testid=home-workbench]').dataset.state==='conversation'`),'same history after restart');
+ await until(()=>ev(`document.querySelector('[data-testid=workbench-project]').value===${JSON.stringify(firstWorkspace)}`),'same workspace after restart');
+ assert(await ev('document.querySelector("[data-testid=workbench-model]").disabled'),'bound model locked');
+ await click('workbench-linked-project-'+firstWorkspace);await until(()=>ev('!!document.querySelector("[data-testid=agent-workspace]")'),'linked project reopen');await click('btn-mode-home');await wait(500);phase=2;await input('workbench-mode','handoff');await submit('继续同一项目，添加第二个标题');
+ await until(async()=>{const a=await active();return a?.phase==='review'&&a.taskId},'second review',50000);
+ const two=await active(),secondTask=await ev(`window.vectrail.workbenchGetTask(${JSON.stringify(two.taskId)})`);assert.equal(secondTask.sessionId,firstSession);
+ await until(()=>ev('!!document.querySelector("[data-testid=workbench-discard-draft]")'),'discard control');
+ await shot('04-resumed-review');await click('workbench-discard-draft');
+ await until(async()=>!(await active()),'discard complete');
+ assert.equal((await snap()).project.clips.length,1);assert(secondHistory);assert(!scopeBad);
+ // Explicit project task pause/continue with the actual same-task ledger.
+ await click('workbench-linked-project-'+firstWorkspace);await until(()=>ev('!!document.querySelector("[data-testid=agent-workspace]")'),'director opens');
+ const directorScope={kind:'project',workspaceId:firstWorkspace};
+ const beginHeld=async(text)=>{phase=8;held=false;await input('agent-prompt-input',text);await click('btn-agent-send');await until(()=>held,'real project model holding');return await until(async()=>{const m=await getMemory(directorScope);const t=m.tasks.find(t=>t.status==='running'&&t.brief===text);return t?{task:t,version:m.version}:false},'tracked running task');};
+ const pauseOne=async(entry)=>{assert(await ev('window.vectrail.workMemoryPause('+JSON.stringify(directorScope)+','+JSON.stringify(entry.task.id)+','+entry.version+')'));return await until(async()=>{const m=await getMemory(directorScope),t=m.tasks.find(t=>t.id===entry.task.id);return t?.status==='paused'?{task:t,version:m.version}:false},'actual stopped ledger');};
+ let waiting=await pauseOne(await beginHeld('QA long task: refine subtitle, pause before change'));
+ const countBeforeResume=projectRequests;phase=9;
+ const resumed=await ev('window.vectrail.workMemoryContinue('+JSON.stringify(directorScope)+','+JSON.stringify(waiting.task.id)+','+waiting.version+')');
+ assert.equal(resumed.id,firstSession);await until(async()=>{const m=await getMemory(directorScope);return m.tasks.some(t=>t.id===waiting.task.id&&t.attempt===2&&t.status==='completed'&&t.receipt.kind==='no-write')},'same task resumed and terminal no-write receipt');assert.equal(projectRequests,countBeforeResume+1);
+ const terminal=await getMemory(directorScope);await assert.rejects(ev('window.vectrail.workMemoryContinue('+JSON.stringify(directorScope)+','+JSON.stringify(waiting.task.id)+','+terminal.version+')'));
+ assert.equal(projectRequests,countBeforeResume+1,'completed task cannot repeat');
+ waiting=await pauseOne(await beginHeld('QA stale task: do not run after project revision changes'));
+ const oldRevision=waiting.task.baseRevision;const ref=await ev('window.vectrail.resolveProjectWorkspace('+JSON.stringify(projectPath)+')');
+ // Real rename updates saved project revision. Reopen from the same workspace via
+ // actual UI/IPC. No arbitrary file mutation from the test.
+ await ev('window.vectrail.renameProjectWorkspace('+JSON.stringify({workspaceId:firstWorkspace,name:'Workbench Tech Revised',expectedRevision:ref.revision})+')');
+ const fresh=await ev('window.vectrail.resolveProjectWorkspace('+JSON.stringify(projectPath)+')');
+ assert.notEqual(fresh.revision,oldRevision);const afterRename=await getMemory(directorScope),beforeConflict=projectRequests;
+ await assert.rejects(ev('window.vectrail.workMemoryContinue('+JSON.stringify(directorScope)+','+JSON.stringify(waiting.task.id)+','+afterRename.version+')'));
+ assert.equal(projectRequests,beforeConflict,'stale revision cannot call model');
+ console.log('PASS same director task paused, explicitly resumed once, completed non-write receipt, duplicate/stale revision refused with zero model calls');
+ await shot('04b-paused-conflict');
+ // Real two-specialist workflow on synthetic generated media, through actual
+ // imported assets, trusted project editor and production native dialogs.
+ const fixtureVideo=path.join(path.dirname(projectPath),'Assets','qa-blue.mp4'),fixtureAudio=path.join(path.dirname(projectPath),'Assets','qa-tone.wav');
+ execFileSync('ffmpeg',['-v','error','-f','lavfi','-i','color=c=blue:s=160x90:r=25','-t','4','-c:v','libx264','-pix_fmt','yuv420p',fixtureVideo]);
+ execFileSync('ffmpeg',['-v','error','-f','lavfi','-i','sine=frequency=220:sample_rate=44100','-t','4','-c:a','pcm_s16le',fixtureAudio]);
+ await ev('window.vectrail.importPaths('+JSON.stringify([fixtureVideo,fixtureAudio])+')');
+ let actual=await snap(),video=actual.project.assets.find(a=>a.path===fixtureVideo),tone=actual.project.assets.find(a=>a.path===fixtureAudio);assert(video&&tone);
+ const prepared=structuredClone(actual.project);prepared.clips.push({id:'qa-video',trackID:prepared.videoTracks[0].id,kind:'video',assetID:video.id,start:0,duration:4,sourceStart:0},{id:'qa-audio',trackID:prepared.audioTracks[0].id,kind:'audio',assetID:tone.id,start:0,duration:4,sourceStart:0,gainDB:0});
+ await ev('window.vectrail.commitMagic('+JSON.stringify(prepared)+',"Synthetic specialist fixture","local")');
+ await ev('window.vectrail.saveProjectDialog()');await until(async()=>{const s=await snap();return !s.isDirty&&!!s.waveforms[tone.id]?.peaks?.length},'actual audio waveform',45000);
+ const groupRef=await ev('window.vectrail.resolveProjectWorkspace('+JSON.stringify(projectPath)+')'),beforeGroup=await snap();
+ phase=10;
+ const groupRequest={workspaceId:firstWorkspace,revision:groupRef.revision,model, directorSessionId:firstSession,roles:['material','audio'],clipIds:['qa-video','qa-audio'],assetIds:[video.id,tone.id],visualBrief:'Synthetic blue footage',userBrief:'Use only these two actual authorized assets.',maxParallel:2,maxTasks:2};
+ const group=await ev('window.vectrail.specialistStart('+JSON.stringify(groupRequest)+')');assert.equal(group.status,'review');assert.equal(specialistPeak,2);assert(!roleLeak);
+ const groupMemory=await getMemory(directorScope);assert.equal(groupMemory.tasks.find(t=>t.id===group.groupId).status,'review');assert.deepEqual((await snap()).project,beforeGroup.project);
+ await shot('04c-specialist-saved-preview');const committedGroup=await ev('window.vectrail.specialistReview('+JSON.stringify(group.groupId)+','+JSON.stringify(group.plan.planId)+','+JSON.stringify(groupRef.revision)+',"commit")');
+ assert.equal(committedGroup.status,'committed');const committedMemory=await getMemory(directorScope),receipt=committedMemory.tasks.find(t=>t.id===group.groupId);assert.equal(receipt.status,'completed');assert.equal(receipt.receipt.revision,committedGroup.savedRevision);assert.equal(receipt.receipt.artifactRefs.filter(x=>x.kind==='clip').length,2);
+ assert.equal((await snap()).project.clips.find(c=>c.id==='qa-audio').gainDB,-2);assert.equal(specialistRequests,6);await shot('04d-specialist-work-memory');
+ console.log('PASS 2 real parallel Pi specialists: role-only facts, real reviewed draft, committed/saved artifact receipt with two actual clip IDs');
+ await click('btn-mode-home');
+ const beforeDenied=homeRequests+projectRequests;
+ fs.writeFileSync(path.join(run,'confirmations.log.deny'),'deny once');
+ await input('workbench-mode','handoff');await submit('明确拒绝本轮交接');
+ await wait(650);await until(async()=>!(await active()),'denied operation ended');await wait(200);assert.equal(homeRequests+projectRequests,beforeDenied,'denied scope cannot invoke a model');
+ fs.rmSync(path.join(run,'confirmations.log.deny'),{force:true});
+ phase=7;const beforeFailure=homeRequests;
+ await submit('本轮模型故意失败，请勿自动重试');
+ await until(()=>homeRequests>beforeFailure,'provider failure occurred');await until(async()=>!(await active()),'failed operation ended');await wait(400);assert.equal(homeRequests,beforeFailure+1,'no automatic retry on failed request');
+ await click('workbench-new-chat');await input('workbench-model',model);const globalAgain=await getMemory(homeScope);assert.equal(globalAgain.goal.value,GOAL);
+ phase=3;const before=projectRequests;await submit('新建一个测试工程然后暂停');
+ await until(()=>held,'mock stream waiting');await until(()=>ev('!!document.querySelector("[data-testid=workbench-stop]")'),'stop button');
+ await click('workbench-stop');await until(async()=>!(await active()),'stop real operation');
+ assert.equal(projectRequests,before);assert(!fs.existsSync(path.join(projectRoot,'Stop Test','project.vectrail')));
+ await until(()=>ev("document.querySelector('[data-testid=workbench-status]')?.innerText.includes('已停止')"),'cancelled UI');
+ await shot('05-stopped');assert.equal(fs.readFileSync(path.join(run,'confirmations.log'),'utf8').trim().split('\n').length,5);
+ console.log('PASS long. Actual 25 discussion turns + read tool; retained transcript, marked compact context, explicit goal, project stage save-required→verified receipt, durable restart and stable director, continuation/discard; denial and failure no automatic request; stop no handoff; wide/narrow fixed composer. '+run);
+}catch(e){console.error(e.stack);process.exitCode=1}finally{try{await stopApp()}catch(e){console.error(e.message);process.exitCode=1;}server.closeAllConnections();await new Promise(r=>server.close(r));fs.rmSync(launcher,{force:true});}
