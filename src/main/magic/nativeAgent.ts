@@ -1,3 +1,4 @@
+import { providerConnection } from '../providerConnection';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -62,17 +63,17 @@ export async function runNativeAgent(input: NativeAgentTurn): Promise<NativeAgen
   const runtime = nativeAgentRuntime();
   if (!runtime) return { ok: false, summary: 'The embedded Agent runtime is missing or built for a different platform. Reinstall the correct Vectrail package.' };
   const key = input.config.apiKey.trim();
-  if (!key) return { ok: false, summary: 'Configure the API key in Models & Providers first.' };
-  let baseUrl: URL;
-  try { baseUrl = new URL(input.config.baseUrl); } catch { return { ok: false, summary: 'Invalid API base URL.' }; }
-  const local = ['localhost', '127.0.0.1', '[::1]'].includes(baseUrl.hostname);
-  if (baseUrl.protocol !== 'https:' && !(local && baseUrl.protocol === 'http:')) return { ok: false, summary: 'Use HTTPS, or an HTTP loopback endpoint for a local model gateway.' };
-  if (baseUrl.username || baseUrl.password || baseUrl.search || baseUrl.hash) return { ok: false, summary: 'API base URL must not include credentials, query or fragment.' };
+  let connection: ReturnType<typeof providerConnection>;
+  try { connection=providerConnection(input.config.baseUrl,input.config.protocol,input.config.authKind); }
+  catch(err){return {ok:false,summary:err instanceof Error ? err.message:'Invalid API configuration.'};}
+  if (!key && connection.authKind!=='none-loopback') return { ok: false, summary: 'Configure the API key in Models & Providers first.' };
+  if (key && connection.authKind==='none-loopback') return {ok:false,summary:'No-key mode must not contain a key.'};
+  if (key.length>8192 || [...key].some(c=>c.charCodeAt(0)<32 || c.charCodeAt(0)===127)) return {ok:false,summary:'Invalid API credential.'};
   if (input.signal.aborted) return { ok: false, cancelled: true, summary: 'Stopped.' };
   const tools = nativeAgentTools().filter(tool => !input.allowedNames || input.allowedNames.includes(tool.name));
   const allowed = new Set(tools.map(tool => tool.name));
   const redact = (v: unknown): string => {
-    const safe = String(v ?? '').split(key).join('[REDACTED]');
+    const safe = key ? String(v ?? '').split(key).join('[REDACTED]') : String(v ?? '');
     return safe.length > 16000 ? safe.slice(0, 16000) + '\n[Truncated; request narrower results.]' : safe;
   };
   return await new Promise<NativeAgentOutcome>((resolve) => {
@@ -88,10 +89,23 @@ export async function runNativeAgent(input: NativeAgentTurn): Promise<NativeAgen
     let processing = false;
     let previousFailure: string | undefined;
     let resultChars = 0;
+    // A server can deliberately echo a secret across multiple streaming chunks.
+    // Hold only a suffix that could be the beginning of the real credential.
+    let pendingDelta='';
+    const consumeDelta=(chunk:string)=>{
+      if(!key){input.onDelta?.(redact(chunk));return;}
+      const safe=(pendingDelta+chunk).split(key).join('[REDACTED]');
+      let keep=Math.min(key.length-1,safe.length);
+      while(keep>0&&!key.startsWith(safe.slice(-keep)))keep--;
+      pendingDelta=keep?safe.slice(-keep):'';
+      const visible=keep?safe.slice(0,-keep):safe;
+      if(visible)input.onDelta?.(redact(visible));
+    };
     let timer: NodeJS.Timeout;
     const finish = (out: NativeAgentOutcome) => {
       if (finished) return;
       finished = true;
+      if(pendingDelta){input.onDelta?.(redact(pendingDelta));pendingDelta='';}
       clearTimeout(timer);
       input.signal.removeEventListener('abort', abort);
       lines.close();
@@ -113,16 +127,19 @@ export async function runNativeAgent(input: NativeAgentTurn): Promise<NativeAgen
       if (finished) return;
       let message: { type?: string; id?: string; name?: string; args?: Record<string, unknown>; text?: string; ok?: boolean; summary?: string; cancelled?: boolean };
       try { message = JSON.parse(line); } catch { finish({ ok: false, summary: 'Invalid response from embedded Agent.' }); return; }
-      if (message.type === 'delta' && typeof message.text === 'string') input.onDelta?.(redact(message.text));
+      if (message.type === 'delta' && typeof message.text === 'string') consumeDelta(message.text);
       else if (message.type === 'tool_error') {
         if (previousFailure) return;
         previousFailure = redact(message.text);
-        input.onTool?.({ id: String(message.id), name: String(message.name), args: {}, status: 'error', text: previousFailure });
+        input.onTool?.({ id: redact(message.id), name: redact(message.name), args: {}, status: 'error', text: previousFailure });
       } else if (message.type === 'done') {
         if (processing || !input.isCurrentProject()) finish({ ok: false, summary: 'Project changed during Agent turn. Nothing committed.' });
         else finish({ ok: message.ok === true && !previousFailure, summary: previousFailure ?? redact(message.summary), cancelled: message.cancelled });
       } else if (message.type === 'tool') {
         const name = String(message.name ?? ''), id = String(message.id ?? ''), args = message.args ?? {};
+        if(key&&(id.includes(key)||name.includes(key)||JSON.stringify(args).includes(key))){
+          finish({ok:false,summary:'Provider returned credential material in a tool request. No edit committed.'});return;
+        }
         if (processing) { finish({ ok: false, summary: 'Embedded Agent attempted concurrent project mutation.' }); return; }
         processing = true;
         void (async () => {
@@ -156,6 +173,6 @@ export async function runNativeAgent(input: NativeAgentTurn): Promise<NativeAgen
         })();
       }
     });
-    write({ type: 'run', config: { apiKey: key, baseUrl: baseUrl.toString().replace(/\/+$/, ''), model: input.config.model }, tools, prompt: input.prompt, history: input.history, systemPrompt: input.systemPrompt });
+    write({ type: 'run', config: { ...connection, apiKey:key, model: input.config.model }, tools, prompt: input.prompt, history: input.history, systemPrompt: input.systemPrompt });
   });
 }

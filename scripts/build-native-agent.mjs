@@ -1,8 +1,9 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync, chmodSync, rmSync, realpathSync, lstatSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync, chmodSync, rmSync, realpathSync, lstatSync, readdirSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { builtinModules } from 'node:module';
 import { build, version as esbuildVersion } from 'esbuild';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -49,37 +50,58 @@ if (cached) {
   else if (process.versions.node === '24.15.0') copyFileSync(path.join(source, 'NODE-LICENSE'), path.join(destination, 'NODE-LICENSE'));
   else throw new Error('Node runtime license missing. Use an official Node distribution or the tested portable Node 24.15.0.');
 
-  // Pi Core intentionally imports only the OpenAI-completions stream adapter.
-  // Tree-shake unused provider SDKs (AWS, Google, Anthropic, etc.) out of the
-  // distribution. Do not ship a complete node_modules tree or rely on PATH.
+  // Only the four explicitly supported pinned Pi stream adapters are included.
+  // Exclude optional ws native addons and debug colors (not in native lock).
+  // No complete node_modules tree or global PATH is shipped.
   const result = await build({
     absWorkingDir: root, entryPoints: [path.join(source, 'worker.mjs')], outfile: workerFile,
-    bundle: true, platform: 'node', format: 'esm', target: 'node22.19', metafile: true, legalComments: 'eof',
+    bundle: true, platform: 'node', format:'esm', target:'node22.19', metafile:true, legalComments:'eof',
+    minifySyntax:true,
+    define:{'process.env.WS_NO_BUFFER_UTIL':'"1"','process.env.WS_NO_UTF_8_VALIDATE':'"1"'},
+    plugins:[{name:'disable-optional-debug-color',setup(b){
+      b.onResolve({filter:/^supports-color$/},args=>args.importer.includes('/debug/')||args.importer.includes('\\debug\\')?{path:'disabled',namespace:'vectrail-optional-debug-color'}:undefined);
+      b.onLoad({filter:/.*/,namespace:'vectrail-optional-debug-color'},()=>({contents:'module.exports = undefined;',loader:'js'}));
+    }}],
     banner: { js: 'import { createRequire as __nativeRequire } from "node:module"; const require = __nativeRequire(import.meta.url);' },
   });
   const outputs = Object.values(result.metafile.outputs);
-  if (outputs.length !== 1 || outputs.some(output => output.imports.some(item => !item.external || !item.path.startsWith('node:')))) {
+  if (outputs.length !== 1 || outputs.some(output => output.imports.some(item => !item.external || !(item.path.startsWith('node:')||builtinModules.includes(item.path))))) {
     throw new Error('Native Agent bundle has unresolved imports. Do not ship until all non-Node dependencies are bundled.');
   }
-  const names = new Set();
-  // Record all packages parsed by the bundle graph, including modules that
-  // happened to contribute zero bytes after tree shaking, to avoid omitted notices.
-  for (const input of Object.keys(result.metafile.inputs)) {
-    const segment = input.replace(/\\/g, '/').split('node_modules/').at(-1);
-    if (!input.includes('node_modules/')) continue;
-    const parts = segment.split('/');
-    names.add(parts[0].startsWith('@') ? parts.slice(0, 2).join('/') : parts[0]);
-  }
-  const known = new Set(['@earendil-works/pi-agent-core', '@earendil-works/pi-ai', '@earendil-works/pi-schema', '@earendil-works/pi-telemetry', 'openai', 'partial-json']);
-  if (names.size !== known.size || [...names].some(name => !known.has(name))) throw new Error(`Native Agent bundle dependencies changed; review licenses first: ${[...names].join(', ')}`);
+  if (readFileSync(workerFile).byteLength>5*1024*1024) throw Error('Native Agent worker exceeded the 5 MiB size budget.');
   const lock = JSON.parse(readFileSync(lockPath, 'utf8'));
-  const packages = [...names].sort().map(name => {
-    const moduleDir = path.join(source, 'node_modules', name);
-    const pkg = JSON.parse(readFileSync(path.join(moduleDir, 'package.json'), 'utf8'));
-    const locked = lock.packages[`node_modules/${name}`];
-    if (!locked || pkg.version !== locked.version || !locked.integrity) throw new Error(`Unverified native dependency: ${name}`);
-    if (name.startsWith('@earendil-works/') && pkg.version !== expected.coreVersion) throw new Error(`Unexpected Pi package version: ${name}`);
-    return { name, version: pkg.version, license: pkg.license, resolved: locked.resolved, integrity: locked.integrity };
+  const dirs = new Map();
+  for (const input of Object.keys(result.metafile.inputs)) {
+    const normalized = input.replace(/\\/g, '/');
+    const pos = normalized.lastIndexOf('node_modules/');
+    if (pos < 0) continue;
+    const parts = normalized.slice(pos+'node_modules/'.length).split('/');
+    const name = parts[0].startsWith('@') ? parts.slice(0,2).join('/') : parts[0];
+    const dir = path.resolve(root,normalized.slice(0,pos+'node_modules/'.length)+name);
+    const lockKey = path.relative(source,dir).replace(/\\/g,'/');
+    if (!lockKey.startsWith('node_modules/')) throw Error('Bundle depends on a package outside the native dependency lock: '+name);
+    dirs.set(lockKey,{dir,name});
+  }
+  const known = new Set(['node_modules/@anthropic-ai/sdk', 'node_modules/@earendil-works/pi-agent-core', 'node_modules/@earendil-works/pi-ai', 'node_modules/@earendil-works/pi-schema', 'node_modules/@earendil-works/pi-telemetry', 'node_modules/@google/genai', 'node_modules/base64-js', 'node_modules/bignumber.js', 'node_modules/buffer-equal-constant-time', 'node_modules/data-uri-to-buffer', 'node_modules/debug', 'node_modules/ecdsa-sig-formatter', 'node_modules/extend', 'node_modules/fetch-blob', 'node_modules/formdata-polyfill', 'node_modules/gaxios', 'node_modules/gaxios/node_modules/agent-base', 'node_modules/gaxios/node_modules/https-proxy-agent', 'node_modules/gcp-metadata', 'node_modules/google-auth-library', 'node_modules/google-logging-utils', 'node_modules/json-bigint', 'node_modules/jwa', 'node_modules/jws', 'node_modules/ms', 'node_modules/node-domexception', 'node_modules/node-fetch', 'node_modules/openai', 'node_modules/p-retry', 'node_modules/partial-json', 'node_modules/retry', 'node_modules/safe-buffer', 'node_modules/standardwebhooks', 'node_modules/web-streams-polyfill', 'node_modules/ws']);
+  if ([...dirs.keys()].some(k=>!known.has(k))) throw Error('Native Agent package graph changed; review licenses: '+[...dirs.keys()].filter(k=>!known.has(k)).join(', '));
+  const packages = [...dirs.keys()].sort().map(lockKey=>{
+    const {dir,name}=dirs.get(lockKey);
+    const pkg=JSON.parse(readFileSync(path.join(dir,'package.json'),'utf8'));
+    const locked=lock.packages[lockKey];
+    if(!locked||pkg.version!==locked.version||!locked.integrity)throw Error('Unverified native dependency: '+lockKey);
+    if(name.startsWith('@earendil-works/')&&pkg.version!==expected.coreVersion)throw Error('Unexpected Pi package version: '+name);
+    return {name,lockKey,version:pkg.version,license:pkg.license,resolved:locked.resolved,integrity:locked.integrity};
+  });
+  const licenseTexts=packages.filter(p=>!p.name.startsWith('@earendil-works/')).flatMap(p=>{
+    const {dir}=dirs.get(p.lockKey);
+    let files=readdirSync(dir).filter(n=>/^(licen[sc]e|copying|notice)(?:\.[a-z0-9]+)?$/i.test(n));
+    if(p.name==='data-uri-to-buffer' && !files.length){
+      const license=readFileSync(path.join(dir,'README.md'),'utf8').split('License\n-------')[1]?.split('[rfc]:')[0];
+      if(!license?.includes('Permission is hereby granted'))throw Error('Data URI MIT license missing.');
+      return ['--- '+p.name+' '+p.version+' ---',license];
+    }
+    if(!files.length)throw Error('License text missing: '+p.lockKey);
+    return files.sort().flatMap(n=>['--- '+p.name+' '+p.version+' / '+n+' ---',readFileSync(path.join(dir,n),'utf8')]);
   });
   const piLicense = readFileSync(path.join(source, 'licenses/pi-MIT.txt'), 'utf8');
   const typeboxSource = readFileSync(path.join(source, 'node_modules/@earendil-works/pi-schema/dist/formats/typebox/date.js'), 'utf8');
@@ -92,8 +114,7 @@ if (cached) {
     JSON.stringify(packages, null, 2),
     '--- Pi Agent Core, Pi AI, Pi Schema, Pi Telemetry (MIT) ---', piLicense,
     '--- TypeBox portions embedded in Pi Schema (MIT) ---', typeboxLicense,
-    '--- OpenAI JavaScript SDK (Apache-2.0) ---', readFileSync(path.join(source, 'node_modules/openai/LICENSE'), 'utf8'),
-    '--- partial-json (MIT) ---', readFileSync(path.join(source, 'node_modules/partial-json/LICENSE'), 'utf8'),
+    ...licenseTexts,
   ].join('\n\n');
   writeFileSync(noticeFile, notices);
   writeFileSync(manifestFile, JSON.stringify({ ...expected, packages, workerHash: hash(workerFile), noticeHash: hash(noticeFile) }));

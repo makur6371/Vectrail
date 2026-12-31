@@ -487,6 +487,8 @@ export interface ExportSettings {
 }
 
 export interface CloudAiConfig {
+  protocol?: import('./providerProfiles').ProviderProtocol;
+  authKind?: import('./providerProfiles').ProviderAuthKind;
   apiKeyConfigured?: boolean;
   asrApiKeyConfigured?: boolean;
   baseUrl: string;

@@ -157,9 +157,9 @@ describe('Vectrail 2.0 OpenCode adapter contract', () => {
     argvLog = path.join(tmpDir, 'argv.txt');
     const stub = path.join(stubDir, process.platform === 'win32' ? 'opencode.cmd' : 'opencode');
     if (process.platform === 'win32') {
-      fs.writeFileSync(stub, `@echo off\r\necho %* > "${argvLog}"\r\necho {"type":"text","part":{"text":"ok"},"sessionID":"s1"}\r\n`, 'utf8');
+      fs.writeFileSync(stub, `@echo off\r\necho %* > "${argvLog}"\r\necho {"type":"text","part":{"type":"text","text":"ok","id":"prt_mock","messageID":"msg_mock","sessionID":"s1"},"info":{"id":"msg_mock","sessionID":"s1","role":"assistant"},"sessionID":"s1"}\r\n`, 'utf8');
     } else {
-      fs.writeFileSync(stub, `#!/bin/sh\nprintf '%s' "$*" > "${argvLog}"\necho '{"type":"text","part":{"text":"ok"},"sessionID":"s1"}'\n`, 'utf8');
+      fs.writeFileSync(stub, `#!/bin/sh\nprintf '%s' "$*" > "${argvLog}"\necho '{"type":"text","part":{"type":"text","text":"ok","id":"prt_mock","messageID":"msg_mock","sessionID":"s1"},"info":{"id":"msg_mock","sessionID":"s1","role":"assistant"},"sessionID":"s1"}'\n`, 'utf8');
       fs.chmodSync(stub, 0o755);
     }
     prevPath = process.env.PATH;

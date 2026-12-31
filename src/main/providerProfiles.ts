@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { providerConnection, type ProviderConnection } from './providerConnection';
 import { getCloudAiConfig, updateProviderStorage, readProviderStorage } from './settings';
 import { decodeProviderModelOptionId, LEGACY_PROFILE_ID, type NativeProviderBinding, type ProviderDirectory, type ProviderDraft, type ProviderProfile } from '../shared/providerProfiles';
 import type { CloudAiConfig } from '../shared/types';
@@ -26,6 +27,7 @@ function migrate(): ProviderStorage {
 }
 function secureAvailable(): boolean { try { return secretStorage?.available() === true; } catch { return false; } }
 function credential(record: RecordProfile): string {
+  if (record.authKind === 'none-loopback') return '';
   if (record.legacyCredential) return getCloudAiConfig().apiKey;
   if (record.temporary) return sessionKeys.get(record.credentialRef) ?? '';
   if (!record.encrypted || !secureAvailable()) return '';
@@ -33,22 +35,20 @@ function credential(record: RecordProfile): string {
 }
 function publicProfile(record: RecordProfile): ProviderProfile {
   const { encrypted, legacyCredential, temporary, ...profile } = record;
-  return { ...profile, credentialStatus: !credential(record) ? 'missing' : temporary ? 'session-only' : 'configured' };
+  return { ...profile, credentialStatus: record.authKind === 'none-loopback' ? 'not-required' : !credential(record) ? 'missing' : temporary ? 'session-only' : 'configured' };
 }
 export function listProviders(): ProviderDirectory {
   const state = migrate();
   return { profiles: state.profiles.map(publicProfile), selected: state.selected, secureStorageAvailable: secureAvailable() };
 }
 function validateDraft(draft: ProviderDraft): Pick<RecordProfile,'name'|'baseUrl'|'protocol'|'models'|'authKind'|'source'|'enabled'> {
-  if (draft.protocol !== 'openai-chat' || !['api-key', 'gateway-key'].includes(draft.authKind)) throw new Error('Only OpenAI-compatible Chat Completions with an authorized API key is supported.');
+  if(!draft.protocol||!draft.authKind)throw Error('Unsupported API protocol or authentication type.');
+  const conn = providerConnection(draft.baseUrl, draft.protocol, draft.authKind);
   const name = draft.name?.trim();
   if (!name || name.length > 100) throw new Error('Provider name required (max 100 characters)');
-  const url = new URL(draft.baseUrl);
-  if (url.username || url.password || url.search || url.hash || (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost','127.0.0.1','[::1]'].includes(url.hostname))))
-    throw new Error('Use HTTPS or a local loopback HTTP API, without credentials/query in the URL.');
   const models = [...new Set((draft.models ?? []).map(m => m.trim()).filter(Boolean))];
   if (!models.length || models.length > 200 || models.some(m => m.length > 300 || [...m].some(c => c.charCodeAt(0)<32))) throw new Error('Enter 1–200 valid model IDs.');
-  return { name, baseUrl: url.toString().replace(/\/+$/, ''), protocol: draft.protocol, models, authKind: draft.authKind, source: draft.source.trim() || 'manual', enabled: draft.enabled !== false };
+  return { name, ...conn, models, source: typeof draft.source === 'string' ? draft.source.trim() || 'manual' : 'manual', enabled: draft.enabled !== false };
 }
 export function saveProvider(draft: ProviderDraft): ProviderProfile {
   migrate();
@@ -61,8 +61,15 @@ export function saveProvider(draft: ProviderDraft): ProviderProfile {
     if (draft.id && !old) throw new Error('Provider no longer exists.');
     if (current.profiles.some(p => p.id !== id && p.name.toLowerCase() === fields.name.toLowerCase())) throw new Error('Use a unique account name; existing accounts are never silently overwritten.');
     if (leases.get(id)) throw new Error('Provider is in use. Finish or stop the current turn before editing.');
-    const supplied = draft.apiKey?.trim();
-    if (old && old.baseUrl !== fields.baseUrl && !supplied && credential(old)) throw new Error('Endpoint changed: enter the key authorized for the new endpoint.');
+    let supplied = draft.apiKey?.trim();
+    if (fields.authKind === 'none-loopback') {
+      if (supplied) throw new Error('No-key mode must not contain a key.');
+      supplied = old?.authKind==='none-loopback' && draft.apiKey===undefined ? undefined : '';
+    }
+    if(supplied && (supplied.length>8192 || [...supplied].some(c=>c.charCodeAt(0)<32||c.charCodeAt(0)===127))) throw Error('Invalid API credential.');
+    const sameConnection = old && old.baseUrl === fields.baseUrl && old.protocol === fields.protocol && old.authKind === fields.authKind;
+    if (old && !sameConnection && fields.authKind !== 'none-loopback' && !supplied) throw new Error('Endpoint, protocol or authentication changed: enter a key authorized for the new connection.');
+    if (old?.authKind === 'none-loopback' && fields.authKind !== 'none-loopback' && !supplied) throw new Error('Enter a key for the new authenticated connection.');
     const unchangedConnection = old && old.baseUrl === fields.baseUrl && old.protocol === fields.protocol && old.authKind === fields.authKind && supplied === undefined;
     const modelVerification = unchangedConnection ? Object.fromEntries(Object.entries(old.modelVerification ?? {}).filter(([model])=>fields.models.includes(model))) : {};
     const next: RecordProfile = { ...fields, id, credentialRef: old?.credentialRef ?? randomUUID(),
@@ -77,13 +84,13 @@ export function saveProvider(draft: ProviderDraft): ProviderProfile {
         else { next.temporary = true; newKey = supplied; }
       }
     }
-    if (!old && !supplied) throw new Error('Enter an authorized API key to add a provider.');
+    if (!old && !supplied && fields.authKind !== 'none-loopback') throw new Error('Enter an authorized API key to add a provider.');
     const profiles = old ? current.profiles.map(p => p.id === id ? next : p) : [...current.profiles, next];
     const selected = current.selected?.providerId === id && (!next.enabled || !next.models.includes(current.selected.model)) ? undefined : current.selected;
     return { profiles, selected };
   });
   const record = state.profiles.find(p => p.id === id)!;
-  if (draft.apiKey !== undefined) {
+  if (draft.apiKey !== undefined || record.authKind === 'none-loopback') {
     sessionKeys.delete(record.credentialRef);
     if (newKey) sessionKeys.set(record.credentialRef, newKey);
   }
@@ -106,7 +113,7 @@ export function selectProvider(providerId: string, model: string): ProviderDirec
   migrate();
   updateProviderStorage(state => {
     const p = state!.profiles.find(p => p.id === providerId);
-    if (!p?.enabled || !p.models.includes(model) || !credential(p)) throw new Error('Provider/model unavailable. Configure the key and choose an enabled model.');
+    if (!p?.enabled || !p.models.includes(model) || (p.authKind !== 'none-loopback' && !credential(p))) throw new Error('Provider/model unavailable. Configure the key and choose an enabled model.');
     return { ...state!, selected: { providerId, model } };
   });
   return listProviders();
@@ -128,8 +135,8 @@ export function acquireNativeProvider(binding: NativeProviderBinding): { config:
   const record = migrate().profiles.find(p => p.id === binding.providerId);
   if (!record?.enabled || binding.revision !== record.revision || !record.models.includes(binding.model)) throw new Error('Bound provider changed; start a new session.');
   const key = credential(record);
-  if (!key) throw new Error('The selected provider has no available API key; no fallback will be used.');
-  const config = { baseUrl: record.baseUrl, model: binding.model, apiKey: key };
+  if (!key && record.authKind !== 'none-loopback') throw new Error('The selected provider has no available API key; no fallback will be used.');
+  const config = { ...providerConnection(record.baseUrl,record.protocol,record.authKind), model: binding.model, apiKey: key };
   leases.set(record.id, (leases.get(record.id) ?? 0) + 1);
   let released = false;
   return { config, release() {
@@ -141,4 +148,23 @@ export function acquireNativeProvider(binding: NativeProviderBinding): { config:
 }
 export function markProviderVerification(binding: NativeProviderBinding, ok: boolean): void {
   updateProviderStorage(state => ({ ...state!, profiles: state!.profiles.map(p => p.id === binding.providerId && p.revision === binding.revision ? { ...p, verification: ok ? 'verified' : 'failed', modelVerification: { ...p.modelVerification, [binding.model]: ok ? 'verified' : 'failed' } } : p) }));
+}
+
+export function getProviderCatalogConnection(draft: ProviderDraft): ProviderConnection & {apiKey:string} {
+  if(!draft.protocol||!draft.authKind)throw Error('Unsupported API protocol or authentication type.');
+  const connection = providerConnection(draft.baseUrl,draft.protocol,draft.authKind);
+  if(connection.authKind==='none-loopback'){
+    if(draft.apiKey?.trim()) throw new Error('No-key mode must not contain a key.');
+    return {...connection,apiKey:''};
+  }
+  let key = draft.apiKey?.trim();
+  if(key===undefined && draft.id){
+    const record=migrate().profiles.find(p=>p.id===draft.id);
+    if(!record || record.baseUrl!==connection.baseUrl || record.protocol!==connection.protocol || record.authKind!==connection.authKind)
+      throw new Error('Enter a key authorized for the updated endpoint/protocol.');
+    key=credential(record);
+  }
+  if(!key)throw new Error('Enter an authorized API key or access token.');
+  if(key.length>8192 || /[\r\n]/.test(key))throw new Error('Invalid API credential.');
+  return {...connection,apiKey:key};
 }

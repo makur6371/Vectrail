@@ -1,5 +1,8 @@
 import { Agent } from '@earendil-works/pi-agent-core';
-import { streamSimple } from '@earendil-works/pi-ai/api/openai-completions';
+import { streamSimple as streamChat } from '@earendil-works/pi-ai/api/openai-completions';
+import { streamSimple as streamResponses } from '@earendil-works/pi-ai/api/openai-responses';
+import { streamSimple as streamAnthropic } from '@earendil-works/pi-ai/api/anthropic-messages';
+import { streamSimple as streamGemini } from '@earendil-works/pi-ai/api/google-generative-ai';
 import readline from 'node:readline';
 
 // One isolated worker per run. Only the host executes project tools; the worker
@@ -24,21 +27,62 @@ function cancel() {
 async function run(input) {
   const { config, tools, prompt, systemPrompt, history } = input;
   secret = config.apiKey;
+  const protocol=config.protocol??'openai-chat', authKind=config.authKind??'api-key';
+  const routes={
+    'openai-chat': {api:'openai-completions',stream:streamChat, suffix:'/chat/completions'},
+    'openai-responses': {api:'openai-responses',stream:streamResponses, suffix:'/responses'},
+    'anthropic-messages': {api:'anthropic-messages',stream:streamAnthropic, suffix:'/v1/messages'},
+    'gemini-native': {api:'google-generative-ai',stream:streamGemini},
+  };
+  const route=routes[protocol];
+  if(!route)throw Error('Unsupported API protocol.');
+  const base=protocol==='anthropic-messages'?config.baseUrl.replace(/\/v1$/i,''):config.baseUrl;
+  const origin=new URL(base).origin;
+  const local=['localhost','127.0.0.1','[::1]'].includes(new URL(base).hostname);
+  if(authKind==='none-loopback'&&(!local||secret))throw Error('Invalid no-key loopback configuration.');
+  // The SDK requires a non-empty internal value. It is never transmitted.
+  // Our scoped fetch owns the one authorized header, verifies route+origin and denies all redirects or retry attempts.
+  const internalSdkValue='vectrail-internal-auth-placeholder';
+  const makeScopedFetch=()=>{
+    let issued=false;
+    return async(input,init)=>{
+      if(issued)throw Error('Automatic model request retries are disabled.');
+      const req=new Request(input,init), url=new URL(req.url);
+      const validPath=route.suffix
+        ? url.pathname===new URL(base+route.suffix).pathname
+        : url.pathname.startsWith(new URL(base+'/models/').pathname)&&url.pathname.endsWith(':streamGenerateContent');
+      if(url.origin!==origin||req.method!=='POST'||!validPath||url.username||url.password)throw Error('Refused unexpected model request route.');
+      // Only the Gemini streaming format query is permitted; SDK-generated placeholder key is removed.
+      if(protocol==='gemini-native')url.searchParams.delete('key');
+      for(const [k,v] of url.searchParams)if(!((protocol==='gemini-native'&&k==='alt'&&v==='sse')||(protocol==='anthropic-messages'&&k==='beta'&&v==='true')))throw Error('Refused unexpected model request query.');
+      const headers=new Headers(req.headers);
+      for(const h of ['authorization','x-api-key','x-goog-api-key','api-key','proxy-authorization','cookie','cf-aig-authorization'])headers.delete(h);
+      if(authKind!=='none-loopback'){
+        if(protocol==='anthropic-messages')headers.set('x-api-key',secret);
+        else if(protocol==='gemini-native')headers.set('x-goog-api-key',secret);
+        else headers.set('authorization','Bearer '+secret);
+      }
+      issued=true;
+      // Preserve SDK body, method and abort signal, but not embedded auth or redirects.
+      const secured=new Request(url,{method:req.method,headers,body:req.body,duplex:'half',signal:req.signal,redirect:'error',credentials:'omit'});
+      return fetch(secured);
+    };
+  };
   const model = {
-    id: config.model, name: config.model, api: 'openai-completions', provider: 'vectrail-custom',
-    baseUrl: config.baseUrl, reasoning: false, input: ['text'], contextWindow: 32000,
+    id: config.model, name: config.model, api: route.api, provider: 'vectrail-custom',
+    baseUrl: base, reasoning: false, input: ['text'], contextWindow: 32000,
     maxTokens: 4096, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     compat: { supportsDeveloperRole: false, supportsStore: false, supportsReasoningEffort: false,
-      supportsUsageInStreaming: false, maxTokensField: 'max_tokens' },
+      supportsUsageInStreaming: false, maxTokensField: 'max_tokens', supportsMessageThreads: false },
   };
   let rounds = 0;
   let calls = 0;
   let failure;
   let summary = '';
   const agent = new Agent({
-    streamFn: (m, context, options) => streamSimple(m, context, { ...options, apiKey: secret, maxTokens: 4096 }),
+    streamFn: (m, context, options) => route.stream(m, context, { ...options, apiKey: internalSdkValue, fetch:makeScopedFetch(), maxRetries:0, maxTokens: 4096 }),
     identity: { attribution: null },
-    getApiKey: () => secret,
+    getApiKey: () => internalSdkValue,
     toolExecution: 'sequential',
     initialState: {
       model, thinkingLevel: 'off', systemPrompt,

@@ -77,7 +77,7 @@ describe('Native provider directory and session binding',()=>{
     expect(()=>deleteProvider(a.id)).toThrow(/in use/);
     expect(()=>saveProvider({...draft('A'),id:a.id})).toThrow(/in use/);
     key.release();
-    expect(()=>saveProvider({...draft('A','https://new.invalid/v1'),id:a.id,apiKey:undefined})).toThrow(/Endpoint changed/);
+    expect(()=>saveProvider({...draft('A','https://new.invalid/v1'),id:a.id,apiKey:undefined})).toThrow(/Endpoint, protocol or authentication changed/);
     const edited=saveProvider({...draft('A'),id:a.id,apiKey:undefined,models:['same/model','new']});
     expect(edited.models).toEqual(['same/model','new']);
     expect(JSON.stringify(listProviders())).not.toContain('fake-test-only');
@@ -113,7 +113,7 @@ describe('Native provider directory and session binding',()=>{
   it('rejects unsupported protocol, insecure remote URLs and missing keys without network use',()=>{
     expect(()=>saveProvider({...draft('HTTPS'),'baseUrl':'http://example.invalid/v1'})).toThrow(/HTTPS/);
     expect(()=>saveProvider({...draft('No Key'),apiKey:undefined})).toThrow(/authorized API key/);
-    expect(()=>saveProvider({...draft('Unsupported'),protocol:'openai-responses' as never})).toThrow(/Only OpenAI-compatible/);
+    expect(()=>saveProvider({...draft('Unsupported'),protocol:'unsupported' as never})).toThrow(/Unsupported API protocol/);
   });
   it('routes each real embedded Pi turn to selected mock provider, preserves resumed account after selection, never falls back on failure', async()=>{
     encryptedStore();

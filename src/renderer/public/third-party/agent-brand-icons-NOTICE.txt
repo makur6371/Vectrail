@@ -70,3 +70,9 @@ model-openai.svg: https://github.com/lobehub/lobe-icons/blob/master/packages/sta
 model-gemini.svg: https://github.com/lobehub/lobe-icons/blob/master/packages/static-svg/icons/gemini-color.svg (Git blob 62681dfa7cf3db2940b527ed3cbcee7bacbb1b9b)
 model-grok.svg: https://github.com/lobehub/lobe-icons/blob/master/packages/static-svg/icons/grok.svg (Git blob efb1a6183cbd9d1b68471805dc6c663e2a6fd7ff)
 model-minimax.svg: https://github.com/lobehub/lobe-icons/blob/master/packages/static-svg/icons/minimax-color.svg (Git blob beb7adb86ec70eb994e17e95fbae1a08ef70c31d)
+
+Additional model family marks (Lobe Icons MIT; nominative identification only):
+model-hunyuan.svg: https://github.com/lobehub/lobe-icons/blob/master/packages/static-svg/icons/hunyuan-color.svg (Git blob 42edd6cd94c43c3d4ca6ef2fce956a6b24455040)
+model-doubao.svg: https://github.com/lobehub/lobe-icons/blob/master/packages/static-svg/icons/doubao-color.svg (Git blob e2511454cfd1fb336b9421123f30cbb8fb401eb3)
+model-sensenova.svg: https://github.com/lobehub/lobe-icons/blob/master/packages/static-svg/icons/sensenova-color.svg (Git blob 17f1d82c53700b729db12d4c571662efe35319d7)
+model-mimo.svg: https://github.com/lobehub/lobe-icons/blob/master/packages/static-svg/icons/xiaomimimo.svg (Git blob b8ba03b8719ea16c8062ac5df7980bac1aa4b40c)

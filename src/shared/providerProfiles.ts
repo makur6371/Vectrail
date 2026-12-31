@@ -1,27 +1,36 @@
+export type ProviderProtocol = 'openai-chat' | 'openai-responses' | 'anthropic-messages' | 'gemini-native';
+export type ProviderAuthKind = 'api-key' | 'gateway-key' | 'bearer-token' | 'none-loopback';
+export interface ProviderModelCatalogResult {
+  requestId: string;
+  models: Array<{ id: string; displayName?: string }>;
+  cancelled?: boolean;
+  truncated?: boolean;
+  error?: string;
+}
 /** Native Agent model accounts, not external Agent runtimes. */
 export interface ProviderProfile {
   id: string;
   name: string;
   baseUrl: string;
-  protocol: 'openai-chat';
+  protocol: ProviderProtocol;
   models: string[];
   credentialRef: string;
-  authKind: 'api-key' | 'gateway-key';
+  authKind: ProviderAuthKind;
   source: string;
   enabled: boolean;
   verification: 'untested' | 'verified' | 'failed';
   modelVerification?: Record<string, 'verified' | 'failed'>;
   revision: number;
-  credentialStatus: 'configured' | 'session-only' | 'missing';
+  credentialStatus: 'configured' | 'session-only' | 'missing' | 'not-required';
 }
 export interface ProviderDraft {
   id?: string;
   name: string;
   baseUrl: string;
-  protocol: 'openai-chat';
+  protocol: ProviderProtocol;
   models: string[];
   apiKey?: string;
-  authKind: 'api-key' | 'gateway-key';
+  authKind: ProviderAuthKind;
   source: string;
   enabled?: boolean;
 }

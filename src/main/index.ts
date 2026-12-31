@@ -1,3 +1,4 @@
+import { listProviderModels, cancelProviderModels } from './providerCatalog';
 import { listProviders, saveProvider, deleteProvider, selectProvider, bindNativeProvider, acquireNativeProvider, markProviderVerification, setProviderSecretStorage } from './providerProfiles';
 import { providerModelOptionId, type ProviderDraft } from '../shared/providerProfiles';
 import { app, BrowserWindow, dialog, ipcMain, protocol, shell, safeStorage } from 'electron';
@@ -1128,6 +1129,14 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   });
   ipcMain.handle('vectrail:get-cloud-ai', () => redactCloud(getCloudAiConfig()));
   ipcMain.handle('vectrail:provider-list', () => listProviders());
+  ipcMain.handle('vectrail:provider-models', (e,draft:ProviderDraft,requestId:string) => {
+    if(!mainWindow||e.sender!==mainWindow.webContents||e.senderFrame!==mainWindow.webContents.mainFrame) throw Error('Only the editor can request model catalogs.');
+    return listProviderModels(draft,requestId);
+  });
+  ipcMain.handle('vectrail:provider-models-cancel', (e,requestId:string) => {
+    if(!mainWindow||e.sender!==mainWindow.webContents||e.senderFrame!==mainWindow.webContents.mainFrame) throw Error('Only the editor can cancel model catalogs.');
+    return cancelProviderModels(requestId);
+  });
   ipcMain.handle('vectrail:provider-save', (_e, draft: ProviderDraft) => saveProvider(draft));
   ipcMain.handle('vectrail:provider-delete', (_e, id: string) => deleteProvider(id));
   ipcMain.handle('vectrail:provider-select', (_e, id: string, model: string) => selectProvider(id, model));

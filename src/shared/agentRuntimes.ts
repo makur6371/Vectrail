@@ -204,8 +204,8 @@ export const AGENT_RUNTIMES: AgentRuntimeDescriptor[] = [
       { env: 'LOCALAPPDATA', rel: 'Programs/antigravity' },
       { home: 'AppData/Local/agy/bin' },
     ],
-    installPathHints: ['antigravity'],
-    versionMatch: /antigravity|\bagy\b/i,
+    installPathHints: ['antigravity', 'agy/bin', 'agy\\bin'],
+    versionMatch: /antigravity|\bagy\b|^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/i,
   },
   {
     id: 'opencode',

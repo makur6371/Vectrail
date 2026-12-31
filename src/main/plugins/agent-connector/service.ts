@@ -21,6 +21,7 @@ import {
 } from '../../magic/agentRegistry';
 import { ClaudeCliAdapter, CodexAppServerAdapter, type CliRuntimeAdapter } from '../../magic/cliAdapters';
 import { OpencodeCliAdapter } from '../../magic/opencodeAdapter';
+import { probeAntigravityRuntime } from '../../magic/antigravityDiscovery';
 import { PiCliAdapter } from '../../magic/piAdapter';
 import type { VectrailPlugin } from '../types';
 
@@ -127,7 +128,8 @@ export class AgentConnectorPlugin implements VectrailPlugin, AgentConnector {
   private lifecycle=0;
   private controller?:AbortController;
   private onDisabled?:()=>void;
-  private probing=new Map<AgentProviderId,Promise<AgentProviderStatus>>();
+  private probing=new Map<string,Promise<AgentProviderStatus>>();
+  private agyAccountCache?:{status:AgentProviderStatus;expires:number};
   setOnDisabled(onDisabled:()=>void):void{this.onDisabled=onDisabled;}
   private readonly opencodeMode: 'production' | 'isolated';
   private readonly adapters: Record<'codex' | 'claude' | 'opencode' | 'pi', CliRuntimeAdapter> = {
@@ -152,7 +154,7 @@ export class AgentConnectorPlugin implements VectrailPlugin, AgentConnector {
   }
   async dispose(): Promise<void> {
     const wasActive=this.active;this.active = false;this.lifecycle++;
-    this.controller?.abort();this.probing.clear();
+    this.controller?.abort();this.probing.clear();this.agyAccountCache=undefined;
     if(wasActive)this.onDisabled?.();
   }
   async onEnabledChange(enabled: boolean): Promise<void> {
@@ -188,29 +190,41 @@ export class AgentConnectorPlugin implements VectrailPlugin, AgentConnector {
     return undefined;
   }
 
-  async discover(provider: AgentProviderId, force = false): Promise<AgentProviderStatus> {
-    void force;
+  async discover(provider: AgentProviderId, force = false, includeAccount = true): Promise<AgentProviderStatus> {
     if(!this.active)return disabledProviderStatus(provider,'Agent Connector plugin is disabled. Enable it in Plugin Center.');
-    const existing=this.probing.get(provider);if(existing)return existing;
+    // Startup/background sweeps never query Antigravity account data. Reuse an
+    // explicit earlier query's short-lived result, and bound rapid refresh clicks.
+    const agy=provider==='antigravity';
+    const activeAccountProbe=agy&&includeAccount;
+    const now=Date.now();
+    if(agy&&this.agyAccountCache&&this.agyAccountCache.expires>now&&(!force||!includeAccount||this.agyAccountCache.expires-now>58_000))return this.agyAccountCache.status;
+    const probeKey=agy?provider+':'+(activeAccountProbe?'account':'install'):provider;
+    const existing=this.probing.get(probeKey);if(existing)return existing;
     const generation=this.lifecycle;
     const task=(async()=>{
       let status:AgentProviderStatus;
       try{
         if(provider==='codex'||provider==='claude')status=this.annotate(await this.adapters[provider].discoverStatus());
+        else if(agy)status=await probeAntigravityRuntime(this.probeDeps,activeAccountProbe,this.controller?.signal);
         else if(isRuntimeId(provider))status=await probeRuntime(getRuntimeDescriptor(provider)!,this.probeDeps);
         else status=failedProviderStatus(provider,new Error('Unknown Agent runtime.'));
       }catch(err){status=failedProviderStatus(provider,err);}
       if(!this.active||generation!==this.lifecycle)return disabledProviderStatus(provider,'Agent Connector probe stopped.');
-      return {...status,turnSupported:Boolean(this.getAdapter(provider)),availability:status.invocable===false&&status.installed?'installed':status.availability};
+      const result={...status,turnSupported:Boolean(this.getAdapter(provider)),availability:status.invocable===false&&status.installed?'installed' as const:status.availability};
+      if(activeAccountProbe)this.agyAccountCache={status:result,expires:Date.now()+60_000};
+      // A slow startup version check must not overwrite a newly completed
+      // explicit account query with incomplete status.
+      else if(agy&&this.agyAccountCache&&this.agyAccountCache.expires>Date.now())return this.agyAccountCache.status;
+      return result;
     })();
-    this.probing.set(provider,task);try{return await task;}finally{if(this.probing.get(provider)===task)this.probing.delete(provider);}
+    this.probing.set(probeKey,task);try{return await task;}finally{if(this.probing.get(probeKey)===task)this.probing.delete(probeKey);}
   }
 
   async discoverAll(force = false): Promise<Record<string, AgentProviderStatus>> {
     if (!this.active) return {};
     const generation=this.lifecycle;
     const ids = AGENT_RUNTIMES.map((r) => r.id);
-    const settled = await Promise.allSettled(ids.map((id) => this.discover(id, force)));
+    const settled = await Promise.allSettled(ids.map((id) => this.discover(id, force, force)));
     if(!this.active||generation!==this.lifecycle)return {};
     const out: Record<string, AgentProviderStatus> = {};
     ids.forEach((id, i) => {

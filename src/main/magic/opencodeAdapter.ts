@@ -1,4 +1,5 @@
-import { ChildProcess, spawn } from 'node:child_process';
+import { ChildProcess, spawn, execFile } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -6,13 +7,13 @@ import path from 'node:path';
 import type { AgentProviderStatus } from '../../shared/agentTypes';
 import { getRuntimeDescriptor } from '../../shared/agentRuntimes';
 import {
-  extractCliError,
   getMcpStdioTarget,
   resolveWinCliCommand,
 } from './agentConnect';
 import { resolveRuntimeBinary } from './agentResolver';
 import { probeRuntime } from './agentRegistry';
 import type { AdapterTurnRequest, AdapterTurnResult, CliRuntimeAdapter } from './cliAdapters';
+import { OpenCodeTextEvents } from './opencodeEvents';
 import { hasScopedMcpCapability, SCOPED_MCP_UNAVAILABLE } from './scopedMcp';
 
 export interface OpencodeAdapterOptions {
@@ -147,6 +148,10 @@ export class OpencodeCliAdapter implements CliRuntimeAdapter {
 
     req.callbacks.onStage?.('thinking', 'OpenCode is planning');
 
+    const runtimeEnv:NodeJS.ProcessEnv={
+      ...process.env, OPENCODE_CONFIG_CONTENT:configJson,
+      ...(isolated ? { XDG_DATA_HOME:xdgDir('data'), XDG_STATE_HOME:xdgDir('state'), XDG_CACHE_HOME:xdgDir('cache'), XDG_CONFIG_HOME:xdgDir('config') } : {}),
+    };
     return new Promise<AdapterTurnResult>((resolve) => {
       const resolved = resolveWinCliCommand(cli, args, 'claude');
       const proc: ChildProcess = spawn(resolved.bin, resolved.args, {
@@ -154,28 +159,16 @@ export class OpencodeCliAdapter implements CliRuntimeAdapter {
         windowsHide: true,
         shell: resolved.shell,
         stdio: ['ignore', 'pipe', 'pipe'],
-        env: {
-          ...process.env,
-          // Per-invocation config (OpenCode reads this instead of a file).
-          OPENCODE_CONFIG_CONTENT: configJson,
-          ...(isolated
-            ? {
-                XDG_DATA_HOME: xdgDir('data'),
-                XDG_STATE_HOME: xdgDir('state'),
-                XDG_CACHE_HOME: xdgDir('cache'),
-                XDG_CONFIG_HOME: xdgDir('config'),
-              }
-            : {}),
-        } as NodeJS.ProcessEnv,
+        env: runtimeEnv,
       });
 
-      let rawOut = '';
-      let rawErr = '';
+      const decoder=new StringDecoder('utf8');
       let lineBuf = '';
-      let resolvedSessionId = req.externalSessionId;
       let resolvedModel = req.model;
-      const textByPart = new Map<string, string>();
-      const textOrder: string[] = [];
+      const events=new OpenCodeTextEvents(req.callbacks,req.externalSessionId);
+      let closing=false;
+      let outputTooLarge=false;
+      let explainedVerification=false;
       let lastError = '';
       let settled = false;
 
@@ -192,7 +185,7 @@ export class OpencodeCliAdapter implements CliRuntimeAdapter {
         } catch {
           // ignore
         }
-        finish({ ok: false, cancelled: true, externalSessionId: resolvedSessionId, resolvedModel, summary: 'Stopped.' });
+        finish({ ok: false, cancelled: true, externalSessionId: events.sessionID, resolvedModel, summary: 'Stopped.' });
       };
 
       if (req.signal.aborted) {
@@ -202,20 +195,31 @@ export class OpencodeCliAdapter implements CliRuntimeAdapter {
       req.signal.addEventListener('abort', onAbort, { once: true });
 
       const handleObj = (obj: Record<string, unknown>) => {
-        if (typeof obj.sessionID === 'string' && obj.sessionID) {
-          resolvedSessionId = obj.sessionID;
-          req.callbacks.onExternalSessionId(obj.sessionID);
-        }
-        const part = (obj.part ?? {}) as Record<string, unknown>;
-        if (obj.type === 'text' && typeof part.text === 'string') {
-          const id = String(part.id ?? `t${textOrder.length}`);
-          if (!textByPart.has(id)) textOrder.push(id);
-          const prev = textByPart.get(id) ?? '';
-          const nextText = part.text;
-          textByPart.set(id, nextText);
-          const delta = nextText.startsWith(prev) ? nextText.slice(prev.length) : nextText;
-          if (delta) req.callbacks.onAssistantDelta(delta);
+        if (settled || req.signal.aborted || !obj || typeof obj!=='object') return;
+        // A structured runtime error may omit a session ID on startup.
+        if (obj.type==='error' && !obj.sessionID) {
+          const error=(obj.error??{}) as Record<string,unknown>;
+          lastError=String((error.data as Record<string,unknown>|undefined)?.message||error.message||error.name||'OpenCode error').slice(0,400);
           return;
+        }
+        if(!events.acceptSession(obj))return;
+        const properties=(obj.properties??{}) as Record<string,unknown>;
+        const part=(obj.part??properties.part??{}) as Record<string,unknown>;
+        if(obj.type==='message.updated'){
+          events.observeOwner((properties.info??obj.info??{}) as Record<string,unknown>);
+          return;
+        }
+        if(obj.type==='text'||obj.type==='message.part.updated'&&part.type==='text'){
+          const message=(obj.message??{}) as Record<string,unknown>;
+          events.observeText(part,(obj.info??message.info) as Record<string,unknown>|undefined);
+          if(!explainedVerification&&events.needsVerification()){
+            explainedVerification=true;
+            req.callbacks.onStage?.('thinking','Receiving OpenCode reply; checking message ownership before display');
+          }
+          return;
+        }
+        if(obj.type==='message.part.delta'&&properties.field==='text'){
+          events.observeDelta(properties.partID,properties.messageID,properties.delta);return;
         }
         if (
           obj.type === 'tool' ||
@@ -240,57 +244,80 @@ export class OpencodeCliAdapter implements CliRuntimeAdapter {
         if (obj.type === 'error') {
           const errObj = (obj.error ?? {}) as Record<string, unknown>;
           const data = (errObj.data ?? {}) as Record<string, unknown>;
-          lastError = String(data.message || errObj.message || errObj.name || 'OpenCode error');
+          lastError = String(data.message || errObj.message || errObj.name || 'OpenCode error').slice(0,400);
         }
       };
 
+      const handleLine=(l:string)=>{
+        if(!l.trim()||settled)return;
+        try{handleObj(JSON.parse(l) as Record<string,unknown>)}catch{/* runtime chatter is not a reply */}
+      };
       proc.stdout?.on('data', (chunk: Buffer) => {
-        const s = chunk.toString('utf8');
-        rawOut += s;
-        lineBuf += s;
-        const lines = lineBuf.split(/\r?\n/);
-        lineBuf = lines.pop() ?? '';
-        for (const l of lines) {
-          const t = l.trim();
-          if (!t) continue;
-          try {
-            handleObj(JSON.parse(t) as Record<string, unknown>);
-          } catch {
-            // ignore non-JSON log lines
-          }
+        if(settled||outputTooLarge)return;
+        lineBuf+=decoder.write(chunk);
+        const lines=lineBuf.split(/\r?\n/);
+        lineBuf=lines.pop()??'';
+        if(lineBuf.length>2*1024*1024||lines.some(l=>l.length>2*1024*1024)){
+          outputTooLarge=true;proc.kill();return;
         }
+        for(const l of lines)handleLine(l);
       });
-      proc.stderr?.on('data', (chunk: Buffer) => {
-        rawErr += chunk.toString('utf8');
-      });
+      // Drain stderr without copying arbitrary provider diagnostics or prompt
+      // wrappers into the assistant transcript.
+      proc.stderr?.on('data',()=>undefined);
+      const verifySession=async():Promise<boolean>=>{
+        if(!events.sessionID||req.signal.aborted)return false;
+        // V1 and V2 document different export spellings. Only query this
+        // turn's exact bound session, same local profile, with no prompt.
+        // Never persist the exported raw data or copy unrelated messages.
+        const exportEnv:NodeJS.ProcessEnv={...runtimeEnv,OPENCODE_CONFIG_CONTENT:JSON.stringify({mcp:{vectrail:{enabled:false}}})};
+        delete exportEnv.VECTRAIL_MCP_DRAFT_CAPABILITY_FILE;
+        delete exportEnv.VECTRAIL_MCP_PORT;
+        // The exporter has the same OpenCode profile but a fresh empty cwd,
+        // never the editing run directory that holds its private bridge config.
+        let exportDir:string|undefined;
+        try{
+          exportDir=fs.mkdtempSync(path.join(os.tmpdir(),'vectrail-opencode-metadata-'));
+          for(const args of [['export',events.sessionID],['session','export',events.sessionID]]){
+            if(req.signal.aborted)return false;
+            const target=resolveWinCliCommand(cli,args,'claude');
+            const output=await new Promise<string|undefined>(r=>{
+              try{
+                const child=execFile(target.bin,target.args,{cwd:exportDir,env:exportEnv,windowsHide:true,shell:target.shell,timeout:6000,maxBuffer:8*1024*1024,signal:req.signal},(err,stdout)=>r(err?undefined:stdout));
+                child.stdin?.end();
+              }catch{r(undefined)}
+            });
+            if(output&&!req.signal.aborted&&events.verifyExport(output))return true;
+          }
+          return false;
+        }catch{return false;}
+        finally{if(exportDir)try{fs.rmSync(exportDir,{recursive:true,force:true});}catch{/* non-fatal isolated temporary directory */}}
+
+      };
       proc.on('error', (err) =>
-        finish({ ok: false, externalSessionId: resolvedSessionId, resolvedModel, summary: err.message, error: err.message })
+        finish({ ok: false, externalSessionId: events.sessionID, resolvedModel, summary: err.message, error: err.message })
       );
-      proc.on('close', (code) => {
-        if (lineBuf.trim()) {
-          try {
-            handleObj(JSON.parse(lineBuf.trim()) as Record<string, unknown>);
-          } catch {
-            // ignore
+      proc.on('close', async (code) => {
+        if(settled||closing)return;closing=true;
+        lineBuf+=decoder.end();
+        if(lineBuf.trim()&&!outputTooLarge)handleLine(lineBuf);
+        if(req.signal.aborted){onAbort();return;}
+        if(outputTooLarge||!events.isValid()){
+          finish({ok:false,externalSessionId:events.sessionID,resolvedModel,summary:'OpenCode reply metadata or output was invalid. Original session was preserved; no unverified text was shown.'});return;
+        }
+        if(code!==0||lastError){
+          const message=lastError||`OpenCode exited with code ${code??'unknown'}.`;
+          finish({ok:false,externalSessionId:events.sessionID,resolvedModel,summary:message,error:message});return;
+        }
+        if(events.needsVerification()){
+          req.callbacks.onStage?.('thinking','Checking OpenCode reply ownership (local session metadata)');
+          if(!await verifySession()){
+            if(req.signal.aborted){onAbort();return;}
+            finish({ok:false,externalSessionId:events.sessionID,resolvedModel,summary:'Could not verify OpenCode reply ownership. Original session was preserved; no unverified text was shown.'});return;
           }
         }
-        if (req.signal.aborted) {
-          finish({ ok: false, cancelled: true, externalSessionId: resolvedSessionId, resolvedModel, summary: 'Stopped.' });
-          return;
-        }
-        const summary = textOrder.map((id) => textByPart.get(id) ?? '').join('').trim();
-        if (code === 0 && !lastError) {
-          finish({ ok: true, externalSessionId: resolvedSessionId, resolvedModel, summary: summary || 'OpenCode edit complete.' });
-        } else {
-          const errMsg = lastError || extractCliError(rawErr, rawOut, 'OpenCode', code);
-          finish({
-            ok: false,
-            externalSessionId: resolvedSessionId,
-            resolvedModel,
-            summary: errMsg || summary || 'OpenCode turn failed.',
-            error: errMsg || summary || 'OpenCode turn failed.',
-          });
-        }
+        if(req.signal.aborted){onAbort();return;}
+        finish({ok:true,externalSessionId:events.sessionID,resolvedModel,summary:events.assistantText.trim()});
       });
     });
   }

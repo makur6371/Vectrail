@@ -1,4 +1,4 @@
-import type { ProviderDirectory, ProviderDraft, ProviderProfile } from '../shared/providerProfiles';
+import type { ProviderDirectory, ProviderDraft, ProviderProfile, ProviderModelCatalogResult } from '../shared/providerProfiles';
 import type { IosImportState } from '../shared/iosImportTypes';
 import { contextBridge, ipcRenderer } from 'electron';
 import type {
@@ -204,6 +204,8 @@ export interface VectrailBridgeAPI {
   getShortcuts: () => Promise<Record<string, string>>;
   saveShortcuts: (map: Record<string, string>) => Promise<Record<string, string>>;
   listProviders: () => Promise<ProviderDirectory>;
+  listProviderModels: (draft:ProviderDraft,requestId:string) => Promise<ProviderModelCatalogResult>;
+  cancelProviderModels: (requestId:string) => Promise<boolean>;
   saveProvider: (draft: ProviderDraft) => Promise<ProviderProfile>;
   deleteProvider: (id: string) => Promise<ProviderDirectory>;
   selectProvider: (id: string, model: string) => Promise<ProviderDirectory>;
@@ -444,6 +446,8 @@ const api: VectrailBridgeAPI = {
   getShortcuts: () => ipcRenderer.invoke('vectrail:get-shortcuts'),
   saveShortcuts: (map) => ipcRenderer.invoke('vectrail:save-shortcuts', map),
   listProviders: () => ipcRenderer.invoke('vectrail:provider-list'),
+  listProviderModels:(draft,requestId)=>ipcRenderer.invoke('vectrail:provider-models',draft,requestId),
+  cancelProviderModels:requestId=>ipcRenderer.invoke('vectrail:provider-models-cancel',requestId),
   saveProvider: draft => ipcRenderer.invoke('vectrail:provider-save', draft),
   deleteProvider: id => ipcRenderer.invoke('vectrail:provider-delete', id),
   selectProvider: (id, model) => ipcRenderer.invoke('vectrail:provider-select', id, model),

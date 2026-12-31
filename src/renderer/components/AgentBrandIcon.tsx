@@ -20,6 +20,11 @@ import model_gemini from "../assets/agent-brands/model-gemini.svg";
 import model_grok from "../assets/agent-brands/model-grok.svg";
 import model_minimax from "../assets/agent-brands/model-minimax.svg";
 
+import model_hunyuan from "../assets/agent-brands/model-hunyuan.svg";
+import model_doubao from "../assets/agent-brands/model-doubao.svg";
+import model_sensenova from "../assets/agent-brands/model-sensenova.svg";
+import model_mimo from "../assets/agent-brands/model-mimo.svg";
+
 // Third-party marks for identifying an actual integration only. Complete
 // licenses and verified source paths are bundled in public/third-party.
 const marks: Record<string, { url: string; mono?: boolean }> = {
@@ -58,10 +63,14 @@ const modelMarks: Record<ModelBrand, { url: string; mono?: boolean }> = {
   gemini: { url: model_gemini },
   grok: { url: model_grok, mono: true },
   minimax: { url: model_minimax },
+  hunyuan: { url: model_hunyuan },
+  doubao: { url: model_doubao },
+  sensenova: { url: model_sensenova },
+  mimo: { url: model_mimo, mono: true },
 };
 
-export function ModelBrandIcon({ modelId, size = 18, className }: { modelId: string; size?: number; className?: string }) {
-  const brand = resolveModelBrand(modelId);
+export function ModelBrandIcon({ modelId, displayName, group, size = 18, className }: { modelId: string; displayName?: string; group?: string; size?: number; className?: string }) {
+  const brand = resolveModelBrand(modelId, displayName, group);
   const mark = brand ? modelMarks[brand] : undefined;
   return <span aria-hidden="true" data-model-brand={brand ?? 'unknown'} className={`inline-flex items-center justify-center ${className ?? ''}`}
     style={{ width: size, height: size, flexShrink: 0, color: 'var(--text)' }}>

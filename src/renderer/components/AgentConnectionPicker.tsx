@@ -26,8 +26,14 @@ export function AgentConnectionPicker({provider, providerStatuses, selectedModel
   const { L } = useI18n();
   const [open, setOpen] = useState(false);
   const [mode, setMode] = useState<'cloud'|'external'>('cloud');
+  const [agyDetails, setAgyDetails] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => { if (collapsed || disabled) setOpen(false); }, [collapsed, disabled]);
+  useEffect(() => {
+    if (open && mode === 'external' && agyDetails) {
+      ref.current?.querySelector('[data-testid=agy-discovery-details]')?.scrollIntoView({block:'nearest',inline:'nearest'});
+    }
+  }, [open,mode,agyDetails,providerStatuses.antigravity?.checkedAt]);
   useEffect(() => {
     if (!open) return;
     const close = (e: MouseEvent) => { if (!ref.current?.contains(e.target as Node)) setOpen(false); };
@@ -52,7 +58,7 @@ export function AgentConnectionPicker({provider, providerStatuses, selectedModel
     <button type="button" disabled={disabled} aria-expanded={open} data-testid="btn-agent-model-config"
       onClick={() => {if (!open) setMode(builtIn ? 'cloud' : 'external'); setOpen(v => !v);}}
       className="vt-hover flex items-center gap-1 px-1 py-1 rounded-md min-w-0 flex-1 text-[11px]" style={{ color:'var(--text)' }} title={model?.displayName ?? label}>
-      {builtIn && model ? <ModelBrandIcon modelId={model.id} size={15}/> : <AgentBrandIcon id={builtIn?'cloud':provider} size={15}/>}
+      {builtIn && model ? <ModelBrandIcon modelId={model.id} displayName={model.displayName} group={model.group} size={18}/> : <AgentBrandIcon id={builtIn?'cloud':provider} size={18}/>}
       <span className="truncate">{ready ? label : builtIn ? L('选择模型','Choose model') : label}</span><ChevronDown size={11} className="shrink-0 opacity-65"/>
     </button>
     {ready && effortOptions.length>0 && <select value={selectedEffort} onChange={e=>onChangeEffort(e.target.value)} disabled={disabled}
@@ -69,7 +75,7 @@ export function AgentConnectionPicker({provider, providerStatuses, selectedModel
         <div className="flex items-center justify-between px-2 pt-2 text-[10px]" style={{color:'var(--text-dim)'}}>{L('供应商 / 模型','Provider / model')}<button onClick={()=>{setOpen(false);onOpenSettings();}} className="vt-hover rounded px-1.5 py-1" style={{color:'var(--accent)'}}>{L('管理','Manage')}</button></div>
         {groups.length ? groups.map(group=><section key={group} className="min-w-0">
           <div className="px-2 py-1 text-[10px] truncate font-medium" title={group} style={{color:'var(--text-dim)'}}>{group}</div>
-          {cloudModels.filter(m=>(m.group||'API')===group).map(m=><button type="button" key={m.id} className={row} data-model-option={m.id} onClick={()=>selectNative(m.id)}><ModelBrandIcon modelId={m.id}/><span className="truncate flex-1" title={m.displayName}>{modelName(m.id, m.displayName)}</span>{provider==='cloud' && model?.id===m.id && <Check size={14}/>}</button>)}
+          {cloudModels.filter(m=>(m.group||'API')===group).map(m=><button type="button" key={m.id} className={row} data-model-option={m.id} onClick={()=>selectNative(m.id)}><ModelBrandIcon modelId={m.id} displayName={m.displayName} group={m.group} size={20}/><span className="truncate flex-1" title={m.displayName}>{modelName(m.id, m.displayName)}</span>{provider==='cloud' && model?.id===m.id && <Check size={14}/>}</button>)}
         </section>): <div className="px-2 py-4 text-[11px] leading-relaxed" style={{color:'var(--text-dim)'}}>{L('尚未配置可用的模型。请在设置中添加 API 供应商和模型。','No configured models. Add an API account and model in Settings.')}</div>}
       </>: !connectorEnabled ? <div className="px-2 py-3 text-[11px] space-y-2" data-testid="agent-connector-disabled-banner">
         <p style={{color:'var(--text-dim)'}}>{L('启用连接器后可选择本机安装的 Agent。','Enable the connector to select installed agents.')}</p>
@@ -79,13 +85,26 @@ export function AgentConnectionPicker({provider, providerStatuses, selectedModel
         {allProviderMeta().filter(p=>p.id!=='cloud'&&p.id!=='local').map(p=>{
           const s=providerStatuses[p.id]; const usable=agentSelectionReady(p.id,providerStatuses,'',connectorEnabled);
           const hint=usable?L('可用','Ready'):s?.installed?(s.turnSupported===false?L('仅发现','Discovery only'):L('未就绪','Not ready')):s?L('未安装','Not installed'):L('未检测','Not checked');
-          return <div key={p.id} className="flex items-center">
-            <button type="button" className={row+' disabled:opacity-60'} disabled={!usable} data-runtime-option={p.id} onClick={()=>{onChangeProvider(p.id);setOpen(false);}}>
-              <AgentBrandIcon id={p.id} size={18}/><span className="truncate flex-1">{p.label}</span><span className="text-[10px] shrink-0" style={{color:usable?'var(--text)':'var(--text-dim)'}}>{hint}</span>{provider===p.id&&<Check size={12}/>}
-            </button>{onRefreshProvider&&<button className="vt-hover p-1 shrink-0 rounded" title={L('重新检测','Check again')} onClick={()=>onRefreshProvider(p.id)}><RefreshCw size={11}/></button>}
+          const agyPreview = p.id === 'antigravity' && !usable && s?.installed !== false;
+          const showAgy = agyPreview && agyDetails;
+          return <div key={p.id}>
+          <div className="flex items-center">
+            <button type="button" className={row+' disabled:opacity-60'} disabled={!usable&&!agyPreview} data-runtime-option={p.id} aria-expanded={agyPreview?showAgy:undefined} onClick={()=>{
+              if (agyPreview) {setAgyDetails(v=>!v); if (!showAgy&&!s?.authKnown&&!s?.models.length) onRefreshProvider?.(p.id); return;}
+              onChangeProvider(p.id);setOpen(false);
+            }}>
+              <AgentBrandIcon id={p.id} size={18}/><span className="truncate flex-1">{p.label}</span><span className="text-[10px] shrink-0" style={{color:usable?'var(--text)':'var(--text-dim)'}}>{hint}{agyPreview&&s?.models.length?' · '+s.models.length:''}</span>{provider===p.id&&<Check size={12}/>}
+            </button>{onRefreshProvider&&<button className="vt-hover p-1 shrink-0 rounded" title={L('重新检测','Check again')} onClick={()=>{if (p.id==='antigravity') setAgyDetails(true);onRefreshProvider(p.id);}}><RefreshCw size={11}/></button>}
+          </div>
+          {showAgy&&<section className="px-2 pb-2 text-[11px] space-y-1" data-testid="agy-discovery-details" style={{color:'var(--text-dim)'}}>
+            <p>{L('模型目录仅供查看，当前版本尚不可用 Antigravity 剪辑。','Model directory only; Antigravity editing is not yet available in this build.')}</p>
+            {s?.authSummary&&<p>{s.authSummary}</p>}
+            {s?.discoveryError&&<p role="status">{s.discoveryError}</p>}
+            {s?.models.map(m=><div key={m.id} className="flex gap-1 items-center text-[12px]" title={m.id} style={{color:'var(--text)'}}><ModelBrandIcon modelId={m.id} displayName={m.displayName} group={m.group} size={20}/><span>{m.displayName}</span></div>)}
+          </section>}
           </div>;
         })}
-        {selectedExternal && status?.models.length ? <section className="border-t pt-1" style={{borderColor:'var(--stroke)'}}>{status.models.map(m=><button key={m.id} className={row} onClick={()=>{onChangeModel(m.id);setOpen(false);}}><ModelBrandIcon modelId={m.id}/><span className="truncate flex-1">{m.displayName}</span>{model?.id===m.id&&<Check size={12}/>}</button>)}</section>:null}
+        {selectedExternal && status?.models.length ? <section className="border-t pt-1" style={{borderColor:'var(--stroke)'}}>{status.models.map(m=><button key={m.id} className={row} onClick={()=>{onChangeModel(m.id);setOpen(false);}}><ModelBrandIcon modelId={m.id} displayName={m.displayName} group={m.group} size={20}/><span className="truncate flex-1">{m.displayName}</span>{model?.id===m.id&&<Check size={12}/>}</button>)}</section>:null}
       </>}
     </div>}
   </div>;

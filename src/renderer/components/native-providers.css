@@ -32,3 +32,20 @@
 @container(max-width:400px){.np-fields{grid-template-columns:minmax(0,1fr);padding:10px}.np-key{grid-column:auto}.np-url-field{grid-column:auto}}
 
 .np-detail{overflow:visible}.np-detail-actions{position:sticky;bottom:0;background:var(--sheet);z-index:1;border-radius:0 0 11px 11px}.np-primary{color:#121212}
+/* Protocol and catalog controls stay inside the provider detail; discovery is opt-in. */
+.np select{display:block;min-width:0;width:100%;height:34px;border:1px solid var(--stroke);background:var(--sheet);border-radius:7px;color:var(--text);padding:5px 7px;font-size:12px;font-weight:400;text-overflow:ellipsis}
+.np select:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.np select option{background:var(--sheet);color:var(--text)}
+.np-auth-field{grid-column:1/-1}.np-catalog{margin:8px 0 10px;border:1px solid var(--stroke);border-radius:9px;overflow:hidden;min-width:0}
+.np-catalog-head,.np-catalog-actions,.np-test-toolbar{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:6px 8px}
+.np-catalog-head{background:var(--panel);font-size:12px}.np-catalog-search{display:flex;align-items:center;gap:6px;padding:4px 8px;color:var(--text-dim)}
+.np-catalog-search input{height:30px;border:none;background:var(--raised)}.np-catalog-list{max-height:174px;overflow:auto;overscroll-behavior:contain}
+.np-catalog-row{display:flex;align-items:center;gap:7px;padding:6px 10px;min-width:0;font-size:12px;cursor:pointer}.np-catalog-row:hover{background:var(--hover)}.np-catalog-row span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.np input[type=checkbox]{width:14px;height:14px;min-width:14px;padding:0;accent-color:var(--accent);display:inline-block;flex:none}
+.np-catalog-actions{border-top:1px solid var(--stroke);flex-wrap:wrap;font-size:11px;color:var(--text-dim)}.np-catalog-actions .np-btn{min-height:28px;padding:3px 6px}
+.np-test-toolbar{justify-content:flex-end;padding:5px 0 0}.np-test-toolbar .np-btn{min-height:29px}.np-models-title>button{min-height:30px;padding:4px 7px}
+@container(max-width:400px){.np-auth-field{grid-column:auto}.np-catalog-actions{gap:3px}.np-model-row{gap:3px}.np-model-row .np-quiet{padding:3px 4px}}
+.np-preset{grid-column:1/-1;display:flex;align-items:center;justify-content:space-between;gap:8px;color:var(--text-dim);font-size:11px;border-bottom:1px solid var(--stroke);padding-bottom:7px}.np-preset .np-btn{min-height:27px;padding:3px 7px}
+.np-preset>span{min-width:0}
+.np-preset-text{min-width:0;display:flex;flex-direction:column;gap:2px}.np-preset-text strong{font-size:12px;font-weight:600;color:var(--text)}.np-preset-text small{font-size:11px;color:var(--text-dim)}
+.np-test-toolbar{flex-wrap:wrap}

@@ -2235,35 +2235,6 @@ export const SettingsModal: React.FC<{
                     </div>
                   </SettingsGroup>
 
-                  <SettingsGroup title={L('插件', 'Plugins')}>
-                    <div
-                      className="flex items-center justify-between px-2.5 py-2 rounded"
-                      style={{ background: 'var(--sheet-field)', border: '1px solid var(--sheet-field-stroke)' }}
-                    >
-                      <div className="min-w-0 pr-3">
-                        <div className="text-[11.5px] font-medium">{L('插件中心', 'Plugin center')}</div>
-                        <div className="text-[10px]" style={{ color: 'var(--text-faint)' }}>
-                          {L(
-                            '在插件中心统一启用或停用扩展插件。',
-                            'Enable or disable extensions in the plugin center.'
-                          )}
-                        </div>
-                      </div>
-                      {onOpenMarketplace && (
-                        <button
-                          onClick={() => {
-                            onClose();
-                            onOpenMarketplace();
-                          }}
-                          data-testid="settings-open-plugin-center"
-                          className="vt-btn shrink-0 px-2.5 py-1 rounded text-[11px] font-medium"
-                          style={{ background: 'var(--button)', color: 'var(--text)' }}
-                        >
-                          {L('打开', 'Open')}
-                        </button>
-                      )}
-                    </div>
-                  </SettingsGroup>
                 </>
               )}
             </div>

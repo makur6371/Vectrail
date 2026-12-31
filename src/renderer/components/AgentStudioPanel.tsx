@@ -31,6 +31,7 @@ import type {
 } from '../../shared/agentTypes';
 import { buildClipLabels, buildMarkerLabels } from '../../shared/magicMentions';
 import { formatTimecode } from '../../shared/project';
+import { AgentMessageMarkdown } from './AgentMessageMarkdown';
 import { AgentBrandIcon } from './AgentBrandIcon';
 import type { MediaAsset, Project } from '../../shared/types';
 import { AgentConnectionPicker, agentSelectionReady } from './AgentConnectionPicker';
@@ -618,10 +619,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
                     className="text-[11.5px] leading-relaxed whitespace-pre-wrap break-words select-text px-1"
                     style={{ color: 'var(--text)' }}
                   >
-                    {item.text}
-                    {item.streaming && (
-                      <span className="inline-block w-1.5 h-3.5 ml-0.5 align-middle animate-pulse" style={{ background: 'var(--accent)' }} />
-                    )}
+                    <AgentMessageMarkdown text={item.text} streaming={item.streaming} />
                   </div>
                 </div>
               );
