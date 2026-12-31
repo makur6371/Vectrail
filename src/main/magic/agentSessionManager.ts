@@ -30,6 +30,31 @@ import { AgentConnector, DisabledAgentConnector, disabledProviderStatus } from '
 import { getRuntimeDescriptor, isRuntimeId } from '../../shared/agentRuntimes';
 import { nativeAgentRuntime, runNativeAgent } from './nativeAgent';
 
+const LEGACY_PI_HEADER = 'You are editing inside Vectrail for Windows via the vectrail MCP server.\n' +
+  'Live project snapshot is provided below — act directly with Vectrail MCP tools (`run_mcp_batch`, `apply_template`, `add_clip`, `set_grade`, `add_title`, `split_clip`, `get_frame`, `audit_cuts`).\n' +
+  'Project snapshot: ';
+
+/** Only quarantine the exact old Pi adapter duplication signature. Never
+ * filter new assistant/user text by matching a phrase like "Project snapshot". */
+export function isLegacyPiTranscript(text: string, userText: string): boolean {
+  if (!userText || !text.startsWith(LEGACY_PI_HEADER)) return false;
+  const jsonEnd = text.indexOf('\n', LEGACY_PI_HEADER.length);
+  if (jsonEnd < 0) return false;
+  try {
+    const state = JSON.parse(text.slice(LEGACY_PI_HEADER.length, jsonEnd));
+    if (!state || typeof state.sequence !== 'object' || !Array.isArray(state.assets) || !Array.isArray(state.clips)) return false;
+  } catch { return false; }
+  const userMarker = `\nUser request: ${userText}`;
+  const userIndex = text.indexOf(userMarker, jsonEnd);
+  if (userIndex < 0) return false;
+  const firstPromptEnd = userIndex + userMarker.length;
+  const firstPrompt = text.slice(0, firstPromptEnd);
+  // The previous adapter emitted the wrapped user message_start/message_end
+  // consecutively. Require the entire second identical wrapper (incl. JSON
+  // and this turn's user request), not merely a substring coincidence.
+  return text.slice(firstPromptEnd).trimStart().startsWith(firstPrompt);
+}
+
 interface PendingApprovalWaiter {
   sessionId: string;
   requestId: string;
@@ -163,7 +188,7 @@ export class AgentSessionManager {
   private sessions = new Map<string, AgentSession>();
   private providerStatusCache = new Map<AgentProviderId, AgentProviderStatus>();
   private listeners = new Set<(ev: AgentSessionEvent) => void>();
-  private activeRun: { sessionId: string; runId: string; abort: AbortController } | null = null;
+  private activeRun: { sessionId: string; runId: string; provider:AgentProviderId; abort: AbortController } | null = null;
   private pendingApproval: PendingApprovalWaiter | null = null;
   private pendingDraft: PendingDraftState | null = null;
   private loaded = false;
@@ -205,16 +230,28 @@ export class AgentSessionManager {
       if (!Array.isArray(parsed)) return;
       for (const s of parsed) {
         if (!s || typeof s.id !== 'string') continue;
+        let previousUser = '';
+        const interrupted = s.status === 'running' || s.status === 'waiting_approval';
+        const items = Array.isArray(s.items) ? s.items.map((item): AgentSessionItem => {
+          if (item.kind === 'user') { previousUser = item.text; return item; }
+          if (item.kind === 'assistant') {
+            const legacyPi = !item.transcriptFormat && s.provider === 'pi' && isLegacyPiTranscript(item.text, previousUser);
+            return { ...item, streaming: false, ...(legacyPi ? { transcriptFormat: 'legacy-pi-diagnostics' as const } : {}) };
+          }
+          if (item.kind === 'tool' && item.status === 'running') {
+            return { ...item, status: 'unknown', resultSummary: item.resultSummary ?? 'Tool completion was not recorded before the session ended.' };
+          }
+          if (item.kind === 'progress' && !item.done && interrupted) {
+            return { ...item, done: true, statusText: 'Interrupted' };
+          }
+          return item;
+        }) : [];
         const cleaned: AgentSession = {
           ...s,
           status: s.status === 'running' || s.status === 'waiting_approval' ? 'idle' : s.status,
           activeRunId: undefined,
           draft: s.draft?.status === 'previewing' ? emptyDraft() : s.draft ?? emptyDraft(),
-          items: Array.isArray(s.items)
-            ? s.items.map((it) =>
-                it.kind === 'assistant' && it.streaming ? { ...it, streaming: false } : it
-              )
-            : [],
+          items,
         };
         this.sessions.set(cleaned.id, cleaned);
       }
@@ -312,6 +349,7 @@ export class AgentSessionManager {
   }
 
   async discoverProvider(provider: AgentProviderId, forceRefresh = false): Promise<AgentProviderStatus> {
+    if(isRuntimeId(provider)&&!this.connector.isEnabled())return disabledProviderStatus(provider,'Agent Connector plugin is disabled. Enable it in Plugin Center.');
     if (!forceRefresh && this.providerStatusCache.has(provider)) {
       return this.providerStatusCache.get(provider)!;
     }
@@ -415,6 +453,16 @@ export class AgentSessionManager {
     return true;
   }
 
+  /** Only terminate the managed external runtime turn, never native Pi/local or unrelated CLIs. */
+  cancelExternalRun():boolean {
+    for(const provider of this.providerStatusCache.keys())if(isRuntimeId(provider)){
+      this.providerStatusCache.delete(provider);
+      this.emit({type:'provider_status',providerStatus:disabledProviderStatus(provider,'Agent Connector plugin is disabled.')});
+    }
+    const run=this.activeRun;
+    return Boolean(run&&isRuntimeId(run.provider)&&this.cancelActiveRun(run.sessionId));
+  }
+
   cancelActiveRun(sessionId?: string): boolean {
     if (!this.activeRun) return false;
     if (sessionId && this.activeRun.sessionId !== sessionId) return false;
@@ -501,7 +549,7 @@ export class AgentSessionManager {
           throw new Error(`The Agent Connector plugin is disabled. Enable it in Plugin Center to connect ${desc.label}.`);
         }
         throw new Error(
-          `${desc.label} is available for discovery only in this build; editing runs are wired for Codex and Claude.`
+          `${desc.label} is available for discovery only in this build; editing runs are wired for Codex, Claude, OpenCode and external Pi.`
         );
       }
     }
@@ -516,7 +564,9 @@ export class AgentSessionManager {
     const liveProject = cloneProject(this.store.project);
     const projectKey = this.currentProjectKey();
     const isCurrentProject = () => this.currentProjectKey() === projectKey && JSON.stringify(this.store.project) === JSON.stringify(liveProject);
-    const history = session.items.filter((item) => item.kind === 'user' || item.kind === 'assistant').flatMap((item) => item.kind === 'user' || item.kind === 'assistant' ? [{ role: item.kind, content: item.text.slice(0, 3000) }] : []);
+    const history = session.items.flatMap((item) =>
+      item.kind === 'user' || (item.kind === 'assistant' && item.transcriptFormat !== 'legacy-pi-diagnostics')
+        ? [{ role: item.kind, content: item.text.slice(0, 3000) }] : []);
 
     const baseStore =
       this.pendingDraft && this.pendingDraft.sessionId === session.id
@@ -538,7 +588,7 @@ export class AgentSessionManager {
       return result;
     };
     abort.signal.addEventListener('abort', revokeMcpDraft, { once: true });
-    this.activeRun = { sessionId: session.id, runId, abort };
+    this.activeRun = { sessionId: session.id, runId, provider:input.provider, abort };
 
     const trimmedPrompt = input.prompt.trim();
     const effectivePrompt =
@@ -618,6 +668,7 @@ export class AgentSessionManager {
           text: '',
           reasoning: '',
           streaming: true,
+          transcriptFormat: 'chat',
         });
       }
       const target = session.items.find((it) => it.id === assistantItemId);

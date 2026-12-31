@@ -239,8 +239,8 @@ export const ModelsProvidersPanel: React.FC<Props> = ({ onOpenPluginCenter, onUs
                       <div className="flex items-center gap-1.5 flex-wrap">
                         <span className="text-[12px] font-semibold" style={{ color: 'var(--text)' }}>{r.label}</span>
                         {st?.version && <span className="px-1 rounded text-[9.5px] mono-num" style={{ background: 'var(--button)', color: 'var(--text-dim)' }}>v{st.version}</span>}
-                        <span className="px-1 rounded text-[9.5px]" style={{ background: 'var(--button)', color: st?.availability === 'available' ? '#30D158' : 'var(--text-dim)' }}>
-                          {st?.availability === 'available' ? L('可用', 'Available') : L('已安装', 'Installed')}
+                        <span className="px-1 rounded text-[9.5px]" style={{ background: 'var(--button)', color: 'var(--text-dim)' }}>
+                          {st?.turnSupported===false ? L('仅发现','Discovery only') : st?.invocable===false ? L('无法调用','Not invocable') : st?.availability==='available' ? L('已检测 · 未实测','Detected · not live-tested') : L('已安装 · 待验证','Installed · unverified')}
                         </span>
                       </div>
                       <div className="text-[10px] truncate" style={{ color: 'var(--text-faint)' }}>
@@ -296,7 +296,7 @@ export const ModelsProvidersPanel: React.FC<Props> = ({ onOpenPluginCenter, onUs
                           {test?.busy ? <Loader2 size={11} className="animate-spin" /> : <PlugZap size={11} />}
                           {L('测试', 'Test')}
                         </button>
-                        {onUseModel && (
+                        {onUseModel && st?.turnSupported!==false && st?.invocable!==false && (
                           <button onClick={() => onUseModel(r.id, sel, eff)} data-testid={`cli-use-${r.id}`}
                             className="ml-auto px-2 py-1 rounded text-[10.5px] font-semibold"
                             style={{ background: 'var(--accent)', color: '#FFF' }}>
@@ -307,7 +307,7 @@ export const ModelsProvidersPanel: React.FC<Props> = ({ onOpenPluginCenter, onUs
                       {test?.res && (
                         <div className="flex items-start gap-1.5 px-2 py-1.5 rounded text-[10px]"
                           data-testid={`cli-test-result-${r.id}`}
-                          style={{ background: test.res.ok ? 'rgba(48,209,88,0.12)' : 'rgba(255,69,58,0.12)', color: test.res.ok ? '#30D158' : '#FF6961' }}>
+                          style={{ background: test.res.ok ? (test.res.mode==='live'?'rgba(48,209,88,0.12)':'var(--field)') : 'rgba(255,69,58,0.12)', color: test.res.ok ? (test.res.mode==='live'?'#30D158':'var(--text-dim)') : '#FF6961' }}>
                           {test.res.ok ? <CheckCircle2 size={12} className="shrink-0 mt-0.5" /> : <XCircle size={12} className="shrink-0 mt-0.5" />}
                           <span>[{test.res.mode}] {test.res.detail}</span>
                         </div>

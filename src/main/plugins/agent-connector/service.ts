@@ -29,9 +29,9 @@ export interface MagpieRunnerResult {
   code: number | null;
   error?: string;
 }
-export type MagpieRunner = (bin: string, args: string[], timeoutMs: number) => Promise<MagpieRunnerResult>;
+export type MagpieRunner = (bin: string, args: string[], timeoutMs: number, signal?:AbortSignal) => Promise<MagpieRunnerResult>;
 
-const defaultMagpieRunner: MagpieRunner = (bin, args, timeoutMs) =>
+const defaultMagpieRunner: MagpieRunner = (bin, args, timeoutMs, signal) =>
   new Promise((resolve) => {
     let settled = false;
     const done = (r: MagpieRunnerResult) => {
@@ -43,7 +43,7 @@ const defaultMagpieRunner: MagpieRunner = (bin, args, timeoutMs) =>
       const child = execFile(
         bin,
         args,
-        { cwd: os.tmpdir(), windowsHide: true, timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 },
+        { cwd: os.tmpdir(), windowsHide: true, timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, signal },
         (err, stdout, stderr) => {
           const code =
             err && typeof (err as NodeJS.ErrnoException).code === 'number'
@@ -124,6 +124,11 @@ export class AgentConnectorPlugin implements VectrailPlugin, AgentConnector {
   readonly permissions = ['spawn-local-cli', 'read-model-catalog'];
 
   private active = false;
+  private lifecycle=0;
+  private controller?:AbortController;
+  private onDisabled?:()=>void;
+  private probing=new Map<AgentProviderId,Promise<AgentProviderStatus>>();
+  setOnDisabled(onDisabled:()=>void):void{this.onDisabled=onDisabled;}
   private readonly opencodeMode: 'production' | 'isolated';
   private readonly adapters: Record<'codex' | 'claude' | 'opencode' | 'pi', CliRuntimeAdapter> = {
     codex: new CodexAppServerAdapter(),
@@ -142,16 +147,20 @@ export class AgentConnectorPlugin implements VectrailPlugin, AgentConnector {
   }
 
   async init(): Promise<void> {
-    this.active = true;
+    if(this.active)return;
+    this.active = true;this.lifecycle++;this.controller=new AbortController();
   }
   async dispose(): Promise<void> {
-    this.active = false;
+    const wasActive=this.active;this.active = false;this.lifecycle++;
+    this.controller?.abort();this.probing.clear();
+    if(wasActive)this.onDisabled?.();
   }
   async onEnabledChange(enabled: boolean): Promise<void> {
-    this.active = enabled;
+    if(enabled&&!this.active)await this.init();
+    else if(!enabled&&this.active)await this.dispose();
   }
-  getHealth(): { healthy: boolean; error?: string } {
-    return { healthy: true };
+  getHealth(): { healthy: boolean; error?: string; state?: 'unverified' } {
+    return { healthy: true, state: 'unverified' };
   }
 
   isEnabled(): boolean {
@@ -181,24 +190,28 @@ export class AgentConnectorPlugin implements VectrailPlugin, AgentConnector {
 
   async discover(provider: AgentProviderId, force = false): Promise<AgentProviderStatus> {
     void force;
-    if (!this.active) return disabledProviderStatus(provider, 'Agent Connector plugin is disabled. Enable it in Plugin Center.');
-    try {
-      if (provider === 'codex' || provider === 'claude') {
-        return this.annotate(await this.adapters[provider].discoverStatus());
-      }
-      if (isRuntimeId(provider)) {
-        return await probeRuntime(getRuntimeDescriptor(provider)!, this.probeDeps);
-      }
-      return failedProviderStatus(provider, new Error(`Unknown runtime "${provider}".`));
-    } catch (err) {
-      return failedProviderStatus(provider, err);
-    }
+    if(!this.active)return disabledProviderStatus(provider,'Agent Connector plugin is disabled. Enable it in Plugin Center.');
+    const existing=this.probing.get(provider);if(existing)return existing;
+    const generation=this.lifecycle;
+    const task=(async()=>{
+      let status:AgentProviderStatus;
+      try{
+        if(provider==='codex'||provider==='claude')status=this.annotate(await this.adapters[provider].discoverStatus());
+        else if(isRuntimeId(provider))status=await probeRuntime(getRuntimeDescriptor(provider)!,this.probeDeps);
+        else status=failedProviderStatus(provider,new Error('Unknown Agent runtime.'));
+      }catch(err){status=failedProviderStatus(provider,err);}
+      if(!this.active||generation!==this.lifecycle)return disabledProviderStatus(provider,'Agent Connector probe stopped.');
+      return {...status,turnSupported:Boolean(this.getAdapter(provider)),availability:status.invocable===false&&status.installed?'installed':status.availability};
+    })();
+    this.probing.set(provider,task);try{return await task;}finally{if(this.probing.get(provider)===task)this.probing.delete(provider);}
   }
 
   async discoverAll(force = false): Promise<Record<string, AgentProviderStatus>> {
     if (!this.active) return {};
+    const generation=this.lifecycle;
     const ids = AGENT_RUNTIMES.map((r) => r.id);
     const settled = await Promise.allSettled(ids.map((id) => this.discover(id, force)));
+    if(!this.active||generation!==this.lifecycle)return {};
     const out: Record<string, AgentProviderStatus> = {};
     ids.forEach((id, i) => {
       const r = settled[i];
@@ -211,7 +224,9 @@ export class AgentConnectorPlugin implements VectrailPlugin, AgentConnector {
     if (!this.active) {
       return { generatedAt: Date.now(), source: 'none', entries: [], error: 'Agent Connector plugin is disabled.' };
     }
-    const res = await this.magpieRunner('magpie', ['ls'], 8000);
+    const generation=this.lifecycle;
+    const res = await this.magpieRunner('magpie', ['ls'], 8000,this.controller?.signal);
+    if(!this.active||generation!==this.lifecycle)return {generatedAt:Date.now(),source:'none',entries:[],error:'Agent Connector catalog cancelled.'};
     if (!res.stdout.trim()) {
       return { generatedAt: Date.now(), source: 'none', entries: [], error: res.error || 'Magpie catalog unavailable.' };
     }
@@ -233,7 +248,9 @@ export class AgentConnectorPlugin implements VectrailPlugin, AgentConnector {
     if (!isRuntimeId(provider)) {
       return { ok: false, mode: 'availability', provider, detail: 'Only local CLI runtimes can be validated here.' };
     }
+    const generation=this.lifecycle;
     const status = await this.discover(provider);
+    if(!this.active||generation!==this.lifecycle)return {ok:false,mode:'availability',provider,detail:'Agent Connector test cancelled.'};
     if (!status.installed) {
       return { ok: false, mode: 'availability', provider, model, effort, detail: status.discoveryError || 'Runtime not installed.', availability: status.availability };
     }
@@ -260,6 +277,8 @@ export class AgentConnectorPlugin implements VectrailPlugin, AgentConnector {
       effort && meta?.supportedEfforts?.length && !meta.supportedEfforts.includes(effort)
         ? ` (effort "${effort}" not in ${meta.supportedEfforts.join('/')})`
         : '';
+    if(status.invocable===false)return {...base,ok:false,detail:'Runtime was found but could not be invoked as the expected Agent.'};
+    if(!status.turnSupported)return {...base,ok:false,detail:'Runtime detected for discovery only; this build has no editing adapter.'};
     if (!legalCustom) {
       return { ...base, ok: false, detail: `Model "${selected}" is not in the built-in list and is not a valid provider/model id.` };
     }
@@ -273,18 +292,21 @@ export class AgentConnectorPlugin implements VectrailPlugin, AgentConnector {
       }
     }
     if (provider === 'opencode' && free && selected) {
-      const live = await this.runOpencodeLiveTest(selected);
+      if(!this.active||generation!==this.lifecycle)return {...base,ok:false,detail:'Agent Connector test cancelled.'};
+      const live = await this.runOpencodeLiveTest(selected,this.controller?.signal);
+      if(!this.active||generation!==this.lifecycle)return {...base,ok:false,detail:'Agent Connector test cancelled.'};
       return { ...base, ok: live.ok, mode: 'live', detail: live.detail };
     }
+    if(!this.active||generation!==this.lifecycle)return {...base,ok:false,detail:'Agent Connector test cancelled.'};
     return {
       ...base,
       ok: true,
       mode: 'availability',
-      detail: `Availability OK · ${status.version ? 'v' + status.version : 'installed'} · model ${selected || '(CLI default)'}${effortNote}. Live inference skipped (not a free-tier headless runtime; avoids paid/Subscription quota).`,
+      detail: `Install/model selection checked (not a live model test) · ${status.version ? 'v' + status.version : 'installed'} · model ${selected || '(CLI default)'}${effortNote}. Live inference skipped (not a free-tier headless runtime; avoids paid/Subscription quota).`,
     };
   }
 
-  private async runOpencodeLiveTest(modelId: string): Promise<{ ok: boolean; detail: string }> {
+  private async runOpencodeLiveTest(modelId: string,signal?:AbortSignal): Promise<{ ok: boolean; detail: string }> {
     const bin = defaultFindBin('opencode');
     if (!bin) return { ok: false, detail: 'opencode CLI not found.' };
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vt-oc-test-'));
@@ -303,7 +325,7 @@ export class AgentConnectorPlugin implements VectrailPlugin, AgentConnector {
           const child = execFile(
             target.bin,
             [...target.prefixArgs, 'run', 'Reply with the single token OK', '-m', modelId, '--format', 'json'],
-            { cwd: tmp, windowsHide: true, timeout: 45000, maxBuffer: 4 * 1024 * 1024, env, shell: target.shell },
+            { cwd: tmp, windowsHide: true, timeout: 45000, maxBuffer: 4 * 1024 * 1024, env, shell: target.shell, signal },
             (err, stdout, stderr) => {
               const code =
                 err && typeof (err as NodeJS.ErrnoException).code === 'number'

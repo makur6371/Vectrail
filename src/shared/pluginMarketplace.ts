@@ -9,6 +9,7 @@ export type PluginMarketplaceCategory =
 export type PluginMarketplaceStatus = 'installed' | 'built_in' | 'coming_soon';
 
 export type MarketplaceActionType =
+  | 'open_agent_connector'
   | 'open_dji'
   | 'open_ios'
   | 'open_media'
@@ -79,14 +80,14 @@ export const PLUGIN_MARKETPLACE_CATALOG: MarketplacePluginEntry[] = [
       '多轮剪辑桥接，含审批 / 撤销 / 保存与工程安全',
     ],
     tags: ['Codex', 'Claude', 'OpenCode', 'Magpie'],
-    actionType: 'roadmap',
+    actionType: 'open_agent_connector',
   },
   {
     id: 'media-link-import',
     runtimePluginId: 'media-link-import',
     category: 'workflow',
     status: 'installed',
-    version: '0.1.0',
+    version: '0.2.0',
     author: 'Vectrail Official',
     name: 'Universal Video Link Import',
     nameZh: '万能视频链接解析导入',
@@ -195,11 +196,11 @@ export const PLUGIN_MARKETPLACE_CATALOG: MarketplacePluginEntry[] = [
   {
     id:'apple-ios-import',runtimePluginId:'apple-ios-import',category:'device_import',status:'installed',
     version:'0.1.0 Beta',author:'Vectrail Official',name:'iPhone / iPad Direct Import (Beta)',nameZh:'iPhone / iPad 原片导入（Beta）',
-    tagline:'USB trusted device or LocalSend on the same LAN',taglineZh:'信任电脑后 USB 拷贝，或局域网 LocalSend 接收',
+    tagline:'Windows trusted USB, LocalSend LAN, or external NekoDrop folder',taglineZh:'Windows USB、LocalSend 局域网或外部 NekoDrop 接收目录',
     description:'Explicitly select original photos and videos over USB, or receive files using the separate LocalSend iOS app. Verified copies are staged; import into the current media library only when confirmed. Device compatibility requires testing.',
-    descriptionZh:'USB 手动选择照片与原片，或通过 iPhone/iPad 上另行安装的 LocalSend 同一局域网发送。接收后校验文件长度，再由用户明确确认入库。真实设备兼容性待验证。',
-    capabilities:['USB requires unlock, trust and Windows portable-device support','LocalSend receiver off by default; explicitly approve each request','No automatic iCloud sync or deletion; original files retained'],
-    capabilitiesZh:['USB 需解锁、信任电脑及 Windows 便携设备支持','局域网接收默认关闭，每次传输手动批准','不自动同步 iCloud，不删除手机文件，保留原件'],
+    descriptionZh:'USB 手动选择照片与原片，或通过 iPhone/iPad 上另行安装的 LocalSend 同一局域网发送。接收后校验文件长度，再由用户明确确认入库。NekoDrop 需独立安装；仅监听专用接收目录。真实设备与网卡兼容性待验证。',
+    capabilities:['USB supports Windows only, requires unlock and trust','LocalSend receiver off by default; explicitly approve each request','No automatic iCloud sync or deletion; original files retained'],
+    capabilitiesZh:['USB 当前仅 Windows，需解锁并信任电脑','局域网接收默认关闭，每次传输手动批准','不自动同步 iCloud，不删除手机文件，保留原件'],
     tags:['iPhone','iPad','USB','LocalSend','Beta'],
     actionType:'open_ios',
   },
@@ -239,7 +240,7 @@ export const PLUGIN_MARKETPLACE_CATALOG: MarketplacePluginEntry[] = [
     author: 'Vectrail Official',
     name: 'AI Voiceover & Multi-Language Dubbing',
     nameZh: 'AI 云端配音与多语种译制',
-    tagline: 'Clone narrator voice, translate scripts, and auto-duck BGM',
+    tagline: 'Synthesize narrator speech, translate scripts, and auto-duck BGM',
     taglineZh: '全云端 TTS 旁白合成、双语字幕翻译与自动避让配音音轨',
     description:
       'Cloud-first TTS voiceover synthesis (OpenAI / ElevenLabs), LLM multi-language bilingual caption translation, and auto-ducked dubbing tracks.',

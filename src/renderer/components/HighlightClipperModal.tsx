@@ -27,6 +27,8 @@ export const HighlightClipperModal: React.FC<HighlightClipperModalProps> = ({
   const [maxDuration, setMaxDuration] = useState(42);
   const [maxClips, setMaxClips] = useState(5);
   const [loading, setLoading] = useState(false);
+  const [preferCloud,setPreferCloud]=useState(false);
+  const [transcription,setTranscription]=useState<'local'|'cloud'|'skip'>('local');
   const [error, setError] = useState<string>('');
   const [results, setResults] = useState<HighlightClipSuggestion[]>([]);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
@@ -41,12 +43,14 @@ export const HighlightClipperModal: React.FC<HighlightClipperModalProps> = ({
     setError('');
     try {
       if (!hasTranscript && selectedAsset && (selectedAsset.hasAudio || selectedAsset.kind === 'audio')) {
-        await window.vectrail.transcribeAsset(assetId, 'auto');
+        if(transcription==='local')await window.vectrail.highlightTranscribeLocal(assetId);
+        else if(transcription==='cloud')await window.vectrail.highlightTranscribeCloud(assetId);
       }
       const list = await window.vectrail.findHighlights(assetId, {
         minDuration,
         maxDuration,
         maxClips,
+        preferCloud:preferCloud && hasTranscript,
       });
       setResults(list);
       setSelectedIds(new Set(list.map((x) => x.id)));
@@ -121,7 +125,7 @@ export const HighlightClipperModal: React.FC<HighlightClipperModalProps> = ({
               {L('长视频高光拆条插件', 'Highlight Clipper Plugin')}
             </span>
           </div>
-          <button onClick={onClose} aria-label={L('关闭高光拆条窗口', 'Close Highlight Clipper Dialog')} className="p-1 rounded hover:bg-white/10">
+          <button disabled={loading} onClick={onClose} aria-label={L('关闭高光拆条窗口', 'Close Highlight Clipper Dialog')} className="p-1 rounded hover:bg-white/10">
             <X className="w-4 h-4" />
           </button>
         </div>
@@ -140,7 +144,7 @@ export const HighlightClipperModal: React.FC<HighlightClipperModalProps> = ({
                     value={assetId}
                     onChange={(e) => {
                       setAssetId(e.target.value);
-                      setResults([]);
+                      setResults([]);setPreferCloud(false);
                     }}
                     className="mt-1 w-full px-2.5 py-1.5 rounded text-[12px] outline-none"
                     style={{ background: 'var(--sheet-field)', border: '1px solid var(--sheet-field-stroke)', color: 'var(--text)' }}
@@ -193,6 +197,12 @@ export const HighlightClipperModal: React.FC<HighlightClipperModalProps> = ({
                 </label>
               </div>
 
+              <div className="space-y-1 text-[11px]">
+                {!hasTranscript&&<label className="block">{L('无字幕时的转写方式','When transcript is missing')}<select className="ml-1" value={transcription} disabled={loading} onChange={e=>setTranscription(e.target.value as 'local'|'cloud'|'skip')}><option value="local">{L('本地 Whisper（默认）','Local Whisper (default)')}</option><option value="cloud">{L('云端 ASR（上传音频，需确认）','Cloud ASR (upload audio, confirm)')}</option><option value="skip">{L('不转写，使用现有画面分析','Skip; use existing visual analysis')}</option></select></label>}
+                <label><input type="checkbox" disabled={!hasTranscript||loading} checked={preferCloud&&hasTranscript} onChange={e=>setPreferCloud(e.target.checked)}/> {L('使用云端语义精选（可选）','Optional cloud semantic analysis')}</label>
+                <p style={{color:'var(--text-dim)'}}>{L('默认本地规则；缺字幕时仅尝试已安装的本地 Whisper，不自动下载模型。选择云端会发送素材名与转录文本并可能产生费用，需再次确认。','Local by default. Missing transcript uses installed local Whisper only; no model download. Cloud sends asset name and transcript; charges may apply and require confirmation.')}</p>
+              </div>
+              {loading&&(preferCloud||transcription==='cloud')&&<button className="vt-btn px-2 py-1 rounded" onClick={()=>void window.vectrail.highlightCancelCloud()}>{L('取消云分析','Cancel cloud analysis')}</button>}
               <button
                 onClick={() => void handleAnalyze()}
                 disabled={loading || !assetId}
@@ -202,7 +212,7 @@ export const HighlightClipperModal: React.FC<HighlightClipperModalProps> = ({
                 {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
                 {hasTranscript
                   ? L('分析并提取高光片段', 'Analyze Highlights')
-                  : L('自动转写并提取高光片段', 'Transcribe & Extract Highlights')}
+                  : transcription==='cloud'?L('确认云转写并提取','Confirm cloud ASR and extract'):transcription==='skip'?L('按已有画面分析','Use existing visual analysis'):L('本地转写并提取高光片段', 'Locally Transcribe & Extract Highlights')}
               </button>
 
               {error && (

@@ -14,6 +14,7 @@ import {
   Workflow,
   X,
 } from 'lucide-react';
+import { pluginStateLabel } from '../../shared/pluginLifecycle';
 import type { PluginSummary } from '../../shared/djiTypes';
 import {
   MARKETPLACE_CATEGORIES,
@@ -58,6 +59,7 @@ function iconForEntry(entry: MarketplacePluginEntry): React.ReactNode {
 interface PluginMarketplaceModalProps {
   plugins: PluginSummary[];
   onTogglePlugin: (pluginId: string, enabled: boolean) => Promise<void>;
+  onOpenAgentConnector: () => void;
   onOpenDjiImport: () => void;
   onOpenIosImport: () => void;
   onOpenMediaImport: () => void;
@@ -71,6 +73,7 @@ interface PluginMarketplaceModalProps {
 export const PluginMarketplaceModal: React.FC<PluginMarketplaceModalProps> = ({
   plugins,
   onTogglePlugin,
+  onOpenAgentConnector,
   onOpenDjiImport,
   onOpenIosImport,
   onOpenMediaImport,
@@ -98,7 +101,7 @@ export const PluginMarketplaceModal: React.FC<PluginMarketplaceModalProps> = ({
     [category, query]
   );
 
-  const installedCount = PLUGIN_MARKETPLACE_CATALOG.filter((p) => p.status !== 'coming_soon').length;
+  const installedCount = plugins.length;
   const roadmapCount = PLUGIN_MARKETPLACE_CATALOG.filter((p) => p.status === 'coming_soon').length;
 
   const selectedRuntime = useMemo(() => {
@@ -115,6 +118,8 @@ export const PluginMarketplaceModal: React.FC<PluginMarketplaceModalProps> = ({
 
   const openActionFor = (actionType: string | undefined) => {
     switch (actionType) {
+      case 'open_agent_connector':
+        return onOpenAgentConnector;
       case 'open_dji':
         return onOpenDjiImport;
       case 'open_ios':
@@ -183,7 +188,7 @@ export const PluginMarketplaceModal: React.FC<PluginMarketplaceModalProps> = ({
           </div>
           <div className="flex items-center gap-3 shrink-0">
             <span className="text-[10.5px]" style={{ color: 'var(--text-faint)' }}>
-              {L(`已就绪 ${installedCount} · 规划中 ${roadmapCount}`, `${installedCount} Ready · ${roadmapCount} Roadmap`)}
+              {L(`已随应用安装 ${installedCount} · 规划中 ${roadmapCount}`, `${installedCount} Bundled · ${roadmapCount} Roadmap`)}
             </span>
             <button
               onClick={onClose}
@@ -252,8 +257,7 @@ export const PluginMarketplaceModal: React.FC<PluginMarketplaceModalProps> = ({
             <div className="grid grid-cols-2 gap-3">
               {filtered.map((item) => {
                 const runtime = item.runtimePluginId ? runtimeMap.get(item.runtimePluginId) : undefined;
-                const isEnabled = runtime ? runtime.enabled : item.status !== 'coming_soon';
-                const isHealthy = runtime ? runtime.healthy : true;
+                const isEnabled = runtime ? runtime.enabled : !item.runtimePluginId && item.status !== 'coming_soon';
                 const isComingSoon = item.status === 'coming_soon';
                 const wished = wishlist.includes(item.id);
 
@@ -306,20 +310,20 @@ export const PluginMarketplaceModal: React.FC<PluginMarketplaceModalProps> = ({
                               disabled={busyId === runtime.id}
                               onChange={(e) => void handleToggleRuntime(runtime.id, e.target.checked)}
                             />
-                            <span style={{ color: runtime.enabled ? '#30D158' : 'var(--text-faint)' }}>
-                              {runtime.enabled ? L('已启用', 'On') : L('已停用', 'Off')}
+                            <span style={{ color: runtime.state === 'error' ? '#FF6961' : runtime.state === 'ready' ? '#30D158' : 'var(--text-dim)' }}>
+                              {L(...pluginStateLabel(runtime))}
                             </span>
                           </label>
                         ) : (
                           <span
                             className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9.5px] font-medium shrink-0"
                             style={{
-                              background: isComingSoon ? 'var(--field)' : 'rgba(48,209,88,0.14)',
-                              color: isComingSoon ? 'var(--text-dim)' : '#30D158',
+                              background: isComingSoon || item.runtimePluginId ? 'var(--field)' : 'rgba(48,209,88,0.14)',
+                              color: isComingSoon || item.runtimePluginId ? 'var(--text-dim)' : '#30D158',
                             }}
                           >
-                            {!isComingSoon && <CheckCircle2 size={10} />}
-                            {isComingSoon ? L('即将推出', 'Coming Soon') : L('内置可用', 'Built-in')}
+                            {!isComingSoon && !item.runtimePluginId && <CheckCircle2 size={10} />}
+                            {isComingSoon ? L('即将推出', 'Coming Soon') : item.runtimePluginId ? L('未安装', 'Not installed') : L('内置可用', 'Built-in')}
                           </span>
                         )}
                       </div>
@@ -340,7 +344,7 @@ export const PluginMarketplaceModal: React.FC<PluginMarketplaceModalProps> = ({
                         ))}
                       </ul>
 
-                      {runtime && !isHealthy && runtime.error && (
+                      {runtime && runtime.error && (
                         <div
                           className="flex items-start gap-1.5 px-2 py-1.5 rounded text-[10px]"
                           style={{ background: 'rgba(255,69,58,0.12)', color: '#FF6961' }}
@@ -367,6 +371,12 @@ export const PluginMarketplaceModal: React.FC<PluginMarketplaceModalProps> = ({
                         ))}
                       </div>
 
+                      {item.actionType === 'open_agent_connector' && (
+                        <button disabled={!isEnabled} onClick={(e) => { e.stopPropagation(); onOpenAgentConnector(); }}
+                          className="vt-btn px-2.5 py-1 rounded text-[10.5px] disabled:opacity-40">
+                          {L('配置模型连接', 'Configure model access')}
+                        </button>
+                      )}
                       {item.actionType === 'open_dji' && (
                         <button
                           disabled={!isEnabled}

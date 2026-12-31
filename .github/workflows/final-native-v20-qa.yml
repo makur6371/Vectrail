@@ -1,0 +1,201 @@
+name: Vectrail frozen v2 native acceptance
+on:
+  push:
+    branches: ['qa/v20-final-native-20261231']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: vectrail-final-native-qa
+  cancel-in-progress: true
+jobs:
+  acceptance:
+    if: github.ref == 'refs/heads/qa/v20-final-native-20261231'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            arch: x64
+            machine: x86_64
+          - runner: macos-15-intel
+            arch: x64
+            machine: x86_64
+          - runner: macos-15
+            arch: arm64
+            machine: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      VECTRAIL_CDP_PORT: '47786'
+      VECTRAIL_MCP_PORT: '47886'
+      VECTRAIL_SKIP_CLOSE_PROMPT: '1'
+      VECTRAIL_DISABLE_A11Y: '1'
+      VECTRAIL_CACHE_DIR: ${{ github.workspace }}/qa-cache/desktop-qa-cache2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.15.0
+          architecture: ${{ matrix.arch }}
+      - name: Native architecture/version
+        shell: bash
+        run: |
+          test "$(node -p process.arch)" = '${{ matrix.arch }}'
+          node -e 'console.log(process.platform,process.arch,process.version);if(process.version!=="v24.15.0")process.exit(1)'
+          mkdir -p qa-cache
+          git rev-parse HEAD
+      - name: Verified Windows FFmpeg
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $PWD 'qa-cache/ffmpeg-win'
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          $zip = Join-Path $dir 'ffmpeg.zip'
+          curl.exe -fL --retry 2 --max-time 240 https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip -o $zip
+          if ($LASTEXITCODE -ne 0) { throw 'FFmpeg download failed' }
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd') { throw 'Unverified FFmpeg archive' }
+          Expand-Archive $zip -DestinationPath $dir
+          $bin = (Get-ChildItem $dir -Recurse -Filter ffmpeg.exe | Select-Object -First 1).Directory.FullName
+          if (-not (Test-Path "$bin/ffprobe.exe")) { throw 'FFprobe missing' }
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & "$bin/ffmpeg.exe" -version
+          if (-not (& "$bin/ffmpeg.exe" -hide_banner -filters 2>&1 | Select-String 'drawtext')) { throw 'drawtext missing' }
+      - name: macOS FFmpeg with drawtext
+        if: runner.os == 'macOS'
+        run: |
+          if [ "$(uname -m)" = x86_64 ]; then
+            # FFmpeg's download page links the Evermeet Intel distribution.
+            # Pin release 9.1 and verify both signed archives against the published key.
+            dir="$PWD/qa-cache/ffmpeg-intel"
+            mkdir -p "$dir/gnupg"
+            chmod 700 "$dir/gnupg"
+            export GNUPGHOME="$dir/gnupg"
+            curl -fL --retry 2 --max-time 150 https://evermeet.cx/ffmpeg/0x1A660874.asc -o "$dir/key.asc"
+            gpg --batch --import "$dir/key.asc"
+            gpg --batch --with-colons --fingerprint | grep -q '20F6EA3E0CFD6B4C53447A73476C4B611A660874'
+            for bin in ffmpeg ffprobe; do
+              curl -fL --retry 2 --max-time 180 "https://evermeet.cx/ffmpeg/$bin-9.1.zip" -o "$dir/$bin.zip"
+              curl -fL --retry 2 --max-time 60 "https://evermeet.cx/ffmpeg/$bin-9.1.zip.sig" -o "$dir/$bin.zip.sig"
+              gpg --batch --status-fd 1 --verify "$dir/$bin.zip.sig" "$dir/$bin.zip" | grep 'VALIDSIG.*20F6EA3E0CFD6B4C53447A73476C4B611A660874'
+              shasum -a 256 "$dir/$bin.zip"
+              unzip -q "$dir/$bin.zip" -d "$dir"
+              chmod +x "$dir/$bin"
+            done
+            echo "$dir" >> "$GITHUB_PATH"
+            export PATH="$dir:$PATH"
+          else
+            command -v ffmpeg || brew install ffmpeg
+            if ! ffmpeg -hide_banner -filters 2>/dev/null | grep -q drawtext; then
+              brew install ffmpeg-full
+              echo "$(brew --prefix ffmpeg-full)/bin" >> "$GITHUB_PATH"
+              export PATH="$(brew --prefix ffmpeg-full)/bin:$PATH"
+            fi
+          fi
+          ffprobe -version | head -1
+          ffmpeg -version | head -3
+          ffmpeg -hide_banner -filters 2>/dev/null | grep drawtext
+      - name: Verify toolchain
+        shell: bash
+        run: |
+          ffprobe -version | head -1
+          ffmpeg -version | head -3
+          ffmpeg -hide_banner -filters 2>/dev/null | grep drawtext
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - name: Native targeted regression (no external model)
+        shell: bash
+        run: |
+          npx vitest run --no-file-parallelism tests/v20-*.test.ts tests/v14-agent-connector-plugin.test.ts tests/v14-agent-registry.test.ts tests/v14-agent-session.test.ts tests/v14-desktop-safety-and-deps.test.ts tests/core-safety-p0-p1.test.ts tests/dji-idle-monitor.test.ts tests/magic-overlay-activity.test.ts tests/dji-plugin-and-templates.test.ts tests/ios-import-qa.test.ts tests/ios-import-ui.test.ts tests/ios-usb-service.test.ts tests/ios-wireless.test.ts tests/rembg-matting.test.ts tests/media-import-plugin.test.ts tests/speech-nle-highlights.test.ts tests/cli-daemon.test.ts tests/cli-json-flags.test.ts tests/cli-sequence-lock.test.ts
+      - name: Independent CLI distribution and real installed bin
+        if: ${{ !cancelled() }}
+        run: npm run pack:cli && npm run qa:cli-package
+      - name: Select synthetic project created by installed CLI
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          node --input-type=module -e 'import fs from "node:fs"; import path from "node:path";const root=path.resolve("qa-cache/cli-release");const matches=fs.readdirSync(root).filter(x=>x.startsWith("install-")).map(x=>path.join(root,x,"sample work","demo.vectrail")).filter(x=>fs.existsSync(x));if(matches.length!==1)throw Error("Expected one synthetic project");fs.appendFileSync(process.env.GITHUB_ENV,"VECTRAIL_QA_PROJECT="+matches[0]+"\n")'
+      - name: Windows native package NSIS and portable
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          npx electron-builder --win nsis portable --x64 --publish never
+          if ($LASTEXITCODE -ne 0) { throw 'Windows package failed' }
+          $node = Join-Path $PWD 'release/win-unpacked/resources/native-agent/node.exe'
+          & $node --version
+          if ($LASTEXITCODE -ne 0) { throw 'Package native runtime failed' }
+          Get-ChildItem release -File -Filter '*.exe' | ForEach-Object { Get-FileHash $_.FullName -Algorithm SHA256; Write-Host $_.Name $_.Length }
+      - name: Windows actual NSIS installation and packaged GUI
+        if: ${{ !cancelled() && runner.os == 'Windows' && env.VECTRAIL_QA_PROJECT != null }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = (Get-ChildItem release -Filter 'Vectrail-Setup-*.exe' | Select-Object -First 1).FullName
+          if (-not $setup) { throw 'NSIS package missing' }
+          $dest = Join-Path $PWD 'qa-cache/nsis-installed'
+          $result = Start-Process -FilePath $setup -ArgumentList '/S',"/D=$dest" -Wait -PassThru
+          if ($result.ExitCode -ne 0) { throw "NSIS install exited $($result.ExitCode)" }
+          $env:VECTRAIL_QA_EXE = Join-Path $dest 'Vectrail.exe'
+          if (-not (Test-Path $env:VECTRAIL_QA_EXE)) { throw 'NSIS actual executable missing' }
+          $env:VECTRAIL_QA_EXE | ForEach-Object { Write-Host "Native NSIS executable present" }
+          node scripts/qa-final-native-desktop.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Actual NSIS desktop acceptance failed' }
+          $env:VECTRAIL_CDP_PORT = '47789'; $env:VECTRAIL_MCP_PORT = '47889'
+          node scripts/qa-final-native-restart.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Actual NSIS restart acceptance failed' }
+      - name: Windows portable real packaged GUI
+        if: ${{ !cancelled() && runner.os == 'Windows' && env.VECTRAIL_QA_PROJECT != null }}
+        shell: pwsh
+        run: |
+          $env:VECTRAIL_QA_EXE = (Get-ChildItem release -Filter 'Vectrail-Windows-Portable-*.exe' | Select-Object -First 1).FullName
+          if (-not $env:VECTRAIL_QA_EXE) { throw 'Portable package missing' }
+          $env:VECTRAIL_CACHE_DIR = Join-Path $PWD 'qa-cache/portable-profile'
+          node scripts/qa-final-native-desktop.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Portable desktop acceptance failed' }
+      - name: macOS package and actual distributable DMG
+        if: ${{ !cancelled() && runner.os == 'macOS' && env.VECTRAIL_QA_PROJECT != null }}
+        shell: bash
+        run: |
+          npx electron-builder --mac dmg --${{ matrix.arch }} --publish never --config.mac.identity=null
+          app="$(find release -name Vectrail.app -type d -print -quit)"
+          dmg="$(find release -maxdepth 1 -name '*.dmg' -type f -print -quit)"
+          test -n "$app" && test -n "$dmg"
+          stat -f 'DMG bytes: %z' "$dmg"
+          shasum -a 256 "$dmg"
+          hdiutil verify "$dmg"
+          mount="$PWD/qa-cache/dmg-mount"
+          mkdir "$mount"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$dmg"
+          trap 'hdiutil detach "$mount"' EXIT
+          original="$app/Contents"
+          contents="$mount/Vectrail.app/Contents"
+          file "$contents/MacOS/Vectrail" "$contents/Resources/native-agent/node"
+          lipo -archs "$contents/MacOS/Vectrail" | grep -Fx '${{ matrix.machine }}'
+          lipo -archs "$contents/Resources/native-agent/node" | grep -Fx '${{ matrix.machine }}'
+          env PATH=/nonexistent "$contents/Resources/native-agent/node" --version | grep -Fx 'v24.15.0'
+          for rel in MacOS/Vectrail Resources/app.asar Resources/native-agent/node Resources/native-agent/worker.mjs Resources/native-agent/runtime.json Resources/native-agent/NODE-LICENSE Resources/native-agent/THIRD_PARTY_NOTICES.txt; do
+            cmp "$original/$rel" "$contents/$rel"
+            shasum -a 256 "$contents/$rel"
+          done
+          export VECTRAIL_QA_EXE="$contents/MacOS/Vectrail"
+          node scripts/qa-final-native-desktop.mjs
+          VECTRAIL_CDP_PORT=47789 VECTRAIL_MCP_PORT=47889 node scripts/qa-final-native-restart.mjs
+          hdiutil detach "$mount"
+          trap - EXIT
+          echo 'PASS actual mounted DMG and native restart'
+      - name: Upload synthetic visual evidence only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.runner }}-synthetic-qa
+          path: |
+            qa-cache/desktop-qa-*/*.png
+            qa-cache/cli-release/install-*/smoke-evidence.json
+          if-no-files-found: ignore
+          retention-days: 3

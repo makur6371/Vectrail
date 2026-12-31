@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { AlertTriangle, CheckCircle2, FolderOpen, ShieldCheck } from 'lucide-react';
 import type { DjiPluginSettings, PluginSummary } from '../../shared/djiTypes';
+import { pluginStateLabel } from '../../shared/pluginLifecycle';
 import type { MediaImportPluginSettings } from '../../shared/mediaImportTypes';
 import { useI18n } from '../i18n';
 
@@ -17,7 +18,7 @@ export interface PluginDetailPanelProps {
 type DjiConfig = Pick<DjiPluginSettings, 'downloadDir' | 'autoImportToProject' | 'concurrency'>;
 type MediaConfig = Pick<
   MediaImportPluginSettings,
-  'downloadDir' | 'autoImportToProject' | 'concurrentDownloads' | 'enablePublicFallback'
+  'downloadDir' | 'autoImportToProject' | 'concurrentDownloads' | 'enablePublicFallback' | 'publicFallbackConsent'
 >;
 
 function Row({ label, children }: { label: string; children: React.ReactNode }) {
@@ -60,6 +61,7 @@ export const PluginDetailPanel: React.FC<PluginDetailPanelProps> = ({
           autoImportToProject: settings.autoImportToProject,
           concurrentDownloads: settings.concurrentDownloads,
           enablePublicFallback: settings.enablePublicFallback,
+          publicFallbackConsent: settings.publicFallbackConsent,
         });
         setDji(null);
         return;
@@ -101,6 +103,7 @@ export const PluginDetailPanel: React.FC<PluginDetailPanelProps> = ({
         autoImportToProject: settings.autoImportToProject,
         concurrentDownloads: settings.concurrentDownloads,
         enablePublicFallback: settings.enablePublicFallback,
+          publicFallbackConsent: settings.publicFallbackConsent,
       });
       setError(undefined);
     } catch (err) {
@@ -125,19 +128,20 @@ export const PluginDetailPanel: React.FC<PluginDetailPanelProps> = ({
         className="flex items-center gap-2 px-2.5 py-2 rounded"
         style={{ background: 'var(--sheet-field)', border: '1px solid var(--sheet-field-stroke)' }}
       >
-        {plugin.healthy ? (
+        {plugin.state === 'ready' ? (
           <CheckCircle2 size={13} style={{ color: '#30D158' }} />
         ) : (
-          <AlertTriangle size={13} style={{ color: '#FF453A' }} />
+          <AlertTriangle size={13} style={{ color: plugin.state === 'error' ? '#FF453A' : 'var(--text-dim)' }} />
         )}
         <span className="text-[11px]">
-          {plugin.healthy ? L('运行正常', 'Running normally') : L('异常', plugin.error || 'Error')}
+          {L(...pluginStateLabel(plugin))}
         </span>
         <span className="mono-num text-[10px]" style={{ color: 'var(--text-faint)' }}>
           v{plugin.version}
         </span>
       </div>
 
+      {plugin.error && <div className="text-[10.5px]" style={{ color: 'var(--text-dim)' }}>{plugin.error}</div>}
       {plugin.permissions && plugin.permissions.length > 0 && (
         <div>
           <div className="text-[10.5px] font-semibold mb-1" style={{ color: 'var(--text-dim)' }}>
@@ -245,13 +249,13 @@ export const PluginDetailPanel: React.FC<PluginDetailPanelProps> = ({
                     <option value={2}>2</option>
                   </select>
                 </Row>
-                <Row label={L('允许公共源回退', 'Allow public-source fallback')}>
+                <Row label={L('允许将链接发送至第三方 api.bugpk.com', 'Allow sending links to third-party api.bugpk.com')}>
                   <input
                     type="checkbox"
                     checked={media.enablePublicFallback}
                     data-testid="plugin-media-public-fallback"
                     disabled={busy}
-                    onChange={(e) => void patchMedia({ enablePublicFallback: e.target.checked })}
+                    onChange={(e) => void patchMedia({ enablePublicFallback: e.target.checked, publicFallbackConsent: e.target.checked ? 'granted' : 'denied' })}
                   />
                 </Row>
               </>
@@ -274,12 +278,13 @@ export const PluginDetailPanel: React.FC<PluginDetailPanelProps> = ({
 
       {onOpenPlugin && (
         <button
+          disabled={!plugin.enabled}
           onClick={onOpenPlugin}
           data-testid="plugin-detail-open"
           className="vt-btn px-2.5 py-1 rounded text-[11px] font-medium"
           style={{ background: 'var(--button)', color: 'var(--text)' }}
         >
-          {L('打开插件', 'Open plugin')}
+          {plugin.id === 'agent-connector' ? L('配置模型连接', 'Configure model access') : L('打开插件', 'Open plugin')}
         </button>
       )}
     </div>

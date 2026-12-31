@@ -1,3 +1,4 @@
+import { findTestElectron, testElectronArgs } from './test-electron-runtime';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -48,7 +49,7 @@ describe('Original semantic motion presets inspired by spatial visual language',
     fs.writeFileSync(worker,`
 const {app,BrowserWindow,session}=require('electron');const fs=require('fs'),path=require('path'),crypto=require('crypto');
 const cases=${JSON.stringify(cases)},root=${JSON.stringify(root)};
-app.setPath('userData',path.join(root,'semantic-qa-user'));app.disableHardwareAcceleration();app.commandLine.appendSwitch('force-device-scale-factor','1');app.commandLine.appendSwitch('no-sandbox');app.commandLine.appendSwitch('disable-gpu-sandbox');
+app.setPath('userData',path.join(root,'semantic-qa-user'));app.disableHardwareAcceleration();app.commandLine.appendSwitch('force-device-scale-factor','1');if(process.platform==='win32'){app.commandLine.appendSwitch('no-sandbox');app.commandLine.appendSwitch('disable-gpu-sandbox');}
 app.whenReady().then(async()=>{const report=[];
 session.defaultSession.webRequest.onBeforeRequest({urls:['http://*/*','https://*/*']},(_d,cb)=>cb({cancel:true}));
 for(const row of cases){
@@ -70,7 +71,7 @@ for(const row of cases){
 fs.writeFileSync(path.join(root,'seek-report.json'),JSON.stringify(report));app.exit(0);
 }).catch(e=>{console.error(e);app.exit(1)});
 `);
-    await exec(path.resolve('node_modules/electron/dist/electron.exe'),[worker],{windowsHide:true,timeout:180000,maxBuffer:1024*1024});
+    await exec(findTestElectron(),testElectronArgs(worker),{windowsHide:true,timeout:180000,maxBuffer:1024*1024});
     const results=JSON.parse(fs.readFileSync(path.join(root,'seek-report.json'),'utf8'));
     expect(results).toHaveLength(8);
     for(const r of results){

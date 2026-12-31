@@ -67,6 +67,7 @@ export class IosImportPlugin implements VectrailPlugin {
   private nekodropInboxDir:string;
   private nekodropDetected=0;
   private nekodropDuplicates=0;
+  private nekodropStarting=false;
   constructor(private store:ProjectStore,private root:string,private onState:(state:IosImportState)=>void=()=>{}) {
     this.wireless=new LocalSendReceiver(event=>this.handleWifi(event));
     this.nekodropInboxDir=path.join(this.root,'NekoDrop-Inbox');
@@ -74,6 +75,11 @@ export class IosImportPlugin implements VectrailPlugin {
   }
   init(){this.enabled=true;}
   async dispose(){this.enabled=false;await this.closeDialog();}
+  getHealth():{healthy:boolean;state:'busy'|'ready'|'unverified'} {
+    // Read cached flags only: plugin list must not scan USB or enumerate LAN.
+    if(this.usbJobId||this.receiving||this.wireless.getStatus().running||this.nekodrop.isWatching()||this.busyImport)return {healthy:true,state:'busy'};
+    return {healthy:true,state:this.driverAvailable&&this.devices.length?'ready':'unverified'};
+  }
   private requireOpen(){if(!this.enabled||!this.opened)throw new Error('Open the enabled iPhone import plugin first');}
   private transferDir(){fs.mkdirSync(this.root,{recursive:true});const dir=path.join(this.root,randomUUID());fs.mkdirSync(dir);return dir;}
   private publish(){this.onState(this.snapshot());}
@@ -82,7 +88,12 @@ export class IosImportPlugin implements VectrailPlugin {
   snapshot():IosImportState {
     const status=this.wireless.getStatus();
     const lan=this.opened?getLocalSendInterfaceStatus():{interfaces:[]};
-    return {opened:this.opened,enabled:this.enabled,destinationRoot:this.root,projectTitle:this.store.snapshot().title,projectChanged:this.opened&&!this.sameProject(),
+    const routes:IosImportState['routes']={
+      usb:process.platform!=='win32'?'unsupported':!this.enabled?'disabled':this.usbJobId?'receiving':this.driverAvailable===false?'dependency_missing':this.driverAvailable===undefined?'unchecked':this.devices.length?'available':'waiting_device',
+      wifi:!this.enabled?'disabled':this.receiving?'receiving':status.running?'listening':!this.opened?'unchecked':'error' in lan&&lan.error?'blocked':lan.interfaces.length?'available':'blocked',
+      nekodrop:!this.enabled?'disabled':this.nekodrop.isWatching()?'listening':'external_unverified'
+    };
+    return {routes,opened:this.opened,enabled:this.enabled,destinationRoot:this.root,projectTitle:this.store.snapshot().title,projectChanged:this.opened&&!this.sameProject(),
       driverAvailable:this.driverAvailable,usbMessage:this.usbMessage,devices:this.devices,media:this.media,selectedDevice:this.selectedDevice,usbJobId:this.usbJobId,usbProgress:this.usbProgress,
       interfaces:lan.interfaces,wifi:{interfaceError:'error' in lan?lan.error:undefined,running:status.running,host:status.host,port:status.port,alias:status.alias,
         request:this.request,receiving:this.receiving,received:this.wifiReceived,total:this.wifiTotal},
@@ -98,7 +109,7 @@ export class IosImportPlugin implements VectrailPlugin {
   async closeDialog(){
     this.opened=false;this.generation++;
     if(this.usbJobId)iosUsbService.cancel(this.usbJobId);
-    this.usbJobId=undefined;this.usbProgress=undefined;this.devices=[];this.media=[];this.selectedDevice=undefined;
+    this.usbJobId=undefined;this.usbProgress=undefined;this.devices=[];this.media=[];this.selectedDevice=undefined;this.driverAvailable=undefined;this.usbMessage=undefined;
     await this.stopNekodrop();
     await this.stopWifi();this.publish();return this.snapshot();
   }
@@ -158,12 +169,15 @@ export class IosImportPlugin implements VectrailPlugin {
   }
   async startNekodrop(inboxDir?:string){
     this.requireOpen();
+    if(this.nekodropStarting||this.nekodrop.isWatching())throw new Error('Stop the existing NekoDrop folder watcher first');
+    const gen=this.generation;this.nekodropStarting=true;
+    try{
     const targetInbox=(inboxDir?.trim()||this.nekodropInboxDir);
     this.nekodropInboxDir=path.resolve(targetInbox);
     this.nekodropStagingDir=this.transferDir();
     const existingHashes=[...this.staged.values()].map(s=>s.sha256).filter((h):h is string=>Boolean(h));
     this.nekodrop.seedKnownHashes(existingHashes);
-    await this.nekodrop.start(this.nekodropInboxDir,this.nekodropStagingDir);
+    await this.nekodrop.start(this.nekodropInboxDir,this.nekodropStagingDir);if(!this.opened||gen!==this.generation)await this.nekodrop.stop();}finally{this.nekodropStarting=false;}
     this.publish();
     return this.snapshot();
   }

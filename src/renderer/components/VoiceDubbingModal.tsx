@@ -1,5 +1,6 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useState, useEffect } from 'react';
 import { Globe, Loader2, Mic, Sparkles, X } from 'lucide-react';
+import type { VoiceDubbingStatus } from '../../main/plugins/voice-dubbing/service';
 import type { Project, Transcript } from '../../shared/types';
 import { buildCaptionBlocks } from '../../shared/captions';
 import { useI18n } from '../i18n';
@@ -29,6 +30,9 @@ export const VoiceDubbingModal: React.FC<VoiceDubbingModalProps> = ({
   const [bilingual, setBilingual] = useState(true);
   const [alsoGenerateDubbing, setAlsoGenerateDubbing] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [provider,setProvider]=useState<'openai'|'elevenlabs'>('openai');
+  const [status,setStatus]=useState<VoiceDubbingStatus>();
+  useEffect(()=>{void window.vectrail.voiceDubbingStatus().then(s=>{setStatus(s);if(s.routes.find(r=>r.id===s.preferredProvider)?.configured){setProvider(s.preferredProvider);if(s.preferredProvider==='elevenlabs')setVoice('');}else if(s.routes.find(r=>r.id==='elevenlabs')?.configured){setProvider('elevenlabs');setVoice('');}}).catch(e=>setError(String(e)));},[]);
   const [error, setError] = useState('');
 
   const captionText = useMemo(
@@ -47,7 +51,8 @@ export const VoiceDubbingModal: React.FC<VoiceDubbingModalProps> = ({
     try {
       const res = await window.vectrail.generateVoiceover({
         text: text.trim(),
-        voice: voice.trim() || 'nova',
+        provider,
+        voice: voice.trim() || (provider==='openai'?'nova':undefined),
         speed,
         duckMusic,
       });
@@ -70,6 +75,7 @@ export const VoiceDubbingModal: React.FC<VoiceDubbingModalProps> = ({
         targetLanguage,
         bilingual,
         alsoGenerateDubbing,
+        provider,
         voice,
       });
       onSuccessToast?.(
@@ -106,7 +112,7 @@ export const VoiceDubbingModal: React.FC<VoiceDubbingModalProps> = ({
               {L('AI 云端配音与多语种译制', 'Cloud AI Voiceover & Dubbing')}
             </span>
           </div>
-          <button onClick={onClose} aria-label={L('关闭配音窗口', 'Close Voice Dubbing Dialog')} className="p-1 rounded hover:bg-white/10">
+          <button disabled={busy} onClick={onClose} aria-label={L('关闭配音窗口', 'Close Voice Dubbing Dialog')} className="p-1 rounded hover:bg-white/10">
             <X className="w-4 h-4" />
           </button>
         </div>
@@ -135,6 +141,10 @@ export const VoiceDubbingModal: React.FC<VoiceDubbingModalProps> = ({
         </div>
 
         <div className="p-4 space-y-3 overflow-y-auto text-[12px]">
+          {status?.routes.map(route=><div key={route.id} className="text-[10.5px]">{route.id}: {route.configured ? (route.verified?L('当前配置已验证','Verified for current config'):L('配置存在，尚未验证','Configured, not verified')) : L('需配置','Configure')} {route.recipient} {route.model}</div>)}
+          {(tab==='tts'||alsoGenerateDubbing)&&<label className="text-[11px]">{L('配音提供商','TTS provider')} <select disabled={busy} value={provider} onChange={e=>{const next=e.target.value as 'openai'|'elevenlabs';setProvider(next);setVoice(next==='elevenlabs'?'':'nova');}}><option value="openai">OpenAI-compatible</option><option value="elevenlabs">ElevenLabs</option></select></label>}
+          <p className="text-[11px]">{L('每次提交需确认云端接收者与可能费用；字幕词级时间为估算。翻译和配音成功后一起写入工程，失败不落轨。','Each request confirms its recipient and possible charges. Word timing is estimated. Translation/dubbing commit together, not on failure.')}</p>
+          {busy&&<button className="vt-btn px-2 py-1" onClick={()=>void window.vectrail.voiceDubbingCancel()}>{L('取消云端作业','Cancel cloud job')}</button>}
           {tab === 'tts' ? (
             <>
               <div className="flex items-center justify-between">
@@ -194,7 +204,7 @@ export const VoiceDubbingModal: React.FC<VoiceDubbingModalProps> = ({
               </label>
               <button
                 onClick={() => void handleGenerateVoiceover()}
-                disabled={busy || !text.trim()}
+                disabled={busy || !text.trim() || !status?.routes.find(r=>r.id===provider)?.configured}
                 className="w-full py-2 px-3 rounded-lg text-[12px] font-semibold flex items-center justify-center gap-1.5 disabled:opacity-40"
                 style={{ background: 'var(--accent)', color: '#FFF' }}
               >
@@ -245,7 +255,7 @@ export const VoiceDubbingModal: React.FC<VoiceDubbingModalProps> = ({
               </label>
               <button
                 onClick={() => void handleTranslate()}
-                disabled={busy || !captionText}
+                disabled={busy || !captionText || !status?.routes.find(r=>r.id==='translation')?.configured || (alsoGenerateDubbing&&!status?.routes.find(r=>r.id===provider)?.configured)}
                 className="w-full py-2 px-3 rounded-lg text-[12px] font-semibold flex items-center justify-center gap-1.5 disabled:opacity-40"
                 style={{ background: 'var(--accent)', color: '#FFF' }}
               >

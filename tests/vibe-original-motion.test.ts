@@ -1,3 +1,4 @@
+import { findTestElectron, testElectronArgs } from './test-electron-runtime';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -58,8 +59,7 @@ describe('Vibe original native motion resources',()=>{
 const {app,BrowserWindow,session}=require('electron');const fs=require('fs'),path=require('path'),crypto=require('crypto');
 const cases=${JSON.stringify(cases)},out=${JSON.stringify(root)};
 app.setPath('userData',path.join(out,'isolated-electron'));app.disableHardwareAcceleration();
-app.commandLine.appendSwitch('force-device-scale-factor','1');app.commandLine.appendSwitch('no-sandbox');
-app.commandLine.appendSwitch('disable-gpu-sandbox');app.commandLine.appendSwitch('disable-features','RendererCodeIntegrity');
+app.commandLine.appendSwitch('force-device-scale-factor','1');if(process.platform==='win32'){app.commandLine.appendSwitch('no-sandbox');app.commandLine.appendSwitch('disable-gpu-sandbox');}app.commandLine.appendSwitch('disable-features','RendererCodeIntegrity');
 app.whenReady().then(async()=>{
  const reports=[];let networkRequests=0;
  session.defaultSession.webRequest.onBeforeRequest({urls:['http://*/*','https://*/*']},(_d,callback)=>{networkRequests++;callback({cancel:true})});
@@ -81,7 +81,7 @@ app.whenReady().then(async()=>{
  }catch(e){console.error(e);app.exit(1)}
 });
 `);
-  await exec(path.resolve('node_modules/electron/dist/electron.exe'),[worker],{windowsHide:true,timeout:120000,maxBuffer:2*1024*1024});
+  await exec(findTestElectron(),testElectronArgs(worker),{windowsHide:true,timeout:120000,maxBuffer:2*1024*1024});
   const report=JSON.parse(fs.readFileSync(path.join(root,'report.json'),'utf8'));
   console.log('VIBE_ORIGINAL_QA_DIR',root);
   expect(report.networkRequests).toBe(0);expect(report.reports).toHaveLength(16);

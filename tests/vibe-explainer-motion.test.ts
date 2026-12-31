@@ -1,3 +1,4 @@
+import { findTestElectron, testElectronArgs } from './test-electron-runtime';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -49,7 +50,7 @@ describe('Independent Vibe explainers',()=>{
    fs.writeFileSync(worker,`
 const {app,BrowserWindow,session}=require('electron'),fs=require('fs'),crypto=require('crypto'),path=require('path');
 const cfg=${JSON.stringify(cfg)},out=${JSON.stringify(root)},report=${JSON.stringify(report)};
-app.setPath('userData',path.join(out,'electron-user'));app.disableHardwareAcceleration();app.commandLine.appendSwitch('force-device-scale-factor','1');app.commandLine.appendSwitch('no-sandbox');app.commandLine.appendSwitch('disable-gpu-sandbox');app.commandLine.appendSwitch('disable-features','RendererCodeIntegrity');
+app.setPath('userData',path.join(out,'electron-user'));app.disableHardwareAcceleration();app.commandLine.appendSwitch('force-device-scale-factor','1');if(process.platform==='win32'){app.commandLine.appendSwitch('no-sandbox');app.commandLine.appendSwitch('disable-gpu-sandbox');}app.commandLine.appendSwitch('disable-features','RendererCodeIntegrity');
 app.whenReady().then(async()=>{const rows=[];try{
  session.defaultSession.webRequest.onBeforeRequest({urls:['http://*/*','https://*/*']},(_d,cb)=>cb({cancel:true}));
  for(const z of cfg){const win=new BrowserWindow({width:z.width,height:z.height,show:false,frame:false,useContentSize:true,webPreferences:{offscreen:true,contextIsolation:true,nodeIntegration:false,sandbox:true,backgroundThrottling:false}});const errs=[],frames=[];win.webContents.on('console-message',(_e,level,msg)=>{if(level>=3)errs.push(msg)});
@@ -57,7 +58,7 @@ app.whenReady().then(async()=>{const rows=[];try{
  fs.writeFileSync(report,JSON.stringify(rows));app.exit(0);
 }catch(e){console.error(e);app.exit(1)}});
 `);
-   await exec(path.resolve('node_modules/electron/dist/electron.exe'),[worker],{windowsHide:true,timeout:120000,maxBuffer:1024*1024});
+   await exec(findTestElectron(),testElectronArgs(worker),{windowsHide:true,timeout:120000,maxBuffer:1024*1024});
    const result=JSON.parse(fs.readFileSync(report,'utf8')) as Array<any>;
    expect(result).toHaveLength(8);
    for(const r of result){expect(r.errs,r.id+' '+r.width).toEqual([]);expect(r.frames).toHaveLength(4);for(const f of r.frames){expect(f.size).toEqual({width:r.width,height:r.height});expect(f.colors).toBeGreaterThan(8);expect(f.bg).toBeGreaterThan(1000);}expect(r.frames[2].acc).toBeGreaterThan(30);expect(r.frames[0].hash).not.toBe(r.frames[2].hash);expect(r.frames[1].hash).toBe(r.frames[3].hash);}

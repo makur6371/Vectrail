@@ -190,6 +190,69 @@ input[type="checkbox"] {
   .library-toolbar .library-tool-label { display: none; }
 }
 
+
+/* Collapse a single stable dock. Interpolate only a bounded, registered scalar;
+   live drag/viewport width changes themselves remain immediate. Preview flex
+   geometry follows the same eased width (the video canvas backing size is not
+   touched), while the chat is clipped at its full line-wrap width. */
+@property --agent-dock-progress {
+  syntax: '<number>';
+  inherits: false;
+  initial-value: 1;
+}
+.agent-chat-dock {
+  --agent-dock-duration: 240ms;
+  --agent-dock-easing: cubic-bezier(.2,.75,.25,1);
+  --agent-rail-width: 30px;
+}
+.agent-chat-dock[data-side="right"] { flex-direction: row-reverse; }
+.agent-chat-shell,
+.agent-chat-resizer {
+  --agent-dock-progress: 1;
+  transition: --agent-dock-progress var(--agent-dock-duration) var(--agent-dock-easing);
+}
+.agent-chat-dock[data-collapsed="true"] > .agent-chat-shell,
+.agent-chat-dock[data-collapsed="true"] > .agent-chat-resizer { --agent-dock-progress: 0; }
+.agent-chat-shell {
+  width: calc(var(--agent-rail-width) + (var(--agent-chat-open-width) - var(--agent-rail-width)) * var(--agent-dock-progress));
+  background: var(--panel);
+  overflow: clip;
+}
+.agent-chat-content,
+.agent-chat-rail { position: absolute; inset-block: 0; }
+.agent-chat-dock[data-side="right"] .agent-chat-content { left: 0; }
+.agent-chat-dock[data-side="left"] .agent-chat-content { right: 0; }
+.agent-chat-dock[data-side="right"] .agent-chat-rail { right: 0; }
+.agent-chat-dock[data-side="left"] .agent-chat-rail { left: 0; }
+.agent-chat-content {
+  opacity: 1;
+  visibility: visible;
+  transition: opacity var(--agent-dock-duration) var(--agent-dock-easing), visibility 0s linear;
+}
+.agent-chat-rail {
+  width: var(--agent-rail-width);
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity var(--agent-dock-duration) var(--agent-dock-easing), visibility 0s linear var(--agent-dock-duration);
+}
+.agent-chat-dock[data-collapsed="true"] .agent-chat-content {
+  opacity: 0;
+  visibility: hidden;
+  transition-delay: 0s, var(--agent-dock-duration);
+  pointer-events: none;
+}
+.agent-chat-dock[data-collapsed="true"] .agent-chat-rail {
+  opacity: 1;
+  visibility: visible;
+  transition-delay: 0s, 0s;
+}
+.agent-chat-dock[data-collapsed="false"] .agent-chat-rail { pointer-events: none; }
+.agent-chat-resizer { width: calc(9px * var(--agent-dock-progress)); }
+.agent-chat-dock[data-collapsed="true"] .agent-chat-resizer { pointer-events: none; }
+@media (prefers-reduced-motion: reduce) {
+  .agent-chat-shell, .agent-chat-resizer, .agent-chat-content, .agent-chat-rail { transition: none !important; }
+}
+
 /* Focused Agent mode reserves the canvas for viewing. Transport is still
    operable by hover or keyboard focus, without a persistent toolbar. */
 .agent-preview-card[data-immersive="true"] .vectrail-viewer { position: relative; }

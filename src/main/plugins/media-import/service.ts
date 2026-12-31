@@ -138,6 +138,7 @@ export class MediaImportService implements VectrailPlugin {
 
   saveSettings(patch: Partial<MediaImportPluginSettings>): MediaImportPluginSettings {
     const saved = saveMediaImportSettings(patch);
+    if(!saved.enablePublicFallback) this.cancelPublicRequests();
     this.appendLog(
       'info',
       'settings',
@@ -182,63 +183,50 @@ export class MediaImportService implements VectrailPlugin {
     return [...this.tasks.values()].sort((a, b) => b.updatedAt - a.updatedAt);
   }
 
-  async healthCheck(): Promise<MediaImportHealthReport> {
-    const ytAdapter = this.adapters.get('yt-dlp')!;
-    const dtkAdapter = this.adapters.get('dtk-native')!;
-    const bugpkAdapter = this.adapters.get('bugpk')!;
-    const [ytStatus, dtkStatus, bugpkStatus] = await Promise.all([
-      ytAdapter.healthCheck(),
-      dtkAdapter.healthCheck(false),
-      bugpkAdapter.healthCheck(),
-    ]);
-    this.engine = {
-      id: 'yt-dlp',
-      available: ytStatus.available,
-      version: ytStatus.version,
-      error: ytStatus.error,
-      binary: ytStatus.binary ?? 'yt-dlp',
-    };
+  private routeHealth = new Map<MediaImportEngineId, { status: VideoImportEngineStatus; checkedAt: number; failed?:boolean }>();
+  private checking?: Promise<MediaImportHealthReport>;
+  private publicRequests=new Set<AbortController>();
+  private cancelPublicRequests():void { for(const request of this.publicRequests) request.abort(); }
+  private probeGeneration = 0;
+
+  private reportHealth(): MediaImportHealthReport {
     const settings = this.getSettings();
-    const routes: VideoImportLinkRoute[] = [
-      {
-        id: 'dtk-native',
-        label: 'DTK native',
-        labelZh: 'DTK 本地签名线路',
-        available: dtkStatus.available,
-        version: dtkStatus.version,
-        error: dtkStatus.error,
-        capabilities: ENGINE_CAPABILITIES['dtk-native'],
-      },
-      {
-        id: 'yt-dlp',
-        label: 'yt-dlp',
-        labelZh: 'yt-dlp 本地引擎',
-        available: ytStatus.available,
-        version: ytStatus.version,
-        error: ytStatus.error,
-        capabilities: ENGINE_CAPABILITIES['yt-dlp'],
-      },
-      {
-        id: 'bugpk',
-        label: 'BugPk public fallback',
-        labelZh: 'BugPk 公共兜底线路',
-        available: settings.enablePublicFallback && bugpkStatus.available,
-        version: settings.enablePublicFallback ? bugpkStatus.version : 'Disabled in settings',
-        error: settings.enablePublicFallback ? bugpkStatus.error : 'Public fallback turned off in privacy settings',
-        capabilities: ENGINE_CAPABILITIES.bugpk,
-      },
-    ];
-    const anyAvailable = routes.some((route) => route.available);
-    return {
-      id: 'yt-dlp',
-      available: anyAvailable,
-      version: ytStatus.version ?? dtkStatus.version,
-      error: ytStatus.error,
-      binary: this.engine.binary,
-      enabled: this.enabled,
-      routes,
-      settings,
-    };
+    const routes: VideoImportLinkRoute[] = (['dtk-native','yt-dlp','bugpk'] as const).map(id => {
+      const capabilities = ENGINE_CAPABILITIES[id];
+      const checked = this.routeHealth.get(id);
+      let state: VideoImportLinkRoute['state'] = checked ? checked.status.available ? 'available' : 'unavailable' : 'unchecked';
+      let error = checked?.status.error;
+      if (!this.enabled) state = 'disabled';
+      else if (id === 'bugpk' && !settings.enablePublicFallback) {
+        state = 'consent_required';
+        error = 'Public BugPk route requires explicit permission to forward the URL to api.bugpk.com.';
+      } else if (checked?.failed) state = 'error';
+      return { id, label:capabilities.label, labelZh:capabilities.labelZh,
+        available:state==='available', version:checked?.status.version, error, capabilities, state, checkedAt:checked?.checkedAt };
+    });
+    return {id:'yt-dlp',available:routes.some(r=>r.available),version:this.engine.version,
+      binary:this.engine.binary,enabled:this.enabled,routes,settings};
+  }
+
+  async healthCheck(): Promise<MediaImportHealthReport> {
+    if (!this.enabled) return this.reportHealth();
+    if (this.checking) return this.checking;
+    const generation = this.probeGeneration;
+    const task = (async () => {
+      // Only inspect local executable/dependency readiness. Public API
+      // connectivity is verified only on an explicitly authorized request.
+      await Promise.all((['yt-dlp','dtk-native'] as const).map(async id => {
+        let status: VideoImportEngineStatus & {binary?:string};
+        try { status=await this.adapters.get(id)!.healthCheck(false); }
+        catch(err) { status={id,available:false,error:err instanceof Error?err.message:String(err)}; }
+        if (!this.enabled || generation!==this.probeGeneration) return;
+        this.routeHealth.set(id,{status,checkedAt:Date.now()});
+        if (id==='yt-dlp') this.engine={...status,binary:status.binary??'yt-dlp'};
+      }));
+      return this.reportHealth();
+    })();
+    this.checking=task;
+    try { return await task; } finally { if(this.checking===task) this.checking=undefined; }
   }
 
   async installDtkDependencies(): Promise<MediaImportHealthReport> {
@@ -259,12 +247,15 @@ export class MediaImportService implements VectrailPlugin {
 
   async init(): Promise<void> {
     this.enabled = true;
-    this.appendLog('info', 'plugin', 'Initialized Media Link Import plugin.');
-    await this.healthCheck();
+    this.appendLog('info', 'plugin', 'Initialized Media Link Import plugin (no engine probes).');
   }
 
   async dispose(): Promise<void> {
     this.enabled = false;
+    this.probeGeneration++;
+    this.cancelPublicRequests();
+    this.checking=undefined;
+    this.routeHealth.clear();
     this.pendingQueue.length = 0;
     for (const cancel of this.cancelHandles.values()) cancel();
     this.cancelHandles.clear();
@@ -277,9 +268,11 @@ export class MediaImportService implements VectrailPlugin {
     this.enabled = enabled;
   }
 
-  getHealth(): { healthy: boolean; error?: string } {
-    if (!this.enabled) return { healthy: true };
-    return { healthy: this.engine.available, error: this.engine.error };
+  getHealth(): { healthy: boolean; error?: string; state?: 'unverified' | 'ready' | 'needs_dependency' } {
+    const report=this.reportHealth();
+    if(report.available) return {healthy:true,state:'ready'};
+    if(report.routes.some(r=>r.state==='unchecked')) return {healthy:true,state:'unverified'};
+    return {healthy:false,state:'needs_dependency',error:'No resolver is ready. Open Media Link Import to inspect engines.'};
   }
 
   async resolveLink(input: string): Promise<VideoImportMedia> {
@@ -295,18 +288,30 @@ export class MediaImportService implements VectrailPlugin {
         ? [settings.preferredEngine, ...baseRoutes.filter((id) => id !== settings.preferredEngine)]
         : baseRoutes;
     const failures: string[] = [];
+    let publicBlocked=false;
     this.appendLog('info', 'resolve', `Resolving ${platform} link: ${expandedUrl}`);
     for (const engineId of orderedRoutes) {
+      this.assertEnabled();
+      // Re-read immediately before every public forwarding attempt, so a
+      // revocation during local resolution takes effect before any URL leaves.
+      const currentSettings=this.getSettings();
+      if (engineId==='bugpk' && (!currentSettings.enablePublicFallback || currentSettings.publicFallbackConsent!=='granted')) { publicBlocked=true; continue; }
       const adapter = this.adapters.get(engineId);
-      if (!adapter || !adapter.supports(platform, expandedUrl, settings)) {
+      if (!adapter || !adapter.supports(platform, expandedUrl, currentSettings)) {
         continue;
       }
+      const publicController=engineId==='bugpk'?new AbortController():undefined;
+      if(publicController) this.publicRequests.add(publicController);
       try {
         const media = await adapter.resolve(expandedUrl, {
           rawInput: expandedUrl === rawUrl ? input : expandedUrl,
           platform,
-          settings,
+          settings: currentSettings,
+          signal:publicController?.signal,
         });
+        publicController?.signal.throwIfAborted();
+        this.assertEnabled();
+        this.routeHealth.set(engineId,{status:{id:engineId,available:true},checkedAt:Date.now()});
         this.media.set(rawUrl, media);
         this.media.set(media.sourceUrl, media);
         this.appendLog(
@@ -316,11 +321,14 @@ export class MediaImportService implements VectrailPlugin {
         );
         return media;
       } catch (err) {
+        if(publicController?.signal.aborted) throw new Error('Public BugPk request cancelled.');
         const message = err instanceof Error ? err.message : String(err);
+        if (this.enabled) this.routeHealth.set(engineId,{status:{id:engineId,available:false,error:message},checkedAt:Date.now(),failed:true});
         failures.push(`${engineId}: ${message}`);
         this.appendLog('warn', engineId, `Resolve failed: ${message}`);
-      }
+      } finally { if(publicController) this.publicRequests.delete(publicController); }
     }
+    if(publicBlocked) failures.push('BugPk public fallback is off. To send the URL to api.bugpk.com, explicitly allow it in plugin settings.');
     throw new Error(failures.join(' | ') || 'No resolver could handle this link.');
   }
 
@@ -383,7 +391,7 @@ export class MediaImportService implements VectrailPlugin {
         engine: 'none',
         formatId,
         title: sourceUrl ?? 'Failed link',
-        status: 'failed',
+        status: /cancelled|aborted/i.test(message) ? 'cancelled' : 'failed',
         downloadedBytes: 0,
         totalBytes: null,
         speedBytesPerSec: 0,

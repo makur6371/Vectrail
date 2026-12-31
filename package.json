@@ -35,7 +35,10 @@
     "test:serial": "vitest run --no-file-parallelism",
     "build:native-agent": "node scripts/build-native-agent.mjs",
     "pretest": "npm run build:native-agent",
-    "pretest:serial": "npm run build:native-agent"
+    "pretest:serial": "npm run build:native-agent",
+    "build:cli": "npm run build:three && npm run build:renderer && npm run build:main",
+    "pack:cli": "npm run build:cli && node scripts/package-cli.mjs",
+    "qa:cli-package": "node scripts/qa-cli-package.mjs"
   },
   "dependencies": {
     "lucide-react": "^0.460.0",

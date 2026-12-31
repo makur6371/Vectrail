@@ -1,3 +1,4 @@
+import { findTestElectron, testElectronArgs } from './test-electron-runtime';
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -44,7 +45,7 @@ describe('OpenDesign real rendering QA',()=>{
     fs.writeFileSync(worker, `
 const {app,BrowserWindow,session,nativeImage}=require('electron');const fs=require('fs'),path=require('path'),crypto=require('crypto');
 const config=${JSON.stringify(config)},out=${JSON.stringify(root)};
-app.setPath('userData',path.join(out,'electron-user')); app.disableHardwareAcceleration(); app.commandLine.appendSwitch('force-device-scale-factor','1'); app.commandLine.appendSwitch('no-sandbox'); app.commandLine.appendSwitch('disable-gpu-sandbox'); app.commandLine.appendSwitch('disable-features','RendererCodeIntegrity');
+app.setPath('userData',path.join(out,'electron-user')); app.disableHardwareAcceleration(); app.commandLine.appendSwitch('force-device-scale-factor','1'); if(process.platform==='win32'){app.commandLine.appendSwitch('no-sandbox');app.commandLine.appendSwitch('disable-gpu-sandbox');} app.commandLine.appendSwitch('disable-features','RendererCodeIntegrity');
 app.whenReady().then(async()=>{const reports=[];
 try{session.defaultSession.webRequest.onBeforeRequest({urls:['http://*/*','https://*/*']},(details,callback)=>callback({cancel:true}));
 for(let i=0;i<config.length;i++){const c=config[i];const win=new BrowserWindow({width:c.width,height:c.height,show:false,frame:false,useContentSize:true,webPreferences:{offscreen:true,backgroundThrottling:false,contextIsolation:true,nodeIntegration:false,sandbox:true}});
@@ -75,8 +76,8 @@ fs.writeFileSync(path.join(out,'report.json'),JSON.stringify(reports,null,2));ap
 }catch(e){console.error(e);app.exit(1);}
 });
 `);
-    const electron=path.resolve('node_modules/electron/dist/electron.exe');
-    await exec(electron,[worker],{windowsHide:true,timeout:360000,maxBuffer:1024*1024*8});
+    const electron=findTestElectron();
+    await exec(electron,testElectronArgs(worker),{windowsHide:true,timeout:360000,maxBuffer:1024*1024*8});
     const reports=JSON.parse(fs.readFileSync(path.join(root,'report.json'),'utf8')) as Array<any>;
     console.log('OPEN_DESIGN_QA_DIR',root);
     const summary=reports.map(r=>({id:r.id,size:r.width+'x'+r.height,frames:r.frames.length,colors:r.frames.map((f:any)=>f.colors),bright:r.frames.map((f:any)=>f.bright.toFixed(2)),distinct:new Set(r.frames.map((f:any)=>f.hash)).size,repeat:r.frames[1]?.hash===r.frames[3]?.hash,palette:r.frames[1]?.palette,overflow:r.frames.map((f:any)=>f.bounds.textOutside),scroll:r.frames.map((f:any)=>f.bounds.doc),errors:r.errors}));

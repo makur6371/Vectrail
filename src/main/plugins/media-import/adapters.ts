@@ -24,6 +24,7 @@ export interface AdapterResolveContext {
   rawInput: string;
   platform: VideoImportPlatform;
   settings: MediaImportPluginSettings;
+  signal?: AbortSignal;
 }
 
 export interface AdapterDownloadRequest {
@@ -230,12 +231,13 @@ export class BugPkAdapter implements MediaResolverAdapter {
   }
 
   supports(platform: VideoImportPlatform, _url: string, settings: MediaImportPluginSettings): boolean {
-    if (!settings.enablePublicFallback) return false;
+    if (!settings.enablePublicFallback || settings.publicFallbackConsent !== 'granted') return false;
     return ENGINE_CAPABILITIES.bugpk.platforms.includes(platform);
   }
 
-  async resolve(url: string, _context: AdapterResolveContext): Promise<VideoImportMedia> {
-    return resolveBugPkMedia(url);
+  async resolve(url: string, context: AdapterResolveContext): Promise<VideoImportMedia> {
+    if (!context.settings.enablePublicFallback || context.settings.publicFallbackConsent !== 'granted') throw new Error('Public BugPk URL forwarding requires explicit user consent.');
+    return resolveBugPkMedia(url,context.signal);
   }
 
   download(request: AdapterDownloadRequest): { cancel: () => void; promise: Promise<string> } {
@@ -269,7 +271,8 @@ export class BugPkAdapter implements MediaResolverAdapter {
   async healthCheck(): Promise<VideoImportEngineStatus> {
     return {
       id: this.id,
-      available: true,
+      available: false,
+      error: 'Public route is not verified without an authorized link request.',
       version: 'Public API',
     };
   }

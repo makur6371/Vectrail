@@ -78,6 +78,8 @@ export interface VideoImportEngineStatus {
   error?: string;
 }
 
+export type MediaImportRouteState = 'unchecked' | 'available' | 'unavailable' | 'consent_required' | 'disabled' | 'error';
+
 export interface VideoImportLinkRoute {
   id: MediaImportEngineId;
   label: string;
@@ -86,6 +88,8 @@ export interface VideoImportLinkRoute {
   version?: string;
   error?: string;
   capabilities?: MediaImportCapabilities;
+  state?: MediaImportRouteState;
+  checkedAt?: number;
 }
 
 export interface MediaImportCapabilities {
@@ -107,6 +111,7 @@ export interface MediaImportPluginSettings {
   downloadDir: string;
   cookiesFilePath: string;
   enablePublicFallback: boolean;
+  publicFallbackConsent?: 'granted' | 'denied' | 'legacy_pending';
   preferredEngine: 'auto' | MediaImportEngineId;
   preferredMaxHeight: number;
   autoImportToProject: boolean;

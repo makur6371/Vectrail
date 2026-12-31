@@ -786,7 +786,7 @@ export const MCP_TOOL_DEFINITIONS: MCPToolDefinition[] = [
   def(
     'find_highlights',
     'Find video highlights',
-    'Extracts high-retention highlight clips, hook scores, and social captions from a transcribed asset and optionally inserts them onto the timeline.',
+    'Locally scores highlight clips, hook cues, and social captions from existing transcripts or analysis and optionally inserts them onto the timeline. No cloud or transcription is triggered.',
     {
       asset_id: str('Target asset id.'),
       min_duration: num('Minimum highlight clip seconds (default 12).'),
@@ -799,10 +799,11 @@ export const MCP_TOOL_DEFINITIONS: MCPToolDefinition[] = [
   def(
     'generate_voiceover',
     'Generate Cloud AI voiceover',
-    'Synthesizes narration via Cloud TTS (OpenAI-compatible or ElevenLabs), imports it, adds aligned word transcripts, and places it on an audio track with optional BGM ducking.',
+    'Synthesizes narration via configured Cloud TTS after explicit Desktop user approval. Adds estimated word timing and an audio track atomically; headless use without approval is refused.',
     {
       text: str('Narration script text.'),
       voice: str('Voice name (nova, alloy, shimmer, onyx, echo, fable) or ElevenLabs voice id.'),
+      provider: {type:'string',enum:['openai','elevenlabs'],description:'Explicit configured TTS route, default from settings.'},
       model: str('Optional TTS model (default tts-1 or eleven_multilingual_v2).'),
       speed: num('Speech speed multiplier (0.25..4.0, default 1.0).'),
       start: num('Timeline start seconds (defaults to playhead).'),
@@ -814,12 +815,13 @@ export const MCP_TOOL_DEFINITIONS: MCPToolDefinition[] = [
   def(
     'translate_captions',
     'Translate & dub captions',
-    'Translates active timeline captions into target_language via Cloud LLM, updates bilingual/translated caption fixes, and optionally synthesizes a dubbed Cloud TTS audio track.',
+    'Translates active timeline captions with explicit Desktop user authorization and optionally creates a dubbed TTS audio track. Caption/audio edits commit together; headless requests without approval are refused.',
     {
       target_language: str('Target language name, e.g. English, 简体中文, 日本語, Español.'),
       bilingual: bool('Keep original text alongside translation as bilingual captions (default true).'),
       also_generate_dubbing: bool('Also synthesize a Cloud TTS dubbing track (default false).'),
       voice: str('Optional voice name for dubbed track.'),
+      provider:{type:'string',enum:['openai','elevenlabs'],description:'Optional configured dubbing TTS provider.'},
     },
     ['target_language']
   ),
@@ -1099,6 +1101,7 @@ function resolveHighlightClipperService(store: ProjectStore): HighlightClipperSe
 }
 
 function resolveVoiceDubbingService(store: ProjectStore): VoiceDubbingService {
+  if(store.isDraft)throw new Error('Cloud voice operations require an explicit paid-data confirmation in Vectrail Desktop, not an unapproved Agent draft.');
   if (registeredVoiceDubbingService) return registeredVoiceDubbingService;
   const fallback = new VoiceDubbingService(store);
   registeredVoiceDubbingService = fallback;
@@ -4322,7 +4325,7 @@ async function executeMCPTool(
         minDuration: asNum(args.min_duration),
         maxDuration: asNum(args.max_duration),
         maxClips: asNum(args.max_clips),
-        preferCloud: !store.isDraft,
+        preferCloud: false,
       });
       let inserted: { insertedClips: number; timelineStart: number; timelineEnd: number } | undefined;
       if (args.apply_to_timeline && highlights.length) {
@@ -4343,6 +4346,7 @@ async function executeMCPTool(
       if (!text) throw new Error('text is required.');
       const res = await svc.generateVoiceover({
         text,
+        provider: args.provider==='openai'||args.provider==='elevenlabs'?args.provider:undefined,
         voice: typeof args.voice === 'string' ? args.voice : undefined,
         model: typeof args.model === 'string' ? args.model : undefined,
         speed: asNum(args.speed),
@@ -4362,6 +4366,7 @@ async function executeMCPTool(
         targetLanguage,
         bilingual: args.bilingual !== false,
         alsoGenerateDubbing: Boolean(args.also_generate_dubbing),
+        provider:args.provider==='openai'||args.provider==='elevenlabs'?args.provider:undefined,
         voice: typeof args.voice === 'string' ? args.voice : undefined,
       });
       touchCursor(`translated captions to ${targetLanguage}`, undefined, 0);

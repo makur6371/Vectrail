@@ -7,9 +7,9 @@ let cachedVersion: string | null = null;
 export function getVectrailVersion(): string {
   if (cachedVersion) return cachedVersion;
   const candidates = [
-    path.resolve(process.cwd(), 'package.json'),
     path.resolve(__dirname, '../../package.json'),
     path.resolve(__dirname, '../../../package.json'),
+    path.resolve(process.cwd(), 'package.json'),
   ];
   for (const file of candidates) {
     if (!fs.existsSync(file)) continue;

@@ -1150,10 +1150,11 @@ export class ProjectStore {
     }
   }
 
-  async transcribeAsset(assetID: string, language = 'auto'): Promise<Transcript> {
+  async transcribeAsset(assetID: string, language = 'auto', options: { localOnly?:boolean; cloudOnly?:boolean; cancellation?:AbortSignal } = {}): Promise<Transcript> {
     const asset = this.project.assets.find((a) => a.id === assetID);
     if (!asset) throw new Error(`Unknown asset: ${assetID}`);
-    const tr = await transcribeMediaAsset(asset, language, { allowCloud: !this.isDraft });
+    const tr = await transcribeMediaAsset(asset, language, { allowCloud: !this.isDraft && !options.localOnly, allowModelDownload: !options.localOnly&&!options.cloudOnly, cloudOnly: !this.isDraft&&options.cloudOnly, cancellation:options.cancellation });
+    options.cancellation?.throwIfAborted();
     this.transcripts[asset.id] = tr;
     this.emit();
     return tr;

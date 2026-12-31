@@ -11,9 +11,11 @@ import { getCloudAiConfig } from '../settings';
 export async function callCloudJsonCompletion<T>(
   systemPrompt: string,
   userPrompt: string,
-  timeoutMs = 60000
+  timeoutMs = 60000,
+  cancellation?: AbortSignal,
+  configOverride?: ReturnType<typeof getCloudAiConfig>
 ): Promise<T> {
-  const cfg = getCloudAiConfig();
+  const cfg = configOverride ?? getCloudAiConfig();
   if (!cfg.apiKey.trim()) {
     throw new Error('Cloud AI API Key is not configured.');
   }
@@ -32,7 +34,7 @@ export async function callCloudJsonCompletion<T>(
         { role: 'user', content: userPrompt },
       ],
     }),
-    signal: AbortSignal.timeout(timeoutMs),
+    signal: cancellation ? AbortSignal.any([cancellation,AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
   });
   if (!res.ok) {
     throw new Error(`Cloud AI HTTP ${res.status}: ${await res.text()}`);

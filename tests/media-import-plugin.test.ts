@@ -113,7 +113,7 @@ describe('Media Link Import plugin architecture & isolation', () => {
     expect(ytdlp.supports('kuaishou', 'https://www.kuaishou.com/short-video/1', baseSettings)).toBe(false);
     // Privacy toggle disables BugPk fallback when unchecked.
     expect(bugpk.supports('kuaishou', 'https://www.kuaishou.com/short-video/1', baseSettings)).toBe(false);
-    expect(bugpk.supports('kuaishou', 'https://www.kuaishou.com/short-video/1', { ...baseSettings, enablePublicFallback: true })).toBe(true);
+    expect(bugpk.supports('kuaishou', 'https://www.kuaishou.com/short-video/1', { ...baseSettings, enablePublicFallback: true, publicFallbackConsent:'granted' })).toBe(true);
 
     const argsWithCookies = ytDlpArguments('https://www.youtube.com/watch?v=dQw4w9WgXcQ', cookiesPath);
     expect(argsWithCookies).toContain('--cookies');

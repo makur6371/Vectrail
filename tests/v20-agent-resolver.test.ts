@@ -64,7 +64,7 @@ describe('Vectrail 2.0 agent executable resolver', () => {
     expect(candidates.filter((c) => c.realKey === candidates[0].realKey).length).toBe(1);
   });
 
-  it('skips WindowsApps alias stubs instead of reporting them as the CLI', () => {
+  it.skipIf(process.platform !== 'win32')('skips WindowsApps alias stubs instead of reporting them as the CLI', () => {
     const fakeApps = path.join(tmpDir, 'Microsoft', 'WindowsApps');
     fs.mkdirSync(fakeApps, { recursive: true });
     const stub = path.join(fakeApps, 'magpie.exe');
@@ -75,6 +75,18 @@ describe('Vectrail 2.0 agent executable resolver', () => {
     // The resolver must not hand back the alias stub itself.
     const hit = resolveAgentExecutable({ cmd: 'magpie', extraDirs: [fakeApps] });
     if (hit) expect(hit.path).not.toBe(stub);
+  });
+
+  it.skipIf(process.platform === 'win32')('does not apply WindowsApps alias semantics to a native Unix executable', () => {
+    const fakeApps = path.join(tmpDir, 'Microsoft', 'WindowsApps');
+    fs.mkdirSync(fakeApps, { recursive: true });
+    const exe = path.join(fakeApps, 'vectrail-unix-test');
+    fs.writeFileSync(exe + '.exe', '');
+    expect(listAgentExecutableCandidates({ cmd: 'vectrail-unix-test', extraDirs: [fakeApps] })).toHaveLength(0);
+    fs.writeFileSync(exe, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const candidates = listAgentExecutableCandidates({ cmd: 'vectrail-unix-test', extraDirs: [fakeApps] });
+    expect(candidates.find(c => c.path === exe)?.isAliasStub).toBe(false);
+    expect(resolveAgentExecutable({ cmd: 'vectrail-unix-test', extraDirs: [fakeApps] })?.path).toBe(exe);
   });
 
   it('expands declarative install directories', () => {

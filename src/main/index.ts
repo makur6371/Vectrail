@@ -40,6 +40,7 @@ import {
   clearRecentProjects,
   getAutoSaveEnabled,
   getCloudAiConfig,
+  resolveCloudAsrConfig,
   getMagicAnimated,
   getRecentProjects,
   saveCloudAiConfig,
@@ -77,7 +78,7 @@ import { DjiWirelessImportService } from './plugins/dji-wireless-import/service'
 import { MediaImportService } from './plugins/media-import/service';
 import { HighlightClipperService } from './plugins/highlight-clipper/service';
 import { VoiceDubbingService } from './plugins/voice-dubbing/service';
-import { RembgCutoutRequest, RembgMattingService } from './plugins/rembg-matting/service';
+import { RembgCutoutRequest, RembgMattingService, RembgModel } from './plugins/rembg-matting/service';
 import { AgentConnectorPlugin } from './plugins/agent-connector/service';
 
 if (process.argv.includes('--mcp')) {
@@ -122,6 +123,7 @@ if (process.argv.includes('--mcp')) {
   const dependencyManager = new DependencyManager();
   const agentConnectorPlugin = new AgentConnectorPlugin();
   const agentManager = new AgentSessionManager(store, mcpServer, agentConnectorPlugin);
+  agentConnectorPlugin.setOnDisabled(()=>agentManager.cancelExternalRun());
   agentManager.onEvent((ev) => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('vectrail:agent-event', ev);
@@ -137,7 +139,17 @@ if (process.argv.includes('--mcp')) {
   const highlightClipperPlugin = new HighlightClipperService(store);
   pluginManager.register(highlightClipperPlugin);
   registerHighlightClipperForMcp(highlightClipperPlugin);
-  const voiceDubbingPlugin = new VoiceDubbingService(store);
+  const voiceDubbingPlugin = new VoiceDubbingService(store,async plan=>{
+    if(!mainWindow||mainWindow.isDestroyed()||!mainWindow.isVisible())return false;
+    const recipients=plan.recipients.map(route=>route.recipient+' ('+route.model+')').join('；');
+    const operation=plan.operation==='voiceover'?'生成旁白':plan.operation==='translate'?'翻译字幕':'翻译字幕并合成配音';
+    const choice=await dialog.showMessageBox(mainWindow,{
+      type:'question',buttons:['取消 / Cancel','同意发送并执行 / Authorize'],cancelId:0,defaultId:0,
+      message:operation+'：是否发送文本给云端供应商？',
+      detail:`接收者及模型：${recipients}\n发送的文本约 ${plan.characters} 字符（文稿或字幕；译制时也发送生成的译文）。可能产生付费请求。\n内容预览：${plan.preview}`
+    });
+    return choice.response===1;
+  });
   pluginManager.register(voiceDubbingPlugin);
   registerVoiceDubbingForMcp(voiceDubbingPlugin);
   const rembgPlugin = new RembgMattingService(store);
@@ -847,13 +859,40 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   });
   ipcMain.handle(
     'vectrail:find-highlights',
-    async (_e, assetID: string, options?: { minDuration?: number; maxDuration?: number; maxClips?: number }) => {
+    async (event, assetID: string, options?: { minDuration?: number; maxDuration?: number; maxClips?: number; preferCloud?:boolean }) => {
       if (!pluginManager.isEnabled(highlightClipperPlugin.id)) {
         throw new Error('Highlight Clipper plugin is disabled.');
+      }
+      if(options?.preferCloud===true) {
+        if(!mainWindow||event.sender!==mainWindow.webContents||event.senderFrame!==mainWindow.webContents.mainFrame) throw new Error('Cloud highlights require confirmation in the visible editor.');
+        const cfg=getCloudAiConfig();const projectBefore=store.project;
+        const provider=new URL(cfg.baseUrl).origin;
+        const choice=await dialog.showMessageBox(mainWindow,{type:'question',buttons:['取消 / Cancel','发送转录文本并分析 / Analyze using cloud'],defaultId:0,cancelId:0,message:'Send the asset name and timestamped transcript to the configured cloud AI provider?',detail:`这会向 ${provider}（${cfg.model}）发送素材名称和带时间戳的转录文本，可能产生费用。不会发送视频或音频。`});
+        const latest=getCloudAiConfig();
+        if(store.project!==projectBefore||latest.baseUrl!==cfg.baseUrl||latest.model!==cfg.model)throw new Error('Project or provider changed; confirm the updated request again.');
+        if(choice.response!==1) throw new Error('Cloud highlight request cancelled.');
+        if(!pluginManager.isEnabled(highlightClipperPlugin.id)) throw new Error('Highlight Clipper plugin is disabled.');
       }
       return highlightClipperPlugin.extractHighlightsCloudFirst(assetID, options);
     }
   );
+  ipcMain.handle('vectrail:highlight-transcribe-local', (_e, assetID:string)=>{
+    if(!pluginManager.isEnabled(highlightClipperPlugin.id)) throw new Error('Highlight Clipper plugin is disabled.');
+    return store.transcribeAsset(assetID,'auto',{localOnly:true});
+  });
+  ipcMain.handle('vectrail:highlight-transcribe-cloud', async(event,assetID:string)=>{
+    if(!pluginManager.isEnabled(highlightClipperPlugin.id))throw new Error('Highlight Clipper plugin is disabled.');
+    if(!mainWindow||event.sender!==mainWindow.webContents||event.senderFrame!==mainWindow.webContents.mainFrame)throw new Error('Cloud transcription requires confirmation in the visible editor.');
+    const cfg=getCloudAiConfig(); const projectBefore=store.project;
+    const asr=resolveCloudAsrConfig(cfg);const provider=new URL(asr.baseUrl).origin;
+    const choice=await dialog.showMessageBox(mainWindow,{type:'question',buttons:['取消 / Cancel','发送音频并转写 / Transcribe using cloud'],defaultId:0,cancelId:0,message:'Send selected asset audio to the cloud ASR provider?',detail:`这会向 ${provider}（${asr.model}）发送所选音频，可能产生费用。不执行自动本地模型下载。`});
+    const now=resolveCloudAsrConfig(getCloudAiConfig());
+    if(choice.response!==1)throw new Error('Cloud transcription cancelled.');
+    if(store.project!==projectBefore||now.baseUrl!==asr.baseUrl||now.model!==asr.model)throw new Error('Project or provider changed; confirm again.');
+    if(!pluginManager.isEnabled(highlightClipperPlugin.id))throw new Error('Highlight Clipper plugin is disabled.');
+    return highlightClipperPlugin.transcribeCloud(assetID);
+  });
+  ipcMain.handle('vectrail:highlight-cancel-cloud', ()=>highlightClipperPlugin.cancelCloud());
   ipcMain.handle(
     'vectrail:detect-speech-cuts',
     async (
@@ -861,6 +900,8 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
       options?: { removeSilence?: boolean; removeFillers?: boolean; removeRetakes?: boolean; minGapSec?: number }
     ) => detectSpeechCutsCloudFirst(store.project, store.transcripts, { ...options, preferCloud: true })
   );
+  ipcMain.handle('vectrail:voice-dubbing-status',()=>voiceDubbingPlugin.getStatus());
+  ipcMain.handle('vectrail:voice-dubbing-cancel',()=>voiceDubbingPlugin.cancel());
   ipcMain.handle(
     'vectrail:generate-voiceover',
     async (
@@ -886,7 +927,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     'vectrail:translate-captions',
     async (
       _e,
-      req: { targetLanguage: string; bilingual?: boolean; alsoGenerateDubbing?: boolean; voice?: string }
+      req: { targetLanguage: string; bilingual?: boolean; alsoGenerateDubbing?: boolean; voice?: string;provider?:'openai'|'elevenlabs' }
     ) => {
       if (!pluginManager.isEnabled(voiceDubbingPlugin.id)) {
         throw new Error('Voice Dubbing plugin is disabled.');
@@ -915,6 +956,11 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     }
     return rembgPlugin.installRuntime();
   });
+  ipcMain.handle('vectrail:rembg-prepare-model', (_e, model:RembgModel) => {
+    if (!pluginManager.isEnabled(rembgPlugin.id)) throw new Error('AI Cutout (rembg) plugin is disabled.');
+    return rembgPlugin.prepareModel(model);
+  });
+  ipcMain.handle('vectrail:rembg-cancel', () => rembgPlugin.cancel());
   ipcMain.handle('vectrail:rembg-cutout', (_e, req: RembgCutoutRequest) => {
     if (!pluginManager.isEnabled(rembgPlugin.id)) {
       throw new Error('AI Cutout (rembg) plugin is disabled.');

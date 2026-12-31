@@ -57,6 +57,7 @@ export const RembgModal: React.FC<RembgModalProps> = ({
   const [behindText, setBehindText] = useState('');
   const [busy, setBusy] = useState(false);
   const [installing, setInstalling] = useState(false);
+  const [preparing, setPreparing] = useState(false);
   const [progress, setProgress] = useState<RembgProgressEvent | null>(null);
   const [error, setError] = useState('');
 
@@ -79,6 +80,15 @@ export const RembgModal: React.FC<RembgModalProps> = ({
     }
   };
 
+  const handlePrepare = async () => {
+    setPreparing(true); setError('');
+    try { setStatus(await window.vectrail.rembgPrepareModel(model)); }
+    catch(err) { setError(err instanceof Error ? err.message : String(err)); }
+    finally { setPreparing(false); }
+  };
+  const working = busy || installing || preparing;
+  const modelReady = !!status?.cachedModels.includes(model);
+  const handleClose = () => { if (!working) onClose(); };
   const handleRun = async () => {
     setBusy(true);
     setError('');
@@ -129,7 +139,7 @@ export const RembgModal: React.FC<RembgModalProps> = ({
               {L('AI 智能人像抠图去背 (danielgatis/rembg)', 'AI Portrait & Subject Cutout (rembg)')}
             </span>
           </div>
-          <button onClick={onClose} aria-label={L('关闭抠图窗口', 'Close AI Cutout Dialog')} className="p-1 rounded hover:bg-white/10">
+          <button disabled={working} onClick={handleClose} aria-label={L('关闭抠图窗口', 'Close AI Cutout Dialog')} className="p-1 rounded hover:bg-white/10">
             <X size={15} />
           </button>
         </div>
@@ -149,23 +159,23 @@ export const RembgModal: React.FC<RembgModalProps> = ({
                 <div className="font-medium truncate">
                   {status?.ready
                     ? L('rembg 本地推理引擎已就绪', 'rembg runtime ready')
-                    : L('首次使用需一键配置 rembg 环境（支持 uv 加速）', 'One-click rembg Python setup required')}
+                    : status ? L('首次使用需显式安装 rembg 环境（支持 uv）', 'Install rembg runtime explicitly') : L('正在检查运行环境…','Checking runtime…')}
                 </div>
                 <div className="text-[10.5px] truncate" style={{ color: 'var(--text-dim)' }}>
                   {status?.ready
-                    ? `${L('已缓存模型', 'Cached')}: ${status.cachedModels.length ? status.cachedModels.join(', ') : L('按需首次自动下载', 'auto-downloaded on first run')}`
+                    ? `${L('已缓存模型', 'Cached')}: ${status.cachedModels.length ? status.cachedModels.join(', ') : L('未准备模型，请先下载', 'No model prepared; prepare one explicitly')}`
                     : status?.venvDir ?? ''}
                 </div>
               </div>
             </div>
             {!status?.ready && (
               <button
-                disabled={installing}
+                disabled={working || !status}
                 onClick={() => void handleInstall()}
                 className="px-2.5 py-1 rounded text-[11px] font-semibold shrink-0 disabled:opacity-50"
                 style={{ background: 'var(--accent)', color: '#FFF' }}
               >
-                {installing ? L('安装中…', 'Installing…') : L('一键安装', 'Install')}
+                {installing ? L('安装中…', 'Installing…') : L('下载并安装运行环境', 'Download and install runtime')}
               </button>
             )}
           </div>
@@ -207,6 +217,7 @@ export const RembgModal: React.FC<RembgModalProps> = ({
               </label>
               <select
                 value={model}
+                disabled={working}
                 onChange={(e) => setModel(e.target.value as RembgModel)}
                 className="w-full px-2 py-1.5 rounded text-[11px]"
                 style={{ background: 'var(--panel)', border: '1px solid var(--stroke)', color: 'var(--text)' }}
@@ -217,6 +228,10 @@ export const RembgModal: React.FC<RembgModalProps> = ({
                   </option>
                 ))}
               </select>
+              <div className="mt-1 text-[10.5px]">
+                {modelReady ? L('已缓存；实际推理不会下载','Cached; inference is offline') : L('尚未缓存，下载权重会访问 rembg 上游并占用磁盘','Not cached; preparing contacts rembg upstream and uses disk space')}
+                <button className="vt-btn ml-2 px-2 py-1 rounded" disabled={working || !status?.ready} onClick={()=>void handlePrepare()}>{preparing ? L('准备中…','Preparing…') : modelReady ? L('校验/修复模型（可能重新下载）','Verify / repair (may redownload)') : L('下载/准备所选模型','Prepare selected model')}</button>
+              </div>
             </div>
           </div>
 
@@ -309,7 +324,7 @@ export const RembgModal: React.FC<RembgModalProps> = ({
             </div>
           </div>
 
-          {progress && busy && (
+          {progress && working && (
             <div
               className="p-2.5 rounded-lg space-y-1.5"
               style={{ background: 'var(--panel)', border: '1px solid var(--stroke)' }}
@@ -339,14 +354,14 @@ export const RembgModal: React.FC<RembgModalProps> = ({
           style={{ borderTop: '1px solid var(--stroke)' }}
         >
           <button
-            onClick={onClose}
+            onClick={() => working ? void window.vectrail.rembgCancel() : handleClose()}
             className="px-3 py-1.5 rounded text-[11.5px]"
             style={{ background: 'var(--button)', color: 'var(--text)' }}
           >
-            {L('取消', 'Cancel')}
+            {working ? L('取消作业','Cancel job') : L('取消', 'Cancel')}
           </button>
           <button
-            disabled={busy || (targetMode === 'asset' && !assetId)}
+            disabled={working || !status?.ready || !modelReady || (targetMode === 'asset' && !assetId)}
             onClick={() => void handleRun()}
             className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded text-[11.5px] font-semibold disabled:opacity-45"
             style={{ background: 'var(--accent)', color: '#FFF' }}

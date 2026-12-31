@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import { resolveElectronWorkerBinary } from './electronWorkerRuntime';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -541,15 +542,6 @@ export async function extractFfmpegBinariesFromTarXz(
   }
 }
 
-function findElectronOffscreenBinary(): string | undefined {
-  const exe = process.platform === 'win32' ? 'electron.exe' : 'electron';
-  const candidates = [
-    path.resolve(process.cwd(), 'node_modules', 'electron', 'dist', exe),
-    path.resolve(__dirname, '../../../node_modules/electron/dist', exe),
-  ];
-  return candidates.find((c) => fs.existsSync(c));
-}
-
 export class DependencyManager {
   private activeInstallAbort: AbortController | null = null;
 
@@ -687,7 +679,7 @@ export class DependencyManager {
     const codexCli = findOnPath('codex');
     const claudeCli = findOnPath('claude');
     const threeRuntime = resolveThreeBundlePath();
-    const electronBin = findElectronOffscreenBinary();
+    const electronBin = resolveElectronWorkerBinary();
 
     const items: DependencyCheckItem[] = [
       {

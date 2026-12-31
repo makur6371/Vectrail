@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import { resolveElectronWorkerBinary } from './electronWorkerRuntime';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -85,22 +86,6 @@ function resolveInlineImageSpec(spec: CodeMotionSpec): CodeMotionSpec {
       : 'image/jpeg';
   const b64 = fs.readFileSync(absImg).toString('base64');
   return { ...spec, imageUrl: `data:${mime};base64,${b64}` };
-}
-
-function findElectronBinary(): string | undefined {
-  const candidates: string[] = [];
-  if (process.versions.electron && process.execPath) {
-    candidates.push(process.execPath);
-  }
-  const relativeBinary = process.platform === 'darwin' ? 'Electron.app/Contents/MacOS/Electron' : process.platform === 'win32' ? 'electron.exe' : 'electron';
-  candidates.push(
-    path.resolve(process.cwd(), 'node_modules', 'electron', 'dist', relativeBinary),
-    path.resolve(__dirname, '../../../node_modules/electron/dist', relativeBinary)
-  );
-  for (const c of candidates) {
-    if (fs.existsSync(c)) return c;
-  }
-  return undefined;
 }
 
 function buildElectronOffscreenLoopJs(config: CaptureConfig): string {
@@ -375,7 +360,7 @@ async function runOffscreenCapture(config: CaptureConfig, timeoutMs: number): Pr
     }
   }
   if (!usedInProcess) {
-    const electronBin = findElectronBinary();
+    const electronBin = resolveElectronWorkerBinary();
     if (!electronBin) {
       throw new Error('Electron Chromium runtime not found for Code Motion rendering.');
     }

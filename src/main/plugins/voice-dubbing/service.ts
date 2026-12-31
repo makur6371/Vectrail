@@ -1,13 +1,14 @@
 import fs from 'node:fs';
+import {createHash} from 'node:crypto';
 import path from 'node:path';
 import type { ProjectStore } from '../../state';
 import type { VectrailPlugin } from '../types';
-import { getCacheDir } from '../../engine/ffmpeg';
+import { getCacheDir, probeMediaAsset } from '../../engine/ffmpeg';
 import { getCloudAiConfig, resolveCloudAsrConfig } from '../../settings';
 import { callCloudJsonCompletion } from '../../engine/cloudSpeech';
-import { addTrack, makeClipsForAsset, newId, snapFrame } from '../../../shared/project';
+import { addTrack, cloneProject, makeClipsForAsset, newId, snapFrame } from '../../../shared/project';
 import { buildCaptionBlocks, defaultCaptionStyle } from '../../../shared/captions';
-import type { CaptionFix, TranscriptWord } from '../../../shared/types';
+import type { CaptionFix, TranscriptWord, MediaAsset, Project, Transcript, CloudAiConfig } from '../../../shared/types';
 
 export interface VoiceoverRequest {
   text: string;
@@ -34,6 +35,7 @@ export interface CaptionTranslationRequest {
   bilingual?: boolean;
   alsoGenerateDubbing?: boolean;
   voice?: string;
+  provider?: 'openai'|'elevenlabs';
 }
 
 export interface CaptionTranslationResult {
@@ -63,242 +65,191 @@ function estimateWordsFromText(text: string, duration: number): TranscriptWord[]
   });
 }
 
+export type VoiceRouteId='openai'|'elevenlabs'|'translation';
+export interface VoiceRouteStatus {id:VoiceRouteId; configured:boolean; verified:boolean; recipient?:string; model?:string}
+export interface VoiceDubbingStatus {routes:VoiceRouteStatus[]; active:boolean; busy:boolean;preferredProvider:'openai'|'elevenlabs'}
+export interface VoiceConsentPlan {operation:'voiceover'|'translate'|'translate_and_dub'; recipients:Array<{recipient:string;model:string}>; characters:number; preview:string}
+export type VoiceCloudAuthorizer=(plan:VoiceConsentPlan)=>Promise<boolean>;
+interface VoiceRoute {id:VoiceRouteId;endpoint:string;apiKey:string;model:string;recipient:string}
+interface PreparedVoice {asset:MediaAsset; transcript:Transcript; filePath:string; tempPath:string; provider:'openai'|'elevenlabs'}
+function recipient(endpoint:string):string { const parsed=new URL(endpoint);if(!['https:','http:'].includes(parsed.protocol)||parsed.username||parsed.password)throw new Error('Invalid provider URL');return parsed.origin; }
+function configFingerprint(cfg:CloudAiConfig):string {return createHash('sha256').update(JSON.stringify(cfg)).digest('hex')}
+function getRoute(cfg:CloudAiConfig,id:VoiceRouteId,model?:string):VoiceRoute {
+  const asr=resolveCloudAsrConfig(cfg);
+  let endpoint:string,apiKey:string,selectedModel:string;
+  if(id==='elevenlabs'){
+    // Never send an unrelated general/OpenAI key to ElevenLabs.
+    if(cfg.asrProvider!=='elevenlabs'||!cfg.asrApiKey?.trim())throw new Error('Configure a dedicated ElevenLabs API key and provider in Audio & Subtitles settings.');
+    endpoint=asr.baseUrl.replace(/\/+$/,'');apiKey=cfg.asrApiKey.trim();selectedModel=model||'eleven_multilingual_v2';
+  }else{
+    endpoint=cfg.baseUrl.replace(/\/+$/,'');
+    apiKey=cfg.apiKey.trim()||((id==='openai'&&asr.provider==='openai'&&asr.baseUrl.replace(/\/+$/,'')===endpoint)?asr.apiKey.trim():'');
+    selectedModel=id==='translation'?(cfg.model||'gpt-4o-mini'):(model||'tts-1');
+    if(!apiKey)throw new Error('Configure the Cloud AI provider API key for this capability.');
+  }
+  return {id,endpoint,apiKey,model:selectedModel,recipient:recipient(endpoint)};
+}
+
 export class VoiceDubbingService implements VectrailPlugin {
   readonly id = 'voice-clone-dubbing';
   readonly name = 'AI Voiceover & Multi-Language Dubbing';
   readonly nameZh = 'AI 云端配音与多语种译制';
   readonly version = '0.1.0';
-  readonly description = 'Cloud-first TTS voiceover synthesis, multi-language caption translation, and auto-ducked dubbing.';
-  readonly descriptionZh = '基于云端 TTS 与大模型，一键生成旁白配音、多语种双语字幕翻译与自动避让配音音轨。';
+  readonly description = 'Cloud TTS narration and caption translation; explicit consent required.';
+  readonly descriptionZh = '基于云端 TTS 和语言模型生成旁白及翻译字幕，每次外发都需明确批准。';
   readonly defaultEnabled = true;
-
+  readonly permissions=['send-text-to-configured-provider','paid-inference'];
   private active = false;
-
-  constructor(private readonly store: ProjectStore) {}
-
-  init(): void {
-    this.active = true;
+  private job?:{controller:AbortController;done?:Promise<unknown>};
+  private verified=new Map<VoiceRouteId,string>();
+  constructor(private readonly store:ProjectStore,private readonly authorize?:VoiceCloudAuthorizer){}
+  init():void{this.active=true;}
+  async dispose():Promise<void>{this.active=false;this.cancel();await this.job?.done?.catch(()=>{});}
+  cancel():boolean{if(!this.job)return false;this.job.controller.abort();return true;}
+  isActive():boolean{return this.active;}
+  getStatus():VoiceDubbingStatus{
+    const cfg=getCloudAiConfig();const fingerprint=configFingerprint(cfg);
+    return {active:this.active,busy:Boolean(this.job),preferredProvider:cfg.asrProvider==='elevenlabs'?'elevenlabs':'openai',routes:(['openai','elevenlabs','translation'] as const).map(id=>{
+      try{const route=getRoute(cfg,id);return {id,configured:true,verified:this.verified.get(id)===fingerprint+'|'+route.model,recipient:route.recipient,model:route.model};}
+      catch{return {id,configured:false,verified:false};}
+    })};
   }
-
-  dispose(): void {
-    this.active = false;
+  getHealth():{healthy:boolean;error?:string;state:'needs_configuration'|'unverified'|'ready'|'busy'}{
+    const status=this.getStatus();
+    if(status.busy)return {healthy:true,state:'busy'};
+    if(!status.routes.some(r=>r.configured))return {healthy:false,state:'needs_configuration',error:'Configure Cloud AI API Key or dedicated ElevenLabs provider in Settings.'};
+    return {healthy:true,state:status.routes.some(r=>r.verified)?'ready':'unverified'};
   }
-
-  getHealth(): { healthy: boolean; error?: string } {
-    const cfg = getCloudAiConfig();
-    const asr = resolveCloudAsrConfig(cfg);
-    if (!asr.apiKey && !cfg.apiKey.trim()) {
-      return { healthy: true, error: 'Configure Cloud AI API Key in Settings to synthesize voiceovers.' };
-    }
-    return { healthy: true };
+  private async runJob<T>(action:(signal:AbortSignal)=>Promise<T>):Promise<T>{
+    if(!this.authorize)throw new Error('Cloud voice tools require explicit user confirmation in the Vectrail Desktop. Headless requests cannot authorize paid text forwarding.');
+    if(!this.active)throw new Error('Voice Dubbing plugin is disabled.');
+    if(this.store.isDraft)throw new Error('Cloud voice tools cannot forward data from an unapproved Agent draft.');
+    if(this.job)throw new Error('A voice dubbing job is already running.');
+    const job={controller:new AbortController(),done:undefined as Promise<unknown>|undefined};
+    this.job=job;const task=Promise.resolve().then(()=>action(job.controller.signal));job.done=task;
+    try{return await task;}catch(err){if(job.controller.signal.aborted)throw new Error('Voice dubbing cancelled.');throw err;}
+    finally{if(this.job===job)this.job=undefined;}
   }
-
-  isActive(): boolean {
-    return this.active;
+  private async approve(operation:VoiceConsentPlan['operation'],routes:VoiceRoute[],text:string,signal:AbortSignal):Promise<void>{
+    signal.throwIfAborted();
+    const plan={operation,recipients:routes.map(({recipient,model})=>({recipient,model})),characters:text.length,preview:text.slice(0,180)};
+    let abort!:()=>void;
+    const cancelled=new Promise<never>((_resolve,reject)=>{abort=()=>reject(new Error('Cancelled'));signal.addEventListener('abort',abort,{once:true});});
+    try{if(!(await Promise.race([this.authorize!(plan),cancelled])))throw new Error('Cloud voice request declined.');signal.throwIfAborted();}
+    finally{signal.removeEventListener('abort',abort);}
   }
-
-  async synthesizeSpeechAudio(req: VoiceoverRequest): Promise<{ buffer: Buffer; provider: 'openai' | 'elevenlabs' }> {
-    const text = req.text.trim();
-    if (!text) throw new Error('Voiceover text cannot be empty.');
-
-    const cfg = getCloudAiConfig();
-    const asr = resolveCloudAsrConfig(cfg);
-    const provider = req.provider ?? (asr.provider === 'elevenlabs' ? 'elevenlabs' : 'openai');
-
-    if (provider === 'elevenlabs') {
-      const apiKey = (cfg.asrProvider === 'elevenlabs' ? asr.apiKey : cfg.asrApiKey || cfg.apiKey).trim();
-      if (!apiKey) throw new Error('Configure your ElevenLabs / Cloud AI API Key in Settings first.');
-      const baseUrl = (cfg.asrProvider === 'elevenlabs' ? asr.baseUrl : 'https://api.elevenlabs.io').replace(/\/+$/, '');
-      const voiceId = (req.voice || '21m00Tcm4TlvDq8ikWAM').trim();
-      const res = await fetch(`${baseUrl}/v1/text-to-speech/${encodeURIComponent(voiceId)}`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'xi-api-key': apiKey,
-          Accept: 'audio/mpeg',
-        },
-        body: JSON.stringify({
-          text,
-          model_id: req.model || 'eleven_multilingual_v2',
-        }),
-        signal: AbortSignal.timeout(120000),
-      });
-      if (!res.ok) {
-        throw new Error(`ElevenLabs TTS HTTP ${res.status}: ${await res.text()}`);
-      }
-      return { buffer: Buffer.from(await res.arrayBuffer()), provider: 'elevenlabs' };
-    }
-
-    const apiKey = (cfg.apiKey || asr.apiKey).trim();
-    if (!apiKey) throw new Error('Configure your Cloud AI API Key in Settings first.');
-    const baseUrl = cfg.baseUrl.replace(/\/+$/, '');
-    const res = await fetch(`${baseUrl}/audio/speech`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model: req.model || 'tts-1',
-        input: text,
-        voice: req.voice || 'nova',
-        speed: Math.min(4, Math.max(0.25, req.speed ?? 1)),
-        response_format: 'mp3',
-      }),
-      signal: AbortSignal.timeout(120000),
-    });
-    if (!res.ok) {
-      throw new Error(`Cloud TTS HTTP ${res.status}: ${await res.text()}`);
-    }
-    return { buffer: Buffer.from(await res.arrayBuffer()), provider: 'openai' };
-  }
-
-  async generateVoiceover(req: VoiceoverRequest): Promise<VoiceoverResult> {
-    const { buffer, provider } = await this.synthesizeSpeechAudio(req);
-    const dir = getCacheDir('Voiceovers');
-    fs.mkdirSync(dir, { recursive: true });
-    const filePath = path.join(dir, `vo-${newId().slice(0, 8)}.mp3`);
-    fs.writeFileSync(filePath, buffer);
-
-    const imported = await this.store.importFiles([filePath]);
-    const asset = imported[0] ?? this.store.project.assets.find((a) => a.path === filePath);
-    if (!asset) throw new Error('Failed to import synthesized voiceover audio.');
-
-    const words = estimateWordsFromText(req.text, asset.duration);
-    if (words.length) {
-      this.store.transcripts[asset.id] = { duration: asset.duration, words };
-    }
-
-    let insertedClipId = '';
-    let targetTrackId = 'A1';
-    this.store.mutate((p) => {
-      const requestedTrack = req.trackName?.trim();
-      if (requestedTrack) {
-        const found = p.audioTracks.find(
-          (t, idx) => t.id === requestedTrack || `A${idx + 1}` === requestedTrack.toUpperCase()
-        );
-        targetTrackId = found ? found.id : addTrack(p, 'audio').id;
-      } else {
-        const a1HasClips = p.clips.some((c) => c.trackID === (p.audioTracks[0]?.id ?? 'A1'));
-        if (a1HasClips) {
-          targetTrackId = p.audioTracks[1]?.id ?? addTrack(p, 'audio').id;
-        } else {
-          targetTrackId = p.audioTracks[0]?.id ?? addTrack(p, 'audio').id;
-        }
-      }
-
-      const startAt = req.start !== undefined ? Math.max(0, snapFrame(req.start, p.fps)) : snapFrame(this.store.playhead, p.fps);
-      const created = makeClipsForAsset(p, asset, startAt, p.videoTracks[0]?.id ?? 'V1', targetTrackId);
-      for (const c of created) {
-        c.captioned = true;
-        c.fadeIn = Math.min(0.03, c.duration * 0.2);
-        c.fadeOut = Math.min(0.03, c.duration * 0.2);
-        p.clips.push(c);
-        insertedClipId = c.id;
-      }
-      if (!p.captions) {
-        p.captions = defaultCaptionStyle();
-      }
-      if (req.duckMusic !== false) {
-        for (const tr of p.audioTracks) {
-          if (tr.id !== targetTrackId && p.clips.some((c) => c.trackID === tr.id && !c.linkID)) {
-            tr.duckUnder = targetTrackId;
-            tr.duckDB = tr.duckDB ?? -10;
-          }
-        }
-      }
-    });
-
-    return {
-      assetID: asset.id,
-      clipID: insertedClipId,
-      trackID: targetTrackId,
-      filePath,
-      duration: Math.round(asset.duration * 1000) / 1000,
-      provider,
+  private baseline(){
+    const original=this.store.project,signature=JSON.stringify(original),filePath=this.store.filePath,playhead=this.store.playhead,cfg=getCloudAiConfig(),fingerprint=configFingerprint(cfg);
+    const assertCurrent=(signal:AbortSignal)=>{
+      signal.throwIfAborted();
+      if(!this.active||this.store.project!==original||this.store.filePath!==filePath||JSON.stringify(this.store.project)!==signature)throw new Error('Project changed or plugin stopped. No result applied.');
+      if(configFingerprint(getCloudAiConfig())!==fingerprint)throw new Error('Provider configuration changed; confirm the new request again.');
     };
+    return {original,playhead,cfg,fingerprint,assertCurrent};
   }
-
-  async translateProjectCaptions(req: CaptionTranslationRequest): Promise<CaptionTranslationResult> {
-    const targetLanguage = req.targetLanguage.trim();
-    if (!targetLanguage) throw new Error('targetLanguage is required.');
-
-    const blocks = buildCaptionBlocks(this.store.project, this.store.transcripts);
-    if (!blocks.length) {
-      throw new Error('No caption blocks found. Transcribe speech media and enable Captions first.');
+  private chooseTts(cfg:CloudAiConfig,req:VoiceoverRequest):VoiceRoute{
+    return getRoute(cfg,req.provider??(cfg.asrProvider==='elevenlabs'?'elevenlabs':'openai'),req.model);
+  }
+  private async synthesizeSpeechAudio(req:VoiceoverRequest,route:VoiceRoute,signal:AbortSignal):Promise<Buffer>{
+    const text=req.text.trim();if(!text)throw new Error('Voiceover text cannot be empty.');
+    signal.throwIfAborted();
+    const timeout=AbortSignal.any([signal,AbortSignal.timeout(120000)]);
+    const res=route.id==='elevenlabs'?
+      await fetch(`${route.endpoint}/v1/text-to-speech/${encodeURIComponent((req.voice||'21m00Tcm4TlvDq8ikWAM').trim())}`,{
+        method:'POST',headers:{'Content-Type':'application/json','xi-api-key':route.apiKey,Accept:'audio/mpeg'},
+        body:JSON.stringify({text,model_id:route.model}),signal:timeout})
+      :await fetch(`${route.endpoint}/audio/speech`,{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${route.apiKey}`},
+        body:JSON.stringify({model:route.model,input:text,voice:req.voice||'nova',speed:Math.min(4,Math.max(.25,req.speed??1)),response_format:'mp3'}),signal:timeout});
+    if(!res.ok)throw new Error(`Cloud TTS HTTP ${res.status}`);
+    const buffer=Buffer.from(await res.arrayBuffer());signal.throwIfAborted();
+    if(!buffer.length)throw new Error('Cloud TTS returned no audio.');
+    return buffer;
+  }
+  private async prepareVoice(req:VoiceoverRequest,route:VoiceRoute,signal:AbortSignal):Promise<PreparedVoice>{
+    const buffer=await this.synthesizeSpeechAudio(req,route,signal);signal.throwIfAborted();
+    const dir=getCacheDir('Voiceovers');fs.mkdirSync(dir,{recursive:true});
+    const filePath=path.join(dir,`vo-${newId()}.mp3`),tempPath=path.join(dir,`.${newId()}.tmp.mp3`);
+    try{
+      fs.writeFileSync(tempPath,buffer,{flag:'wx'});
+      const asset=await probeMediaAsset(tempPath);signal.throwIfAborted();
+      if(asset.kind!=='audio'||!Number.isFinite(asset.duration)||asset.duration<=0)throw new Error('TTS response was not valid playable audio.');
+      asset.path=filePath;asset.name=path.basename(filePath);delete asset.playablePath;
+      return {asset,transcript:{duration:asset.duration,words:estimateWordsFromText(req.text,asset.duration)},filePath,tempPath,provider:route.id as 'openai'|'elevenlabs'};
+    }catch(err){fs.rmSync(tempPath,{force:true});throw err;}
+  }
+  private placeVoice(p:Project,prepared:PreparedVoice,req:VoiceoverRequest,playhead:number):VoiceoverResult{
+    const {asset,filePath,provider}=prepared;p.assets.push(asset);
+    let insertedClipId='',targetTrackId='A1';
+    const requestedTrack=req.trackName?.trim();
+    if(requestedTrack){
+      const found=p.audioTracks.find((t,idx)=>t.id===requestedTrack||`A${idx+1}`===requestedTrack.toUpperCase());
+      targetTrackId=found?found.id:addTrack(p,'audio').id;
+    }else{
+      const a1HasClips=p.clips.some(c=>c.trackID===(p.audioTracks[0]?.id??'A1'));
+      targetTrackId=a1HasClips?(p.audioTracks[1]?.id??addTrack(p,'audio').id):(p.audioTracks[0]?.id??addTrack(p,'audio').id);
     }
-
-    const payload = blocks.map((b, idx) => ({
-      idx,
-      text: b.words.map((w) => w.text).join(' ').trim(),
-    }));
-    const translated = await callCloudJsonCompletion<{
-      items?: Array<{ idx?: number; translation?: string }>;
-    }>(
-      `You translate video caption lines naturally into ${targetLanguage} keeping concise subtitle rhythm. Return strict JSON {"items":[{"idx":number,"translation":string}]}.`,
-      JSON.stringify(payload)
-    );
-
-    const byIdx = new Map<number, string>();
-    for (const item of translated.items ?? []) {
-      if (typeof item.idx === 'number' && typeof item.translation === 'string' && item.translation.trim()) {
-        byIdx.set(item.idx, item.translation.trim());
-      }
+    const startAt=req.start!==undefined?Math.max(0,snapFrame(req.start,p.fps)):snapFrame(playhead,p.fps);
+    for(const c of makeClipsForAsset(p,asset,startAt,p.videoTracks[0]?.id??'V1',targetTrackId)){
+      c.captioned=true;c.fadeIn=Math.min(.03,c.duration*.2);c.fadeOut=Math.min(.03,c.duration*.2);p.clips.push(c);insertedClipId=c.id;
     }
-
-    const bilingual = Boolean(req.bilingual);
-    const translatedLines: string[] = [];
-
-    this.store.mutate((p) => {
-      p.captions = p.captions ? { ...p.captions, hidden: false } : defaultCaptionStyle();
-      p.captionFixes = { ...(p.captionFixes ?? {}) };
-
-      for (let i = 0; i < blocks.length; i++) {
-        const blk = blocks[i];
-        const trText = byIdx.get(i);
-        if (!trText) continue;
-        translatedLines.push(trText);
-
-        const origText = blk.words.map((w) => w.text).join(' ').trim();
-        const finalText = bilingual ? `${origText}\n${trText}` : trText;
-        const existing = [...(p.captionFixes[blk.assetID] ?? [])];
-        const allStarts = blk.words.flatMap((w) => (w.covers?.length ? w.covers : [w.source]));
-        if (!allStarts.length) continue;
-
-        const upsertFix = (fix: CaptionFix) => {
-          const idx = existing.findIndex((x) => Math.abs(x.start - fix.start) < 0.0005);
-          if (idx >= 0) existing[idx] = fix;
-          else existing.push(fix);
-        };
-
-        upsertFix({ start: allStarts[0], text: finalText, merged: false });
-        for (let k = 1; k < allStarts.length; k++) {
-          upsertFix({ start: allStarts[k], merged: true });
-        }
-        p.captionFixes[blk.assetID] = existing;
-      }
+    if(!insertedClipId)throw new Error('Could not place voiceover.');
+    if(!p.captions)p.captions=defaultCaptionStyle();
+    if(req.duckMusic!==false)for(const tr of p.audioTracks)if(tr.id!==targetTrackId&&p.clips.some(c=>c.trackID===tr.id&&!c.linkID)){tr.duckUnder=targetTrackId;tr.duckDB=tr.duckDB??-10;}
+    return {assetID:asset.id,clipID:insertedClipId,trackID:targetTrackId,filePath,duration:Math.round(asset.duration*1000)/1000,provider};
+  }
+  private commit(next:Project,prepared?:PreparedVoice){
+    // No asynchronous boundary between validation, promotion and single undoable commit.
+    if(prepared){fs.renameSync(prepared.tempPath,prepared.filePath);this.store.transcripts[prepared.asset.id]=prepared.transcript;}
+    try{this.store.replaceProject(next,true,{actor:'Voice Dubbing',role:'User',label:'Cloud voice & captions'});}
+    catch(err){if(prepared){delete this.store.transcripts[prepared.asset.id];fs.rmSync(prepared.filePath,{force:true});}throw err;}
+    if(prepared)void this.store.warmAsset(prepared.asset).catch(()=>{});
+  }
+  async generateVoiceover(req:VoiceoverRequest):Promise<VoiceoverResult>{
+    return this.runJob(async signal=>{
+      const base=this.baseline();const route=this.chooseTts(base.cfg,req);
+      await this.approve('voiceover',[route],req.text,signal);base.assertCurrent(signal);
+      let prepared:PreparedVoice|undefined;
+      try{
+        prepared=await this.prepareVoice(req,route,signal);base.assertCurrent(signal);
+        const next=cloneProject(base.original);const result=this.placeVoice(next,prepared,req,base.playhead);
+        this.commit(next,prepared);this.verified.set(route.id,base.fingerprint+'|'+route.model);return result;
+      }finally{if(prepared)fs.rmSync(prepared.tempPath,{force:true});}
     });
-
-    const translatedText = translatedLines.join(' ');
-    let dubbing: VoiceoverResult | undefined;
-    if (req.alsoGenerateDubbing && translatedText.trim()) {
-      const firstStart = blocks[0]?.start ?? 0;
-      const dubTrackId = this.store.project.audioTracks[1]?.id ?? 'A2';
-      dubbing = await this.generateVoiceover({
-        text: translatedText,
-        voice: req.voice,
-        start: firstStart,
-        trackName: dubTrackId,
-        duckMusic: true,
-      });
-    }
-
-    return {
-      blocksTranslated: translatedLines.length,
-      targetLanguage,
-      bilingual,
-      translatedText,
-      ...(dubbing ? { dubbing } : {}),
-    };
+  }
+  async translateProjectCaptions(req:CaptionTranslationRequest):Promise<CaptionTranslationResult>{
+    return this.runJob(async signal=>{
+      const targetLanguage=req.targetLanguage.trim();if(!targetLanguage)throw new Error('targetLanguage is required.');
+      const base=this.baseline();const route=getRoute(base.cfg,'translation');
+      const blocks=buildCaptionBlocks(base.original,this.store.transcripts);if(!blocks.length)throw new Error('No caption blocks found. Transcribe speech media and enable Captions first.');
+      const payload=blocks.map((b,idx)=>({idx,text:b.words.map(w=>w.text).join(' ').trim()}));
+      const signature=JSON.stringify(payload),blockSignature=JSON.stringify(blocks);
+      const checkCaptions=()=>{base.assertCurrent(signal);const current=buildCaptionBlocks(this.store.project,this.store.transcripts);if(JSON.stringify(current)!==blockSignature)throw new Error('Captions changed; no result applied.');};
+      const ttsReq:VoiceoverRequest={text:'',provider:req.provider,voice:req.voice,start:blocks[0]?.start??0,trackName:base.original.audioTracks[1]?.id??'A2',duckMusic:true};
+      const ttsRoute=req.alsoGenerateDubbing?this.chooseTts(base.cfg,ttsReq):undefined;
+      await this.approve(ttsRoute?'translate_and_dub':'translate',ttsRoute?[route,ttsRoute]:[route],signature,signal);checkCaptions();
+      const translated=await callCloudJsonCompletion<{items?:Array<{idx?:number;translation?:string}>}>(
+        `You translate video caption lines naturally into ${targetLanguage} keeping concise subtitle rhythm. Return strict JSON {"items":[{"idx":number,"translation":string}]}.`,
+        signature,60000,signal,base.cfg);
+      checkCaptions();
+      const byIdx=new Map<number,string>();for(const item of translated.items??[])if(Number.isInteger(item.idx)&&typeof item.translation==='string'&&item.translation.trim())byIdx.set(item.idx!,item.translation.trim());
+      // A partial response is not a successful bilingual/dubbing transaction.
+      if(payload.some(item=>!byIdx.has(item.idx)))throw new Error('Provider returned incomplete caption translations. Retry; no changes saved.');
+      const next=cloneProject(base.original),bilingual=Boolean(req.bilingual);const translatedLines:string[]=[];
+      next.captions=next.captions?{...next.captions,hidden:false}:defaultCaptionStyle();next.captionFixes={...(next.captionFixes??{})};
+      for(let i=0;i<blocks.length;i++){
+        const blk=blocks[i],trText=byIdx.get(i)!;translatedLines.push(trText);
+        const original=blk.words.map(w=>w.text).join(' ').trim(),finalText=bilingual?`${original}\n${trText}`:trText;
+        const existing=[...(next.captionFixes[blk.assetID]??[])],starts=blk.words.flatMap(w=>w.covers?.length?w.covers:[w.source]);
+        if(!starts.length)continue;
+        const upsert=(fix:CaptionFix)=>{const index=existing.findIndex(x=>Math.abs(x.start-fix.start)<.0005);if(index>=0)existing[index]=fix;else existing.push(fix);};
+        upsert({start:starts[0],text:finalText,merged:false});for(let k=1;k<starts.length;k++)upsert({start:starts[k],merged:true});next.captionFixes[blk.assetID]=existing;
+      }
+      const translatedText=translatedLines.join(' ');let prepared:PreparedVoice|undefined,dubbing:VoiceoverResult|undefined;
+      try{
+        if(ttsRoute){ttsReq.text=translatedText;prepared=await this.prepareVoice(ttsReq,ttsRoute,signal);checkCaptions();dubbing=this.placeVoice(next,prepared,ttsReq,base.playhead);}
+        checkCaptions();this.commit(next,prepared);this.verified.set('translation',base.fingerprint+'|'+route.model);if(ttsRoute)this.verified.set(ttsRoute.id,base.fingerprint+'|'+ttsRoute.model);
+        return {blocksTranslated:translatedLines.length,targetLanguage,bilingual,translatedText,...(dubbing?{dubbing}:{})};
+      }finally{if(prepared)fs.rmSync(prepared.tempPath,{force:true});}
+    });
   }
 }

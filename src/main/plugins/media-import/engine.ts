@@ -431,29 +431,30 @@ function bugPkUrl(url: string, endpoint: string): string {
   return `https://api.bugpk.com/api/${endpoint}?url=${encodeURIComponent(url)}`;
 }
 
-async function requestJson(url: string): Promise<unknown> {
+async function requestJson(url: string, signal?:AbortSignal): Promise<unknown> {
   for (let attempt = 0; attempt < 3; attempt++) {
+    signal?.throwIfAborted();
     try {
       const response = await fetch(url, {
-        signal: AbortSignal.timeout(45000),
+        signal: signal ? AbortSignal.any([signal,AbortSignal.timeout(45000)]) : AbortSignal.timeout(45000),
         headers: { Accept: 'application/json', 'User-Agent': 'Vectrail/1.3.0' },
       });
       if (!response.ok) throw new Error(`BugPk HTTP ${response.status}`);
       return (await response.json()) as unknown;
     } catch (err) {
-      if (attempt === 2) throw err;
+      if (attempt === 2 || signal?.aborted) throw err;
       await new Promise((resolve) => setTimeout(resolve, 1000 * (attempt + 1)));
     }
   }
   throw new Error('BugPk request failed');
 }
 
-export async function resolveBugPkMedia(url: string): Promise<VideoImportMedia> {
+export async function resolveBugPkMedia(url: string, signal?:AbortSignal): Promise<VideoImportMedia> {
   const platform = detectPlatform(url);
   const endpoint =
     BUGPK_ENDPOINTS.find(([candidate]) => candidate === platform)?.[1] ??
     BUGPK_ENDPOINTS.at(-1)![1];
-  const payload = (await requestJson(bugPkUrl(url, endpoint))) as {
+  const payload = (await requestJson(bugPkUrl(url, endpoint),signal)) as {
     code?: number;
     msg?: string;
     data?: {

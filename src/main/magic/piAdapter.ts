@@ -16,20 +16,7 @@ export interface PiAdapterOptions {
   projectRoot?: string;
 }
 
-interface PiEvent {
-  type?: string;
-  id?: string;
-  message?: {
-    role?: string;
-    stopReason?: string;
-    errorMessage?: string;
-    provider?: string;
-    model?: string;
-    content?: Array<{ type?: string; text?: string; name?: string }>;
-  };
-  messages?: Array<{ role?: string; content?: Array<{ type?: string; text?: string; name?: string }> }>;
-  aborted?: boolean;
-}
+import { PiTurnEvents } from './piEvents';
 
 // Real multi-turn adapter for Pi (`pi --mode json -p`).
 //
@@ -148,32 +135,23 @@ export class PiCliAdapter implements CliRuntimeAdapter {
       });
 
       let stdoutBuf = '';
-      let stderr = '';
-      let resolvedSessionId = req.externalSessionId;
-      let resolvedModel = req.model;
-      let assistantText = '';
-      let toolCount = 0;
-      let lastError = '';
-      // Pi emits one `turn_end` per assistant turn. A turn that ends with
-      // "toolUse" is INTERMEDIATE - Pi executes the tool and keeps going, so
-      // only the FINAL turn decides whether the run failed.
-      let finalStopReason = '';
+      // The child may print the full command/config to stderr. Do not echo it into chat.
+      // Structured Pi error events retain useful provider errors.
+      proc.stderr?.resume();
+      const events = new PiTurnEvents(req.callbacks, req.externalSessionId, req.model);
       let settled = false;
 
       const finish = (res: AdapterTurnResult) => {
         if (settled) return;
         settled = true;
+        events.finishPendingTools(Boolean(res.cancelled));
         req.signal.removeEventListener('abort', onAbort);
         resolve(res);
       };
 
       const onAbort = () => {
-        try {
-          proc.kill();
-        } catch {
-          // ignore
-        }
-        finish({ ok: false, cancelled: true, externalSessionId: resolvedSessionId, resolvedModel, summary: 'Stopped.' });
+        try { proc.kill(); } catch { /* ignore */ }
+        finish({ ok: false, cancelled: true, externalSessionId: events.resolvedSessionId, resolvedModel: events.resolvedModel, summary: 'Stopped.' });
       };
 
       if (req.signal.aborted) {
@@ -182,40 +160,7 @@ export class PiCliAdapter implements CliRuntimeAdapter {
       }
       req.signal.addEventListener('abort', onAbort, { once: true });
 
-      const handle = (line: string) => {
-        let ev: PiEvent;
-        try {
-          ev = JSON.parse(line) as PiEvent;
-        } catch {
-          return;
-        }
-        if (ev.type === 'session' && typeof ev.id === 'string' && ev.id) {
-          resolvedSessionId = ev.id;
-          req.callbacks.onExternalSessionId(ev.id);
-        }
-        if (ev.message?.model) {
-          resolvedModel = `${ev.message.provider ?? ''}/${ev.message.model}`;
-        }
-        const content = ev.message?.content ?? ev.messages?.flatMap((m) => m.content ?? []) ?? [];
-        for (const part of content) {
-          if (part?.type === 'text' && typeof part.text === 'string' && part.text) {
-            assistantText += part.text;
-            req.callbacks.onAssistantDelta(part.text);
-          } else if (part?.type && part.type !== 'text') {
-            toolCount += 1;
-            req.callbacks.onToolEvent?.({
-              id: `pi-${toolCount}`,
-              toolName: part.name || part.type,
-              status: 'running',
-            });
-          }
-        }
-        if (ev.type === 'turn_end') {
-          finalStopReason = ev.message?.stopReason ?? finalStopReason;
-          if (ev.message?.errorMessage) lastError = ev.message.errorMessage;
-        }
-        if (ev.type === 'agent_settled' && ev.aborted) lastError = lastError || 'Pi aborted the turn.';
-      };
+      const handle = (line: string) => { if (!settled) events.acceptLine(line); };
 
       proc.stdout?.setEncoding('utf8');
       proc.stdout?.on('data', (chunk: string) => {
@@ -228,50 +173,46 @@ export class PiCliAdapter implements CliRuntimeAdapter {
           idx = stdoutBuf.indexOf('\n');
         }
       });
-      proc.stderr?.setEncoding('utf8');
-      proc.stderr?.on('data', (chunk: string) => {
-        stderr += chunk;
-      });
 
       proc.on('error', (err) => {
         finish({
           ok: false,
-          externalSessionId: resolvedSessionId,
-          resolvedModel,
+          externalSessionId: events.resolvedSessionId,
+          resolvedModel: events.resolvedModel,
           summary: 'Pi failed to start.',
           error: err.message,
         });
       });
       proc.on('close', (code) => {
         if (stdoutBuf.trim()) handle(stdoutBuf.trim());
-        // "toolUse" is an intermediate stop reason, not a failure.
-        const failedByReason =
-          finalStopReason && finalStopReason !== 'stop' && finalStopReason !== 'toolUse';
-        if (lastError || failedByReason) {
+        if (settled) return;
+        // Tool use is intermediate; the completed run must reach a final stop.
+        const failedByReason = events.finalStopReason && events.finalStopReason !== 'stop';
+        if (events.lastError || failedByReason) {
           finish({
             ok: false,
-            externalSessionId: resolvedSessionId,
-            resolvedModel,
+            externalSessionId: events.resolvedSessionId,
+            resolvedModel: events.resolvedModel,
             summary: 'Pi reported an error.',
-            error: lastError || `Pi stopped with "${finalStopReason}"`,
+            error: events.lastError || `Pi stopped with "${events.finalStopReason}"`,
           });
           return;
         }
         if (code !== 0) {
           finish({
             ok: false,
-            externalSessionId: resolvedSessionId,
-            resolvedModel,
+            externalSessionId: events.resolvedSessionId,
+            resolvedModel: events.resolvedModel,
             summary: `Pi exited with code ${code}.`,
-            error: (stderr || '').trim().slice(-600) || `Pi exited with code ${code}.`,
+            error: `Pi exited with code ${code}. Inspect the Pi runtime's session diagnostics, or retry after checking its configuration.`,
           });
           return;
         }
         finish({
           ok: true,
-          externalSessionId: resolvedSessionId,
-          resolvedModel,
-          summary: assistantText.trim().slice(0, 400) || 'Pi completed the turn.',
+          externalSessionId: events.resolvedSessionId,
+          resolvedModel: events.resolvedModel,
+          summary: events.assistantText.trim().slice(0, 400) || 'Pi completed the turn.',
         });
       });
     });

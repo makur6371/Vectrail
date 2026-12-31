@@ -1,3 +1,5 @@
+export type PluginLifecycleState = 'disabled' | 'unverified' | 'needs_dependency' | 'needs_configuration' | 'ready' | 'error' | 'unsupported' | 'busy';
+
 export interface PluginSummary {
   id: string;
   name: string;
@@ -7,6 +9,7 @@ export interface PluginSummary {
   descriptionZh: string;
   enabled: boolean;
   healthy: boolean;
+  state?: PluginLifecycleState;
   error?: string;
   /** Recommended on first run (not forced). */
   recommended?: boolean;

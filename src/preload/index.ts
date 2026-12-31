@@ -55,12 +55,14 @@ import type { FfmpegStatus } from '../main/engine/ffmpeg';
 import type { MagicBackend } from '../main/magic/agentConnect';
 import type { HighlightClipSuggestion } from '../main/plugins/highlight-clipper/service';
 import type {
+  RembgModel,
   RembgCutoutRequest,
   RembgCutoutResult,
   RembgProgressEvent,
   RembgRuntimeStatus,
 } from '../main/plugins/rembg-matting/service';
 import type {
+  VoiceDubbingStatus,
   CaptionTranslationRequest,
   CaptionTranslationResult,
   VoiceoverRequest,
@@ -128,8 +130,11 @@ export interface VectrailBridgeAPI {
   exportCaptions: (format: 'srt' | 'ass', name?: string) => Promise<{ canceled: boolean; path?: string }>;
   findHighlights: (
     assetID: string,
-    options?: { minDuration?: number; maxDuration?: number; maxClips?: number }
+    options?: { minDuration?: number; maxDuration?: number; maxClips?: number; preferCloud?:boolean }
   ) => Promise<HighlightClipSuggestion[]>;
+  highlightTranscribeLocal: (assetID:string)=>Promise<Transcript>;
+  highlightTranscribeCloud: (assetID:string)=>Promise<Transcript>;
+  highlightCancelCloud: ()=>Promise<boolean>;
   insertHighlights: (
     assetID: string,
     segments: Array<{ start: number; end: number; title?: string }>,
@@ -142,9 +147,13 @@ export interface VectrailBridgeAPI {
     minGapSec?: number;
   }) => Promise<SpeechCleanupDetectionResult>;
   generateVoiceover: (req: VoiceoverRequest) => Promise<VoiceoverResult>;
+  voiceDubbingStatus:()=>Promise<VoiceDubbingStatus>;
+  voiceDubbingCancel:()=>Promise<boolean>;
   translateCaptions: (req: CaptionTranslationRequest) => Promise<CaptionTranslationResult>;
   rembgStatus: () => Promise<RembgRuntimeStatus>;
   rembgInstall: () => Promise<RembgRuntimeStatus>;
+  rembgPrepareModel: (model:RembgModel) => Promise<RembgRuntimeStatus>;
+  rembgCancel: () => Promise<boolean>;
   rembgCutout: (req: RembgCutoutRequest) => Promise<RembgCutoutResult>;
   onRembgProgress: (cb: (ev: RembgProgressEvent) => void) => () => void;
   getMcpStatus: () => Promise<MCPStatusInfo>;
@@ -340,13 +349,20 @@ const api: VectrailBridgeAPI = {
   exportNleProject: (format, name) => ipcRenderer.invoke('vectrail:export-nle', format, name),
   exportCaptions: (format, name) => ipcRenderer.invoke('vectrail:export-captions', format, name),
   findHighlights: (assetID, options) => ipcRenderer.invoke('vectrail:find-highlights', assetID, options),
+  highlightTranscribeLocal:assetID=>ipcRenderer.invoke('vectrail:highlight-transcribe-local',assetID),
+  highlightTranscribeCloud:assetID=>ipcRenderer.invoke('vectrail:highlight-transcribe-cloud',assetID),
+  highlightCancelCloud:()=>ipcRenderer.invoke('vectrail:highlight-cancel-cloud'),
   insertHighlights: (assetID, segments, options) =>
     ipcRenderer.invoke('vectrail:insert-highlights', assetID, segments, options),
   detectSpeechCuts: (options) => ipcRenderer.invoke('vectrail:detect-speech-cuts', options),
   generateVoiceover: (req) => ipcRenderer.invoke('vectrail:generate-voiceover', req),
+  voiceDubbingStatus:()=>ipcRenderer.invoke('vectrail:voice-dubbing-status'),
+  voiceDubbingCancel:()=>ipcRenderer.invoke('vectrail:voice-dubbing-cancel'),
   translateCaptions: (req) => ipcRenderer.invoke('vectrail:translate-captions', req),
   rembgStatus: () => ipcRenderer.invoke('vectrail:rembg-status'),
   rembgInstall: () => ipcRenderer.invoke('vectrail:rembg-install'),
+  rembgPrepareModel: model => ipcRenderer.invoke('vectrail:rembg-prepare-model',model),
+  rembgCancel: () => ipcRenderer.invoke('vectrail:rembg-cancel'),
   rembgCutout: (req) => ipcRenderer.invoke('vectrail:rembg-cutout', req),
   onRembgProgress: (cb) => {
     const listener = (_e: Electron.IpcRendererEvent, ev: RembgProgressEvent) => cb(ev);

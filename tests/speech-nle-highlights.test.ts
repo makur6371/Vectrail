@@ -410,15 +410,15 @@ describe('Speech editing, NLE export, Highlight Clipper & MCP QA tools', () => {
       expect(cleaned.mode).toBe('cloud');
       expect(cleaned.fillerCount).toBe(1);
 
-      const clipper = new HighlightClipperService(store);
-      const hl = await clipper.extractHighlightsCloudFirst(asset.id, { minDuration: 1, maxDuration: 4, maxClips: 2 });
+      const clipper = new HighlightClipperService(store);clipper.init();
+      const hl = await clipper.extractHighlightsCloudFirst(asset.id, { minDuration: 1, maxDuration: 4, maxClips: 2, preferCloud:true });
       expect(hl.length).toBe(1);
       expect(hl[0].source).toBe('cloud');
       expect(hl[0].title).toBe('Cloud Hook Highlight');
       expect(requests.filter((r) => r === '/v1/chat/completions').length).toBe(2);
 
       // Verify Cloud TTS voiceover & bilingual caption translation
-      const dubSvc = new VoiceDubbingService(store);
+      const dubSvc = new VoiceDubbingService(store,async()=>true);
       dubSvc.init();
       const vo = await dubSvc.generateVoiceover({
         text: 'Hello cloud voiceover world',

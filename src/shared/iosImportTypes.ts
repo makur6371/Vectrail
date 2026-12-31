@@ -14,7 +14,9 @@ export interface IosStagedFile {
   sha256?: string;
   thumbDataUrl?: string;
 }
+export type IosRouteState='unsupported'|'unchecked'|'dependency_missing'|'waiting_device'|'available'|'listening'|'receiving'|'external_unverified'|'disabled'|'blocked';
 export interface IosImportState {
+  routes:{usb:IosRouteState;wifi:IosRouteState;nekodrop:IosRouteState};
   opened:boolean;enabled:boolean;projectTitle:string;destinationRoot:string;projectChanged:boolean;driverAvailable?:boolean;usbMessage?:string;
   devices:IosUsbDevice[];media:IosUsbMedia[];selectedDevice?:string;usbJobId?:string;usbProgress?:IosUsbProgress;
   interfaces:{name:string;address:string;netmask:string}[];

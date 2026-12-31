@@ -23,6 +23,7 @@ import type {
   AgentProviderStatus,
   RecentProjectCard,
 } from '../../shared/agentTypes';
+import { pluginStateLabel } from '../../shared/pluginLifecycle';
 import type { PluginSummary } from '../../shared/djiTypes';
 import { EDITING_TEMPLATES } from '../../shared/editingTemplates';
 import { allProviderMeta } from '../../shared/agentRuntimes';
@@ -137,9 +138,9 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
   const canStartTask = !incompatibleAttachments && Boolean(taskPrompt.trim() || attachments.length);
 
   const navItems: Array<{ id: HomeSection; label: string; icon: React.ReactNode }> = [
-    { id: 'home', label: L('首页', 'Home'), icon: <Home size={14} /> },
-    { id: 'projects', label: L('项目', 'Projects'), icon: <FolderKanban size={14} /> },
-    { id: 'explore', label: L('素材库', 'Resources'), icon: <Compass size={14} /> },
+    { id: 'home', label: L('首页', 'Home'), icon: <Home size={16} /> },
+    { id: 'projects', label: L('项目', 'Projects'), icon: <FolderKanban size={16} /> },
+    { id: 'explore', label: L('素材库', 'Resources'), icon: <Compass size={16} /> },
   ];
 
   const handleLaunchTask = () => {
@@ -230,11 +231,12 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
     >
       {/* Left Quiet Navigation */}
       <aside
-        className="w-52 shrink-0 flex flex-col justify-between p-3 min-h-0"
+        data-testid="home-sidebar"
+        className="w-[180px] xl:w-[196px] shrink-0 flex flex-col justify-between p-3 xl:p-4 min-h-0"
         style={{ background: 'var(--panel)', borderRight: '1px solid var(--stroke)' }}
       >
-        <div className="space-y-4 min-h-0 flex flex-col">
-          <div className="space-y-0.5">
+        <div className="space-y-4 min-h-0 flex flex-1 flex-col">
+          <div className="space-y-1 shrink-0">
             {navItems.map((item) => {
               const active = section === item.id;
               return (
@@ -244,7 +246,7 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
                   onClick={() => setSection(item.id)}
                   data-testid={`home-nav-${item.id}`}
                   aria-current={active ? "page" : undefined}
-                  className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-[12px] font-medium transition-colors"
+                  className="w-full flex items-center gap-3 px-3 py-2.5 min-h-[36px] rounded-lg text-[14px] font-medium transition-colors"
                   style={{
                     background: active ? 'var(--raised)' : 'transparent',
                     color: active ? 'var(--text)' : 'var(--text-dim)',
@@ -260,38 +262,38 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
               type="button"
               onClick={() => setSection('plugins')}
               data-testid="home-nav-plugins"
-              className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-[12px] font-medium vt-hover"
+              className="w-full flex items-center gap-3 px-3 py-2.5 min-h-[36px] rounded-lg text-[14px] font-medium vt-hover"
               style={{
                 background: section === 'plugins' ? 'var(--raised)' : 'transparent',
                 color: section === 'plugins' ? 'var(--text)' : 'var(--text-dim)',
                 border: section === 'plugins' ? '1px solid var(--stroke)' : '1px solid transparent',
               }}
             >
-              <Blocks size={14} style={{ color: section === 'plugins' ? 'var(--accent)' : 'var(--text-dim)' }} />
+              <Blocks size={16} style={{ color: section === 'plugins' ? 'var(--accent)' : 'var(--text-dim)' }} />
               <span>{L('插件', 'Plugins')}</span>
             </button>
           </div>
           <div className="pt-2" style={{borderTop:'1px solid var(--stroke)'}}>
-            <div className="px-2.5 py-1 text-[10px] font-medium truncate" style={{color:'var(--text-faint)'}} title={projectTitle}>
+            <div className="px-3 py-1.5 text-[11.5px] font-medium truncate" style={{color:'var(--text-faint)'}} title={projectTitle}>
               {L('当前工程','Current project')} · {projectTitle}
             </div>
             <button type="button" onClick={() => setSection('assets')} data-testid="home-nav-assets"
                     aria-current={section === 'assets' ? 'page' : undefined}
-                    className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-[12px] font-medium vt-hover"
+                    className="w-full flex items-center gap-3 px-3 py-2.5 min-h-[36px] rounded-lg text-[14px] font-medium vt-hover"
                     style={{background: section === 'assets' ? 'var(--raised)' : 'transparent',color: section === 'assets' ? 'var(--text)' : 'var(--text-dim)'}}>
-              <Film size={14}/><span className="flex-1 text-left">{L('项目媒体','Project Media')}</span>
-              <span className="mono-num text-[10px]">{project.assets.length}</span>
+              <Film size={16}/><span className="flex-1 text-left">{L('项目媒体','Project Media')}</span>
+              <span className="mono-num text-[11px]">{project.assets.length}</span>
             </button>
 
           </div>
 
           <div className="pt-2 flex-1 min-h-0 flex flex-col" style={{ borderTop: '1px solid var(--stroke)' }}>
-            <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider" style={{ color: 'var(--text-faint)' }}>
+            <div className="px-3 py-1.5 text-[11.5px] font-semibold uppercase tracking-wider" style={{ color: 'var(--text-faint)' }}>
               {L('最近项目', 'Recent Projects')}
             </div>
             <div className="flex-1 overflow-y-auto space-y-0.5 mt-1">
               {recentCards.length === 0 ? (
-                <div className="px-2.5 py-2 text-[11px]" style={{ color: 'var(--text-faint)' }}>
+                <div className="px-3 py-2 text-[12px]" style={{ color: 'var(--text-faint)' }}>
                   {L('暂无最近项目', 'No recent projects')}
                 </div>
               ) : (
@@ -300,7 +302,7 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
                     key={rc.filePath}
                     type="button"
                     onClick={() => onOpenProjectPath(rc.filePath, 'agent')}
-                    className="w-full text-left px-2.5 py-1.5 rounded-lg text-[11.5px] truncate vt-hover"
+                    className="w-full text-left px-3 py-2 rounded-lg text-[13px] truncate vt-hover"
                     style={{ color: 'var(--text-dim)' }}
                     title={rc.filePath}
                   >
@@ -312,24 +314,24 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
           </div>
         </div>
 
-        <div className="space-y-2">
+        <div className="space-y-2 shrink-0 pt-2">
             <button
               type="button"
               onClick={onOpenSettings}
               data-testid="home-nav-settings"
-              className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-[12px] font-medium vt-hover"
+              className="w-full flex items-center gap-3 px-3 py-2.5 min-h-[36px] rounded-lg text-[14px] font-medium vt-hover"
               style={{ color: 'var(--text-dim)' }}
             >
-              <Settings size={14} />
+              <Settings size={16} />
               <span>{L('设置', 'Settings')}</span>
             </button>
         <button
           type="button"
           onClick={() => onNewProject('agent')}
-          className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-[11.5px] font-semibold shrink-0"
+          className="w-full inline-flex items-center justify-center gap-2 px-3 py-2.5 min-h-[36px] rounded-lg text-[13px] font-semibold shrink-0"
           style={{ background: 'var(--text)', color: 'var(--on-text)' }}
         >
-          <Plus size={13} />
+          <Plus size={15} />
           <span>{L('新建剪辑工程', 'New Project')}</span>
         </button>
         </div>
@@ -341,12 +343,12 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
           {section === 'home' && (
             <>
               {/* ToonFlow + OpenDesign Inspired Central Task Input */}
-              <section className="max-w-3xl mx-auto space-y-4 pt-2">
-                <div className="text-center space-y-1.5">
-                  <h1 className="text-[27px] font-semibold tracking-tight" style={{ color: 'var(--text)' }}>
+              <section className="w-full max-w-[704px] 2xl:max-w-[740px] mx-auto space-y-5 pt-3">
+                <div className="text-center space-y-2">
+                  <h1 className="text-[29px] xl:text-[31px] font-semibold tracking-tight" style={{ color: 'var(--text)' }}>
                     {L('今天想剪辑什么视频？', 'What would you like to edit today?')}
                   </h1>
-                  <p className="text-[12px]" style={{ color: 'var(--text-dim)' }}>
+                  <p className="text-[13px] xl:text-[14px]" style={{ color: 'var(--text-dim)' }}>
                     {L(
                       '描述想要的效果，在时间线中实时预览与调整。',
                       'Describe the edit, then preview and refine it on the timeline.'
@@ -355,7 +357,8 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
                 </div>
 
                 <div
-                  className="rounded-2xl p-3.5 space-y-3 shadow-sm relative"
+                  data-testid="home-task-composer"
+                  className="rounded-2xl p-4 xl:p-5 space-y-3 shadow-sm relative"
                   style={{ background: 'var(--raised)', border: '1px solid var(--stroke)' }}
                 >
                   {attachments.length > 0 && (
@@ -380,7 +383,7 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
                     {L('附件属于当前工程。请移除附件或选择当前工程。','Attachments belong to the current project. Remove them or select the current project.')}
                   </p>}
                   <textarea
-                    rows={3}
+                    rows={4}
                     value={taskPrompt}
                     onChange={(e) => setTaskPrompt(e.target.value)}
                     data-testid="home-task-input"
@@ -388,7 +391,7 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
                       '例如：把素材按鼓点粗剪到 20 秒，加上标题开场与温暖胶片色调…',
                       'e.g. Cut my clips to the beat for 20s, add an opening title, and apply a warm film grade...'
                     )}
-                    className="w-full bg-transparent text-[14px] outline-none resize-none leading-relaxed"
+                    className="w-full min-h-[100px] xl:min-h-[112px] bg-transparent text-[15px] xl:text-[16px] outline-none resize-none leading-relaxed"
                     style={{ color: 'var(--text)' }}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -398,13 +401,13 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
                     }}
                   />
 
-                  <div className="flex items-center justify-between gap-2 pt-2" style={{ borderTop: '1px solid var(--stroke)' }}>
-                    <div className="flex items-center gap-1.5 flex-wrap min-w-0 flex-1">
+                  <div className="flex items-center justify-between gap-2.5 pt-3" style={{ borderTop: '1px solid var(--stroke)' }}>
+                    <div className="flex items-center gap-2 flex-wrap min-w-0 flex-1">
                       <select
                         value={targetProject}
                         onChange={(e) => { setTargetProject(e.target.value); setAttachOpen(false); }}
                         data-testid="home-target-project"
-                        className="px-2 py-1 rounded-lg text-[11px] outline-none max-w-[125px]"
+                        className="px-2.5 py-1.5 min-h-[32px] rounded-lg text-[12px] outline-none max-w-[154px]"
                         style={{ background: 'var(--field)', color: 'var(--text)', border: '1px solid var(--stroke)' }}
                       >
                         <option value="current">
@@ -425,15 +428,15 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
                           onClick={() => setAttachOpen((v) => !v)}
                           disabled={targetProject !== 'current'}
                           title={targetProject !== 'current' ? L('打开目标工程后可引用其素材','Open the target project to attach its media') : L('引用当前工程素材','Attach current project media')}
-                          className="disabled:opacity-40 vt-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px]"
+                          className="disabled:opacity-40 vt-btn inline-flex items-center gap-1.5 px-2.5 py-1.5 min-h-[32px] rounded-lg text-[12px]"
                           style={{ background: 'var(--field)', color: 'var(--text-dim)', border: '1px solid var(--stroke)' }}
                         >
-                          <Paperclip size={12} />
+                          <Paperclip size={14} />
                           <span>{L('素材附件', 'Attach Media')}</span>
                         </button>
                         {attachOpen && (
                           <div
-                            className="absolute left-0 top-9 z-40 w-56 rounded-xl p-1.5 shadow-2xl space-y-0.5 max-h-56 overflow-y-auto"
+                            className="absolute left-0 top-full mt-1 z-40 w-56 rounded-xl p-1.5 shadow-2xl space-y-0.5 max-h-56 overflow-y-auto"
                             style={{ background: 'var(--sheet)', border: '1px solid var(--sheet-field-stroke)' }}
                           >
                             {project.assets.map((a) => (
@@ -467,18 +470,18 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
 
                       <button type="button" onClick={() => setModelConfigOpen((v) => !v)}
                         aria-expanded={modelConfigOpen}
-                        className="vt-hover inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] min-w-0"
+                        className="vt-hover inline-flex items-center gap-1.5 px-2 py-1.5 min-h-[32px] rounded-lg text-[12px] min-w-0 max-w-full"
                         style={{color:'var(--text-dim)'}}
                         title={L('选择供应商、模型与思考深度','Choose provider, model and effort')}>
                         <span className="truncate max-w-[220px]">{providerLabel} · {modelLabel}</span>
-                        <ChevronDown size={12} className="shrink-0"/>
+                        <ChevronDown size={14} className="shrink-0"/>
                       </button>
                     </div>
                     <button type="button" onClick={handleLaunchTask}
                       disabled={!canStartTask} data-testid="btn-home-start-agent"
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-[12px] font-semibold shrink-0 disabled:opacity-40"
+                      className="inline-flex items-center gap-2 px-4 py-2.5 min-h-[36px] rounded-lg text-[13px] font-semibold shrink-0 disabled:opacity-40"
                       style={{ background: 'var(--accent)', color: '#FFFFFF' }}>
-                      <Send size={12}/><span>{L('开始剪辑','Start Editing')}</span>
+                      <Send size={14}/><span>{L('开始剪辑','Start Editing')}</span>
                     </button>
                   </div>
                   {modelConfigOpen && (
@@ -854,7 +857,7 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
                             color: pl.enabled ? 'var(--text-dim)' : 'var(--text-faint)',
                           }}
                         >
-                          {pl.enabled ? L('已启用', 'Enabled') : L('已停用', 'Disabled')}
+                          {L(...pluginStateLabel(pl))}
                         </span>
                       </div>
                       <div className="text-[11px] leading-snug" style={{ color: 'var(--text-dim)' }}>

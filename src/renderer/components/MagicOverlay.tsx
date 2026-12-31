@@ -3,12 +3,12 @@ import { applyMagicStep, MagicChoreography, MagicChoreoStep } from '../../shared
 import { clipName } from '../../shared/project';
 import { AgentCursorState, ColorGrade, MagicProgressEvent, Project, TransitionKind } from '../../shared/types';
 import { useI18n } from '../i18n';
+import { isMagicOverlayActive, PRESENCE_LINGER_MS } from '../engine/magicOverlayActivity';
 
 const RULER_H = 26;
 const VIDEO_LANE_H = 54;
 const AUDIO_LANE_H = 44;
 const LANE_GAP = 4;
-const PRESENCE_LINGER_MS = 12000;
 
 interface Rect {
   x: number;
@@ -712,10 +712,23 @@ export const MagicOverlay: React.FC<MagicOverlayProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [isLocked]);
 
-  // Main 60fps overlay animation loop
+  // The transparent overlay only needs frames while a replay, thinking animation,
+  // or fresh MCP cursor is actually visible. Stop compositing it completely at idle.
+  const thinkingActive = Boolean(thinking);
+  const cursorUpdatedAt = agentCursor?.updatedAt;
   useEffect(() => {
     let raf = 0;
     const startedThinkingAt = performance.now();
+    const releaseIdleCanvas = () => {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      // Resizing clears the backing store and releases its full-screen allocation.
+      // No repeated clearRect or GPU compositing while idle.
+      if (canvas.width !== 1 || canvas.height !== 1) {
+        canvas.width = 1;
+        canvas.height = 1;
+      }
+    };
 
     const step = (now: number) => {
       const {
@@ -729,6 +742,10 @@ export const MagicOverlay: React.FC<MagicOverlayProps> = ({
         onShowComplete: finishShow,
       } = latestPropsRef.current;
 
+      if (!isMagicOverlayActive(animOn, Boolean(curThinking), Boolean(curShow && showRunRef.current.session), curAgent?.updatedAt, Date.now())) {
+        releaseIdleCanvas();
+        return;
+      }
       const canvas = canvasRef.current;
       if (!canvas) {
         raf = requestAnimationFrame(step);
@@ -1136,9 +1153,15 @@ export const MagicOverlay: React.FC<MagicOverlayProps> = ({
       raf = requestAnimationFrame(step);
     };
 
-    raf = requestAnimationFrame(step);
+    // Wake immediately when a new activity arrives. Do not request even a
+    // single animation frame for a permanently idle overlay.
+    if (isMagicOverlayActive(animationsEnabled, thinkingActive, Boolean(show), cursorUpdatedAt, Date.now())) {
+      raf = requestAnimationFrame(step);
+    } else {
+      releaseIdleCanvas();
+    }
     return () => cancelAnimationFrame(raf);
-  }, []);
+  }, [animationsEnabled, thinkingActive, show, cursorUpdatedAt]);
 
   const showEscHint = isLocked && (escHintNudge > 0 && performance.now() - escHintNudge < 2400 || Boolean(thinking));
 

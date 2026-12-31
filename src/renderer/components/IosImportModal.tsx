@@ -1,10 +1,24 @@
 import { useEffect,useRef,useState } from 'react';
 import { AlertTriangle, CheckCircle2, Download, FolderInput, Smartphone, Usb, Wifi, X } from 'lucide-react';
-import type { IosImportState } from '../../shared/iosImportTypes';
+import type { IosImportState,IosRouteState } from '../../shared/iosImportTypes';
 import { useI18n } from '../i18n';
 
 const bytes=(n:number)=>n>=1024**3?(n/1024**3).toFixed(2)+' GB':n>=1024**2?(n/1024**2).toFixed(1)+' MB':n>=1024?(n/1024).toFixed(1)+' KB':n+' B';
 const percentage=(a:number,b:number)=>b>0?Math.max(0,Math.min(100,a/b*100)):0;
+const routeLabel=(s:IosRouteState|undefined):[string,string]=>{
+ switch(s){
+  case 'unsupported':return ['平台不支持','Unsupported'];
+  case 'dependency_missing':return ['依赖缺失','Dependency missing'];
+  case 'waiting_device':return ['待连接设备','Waiting for device'];
+  case 'available':return ['可尝试连接','Available to connect'];
+  case 'listening':return ['接收/监听中','Listening'];
+  case 'receiving':return ['传输中','Transferring'];
+  case 'external_unverified':return ['外部程序未验证','External app unverified'];
+  case 'disabled':return ['已停用','Disabled'];
+  case 'blocked':return ['当前不可用','Unavailable'];
+  default:return ['待检查','Not checked'];
+ }
+};
 const formatMediaDate=(ms?:number)=>{
   if(!ms||!Number.isFinite(ms))return '';
   const d=new Date(ms);
@@ -59,21 +73,22 @@ export function IosImportModal({onClose}:{onClose:()=>void}) {
         <button className="vt-btn p-2" type="button" aria-label={L('关闭并停止连接','Close and stop connection')} onClick={onClose}><X size={17}/></button>
       </header>
       <div className="flex gap-2 px-4 pt-3">
-        <button className={button} aria-pressed={tab==='usb'} onClick={()=>setTab('usb')} style={tab==='usb'?{color:'var(--accent)',borderColor:'var(--accent)'}:undefined}><Usb className="inline mr-1" size={14}/>{L('USB 数据线','USB cable')}</button>
-        <button className={button} aria-pressed={tab==='wifi'} onClick={()=>setTab('wifi')} style={tab==='wifi'?{color:'var(--accent)',borderColor:'var(--accent)'}:undefined}><Wifi className="inline mr-1" size={14}/>{L('LocalSend 无线','LocalSend wireless')}{state?.wifi.running?' ●':''}</button>
-        <button className={button} aria-pressed={tab==='nekodrop'} onClick={()=>setTab('nekodrop')} data-testid="btn-ios-tab-nekodrop" style={tab==='nekodrop'?{color:'var(--accent)',borderColor:'var(--accent)'}:undefined}><FolderInput className="inline mr-1" size={14}/>{L('NekoDrop 接收目录','NekoDrop 3.8.6')}{state?.nekodrop?.watching?' ●':''}</button>
+        <button className={button} aria-pressed={tab==='usb'} onClick={()=>setTab('usb')} style={tab==='usb'?{color:'var(--accent)',borderColor:'var(--accent)'}:undefined}><Usb className="inline mr-1" size={14}/>{L('USB 数据线','USB cable')} · {L(...routeLabel(state?.routes.usb))}</button>
+        <button className={button} aria-pressed={tab==='wifi'} onClick={()=>setTab('wifi')} style={tab==='wifi'?{color:'var(--accent)',borderColor:'var(--accent)'}:undefined}><Wifi className="inline mr-1" size={14}/>{L('LocalSend 无线','LocalSend wireless')} · {L(...routeLabel(state?.routes.wifi))}</button>
+        <button className={button} aria-pressed={tab==='nekodrop'} onClick={()=>setTab('nekodrop')} data-testid="btn-ios-tab-nekodrop" style={tab==='nekodrop'?{color:'var(--accent)',borderColor:'var(--accent)'}:undefined}><FolderInput className="inline mr-1" size={14}/>{L('NekoDrop 接收目录','NekoDrop folder')} · {L(...routeLabel(state?.routes.nekodrop))}</button>
       </div>
       <div className="min-h-0 overflow-y-auto p-4 grid gap-3 md:grid-cols-[1.15fr_1fr]">
         {!state&&<p role="status" className="text-sm">{error||L('正在打开导入面板…','Opening import panel…')}</p>}
         {state&&<div className={card} style={{borderColor:'var(--stroke)'}}>
           {tab==='usb'?<>
             <h3 className="font-semibold text-sm">{L('连接设备后手动选择','Select media after connecting')}</h3>
+            {state.routes.usb==='unsupported'&&<p role="status" className="text-xs text-amber-400">{L('本版本USB驱动仅支持 Windows；Mac/Linux 请使用 LocalSend。','This USB integration supports Windows only; use LocalSend on macOS/Linux.')}</p>}
             <ol className="text-xs space-y-1" style={{color:'var(--text-dim)'}}>
               <li>1. {L('使用支持数据传输的 USB 线连接并解锁 iPhone/iPad。','Connect with a data-capable USB cable and unlock the device.')}</li>
               <li>2. {L('在手机上点“信任此电脑”，需要 Windows 便携设备驱动（必要时安装 Apple Devices）。','Tap Trust This Computer; Windows portable-device support is required (Apple Devices if needed).')}</li>
               <li>3. {L('若要避免手机自动转换格式，在“照片 → 传输到 Mac 或 PC”选择“保留原片”。','To avoid phone-side conversion, choose Keep Originals in Photos → Transfer to Mac or PC.')}</li>
             </ol>
-            <button className={button} disabled={Boolean(busy||state.usbJobId)} onClick={()=>{setUsbSelected(new Set());void run('scan',()=>api.scanIosUsb());}}>{L('查找已信任设备','Find trusted devices')}</button>
+            <button className={button} disabled={state.routes.usb==='unsupported'||Boolean(busy||state.usbJobId)} onClick={()=>{setUsbSelected(new Set());void run('scan',()=>api.scanIosUsb());}}>{L('查找已信任设备','Find trusted devices')}</button>
             {state.usbMessage&&<p role="status" className="text-xs">{state.usbMessage}</p>}
             {state.driverAvailable===false&&<p className="text-xs text-amber-400">{L('当前 Windows USB 导入依赖不可用。可尝试修复驱动或改用无线。','Windows USB support unavailable. Repair the driver or use wireless.')}</p>}
             {!!state.devices.length&&<div className="space-y-2">
@@ -133,11 +148,11 @@ export function IosImportModal({onClose}:{onClose:()=>void}) {
                 <button className={button} onClick={()=>void run('reject',()=>api.rejectIosWifi(request.sessionId))}>{L('拒绝','Reject')}</button></div>}
             </section>}
           </>:<>
-            <h3 className="font-semibold text-sm">{L('NekoDrop 3.8.6 独立接收器专用目录','NekoDrop 3.8.6 Dedicated Drop Folder')}</h3>
+            <h3 className="font-semibold text-sm">{L('NekoDrop 独立接收器专用目录','NekoDrop Dedicated Drop Folder')}</h3>
             <p className="text-xs leading-relaxed" style={{color:'var(--text-dim)'}}>
               {L(
-                '不内置或修改 GPL 代码、不接管网卡/防火墙。请单独运行官方 NekoDrop 3.8.6，并将其保存目录指向下方专用 Inbox；Vectrail 仅安全读取已完成写入的媒体文件、校验魔数并按 SHA-256 去重后放入右侧待确认列表。',
-                'Runs alongside official NekoDrop 3.8.6 without bundling GPL code or touching drivers/firewall. Point NekoDrop to the inbox folder below; Vectrail verifies completed media files, checks magic bytes, deduplicates by SHA-256, and stages for confirmation.'
+                '不内置或修改 GPL 代码、不接管网卡/防火墙。需另外安装并运行与网卡兼容的 NekoDrop；当前仅验证 Vectrail 本地目录监听，不证明 AirDrop 已连接。将其保存目录指向下方专用 Inbox；Vectrail 仅安全读取已完成写入的媒体文件、校验魔数并按 SHA-256 去重后放入右侧待确认列表。',
+                'Install/launch a compatible NekoDrop separately; listening only verifies the local folder, not AirDrop connectivity. No bundled GPL code or driver/firewall changes. Point NekoDrop to the inbox folder below; Vectrail verifies completed media files, checks magic bytes, deduplicates by SHA-256, and stages for confirmation.'
               )}
             </p>
             <div className="rounded p-2 text-xs space-y-1" style={{background:'var(--field)',border:'1px solid var(--stroke)'}}>
@@ -160,15 +175,15 @@ export function IosImportModal({onClose}:{onClose:()=>void}) {
                   </button>
                 </>
               ) : (
-                <button className={button} style={{color:'var(--accent)',borderColor:'var(--accent)'}} onClick={()=>void run('nd-start',()=>api.startIosNekodrop())}>
+                <button className={button} disabled={Boolean(busy)} style={{color:'var(--accent)',borderColor:'var(--accent)'}} onClick={()=>void run('nd-start',()=>api.startIosNekodrop())}>
                   {L('开始监听接收目录','Start Watching Inbox')}
                 </button>
               )}
               <button className={button} onClick={()=>void run('nd-pick',()=>api.pickIosNekodropDir())}>
                 {L('选择 NekoDrop 目录…','Pick Inbox Folder…')}
               </button>
-              <button className={button} onClick={()=>void window.vectrail.openExternalUrl('https://github.com/NekoDrop/NekoDrop/releases')}>
-                {L('NekoDrop 3.8.6 官方发布页','Official Releases')}
+              <button className={button} onClick={()=>void window.vectrail.openExternalUrl('https://github.com/zheznanohana/nekodrop/releases')}>
+                {L('NekoDrop 项目发布页','Project releases')}
               </button>
             </div>
           </>}

@@ -110,6 +110,7 @@ export class HighlightClipperService implements VectrailPlugin {
   readonly defaultEnabled = true;
 
   private active = false;
+  private cloudJob?:AbortController;
 
   constructor(private readonly store: ProjectStore) {}
 
@@ -118,11 +119,23 @@ export class HighlightClipperService implements VectrailPlugin {
   }
 
   dispose(): void {
+    this.cancelCloud();
     this.active = false;
   }
 
-  getHealth(): { healthy: boolean; error?: string } {
-    return { healthy: true };
+  cancelCloud():boolean { if(!this.cloudJob)return false; this.cloudJob.abort();return true; }
+
+  getHealth(): { healthy: boolean; error?: string; state?:'busy' } {
+    return this.cloudJob ? {healthy:true,state:'busy'} : { healthy: true };
+  }
+
+  async transcribeCloud(assetId:string):Promise<Transcript>{
+    if(!this.active)throw new Error('Highlight Clipper plugin is disabled.');
+    if(this.cloudJob)throw new Error('A cloud highlight request is already running.');
+    const controller=new AbortController();this.cloudJob=controller;
+    try{return await this.store.transcribeAsset(assetId,'auto',{cloudOnly:true,cancellation:controller.signal});}
+    catch(err){if(controller.signal.aborted)throw new Error('Cloud transcription cancelled.');throw err;}
+    finally{if(this.cloudJob===controller)this.cloudJob=undefined;}
   }
 
   isActive(): boolean {
@@ -215,8 +228,7 @@ export class HighlightClipperService implements VectrailPlugin {
   }
 
   /**
-   * Cloud-first highlight extraction: uses Cloud LLM over timestamped sentence transcripts when configured,
-   * falling back to local heuristic extraction only when Cloud AI is unconfigured or unavailable.
+   * Default local highlight extraction. The cloud branch must be explicitly chosen; configuration alone is not consent. Errors are surfaced instead of silently falling back.
    */
   async extractHighlightsCloudFirst(
     assetID: string,
@@ -231,7 +243,12 @@ export class HighlightClipperService implements VectrailPlugin {
     const tr: Transcript | undefined = this.store.transcripts[assetID];
     const cfg = getCloudAiConfig();
 
-    if (options.preferCloud !== false && cfg.apiKey.trim() && tr?.words.length) {
+    if (options.preferCloud === true) {
+      if(!cfg.apiKey.trim()) throw new Error('Configure the Cloud AI provider first, or select local analysis.');
+      if(!tr?.words.length) throw new Error('Cloud semantic highlights require an existing transcript. Prepare transcription separately.');
+      if(!this.active) throw new Error('Open the enabled Highlight Clipper before requesting cloud analysis.');
+      if(this.cloudJob) throw new Error('A cloud highlight request is already running.');
+      const controller=new AbortController();this.cloudJob=controller;
       const sentences = groupWordsIntoSentences(tr.words);
       const packed = sentences
         .slice(0, 180)
@@ -249,8 +266,9 @@ export class HighlightClipperService implements VectrailPlugin {
           }>;
         }>(
           'You are a viral short-video producer. Pick the strongest self-contained highlight segments from the timestamped transcript. Return strict JSON {"highlights":[{"title":string,"start":number,"end":number,"hookScore":number,"reason":string,"socialCaption":string}]}. Keep each clip duration near the requested [minDuration, maxDuration] range and never exceed asset duration.',
-          `Asset: ${asset.name} (${asset.duration.toFixed(1)}s)\nTarget duration: ${minDur}s - ${maxDur}s, max_clips=${maxClips}\nTranscript:\n${packed}`
+          `Asset: ${asset.name} (${asset.duration.toFixed(1)}s)\nTarget duration: ${minDur}s - ${maxDur}s, max_clips=${maxClips}\nTranscript:\n${packed}`, 60000, controller.signal
         );
+        controller.signal.throwIfAborted();
 
         const valid = (res.highlights ?? [])
           .map((h, idx) => {
@@ -283,9 +301,11 @@ export class HighlightClipperService implements VectrailPlugin {
         if (valid.length > 0) {
           return valid.sort((a, b) => a.start - b.start);
         }
-      } catch {
-        // Fall back to deterministic scoring only if Cloud AI fails.
-      }
+        throw new Error('Cloud provider returned no valid highlight clips. Retry or choose local analysis.');
+      } catch(err) {
+        if(controller.signal.aborted) throw new Error('Cloud highlight request cancelled.');
+        throw err;
+      } finally { if(this.cloudJob===controller)this.cloudJob=undefined; }
     }
 
     return this.extractHighlights(assetID, options);

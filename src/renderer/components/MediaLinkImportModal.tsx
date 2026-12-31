@@ -215,7 +215,7 @@ export const MediaLinkImportModal: React.FC<Props> = ({ onClose }) => {
                     }}
                   >
                     <span>{L(route.labelZh, route.label)}</span>
-                    <span>{route.available ? (route.version ? `· ${route.version}` : '· OK') : '· OFF'}</span>
+                    <span>{route.state === 'consent_required' ? L('· 待授权','· Consent required') : route.state === 'unchecked' ? L('· 未验证','· Unverified') : route.state === 'disabled' ? L('· 已停用','· Disabled') : route.state === 'error' ? L('· 失败','· Failed') : route.available ? L('· 可用','· Available') : L('· 依赖缺失/不可用','· Unavailable')}</span>
                   </span>
                 ))}
               </div>
@@ -288,7 +288,11 @@ export const MediaLinkImportModal: React.FC<Props> = ({ onClose }) => {
                   <div style={{ color: 'var(--text-dim)' }}>{L('首选解析引擎', 'Preferred Engine')}</div>
                   <select
                     value={settings.preferredEngine}
-                    onChange={(e) => void updateSettings({ preferredEngine: e.target.value as 'auto' | MediaImportEngineId })}
+                    onChange={(e) => {
+                      const preferredEngine=e.target.value as 'auto' | MediaImportEngineId;
+                      if(preferredEngine==='bugpk' && !settings.enablePublicFallback) { setError(L('请先明确勾选允许将链接发送给 BugPk。','First explicitly allow forwarding links to BugPk.')); return; }
+                      void updateSettings({preferredEngine});
+                    }}
                     className="w-full px-2 py-1 rounded text-[11px]"
                     style={{ background: 'var(--field)', border: '1px solid var(--stroke)', color: 'var(--text)' }}
                   >
@@ -315,14 +319,15 @@ export const MediaLinkImportModal: React.FC<Props> = ({ onClose }) => {
                 </div>
               </div>
 
+              {settings.publicFallbackConsent==='legacy_pending' && <div className="text-[10.5px]">{L('旧版默认开启过公共兜底，但未确认你主动授权。现在先关闭；勾选后恢复。','Legacy fallback was enabled by default; consent was not recorded. It is off until you opt in.')}</div>}
               <div className="flex flex-wrap items-center gap-4 pt-1 text-[11px]">
                 <label className="inline-flex items-center gap-1.5 cursor-pointer">
                   <input
                     type="checkbox"
                     checked={settings.enablePublicFallback}
-                    onChange={(e) => void updateSettings({ enablePublicFallback: e.target.checked })}
+                    onChange={(e) => void updateSettings({ enablePublicFallback: e.target.checked, publicFallbackConsent: e.target.checked ? 'granted' : 'denied' })}
                   />
-                  <span>{L('允许 BugPk 公共兜底线路（快手免 Cookie 等）', 'Enable BugPk public fallback (Kuaishou/backup)')}</span>
+                  <span>{L('允许将解析链接发送到第三方 api.bugpk.com（关闭时只使用本地解析器）', 'Allow forwarding requested URLs to api.bugpk.com (otherwise use local resolvers only)')}</span>
                 </label>
                 <label className="inline-flex items-center gap-1.5 cursor-pointer">
                   <input

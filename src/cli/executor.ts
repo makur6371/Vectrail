@@ -8,6 +8,7 @@ import { isToolAvailable } from '../main/mcp/pluginToolGate';
 import { discoverEditingResources, getEditingResource } from '../main/mcp/resourceTools';
 import { readMcpBatchFailure } from '../main/mcp/batchOutcome';
 import { FFMPEG_BIN, FFPROBE_BIN, getFfmpegStatus } from '../main/engine/ffmpeg';
+import { resolveElectronWorkerBinary } from '../main/engine/electronWorkerRuntime';
 import { resolveThreeBundlePath } from '../main/engine/threeRuntime';
 import { DependencyManager, listSourceCandidates } from '../main/engine/dependencyManager';
 import type { DependencySourceId } from '../shared/dependencyTypes';
@@ -35,16 +36,6 @@ export interface CliExecutionResult {
   };
 }
 
-function findElectronBinaryForCodeMotion(): string | undefined {
-  const exe = process.platform === 'win32' ? 'electron.exe' : 'electron';
-  const candidates = [
-    path.resolve(process.cwd(), 'node_modules', 'electron', 'dist', exe),
-    path.resolve(__dirname, '../../node_modules/electron/dist', exe),
-    path.resolve(__dirname, '../../../node_modules/electron/dist', exe),
-  ];
-  return candidates.find((c) => fs.existsSync(c));
-}
-
 export function resolveDistDir(): string | undefined {
   const candidates = [
     path.resolve(__dirname, '../../dist'),
@@ -55,7 +46,7 @@ export function resolveDistDir(): string | undefined {
 
 export async function inspectRuntimeEnvironment(): Promise<Record<string, unknown>> {
   const ffmpeg = await getFfmpegStatus();
-  const electronBinary = findElectronBinaryForCodeMotion();
+  const electronBinary = resolveElectronWorkerBinary();
   const threeBundle = resolveThreeBundlePath();
   const distDir = resolveDistDir();
   const doctor = await new DependencyManager().runDoctor();

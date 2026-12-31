@@ -1561,6 +1561,7 @@ const SettingsGroup: React.FC<{
 export const SettingsModal: React.FC<{
   theme: AppThemeName;
   shortcutMap: Record<string, string>;
+  initialCategory?: SettingsCategoryId;
   magicAnimated?: boolean;
   onChangeMagicAnimated?: (enabled: boolean) => void;
   onPluginsChange?: (plugins: PluginSummary[]) => void;
@@ -1573,6 +1574,7 @@ export const SettingsModal: React.FC<{
 }> = ({
   theme,
   shortcutMap,
+  initialCategory = 'general',
   magicAnimated = true,
   onChangeMagicAnimated,
   onOpenMarketplace,
@@ -1583,7 +1585,7 @@ export const SettingsModal: React.FC<{
   onClose,
 }) => {
   const { locale, setLocale, L } = useI18n();
-  const [category, setCategory] = useState<SettingsCategoryId>('general');
+  const [category, setCategory] = useState<SettingsCategoryId>(initialCategory);
   const [mcp, setMcp] = useState<MCPStatusInfo | null>(null);
   const [whisper, setWhisper] = useState<WhisperStatus | null>(null);
   const [cloudAi, setCloudAi] = useState<CloudAiConfig>({

@@ -236,11 +236,15 @@ export function getMediaImportSettings(): MediaImportPluginSettings {
   const preferred = saved?.preferredEngine;
   const validPreferred =
     preferred === 'dtk-native' || preferred === 'yt-dlp' || preferred === 'bugpk' ? preferred : 'auto';
+  // Old versions wrote true even when only a directory was changed. Preserve
+  // explicit legacy BugPk preference, but require a new clear opt-in otherwise.
+  const consent = saved?.publicFallbackConsent ?? (saved?.enablePublicFallback === true ? (preferred === 'bugpk' ? 'granted' : 'legacy_pending') : 'denied');
   const maxH = typeof saved?.preferredMaxHeight === 'number' && saved.preferredMaxHeight >= 0 ? saved.preferredMaxHeight : 1080;
   return {
     downloadDir: (saved?.downloadDir ?? '').trim() || defaultMediaImportDir(),
     cookiesFilePath: (saved?.cookiesFilePath ?? '').trim(),
-    enablePublicFallback: saved?.enablePublicFallback ?? true,
+    enablePublicFallback: consent === 'granted' && saved?.enablePublicFallback === true,
+    publicFallbackConsent: consent,
     preferredEngine: validPreferred,
     preferredMaxHeight: maxH,
     autoImportToProject: saved?.autoImportToProject ?? true,
@@ -256,10 +260,13 @@ export function saveMediaImportSettings(patch: Partial<MediaImportPluginSettings
       ...patch,
     };
     const preferred = merged.preferredEngine;
+    const consent = patch.enablePublicFallback === false ? 'denied' :
+      patch.enablePublicFallback === true && patch.publicFallbackConsent === 'granted' ? 'granted' : getMediaImportSettings().publicFallbackConsent ?? 'denied';
     const next: MediaImportPluginSettings = {
       downloadDir: (merged.downloadDir ?? '').trim() || defaultMediaImportDir(),
       cookiesFilePath: (merged.cookiesFilePath ?? '').trim(),
-      enablePublicFallback: Boolean(merged.enablePublicFallback),
+      enablePublicFallback: consent === 'granted' && Boolean(merged.enablePublicFallback),
+      publicFallbackConsent: consent,
       preferredEngine:
         preferred === 'dtk-native' || preferred === 'yt-dlp' || preferred === 'bugpk' ? preferred : 'auto',
       preferredMaxHeight:

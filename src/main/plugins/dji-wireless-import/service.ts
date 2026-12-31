@@ -175,18 +175,26 @@ export class DjiWirelessImportService implements VectrailPlugin {
   }
 
   private async refreshLiveConnection(): Promise<void> {
-    if (!this.enabled || this.liveChecking) return;
+    // Disconnected is already known: no periodic Wi-Fi/HTTP probe, disk scan or
+    // renderer state broadcast until a real camera session has connected.
+    if (!this.enabled || !this.status.connected || this.liveChecking) return;
+    const monitoredCamera = this.status.camera;
+    const monitoredBaseUrl = this.cameraBaseUrl;
+    const stillConnected = () => this.enabled && this.status.connected &&
+      this.status.camera === monitoredCamera && this.cameraBaseUrl === monitoredBaseUrl;
     this.liveChecking = true;
     try {
       const activeTasks = this.queue.list().filter((task) => task.status === 'downloading');
       const expectedIp = this.cameraBaseUrl.replace(/^https?:\/\//, '').replace(/\/$/, '');
       const expectedHost = expectedIp.split(':')[0] ?? '192.168.2.1';
       const connectedSsid = await getWindowsWifiProfile();
+      if (!stillConnected()) return;
       this.env = { ...(this.env ?? await probeWindowsNetworkAndRadios()), wifiConnectedProfile: connectedSsid };
       const isSimulated = Boolean(this.status.camera?.isSimulated || this.mockServer);
       const wifiMatchesCamera = isSimulated || Boolean(connectedSsid && connectedSsid.includes('Osmo'));
       const startedAt = Date.now();
       const cameraIpReachable = activeTasks.length > 0 || !isSimulated ? await isCameraHttpReachable(expectedHost) : true;
+      if (!stillConnected()) return;
       const latencyMs = cameraIpReachable ? Date.now() - startedAt : null;
       const previous = this.status.live;
       const state: DjiLiveConnectionStatus['state'] = !this.status.connected
@@ -228,7 +236,7 @@ export class DjiWirelessImportService implements VectrailPlugin {
       this.emit();
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      if (this.status.connected) {
+      if (stillConnected()) {
         this.status.live = {
           checkedAt: Date.now(),
           wifiMatchesCamera: false,

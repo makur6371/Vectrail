@@ -212,6 +212,7 @@ export const App: React.FC = () => {
   const [copiedGrade, setCopiedGrade] = useState<ColorGrade | undefined>();
   const [clipClipboard, setClipClipboard] = useState<Clip[]>([]);
   const [modal, setModal] = useState<EditorModalKind | null>(null);
+  const [settingsInitialCategory, setSettingsInitialCategory] = useState<'general' | 'providers'>('general');
   const [magicOpen, setMagicOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<InspectorTabKind>('clip');
@@ -327,6 +328,18 @@ export const App: React.FC = () => {
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToast(null), kind === 'error' ? 5000 : 2600);
   };
+
+  // The disconnected DJI monitor no longer broadcasts periodic snapshots.
+  // Refresh USB discovery/state once when the user opens its import panel;
+  // the existing Check Env action can explicitly re-probe Wi-Fi/Bluetooth.
+  useEffect(() => {
+    if (modal !== 'dji') return;
+    let alive = true;
+    void window.vectrail.getDjiState().then((next) => {
+      if (alive) setDjiState(next);
+    }).catch(() => undefined);
+    return () => { alive = false; };
+  }, [modal]);
 
   useEffect(() => {
     void window.vectrail.getSnapshot().then((initialSnap) => {
@@ -1986,10 +1999,11 @@ export const App: React.FC = () => {
           onOpenPluginAction={(pluginId) => {
             if (pluginId === 'apple-ios-import') setModal('ios');
             else if (pluginId === 'dji-wireless-import') setModal('dji');
-            else if (pluginId === 'universal-media-import') setModal('media');
+            else if (pluginId === 'media-link-import') setModal('media');
             else if (pluginId === 'highlight-clipper') setModal('highlights');
-            else if (pluginId === 'voice-dubbing') setModal('dubbing');
+            else if (pluginId === 'voice-clone-dubbing') setModal('dubbing');
             else if (pluginId === 'rembg-matting') setModal('rembg');
+            else if (pluginId === 'agent-connector') { setSettingsInitialCategory('providers'); setModal('settings'); }
             else setModal('marketplace');
           }}
           onOpenMarketplace={() => {
@@ -2015,6 +2029,8 @@ export const App: React.FC = () => {
           data-testid="agent-workspace"
           style={{ flexDirection: agentPreviewLeft ? 'row-reverse' : 'row' }}
         >
+          <div className="agent-chat-dock flex shrink-0 h-full min-h-0" data-side={agentPreviewLeft ? 'right' : 'left'}
+               data-collapsed={String(agentSidebarCollapsed)}>
           <AgentStudioPanel
             project={displayProject}
             assets={displayProject.assets}
@@ -2074,12 +2090,12 @@ export const App: React.FC = () => {
             onSelectResultRef={handleAgentResultRef}
             onToggleCollapse={() => setAgentSidebarCollapsed((v) => !v)}
           />
-          {!agentSidebarCollapsed && (
             <div
               onMouseDown={(e) => {
+                if (agentSidebarCollapsed) return;
                 e.preventDefault();
                 const startX = e.clientX;
-                const initW = e.currentTarget.previousElementSibling?.getBoundingClientRect().width ?? 376;
+                const initW = e.currentTarget.previousElementSibling?.querySelector('[data-testid="agent-studio-panel"]')?.getBoundingClientRect().width ?? 376;
                 const onMove = (ev: MouseEvent) => {
                   const delta = agentPreviewLeft ? -(ev.clientX - startX) : ev.clientX - startX;
                   const nextW = Math.min(480, Math.max(290, initW + delta));
@@ -2092,22 +2108,24 @@ export const App: React.FC = () => {
                 window.addEventListener('mousemove', onMove);
                 window.addEventListener('mouseup', onUp);
               }}
-              role="separator" aria-orientation="vertical" tabIndex={0}
+              role="separator" aria-orientation="vertical" tabIndex={agentSidebarCollapsed ? -1 : 0}
+              aria-hidden={agentSidebarCollapsed}
               aria-label={L('调整对话宽度','Resize chat')}
-              onDoubleClick={() => setAgentChatWidth(null)}
+              onDoubleClick={() => { if (!agentSidebarCollapsed) setAgentChatWidth(null); }}
               onKeyDown={(e) => {
+                if (agentSidebarCollapsed) return;
                 if (e.key === 'Home') { e.preventDefault(); setAgentChatWidth(null); return; }
                 if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
                 e.preventDefault();
-                const actual = e.currentTarget.previousElementSibling?.getBoundingClientRect().width ?? 376;
+                const actual = e.currentTarget.previousElementSibling?.querySelector('[data-testid="agent-studio-panel"]')?.getBoundingClientRect().width ?? 376;
                 const delta = (e.key === 'ArrowRight' ? 20 : -20) * (agentPreviewLeft ? -1 : 1);
                 setAgentChatWidth(Math.min(480, Math.max(290, actual + delta)));
               }}
-              className="w-1.5 shrink-0 cursor-col-resize rounded-full hover:bg-[var(--accent)]/50 transition-colors"
+              className="agent-chat-resizer shrink-0 cursor-col-resize rounded-full hover:bg-[var(--accent)]/50 transition-colors"
               style={{ background: 'transparent' }}
               title={L('拖拽调整宽度，双击恢复','Drag to resize; double-click to reset')}
             />
-          )}
+          </div>
           <div className="agent-preview-card relative flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden rounded-[20px]"
                data-immersive={immersivePreview ? 'true' : 'false'}
                style={{border:'1px solid var(--stroke)',background:'var(--panel)'}}>
@@ -2787,6 +2805,7 @@ export const App: React.FC = () => {
       )}
       {modal === 'marketplace' && (
         <PluginMarketplaceModal
+          onOpenAgentConnector={() => { setSettingsInitialCategory('providers'); setModal('settings'); }}
           plugins={plugins}
           onTogglePlugin={async (pluginId, enabled) => {
             const next = await window.vectrail.setPluginEnabled(pluginId, enabled);
@@ -2809,6 +2828,7 @@ export const App: React.FC = () => {
       )}
       {modal === 'settings' && (
         <SettingsModal
+          initialCategory={settingsInitialCategory}
           theme={theme}
           shortcutMap={shortcutMap}
           magicAnimated={magicAnimated}
@@ -2838,7 +2858,7 @@ export const App: React.FC = () => {
           }}
           onChangeTheme={setTheme}
           onFfmpegChange={setFfmpegStatus}
-          onClose={() => setModal(null)}
+          onClose={() => { setSettingsInitialCategory('general'); setModal(null); }}
         />
       )}
       {commandPaletteOpen && (

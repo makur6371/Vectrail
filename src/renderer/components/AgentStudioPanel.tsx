@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeftRight,
@@ -142,6 +142,29 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
   const [mentionIndex, setMentionIndex] = useState(0);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const chatHeaderRef = useRef<HTMLDivElement>(null);
+  const lastScrollUpdateRef = useRef<string | null>(null);
+  const pendingScrollRef = useRef(true);
+  const chatPanelRef = useRef<HTMLElement>(null);
+  const collapsedRailRef = useRef<HTMLElement>(null);
+  const collapseButtonRef = useRef<HTMLButtonElement>(null);
+  const expandButtonRef = useRef<HTMLButtonElement>(null);
+  // Keep both surfaces mounted so the message list, draft and scroll state cannot
+  // disappear during the visual transition. The hidden surface is never tabbable.
+  useLayoutEffect(() => {
+    const chat = chatPanelRef.current;
+    const rail = collapsedRailRef.current;
+    if (!chat || !rail) return;
+    const focusWasInHidden = (collapsed ? chat : rail).contains(document.activeElement);
+    chat.inert = collapsed;
+    rail.inert = !collapsed;
+    if (focusWasInHidden) (collapsed ? expandButtonRef : collapseButtonRef).current?.focus({ preventScroll: true });
+  }, [collapsed]);
+  useEffect(() => {
+    if (!collapsed) return;
+    setSessionsOpen(false);
+    setAgentOptionsOpen(false);
+    setAttachMenuOpen(false);
+  }, [collapsed]);
   useEffect(() => {
     if (!sessionsOpen && !agentOptionsOpen) return;
     const close = () => {setSessionsOpen(false);setAgentOptionsOpen(false);};
@@ -157,8 +180,19 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
   const isDiscovering = discoveringProvider === provider;
 
   useEffect(() => {
-    scrollEndRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' });
-  }, [activeSession?.items.length, activeSession?.updatedAt]);
+    const update = `${activeSession?.id ?? ''}:${activeSession?.items.length ?? 0}:${activeSession?.updatedAt ?? 0}`;
+    if (lastScrollUpdateRef.current !== update) {
+      lastScrollUpdateRef.current = update;
+      pendingScrollRef.current = true;
+    }
+    // Never scroll the clipped dock (scrollIntoView can move its ancestors).
+    // Only follow new message content in the message list itself.
+    const messageList = scrollEndRef.current?.parentElement;
+    if (!collapsed && pendingScrollRef.current && messageList) {
+      messageList.scrollTop = messageList.scrollHeight;
+      pendingScrollRef.current = false;
+    }
+  }, [collapsed, activeSession?.id, activeSession?.items.length, activeSession?.updatedAt]);
 
   const mentionQuery = useMemo(() => {
     const m = prompt.match(/@([^\s]*)$/);
@@ -231,38 +265,44 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
     return [...known, ...extra];
   }, [selectedModelMeta]);
 
-  if (collapsed) {
-    return (
+  const items = activeSession?.items ?? [];
+  const widthValue = typeof width === 'number' ? `${width}px` : width;
+
+  return (
+    <div className="agent-chat-shell relative h-full shrink-0 min-w-0 overflow-hidden rounded-[20px]"
+         style={{ '--agent-chat-open-width': widthValue } as React.CSSProperties}>
       <aside
-        data-testid="agent-panel-collapsed"
-        className="w-10 shrink-0 h-full flex flex-col items-center py-2.5 gap-2 rounded-[18px]"
+        ref={collapsedRailRef}
+        data-testid={collapsed ? 'agent-panel-collapsed' : undefined}
+        aria-hidden={!collapsed}
+        className="agent-chat-rail w-10 shrink-0 h-full flex flex-col items-center py-2.5 gap-2 rounded-[18px]"
         style={{ background: 'var(--panel)', border: '1px solid var(--stroke)' }}
       >
         <button
+          ref={expandButtonRef}
           type="button"
           onClick={onToggleCollapse}
           className="vt-hover p-1.5 rounded-lg"
           style={{ color: 'var(--accent)' }}
+          aria-expanded={!collapsed}
+          aria-controls="agent-chat-content"
           title={L('展开 Agent 对话面板', 'Expand Agent Panel')}
         >
           <Sparkles size={15} />
         </button>
-        {isRunning && <Loader2 size={13} className="animate-spin" style={{ color: 'var(--accent)' }} />}
+        {collapsed && isRunning && <Loader2 size={13} className="animate-spin" style={{ color: 'var(--accent)' }} />}
       </aside>
-    );
-  }
-
-  const items = activeSession?.items ?? [];
-
-  return (
-    <aside
-      data-magic-anchor="magic-panel"
+      <aside
+      ref={chatPanelRef}
+      id="agent-chat-content"
+      data-magic-anchor={collapsed ? undefined : 'magic-panel'}
       data-testid="agent-studio-panel"
       role="region"
+      aria-hidden={collapsed}
       aria-label={L('原生 Agent 对话工作台', 'Native Agent Chat Panel')}
-      className="flex flex-col h-full shrink-0 min-w-0 overflow-hidden rounded-[20px]"
+      className="agent-chat-content flex flex-col h-full shrink-0 min-w-0 overflow-hidden rounded-[20px]"
       style={{
-        width,
+        width: widthValue,
         background: 'var(--panel)',
         border: '1px solid var(--stroke)',
       }}
@@ -299,8 +339,11 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
           </button>
           {onToggleCollapse && (
             <button
+              ref={collapseButtonRef}
               type="button"
               onClick={onToggleCollapse}
+              aria-expanded={!collapsed}
+              aria-controls="agent-chat-content"
               className="vt-hover p-1 rounded"
               style={{ color: 'var(--text-dim)' }}
               title={L('折叠面板', 'Collapse panel')}
@@ -469,6 +512,10 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
                 >
                   {!item.done ? (
                     <Loader2 size={11} className="animate-spin shrink-0" style={{ color: 'var(--accent)' }} />
+                  ) : item.statusText === 'Failed' ? (
+                    <AlertCircle size={11} className="shrink-0" style={{ color: '#EF4444' }} />
+                  ) : item.statusText === 'Cancelled' || item.statusText === 'Interrupted' ? (
+                    <X size={11} className="shrink-0" />
                   ) : (
                     <Check size={11} className="shrink-0" style={{ color: '#10B981' }} />
                   )}
@@ -495,12 +542,15 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
                         <Loader2 size={11} className="animate-spin shrink-0" style={{ color: 'var(--accent)' }} />
                       ) : item.status === 'error' ? (
                         <AlertCircle size={11} className="shrink-0" style={{ color: '#EF4444' }} />
+                      ) : item.status === 'unknown' ? (
+                        <Clock size={11} className="shrink-0" style={{ color: 'var(--text-faint)' }} />
                       ) : (
                         <Wrench size={11} className="shrink-0" style={{ color: '#10B981' }} />
                       )}
                       <span className="mono-num font-medium truncate" style={{ color: 'var(--text)' }}>
                         {item.toolName}
                       </span>
+                      {item.status === 'unknown' && <span className="text-[9.5px] shrink-0" style={{ color: 'var(--text-faint)' }}>{L('状态未知', 'Status unknown')}</span>}
                       {item.durationMs !== undefined && (
                         <span className="text-[9.5px] mono-num shrink-0" style={{ color: 'var(--text-faint)' }}>
                           {item.durationMs}ms
@@ -556,6 +606,23 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
 
             if (item.kind === 'assistant') {
               const showReasoning = Boolean(expandedReasoning[item.id]);
+              if (item.transcriptFormat === 'legacy-pi-diagnostics') {
+                return (
+                  <div key={item.id} data-testid="agent-legacy-diagnostics" className="rounded-lg px-2.5 py-1.5 text-[10.5px]"
+                    style={{ background: 'var(--bg)', border: '1px solid var(--stroke)', color: 'var(--text-faint)' }}>
+                    <button type="button" aria-expanded={showReasoning}
+                      onClick={() => setExpandedReasoning((p) => ({ ...p, [item.id]: !p[item.id] }))}
+                      className="flex items-center gap-1 font-medium">
+                      {showReasoning ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                      <span>{L('旧版 Pi 诊断日志（非对话）', 'Legacy Pi diagnostics (not chat)')}</span>
+                    </button>
+                    {showReasoning && <div className="mt-1 max-h-64 overflow-auto whitespace-pre-wrap break-all select-text">
+                      <p className="mb-1">{L('原始日志可能含工程上下文与工具输出。', 'Raw diagnostics may contain project context and tool output.')}</p>
+                      {item.text}
+                    </div>}
+                  </div>
+                );
+              }
               return (
                 <div key={item.id} className="space-y-1.5">
                   {item.reasoning && (
@@ -1103,6 +1170,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
           )}
         </div>
       </div>
-    </aside>
+      </aside>
+    </div>
   );
 };

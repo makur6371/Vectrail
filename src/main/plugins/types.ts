@@ -1,4 +1,4 @@
-import type { PluginSummary } from '../../shared/djiTypes';
+import type { PluginSummary, PluginLifecycleState } from '../../shared/djiTypes';
 
 export interface VectrailPlugin {
   readonly id: string;
@@ -15,7 +15,7 @@ export interface VectrailPlugin {
   init(): Promise<void> | void;
   dispose(): Promise<void> | void;
   onEnabledChange?(enabled: boolean): Promise<void> | void;
-  getHealth?(): { healthy: boolean; error?: string };
+  getHealth?(): { healthy: boolean; error?: string; state?: PluginLifecycleState };
 }
 
 export type RegisteredPluginRecord = {

@@ -528,13 +528,16 @@ async function extractLightweightMp3(filePath: string): Promise<Buffer> {
 export async function transcribeWithCloudApi(
   asset: MediaAsset,
   language = 'auto',
-  asrOverride?: ReturnType<typeof resolveCloudAsrConfig>
+  asrOverride?: ReturnType<typeof resolveCloudAsrConfig>,
+  cancellation?:AbortSignal
 ): Promise<Transcript> {
   const asr = asrOverride ?? resolveCloudAsrConfig(getCloudAiConfig());
   if (!asr.apiKey) {
     throw new Error('Cloud AI / ASR API Key is not configured.');
   }
+  cancellation?.throwIfAborted();
   const audioBuf = await extractLightweightMp3(asset.path);
+  cancellation?.throwIfAborted();
   const blob = new Blob([new Uint8Array(audioBuf)], { type: 'audio/mpeg' });
 
   if (asr.provider === 'elevenlabs') {
@@ -546,7 +549,7 @@ export async function transcribeWithCloudApi(
       method: 'POST',
       headers: { 'xi-api-key': asr.apiKey },
       body: form,
-      signal: AbortSignal.timeout(180000),
+      signal: cancellation ? AbortSignal.any([cancellation,AbortSignal.timeout(180000)]) : AbortSignal.timeout(180000),
     });
     if (!res.ok) {
       throw new Error(`ElevenLabs ASR HTTP ${res.status}: ${await res.text()}`);
@@ -567,6 +570,7 @@ export async function transcribeWithCloudApi(
   }
 
   const postOpenAiAsr = async (verbose: boolean) => {
+    cancellation?.throwIfAborted();
     const form = new FormData();
     form.append('file', blob, 'audio.mp3');
     form.append('model', asr.model || 'whisper-1');
@@ -582,7 +586,7 @@ export async function transcribeWithCloudApi(
       method: 'POST',
       headers: { Authorization: `Bearer ${asr.apiKey}` },
       body: form,
-      signal: AbortSignal.timeout(180000),
+      signal: cancellation ? AbortSignal.any([cancellation,AbortSignal.timeout(180000)]) : AbortSignal.timeout(180000),
     });
   };
 
@@ -614,11 +618,12 @@ export async function transcribeWithCloudApi(
   return { duration: asset.duration, words };
 }
 
-async function transcribeWithLocalWhisper(asset: MediaAsset, language = 'auto'): Promise<Transcript> {
+async function transcribeWithLocalWhisper(asset: MediaAsset, language = 'auto', allowModelDownload=true): Promise<Transcript> {
   const status = await getWhisperStatus();
   if (!status.supported) {
     throw new Error('No Cloud ASR key configured and local FFmpeg lacks the whisper filter.');
   }
+  if (!status.modelPath && !allowModelDownload) throw new Error('Local Whisper model is missing. Explicitly download it in Audio & Subtitles settings first.');
   const modelPath = status.modelPath ?? (await downloadWhisperModel('tiny'));
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vectrail-whisper-'));
   const jsonOut = path.join(tmpDir, 'transcript.json');
@@ -681,26 +686,31 @@ async function transcribeWithLocalWhisper(asset: MediaAsset, language = 'auto'):
 export async function transcribeMediaAsset(
   asset: MediaAsset,
   language = 'auto',
-  options: { allowCloud?: boolean } = {}
+  options: { allowCloud?: boolean; allowModelDownload?: boolean; cloudOnly?:boolean; cancellation?:AbortSignal } = {}
 ): Promise<Transcript> {
+  options.cancellation?.throwIfAborted();
   const cached = getCachedTranscript(asset.path);
   if (cached && cached.words.length > 0) return cached;
 
   const asr = resolveCloudAsrConfig(getCloudAiConfig());
   let cloudErr: unknown;
+  if(options.cloudOnly&&!asr.apiKey)throw new Error('Cloud ASR is not configured.');
   if (options.allowCloud !== false && asr.apiKey) {
     try {
-      const transcript = await transcribeWithCloudApi(asset, language, asr);
+      const transcript = await transcribeWithCloudApi(asset, language, asr,options.cancellation);
+      options.cancellation?.throwIfAborted();
       saveCachedTranscript(asset.path, transcript);
       return transcript;
     } catch (err) {
+      options.cancellation?.throwIfAborted();
       cloudErr = err;
     }
   }
 
+  if(options.cloudOnly)throw cloudErr instanceof Error?cloudErr:new Error('Cloud ASR failed. Choose local transcription separately.');
   const status = await getWhisperStatus();
   if (status.supported) {
-    const transcript = await transcribeWithLocalWhisper(asset, language);
+    const transcript = await transcribeWithLocalWhisper(asset, language, options.allowModelDownload !== false);
     saveCachedTranscript(asset.path, transcript);
     return transcript;
   }
@@ -709,7 +719,7 @@ export async function transcribeMediaAsset(
     throw cloudErr instanceof Error ? cloudErr : new Error(String(cloudErr));
   }
   if (options.allowCloud === false) {
-    throw new Error('Draft transcription requires cached or local Whisper transcription. Run authorized cloud ASR separately before editing.');
+    throw new Error('Local transcription requires cached transcript or supported local Whisper. Prepare the local dependency/model, or separately authorize cloud ASR.');
   }
   throw new Error('Configure a Cloud AI / ASR API Key in Settings (preferred) or install FFmpeg with whisper filter.');
 }

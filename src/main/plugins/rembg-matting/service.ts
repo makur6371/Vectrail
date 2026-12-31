@@ -6,7 +6,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import type { ProjectStore } from '../../state';
 import type { VectrailPlugin } from '../types';
-import { getCacheDir, runFfmpegBuffer } from '../../engine/ffmpeg';
+import { getCacheDir, FFMPEG_BIN } from '../../engine/ffmpeg';
 import { ensureExplainerBoardPng, ExplainerBoardStyle, VALID_BOARD_STYLES } from '../../engine/boardGenerator';
 import {
   addTrack,
@@ -49,10 +49,11 @@ export interface RembgRuntimeStatus {
   cachedModels: string[];
   venvDir: string;
   error?: string;
+  job?: 'install' | 'model' | 'cutout';
 }
 
 export interface RembgProgressEvent {
-  stage: 'install' | 'extract' | 'matting' | 'encode' | 'done' | 'error';
+  stage: 'install' | 'model' | 'extract' | 'matting' | 'encode' | 'done' | 'error' | 'cancelled';
   progress: number;
   message: string;
 }
@@ -93,6 +94,23 @@ import numpy as np
 from PIL import Image
 from scipy.ndimage import distance_transform_edt
 from rembg import new_session, remove
+
+# Cutout is strictly offline. Pooch must never download models here, even
+# when a cached model exists but its integrity check fails.
+def offline_session(model):
+    import pooch
+    import socket
+    original_retrieve = pooch.retrieve
+    def denied(*args, **kwargs):
+        raise RuntimeError("Model is missing or corrupt. Prepare the model explicitly in AI Cutout.")
+    def offline_retrieve(*args, **kwargs):
+        kwargs["downloader"] = denied
+        return original_retrieve(*args, **kwargs)
+    pooch.retrieve = offline_retrieve
+    socket.socket.connect = denied
+    socket.socket.connect_ex = denied
+    socket.create_connection = denied
+    return new_session(model)
 
 def parse_hex_rgb(hex_str):
     s = (hex_str or "#FFFFFF").lstrip("#")
@@ -144,7 +162,7 @@ def main():
     only_mask = bool(cfg.get("only_mask", False))
     border_w = float(cfg.get("border_width", 0) or 0)
     border_color = cfg.get("border_color") or "#FFFFFF"
-    session = new_session(model)
+    session = offline_session(model)
 
     def run_one(src, dst):
         img = Image.open(src).convert("RGBA")
@@ -198,11 +216,9 @@ function managedPythonBin(): string {
     : path.join(venv, 'bin', 'python');
 }
 
-function listCachedRembgModels(): string[] {
-  const dirs = [
-    path.join(os.homedir(), '.rembg', 'models'),
-    path.join(os.homedir(), '.u2net'),
-  ];
+export function listCachedRembgModels(): string[] {
+  // Match rembg's active U2NET_HOME/XDG_DATA_HOME, not unrelated archives.
+  const dirs = [process.env.U2NET_HOME || path.join(process.env.XDG_DATA_HOME || os.homedir(), '.u2net')];
   const found = new Set<string>();
   for (const dir of dirs) {
     if (!fs.existsSync(dir)) continue;
@@ -210,7 +226,7 @@ function listCachedRembgModels(): string[] {
       const walk = (d: string) => {
         for (const entry of fs.readdirSync(d, { withFileTypes: true })) {
           if (entry.isDirectory()) walk(path.join(d, entry.name));
-          else if (entry.name.toLowerCase().endsWith('.onnx')) {
+          else if (entry.name.toLowerCase().endsWith('.onnx') && fs.statSync(path.join(d,entry.name)).size > 0) {
             found.add(entry.name.replace(/\.onnx$/i, ''));
           }
         }
@@ -223,66 +239,87 @@ function listCachedRembgModels(): string[] {
   return [...found].sort();
 }
 
-async function canImportRembg(pythonBin: string): Promise<boolean> {
+async function canImportRembg(pythonBin: string, signal?:AbortSignal): Promise<boolean> {
   try {
     const { stdout } = await execFileAsync(
       pythonBin,
       ['-c', 'import rembg, PIL, scipy; print("ok")'],
-      { timeout: 15000 }
+      { timeout: 15000, signal }
     );
     return stdout.trim() === 'ok';
   } catch {
-    return false;
+    signal?.throwIfAborted(); return false;
   }
 }
 
-async function checkUvAvailable(): Promise<boolean> {
+async function checkUvAvailable(signal?:AbortSignal): Promise<boolean> {
   try {
-    await execFileAsync('uv', ['--version'], { timeout: 5000 });
+    await execFileAsync('uv', ['--version'], { timeout: 5000, signal });
     return true;
   } catch {
-    return false;
+    signal?.throwIfAborted(); return false;
   }
 }
 
-async function resolveSystemPython(): Promise<string | undefined> {
+async function resolveSystemPython(signal?:AbortSignal): Promise<string | undefined> {
   const candidates = process.platform === 'win32' ? ['python', 'py'] : ['python3', 'python'];
   for (const bin of candidates) {
     try {
-      await execFileAsync(bin, ['--version'], { timeout: 5000 });
+      await execFileAsync(bin, ['--version'], { timeout: 5000, signal });
       return bin;
     } catch {
-      // try next
+      signal?.throwIfAborted(); // try next
     }
   }
   return undefined;
 }
 
-function runCommandStreaming(
+export function runCommandStreaming(
   cmd: string,
   args: string[],
-  onLine?: (line: string) => void
+  onLine?: (line: string) => void,
+  signal?: AbortSignal
 ): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    const proc = spawn(cmd, args, { windowsHide: true });
+    if (signal?.aborted) { reject(new Error('Cancelled')); return; }
+    // A dedicated process group prevents a cancelled pip/uv/ffmpeg worker
+    // leaving descendants behind. Only the process spawned by this job is stopped.
+    const proc = spawn(cmd, args, { windowsHide: true, detached: process.platform !== 'win32' });
+    let forceTimer: ReturnType<typeof setTimeout> | undefined;
+    const abort = () => {
+      if (!proc.pid) return;
+      if (process.platform === 'win32') {
+        const kill = spawn('taskkill', ['/pid', String(proc.pid), '/T', '/F'], { windowsHide:true, stdio:'ignore' });
+        kill.on('error', () => { proc.kill('SIGKILL'); });
+      } else {
+        try { process.kill(-proc.pid, 'SIGTERM'); } catch { proc.kill(); }
+        forceTimer = setTimeout(() => { try { process.kill(-proc.pid!, 'SIGKILL'); } catch {} }, 1500);
+      }
+    };
+    const cleanup = () => { signal?.removeEventListener('abort', abort); if (forceTimer) clearTimeout(forceTimer); };
+    signal?.addEventListener('abort', abort, { once:true });
+    if (signal?.aborted) abort();
     let stdout = '';
     let stderr = '';
     let lineBuf = '';
     proc.stdout?.on('data', (chunk: Buffer) => {
       const text = chunk.toString('utf8');
-      stdout += text;
+      stdout = (stdout + text).slice(-65536);
       lineBuf += text;
       const lines = lineBuf.split(/\r?\n/);
       lineBuf = lines.pop() ?? '';
       for (const l of lines) if (l.trim()) onLine?.(l.trim());
     });
     proc.stderr?.on('data', (chunk: Buffer) => {
-      stderr += chunk.toString('utf8');
+      stderr = (stderr + chunk.toString('utf8')).slice(-65536);
     });
-    proc.on('error', reject);
+    proc.on('error', err => { cleanup(); reject(err); });
     proc.on('close', (code) => {
+      if(signal?.aborted && proc.pid && process.platform!=='win32') { try { process.kill(-proc.pid,'SIGKILL'); } catch {} }
+      cleanup();
       if (lineBuf.trim()) onLine?.(lineBuf.trim());
-      if (code === 0) resolve({ stdout, stderr });
+      if (signal?.aborted) reject(new Error('Cancelled'));
+      else if (code === 0) resolve({ stdout, stderr });
       else reject(new Error(`${cmd} exited with code ${code}: ${stderr.slice(-500) || stdout.slice(-300)}`));
     });
   });
@@ -300,6 +337,32 @@ export class RembgMattingService implements VectrailPlugin {
   readonly defaultEnabled = true;
 
   private cachedPythonPath?: string;
+  private runtimeChecked = false;
+  private activeJob?: { kind: 'install' | 'model' | 'cutout'; controller: AbortController; done?: Promise<unknown>; committing?: boolean };
+  private preparedModels = new Map<string,string>();
+  private knownModels: string[]=[];
+  private availableModels(): string[] { this.knownModels=[...new Set([...listCachedRembgModels(), ...[...this.preparedModels].filter(([,file])=>fs.existsSync(file)).map(([id])=>id)])].sort(); return this.knownModels; }
+  private async runJob<T>(kind: 'install' | 'model' | 'cutout', action: (signal:AbortSignal) => Promise<T>): Promise<T> {
+    if (this.activeJob) throw new Error('Another rembg job is running. Wait or cancel it first.');
+    const job = { kind, controller: new AbortController(), done: undefined as Promise<unknown>|undefined, committing: false };
+    this.activeJob = job;
+    this.lastError = undefined;
+    const task = Promise.resolve().then(() => action(job.controller.signal));
+    job.done = task;
+    try {
+      return await task;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (job.controller.signal.aborted) this.emit({stage:'cancelled',progress:0,message:'Cancelled'});
+      else { if(!message.includes('runtime is not installed') && !message.includes('model not cached')) this.lastError=message; this.emit({stage:'error',progress:0,message}); }
+      throw err;
+    } finally { if(this.activeJob===job) this.activeJob=undefined; }
+  }
+  cancel(): boolean {
+    if (!this.activeJob || this.activeJob.committing) return false;
+    this.activeJob.controller.abort();
+    return true;
+  }
   private healthy = true;
   private lastError?: string;
   private onProgressListener?: (ev: RembgProgressEvent) => void;
@@ -317,31 +380,38 @@ export class RembgMattingService implements VectrailPlugin {
   async init(): Promise<void> {
     this.healthy = true;
     this.lastError = undefined;
-    const managed = managedPythonBin();
-    if (fs.existsSync(managed)) {
-      this.cachedPythonPath = managed;
-    }
-  }
-
-  async dispose(): Promise<void> {
+    // Startup does not infer readiness from a Python executable or load a model.
+    this.runtimeChecked = false;
     this.cachedPythonPath = undefined;
   }
 
-  getHealth(): { healthy: boolean; error?: string } {
-    return { healthy: this.healthy, error: this.lastError };
+  async dispose(): Promise<void> {
+    this.cancel();
+    await this.activeJob?.done?.catch(()=>undefined);
+    this.cachedPythonPath = undefined;
+    this.runtimeChecked = false;
   }
 
-  async resolvePythonPath(): Promise<string | undefined> {
-    if (this.cachedPythonPath && fs.existsSync(this.cachedPythonPath)) {
+  getHealth(): { healthy: boolean; error?: string; state?: 'unverified' | 'needs_dependency' | 'ready' | 'error' | 'busy' } {
+    if (this.activeJob) return {healthy:true,state:'busy'};
+    if (this.lastError) return { healthy: false, state: 'error', error: this.lastError };
+    if (!this.runtimeChecked) return { healthy: this.healthy, state: 'unverified' };
+    if (!this.cachedPythonPath || (path.isAbsolute(this.cachedPythonPath) && !fs.existsSync(this.cachedPythonPath))) return { healthy: false, state: 'needs_dependency', error: 'Open AI Cutout to check or install the rembg runtime.' };
+    if (!this.knownModels.some(model=>VALID_REMBG_MODELS.includes(model as RembgModel))) return {healthy:false,state:'needs_dependency',error:'Prepare a selected rembg model in AI Cutout.'};
+    return { healthy: true, state: 'ready' };
+  }
+
+  async resolvePythonPath(signal?:AbortSignal): Promise<string | undefined> {
+    if (this.cachedPythonPath && (!path.isAbsolute(this.cachedPythonPath) || fs.existsSync(this.cachedPythonPath))) {
       return this.cachedPythonPath;
     }
     const managed = managedPythonBin();
-    if (fs.existsSync(managed) && (await canImportRembg(managed))) {
+    if (fs.existsSync(managed) && (await canImportRembg(managed,signal))) {
       this.cachedPythonPath = managed;
       return managed;
     }
-    const sysPy = await resolveSystemPython();
-    if (sysPy && (await canImportRembg(sysPy))) {
+    const sysPy = await resolveSystemPython(signal);
+    if (sysPy && (await canImportRembg(sysPy,signal))) {
       this.cachedPythonPath = sysPy;
       return sysPy;
     }
@@ -353,70 +423,96 @@ export class RembgMattingService implements VectrailPlugin {
       this.resolvePythonPath(),
       checkUvAvailable(),
     ]);
+    this.runtimeChecked = true;
     return {
       ready: Boolean(pythonPath),
       installed: Boolean(pythonPath),
       pythonPath,
       uvAvailable,
-      cachedModels: listCachedRembgModels(),
+      cachedModels: this.availableModels(),
+      job: this.activeJob?.kind,
       venvDir: managedVenvDir(),
       ...(this.lastError ? { error: this.lastError } : {}),
     };
   }
 
   async installRuntime(): Promise<RembgRuntimeStatus> {
-    const existing = await this.resolvePythonPath();
+    return this.runJob('install', signal => this.installRuntimeJob(signal));
+  }
+
+  private async installRuntimeJob(signal: AbortSignal): Promise<RembgRuntimeStatus> {
+    const existing = await this.resolvePythonPath(signal);
     if (existing) return this.getStatus();
 
     const venv = managedVenvDir();
     const pyBin = managedPythonBin();
-    const uvOk = await checkUvAvailable();
+    const uvOk = await checkUvAvailable(signal);
     this.emit({ stage: 'install', progress: 0.1, message: 'Preparing Python environment for rembg...' });
     fs.mkdirSync(path.dirname(venv), { recursive: true });
 
     try {
       if (uvOk) {
         if (!fs.existsSync(pyBin)) {
-          await runCommandStreaming('uv', ['venv', venv, '--python', '3.12']);
+          await runCommandStreaming('uv', ['venv', venv, '--python', '3.12'], undefined, signal);
         }
         this.emit({ stage: 'install', progress: 0.35, message: 'Installing rembg + ONNX Runtime via uv...' });
-        await runCommandStreaming('uv', ['pip', 'install', '--python', pyBin, 'rembg[cpu]', 'pillow', 'numpy', 'scipy']);
+        await runCommandStreaming('uv', ['pip', 'install', '--python', pyBin, 'rembg[cpu]', 'pillow', 'numpy', 'scipy'], undefined, signal);
       } else {
-        const sysPy = await resolveSystemPython();
+        const sysPy = await resolveSystemPython(signal);
         if (!sysPy) {
           throw new Error('Neither uv nor Python 3.10+ was found on PATH. Install Python or uv first.');
         }
         if (!fs.existsSync(pyBin)) {
-          await runCommandStreaming(sysPy, ['-m', 'venv', venv]);
+          await runCommandStreaming(sysPy, ['-m', 'venv', venv], undefined, signal);
         }
         this.emit({ stage: 'install', progress: 0.35, message: 'Installing rembg + ONNX Runtime via pip...' });
-        await runCommandStreaming(pyBin, ['-m', 'pip', 'install', 'rembg[cpu]', 'pillow', 'numpy', 'scipy']);
+        await runCommandStreaming(pyBin, ['-m', 'pip', 'install', 'rembg[cpu]', 'pillow', 'numpy', 'scipy'], undefined, signal);
       }
+      signal.throwIfAborted();
       this.cachedPythonPath = undefined;
-      const ok = await this.resolvePythonPath();
+      const ok = await this.resolvePythonPath(signal);
       if (!ok) throw new Error('rembg installation completed but import verification failed.');
       this.lastError = undefined;
       this.emit({ stage: 'done', progress: 1, message: 'rembg runtime ready.' });
       return this.getStatus();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.lastError = msg;
-      this.emit({ stage: 'error', progress: 0, message: msg });
+      this.cachedPythonPath = undefined;
+      this.runtimeChecked = false;
       throw err;
     }
   }
 
-  private async ensureReadyPython(): Promise<string> {
-    const py = await this.resolvePythonPath();
+  private async ensureReadyPython(signal?:AbortSignal): Promise<string> {
+    const py = await this.resolvePythonPath(signal);
     if (py) return py;
-    const status = await this.installRuntime();
-    if (!status.pythonPath) {
-      throw new Error('rembg runtime is not installed. Run installRuntime first.');
-    }
-    return status.pythonPath;
+    this.runtimeChecked = true;
+    throw new Error('rembg runtime is not installed. Open AI Cutout and choose Install Runtime explicitly.');
+  }
+
+  /** Only invoked by the explicit UI model preparation button, never templates or MCP. */
+  async prepareModel(model: RembgModel): Promise<RembgRuntimeStatus> {
+    if (!VALID_REMBG_MODELS.includes(model)) throw new Error('Unsupported rembg model');
+    return this.runJob('model', async signal => {
+      const pythonBin = await this.ensureReadyPython(signal);
+      signal.throwIfAborted();
+      this.emit({stage:'model',progress:0.1,message:'Preparing selected model from rembg upstream (may download weights)...'});
+      // Call download_models only: no ONNX inference session is loaded.
+      const script = 'import sys; from rembg.sessions import sessions_class; c=next(x for x in sessions_class if x.name()==sys.argv[1]); print("VECTRAIL_MODEL:"+str(c.download_models()))';
+      const result = await runCommandStreaming(pythonBin, ['-c',script,model], undefined,signal);
+      signal.throwIfAborted();
+      const prepared = result.stdout.split(/\r?\n/).find(line=>line.startsWith('VECTRAIL_MODEL:'))?.slice('VECTRAIL_MODEL:'.length);
+      if (!prepared || !fs.existsSync(prepared) || fs.statSync(prepared).size===0) throw new Error('Model preparation did not produce verified weights.');
+      this.preparedModels.set(model,prepared);
+      this.emit({stage:'done',progress:1,message:'Model prepared. No inference started.'});
+      return this.getStatus();
+    });
   }
 
   async removeBackground(req: RembgCutoutRequest): Promise<RembgCutoutResult> {
+    return this.runJob('cutout', signal => this.cutoutJob(req,signal));
+  }
+
+  private async cutoutJob(req: RembgCutoutRequest, signal: AbortSignal): Promise<RembgCutoutResult> {
     const t0 = Date.now();
     const model: RembgModel = VALID_REMBG_MODELS.includes(req.model as RembgModel)
       ? (req.model as RembgModel)
@@ -432,7 +528,11 @@ export class RembgMattingService implements VectrailPlugin {
       throw new Error('rembg cutout only supports image or video assets.');
     }
 
-    const pythonBin = await this.ensureReadyPython();
+    const pythonBin = await this.ensureReadyPython(signal);
+    signal.throwIfAborted();
+    if (!this.availableModels().includes(model)) {
+      throw new Error('Selected rembg model not cached. Open AI Cutout and explicitly Prepare Model before running.');
+    }
     const workerPy = ensureWorkerScriptPath();
     const cutoutsDir = getCacheDir('Cutouts');
     fs.mkdirSync(cutoutsDir, { recursive: true });
@@ -475,7 +575,7 @@ export class RembgMattingService implements VectrailPlugin {
     if (asset.kind === 'image') {
       outPath = path.join(cutoutsDir, `cutout-${cacheHash}.png`);
       if (!fs.existsSync(outPath) || fs.statSync(outPath).size < 128) {
-        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vectrail-rembg-'));
+        const tmpDir = fs.mkdtempSync(path.join(cutoutsDir, 'tmp-rembg-'));
         try {
           const cfgPath = path.join(tmpDir, 'cfg.json');
           fs.writeFileSync(
@@ -483,7 +583,7 @@ export class RembgMattingService implements VectrailPlugin {
             JSON.stringify({
               mode: 'image',
               input_path: asset.path,
-              output_path: outPath,
+              output_path: path.join(tmpDir,'result.png'),
               model,
               alpha_matting: alphaMatting,
               only_mask: onlyMask,
@@ -493,7 +593,9 @@ export class RembgMattingService implements VectrailPlugin {
             'utf8'
           );
           this.emit({ stage: 'matting', progress: 0.4, message: `Running ${model} cutout on ${asset.name}...` });
-          await runCommandStreaming(pythonBin, [workerPy, cfgPath]);
+          await runCommandStreaming(pythonBin, [workerPy, cfgPath], undefined, signal);
+          signal.throwIfAborted();
+          fs.renameSync(path.join(tmpDir,'result.png'),outPath);
         } finally {
           fs.rmSync(tmpDir, { recursive: true, force: true });
         }
@@ -502,14 +604,14 @@ export class RembgMattingService implements VectrailPlugin {
       outPath = path.join(cutoutsDir, `cutout-${cacheHash}.webm`);
       frameCount = Math.max(1, Math.round(srcDur * fps));
       if (!fs.existsSync(outPath) || fs.statSync(outPath).size < 256) {
-        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vectrail-rembg-vid-'));
+        const tmpDir = fs.mkdtempSync(path.join(cutoutsDir, 'tmp-rembg-vid-'));
         const inFrames = path.join(tmpDir, 'in');
         const outFrames = path.join(tmpDir, 'out');
         fs.mkdirSync(inFrames, { recursive: true });
         fs.mkdirSync(outFrames, { recursive: true });
         try {
           this.emit({ stage: 'extract', progress: 0.12, message: 'Extracting source frames for AI matting...' });
-          await runFfmpegBuffer([
+          await runCommandStreaming(FFMPEG_BIN, [
             '-y',
             '-v',
             'error',
@@ -522,7 +624,7 @@ export class RembgMattingService implements VectrailPlugin {
             '-vf',
             `fps=${fps},scale='min(${maxWidth},iw)':-2:flags=lanczos`,
             path.join(inFrames, '%06d.png'),
-          ]);
+          ], undefined, signal);
           const extracted = fs.readdirSync(inFrames).filter((f) => f.toLowerCase().endsWith('.png'));
           frameCount = extracted.length;
           if (frameCount === 0) throw new Error('No video frames were extracted for rembg cutout.');
@@ -557,10 +659,10 @@ export class RembgMattingService implements VectrailPlugin {
             } catch {
               // ignore non-json stdout
             }
-          });
+          }, signal);
 
           this.emit({ stage: 'encode', progress: 0.85, message: 'Encoding transparent VP9 alpha WebM...' });
-          await runFfmpegBuffer([
+          await runCommandStreaming(FFMPEG_BIN, [
             '-y',
             '-v',
             'error',
@@ -578,14 +680,20 @@ export class RembgMattingService implements VectrailPlugin {
             '24',
             '-b:v',
             '0',
-            outPath,
-          ]);
+            path.join(tmpDir, 'result.webm'),
+          ], undefined, signal);
+          signal.throwIfAborted();
+          fs.renameSync(path.join(tmpDir,'result.webm'),outPath);
         } finally {
           fs.rmSync(tmpDir, { recursive: true, force: true });
         }
       }
     }
 
+    signal.throwIfAborted();
+    // Applying the finished result is a short commit boundary; do not report
+    // cancellation once transaction has started.
+    if (this.activeJob) this.activeJob.committing = true;
     const imported = await this.store.importFiles([outPath]);
     const cutoutAsset = imported[0] ?? this.store.project.assets.find((a) => a.path === outPath);
     if (!cutoutAsset) throw new Error('Failed to import matted transparent asset into library.');

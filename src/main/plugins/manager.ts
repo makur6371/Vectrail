@@ -19,6 +19,7 @@ export class PluginManager {
         descriptionZh: plugin.descriptionZh,
         enabled,
         healthy: true,
+        state: enabled ? 'unverified' : 'disabled',
         recommended: plugin.recommended ?? false,
         permissions: plugin.permissions ?? [],
       },
@@ -34,9 +35,11 @@ export class PluginManager {
       try {
         await rec.plugin.init();
         rec.summary.healthy = true;
+        rec.summary.state = 'ready';
         rec.summary.error = undefined;
       } catch (err) {
         rec.summary.healthy = false;
+        rec.summary.state = 'error';
         rec.summary.error = err instanceof Error ? err.message : String(err);
       }
     }
@@ -53,7 +56,8 @@ export class PluginManager {
   }
 
   isEnabled(pluginId: string): boolean {
-    return this.plugins.get(pluginId)?.summary.enabled ?? false;
+    const summary = this.plugins.get(pluginId)?.summary;
+    return Boolean(summary?.enabled && summary.state !== 'error');
   }
 
   async setEnabled(pluginId: string, enabled: boolean): Promise<PluginSummary[]> {
@@ -69,9 +73,11 @@ export class PluginManager {
       }
       await rec.plugin.onEnabledChange?.(enabled);
       rec.summary.healthy = true;
+      rec.summary.state = enabled ? 'ready' : 'disabled';
       rec.summary.error = undefined;
     } catch (err) {
       rec.summary.healthy = false;
+      rec.summary.state = 'error';
       rec.summary.error = err instanceof Error ? err.message : String(err);
     }
     return this.list();
@@ -79,12 +85,21 @@ export class PluginManager {
 
   list(): PluginSummary[] {
     return [...this.plugins.values()].map((rec) => {
-      const health = rec.plugin.getHealth?.();
-      return {
-        ...rec.summary,
-        healthy: health ? health.healthy : rec.summary.healthy,
-        error: health?.error ?? rec.summary.error,
-      };
+      // Manager lifecycle failures must never be overwritten by an optimistic service.
+      if (rec.summary.state === 'error' || !rec.summary.enabled || rec.summary.state !== 'ready') {
+        return { ...rec.summary, state: rec.summary.state === 'error' ? 'error' : !rec.summary.enabled ? 'disabled' : rec.summary.state };
+      }
+      try {
+        const health = rec.plugin.getHealth?.();
+        return {
+          ...rec.summary,
+          healthy: health ? health.healthy : rec.summary.healthy,
+          state: health?.state ?? (health?.healthy === false ? 'error' : 'ready'),
+          error: health?.error ?? rec.summary.error,
+        };
+      } catch (err) {
+        return { ...rec.summary, healthy: false, state: 'error', error: err instanceof Error ? err.message : String(err) };
+      }
     });
   }
 }

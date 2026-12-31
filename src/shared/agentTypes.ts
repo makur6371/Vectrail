@@ -138,6 +138,9 @@ export type AgentSessionItem =
       text: string;
       reasoning?: string;
       streaming?: boolean;
+      /** Legacy Pi incorrectly concatenated user/tool/history events. Keep that
+       * local record as explicit diagnostics, never as normal chat/history. */
+      transcriptFormat?: 'chat' | 'legacy-pi-diagnostics';
     }
   | {
       id: string;
@@ -146,7 +149,7 @@ export type AgentSessionItem =
       toolName: string;
       argsSummary?: string;
       resultSummary?: string;
-      status: 'running' | 'done' | 'error';
+      status: 'running' | 'done' | 'error' | 'unknown';
       durationMs?: number;
       resultRefs?: AgentResultRef[];
     }

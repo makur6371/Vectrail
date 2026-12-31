@@ -117,10 +117,11 @@ describe('rembg AI Matting Plugin & Sticker Cutout', () => {
 
     const status = JSON.parse((await call('rembg_status'))[0].text ?? '{}') as {
       ready: boolean;
+      cachedModels?: string[];
       available_models: string[];
     };
     expect(status.available_models).toEqual(VALID_REMBG_MODELS);
-    if (!status.ready) {
+    if (!status.ready || !status.cachedModels?.includes('u2net_human_seg')) {
       return;
     }
 

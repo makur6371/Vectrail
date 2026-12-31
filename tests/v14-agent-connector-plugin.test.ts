@@ -196,7 +196,7 @@ describe('Vectrail v2.0 Agent Connector plugin boundary', () => {
     const ok = await plugin.testModel('pi', 'codebuddy/hy4.1-flash', 'high');
     expect(ok.ok).toBe(true);
     expect(ok.mode).toBe('availability');
-    expect(ok.detail).toContain('Availability OK');
+    expect(ok.detail).toContain('not a live model test');
 
     const bad = await plugin.testModel('workbuddy');
     expect(bad.ok).toBe(false);
