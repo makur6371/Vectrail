@@ -60,31 +60,34 @@ test('remote pointer explicit and never auto-fetched; signed links fail',async t
  const rec=JSON.parse(await fs.readFile(path.join(r.directory,'restore-receipt.json'),'utf8'));assert.equal(rec.remotePointers[0].pointer,'https://example.invalid/demo.mp4');const restored=JSON.parse(await fs.readFile(r.projectPaths[0],'utf8'));assert(restored.assets[2].path.endsWith('.missing'));await assert.rejects(fs.access(restored.assets[2].path));
  p.assets[2].path='https://example.invalid/demo.mp4?apiKey=SECRET';await f.put(project,p);await assert.rejects(f.service.planBackup({...f.args,selection:{...f.args.selection,allowExternalPointers:true}}),/Signed/);
 });
-test('actual destination permissions failure leaves no backup',async t=>{
- const f=await fixture(t);if(process.getuid?.()===0)return t.skip('requires non-root');
- if(process.platform==='win32'){
-  // Windows chmod/W_OK cannot model NTFS ACLs. Preview while writable, then
-  // revoke creation only inside this unique synthetic fixture. No system ACLs.
-  const {execFileSync}=await import('node:child_process');
-  // Git Bash places GNU whoami ahead of Windows System32 in PATH.
-  // Select actual native tools by absolute executable path, without a shell.
-  const nativeDir=path.win32.join(process.env.SystemRoot??'', 'System32');assert(path.win32.isAbsolute(nativeDir),'Windows SystemRoot missing');
-  const whoami=path.win32.join(nativeDir,'whoami.exe'),icacls=path.win32.join(nativeDir,'icacls.exe');
-  await fs.access(whoami);await fs.access(icacls);
-  const sid=execFileSync(whoami,['/user','/fo','csv','/nh'],{encoding:'utf8',windowsHide:true}).match(/S-1-(?:\d+-)+\d+/)?.[0];assert(sid,'current Windows SID unavailable');
-  assert.equal(path.dirname(f.dest),f.root);assert(path.basename(f.root).startsWith('vt-data-proof-'));assert.equal(path.basename(f.dest),'destination');
-  const plan=await f.service.planBackup(f.args);const probe=path.join(f.dest,'acl-probe-');
-  const denied=e=>['EACCES','EPERM'].includes(e?.code)||/EACCES|EPERM|permission|access is denied/i.test(String(e));
-  try{
-   execFileSync(icacls,[f.dest,'/deny',`*${sid}:(WD,AD)`],{windowsHide:true,stdio:'pipe'});
-   // Without this actual filesystem rejection, do NOT claim ACL coverage.
-   await assert.rejects(fs.mkdtemp(probe),denied);
-   await assert.rejects(f.service.runBackup(plan.planId),denied);
-  }finally{execFileSync(icacls,[f.dest,'/remove:d',`*${sid}`],{windowsHide:true,stdio:'pipe'})}
- }else{
+test('actual destination write failure leaves no backup',async t=>{
+ const f=await fixture(t);
+ // POSIX permissions are exercised as before. NTFS ACL behavior on the hosted
+ // runner did not actually deny mkdtemp despite a successful icacls command;
+ // never equate chmod/icacls success with a denied write on Windows.
+ if(process.platform!=='win32'&&process.getuid?.()!==0){
   await fs.chmod(f.dest,0o500);try{await assert.rejects(f.service.planBackup(f.args),/EACCES|permission/i)}finally{await fs.chmod(f.dest,0o700)}
  }
- assert.deepEqual(await fs.readdir(f.dest),[])
+ // A real destination storage failure after an otherwise valid preview,
+ // independently reproducible on both POSIX and Windows. No ACL changes.
+ // Replace only the empty per-test destination with a caller-owned file.
+ assert.equal(path.dirname(f.dest),f.root);assert(path.basename(f.root).startsWith('vt-data-proof-'));assert.equal(path.basename(f.dest),'destination');
+ const plan=await f.service.planBackup(f.args),parked=path.join(f.root,'destination-original');
+ assert.deepEqual(await fs.readdir(f.dest),[]);await assert.rejects(fs.lstat(parked),{code:'ENOENT'});
+ await fs.rename(f.dest,parked);const marker=Buffer.from('synthetic destination obstruction; must never be overwritten');let created=false;
+ const blocked=e=>['ENOTDIR','ENOENT','EEXIST','EINVAL','EPERM','EACCES'].includes(e?.code);
+ try{
+  await fs.writeFile(f.dest,marker,{flag:'wx'});created=true;
+  // Fail closed if the actual filesystem does not reject the attempted create.
+  await assert.rejects(fs.mkdtemp(path.join(f.dest,'write-probe-')),blocked);
+  await assert.rejects(f.service.runBackup(plan.planId),blocked);
+  assert.deepEqual(await fs.readFile(f.dest),marker);assert.deepEqual(await fs.readdir(parked),[]);
+  assert.equal((await fs.readdir(f.root)).some(n=>n.startsWith('Vectrail-backup-')),false);
+ }finally{
+  if(created){assert.deepEqual(await fs.readFile(f.dest),marker);await fs.unlink(f.dest)}
+  await fs.rename(parked,f.dest);
+ }
+ assert.deepEqual(await fs.readdir(f.dest),[]);
 });
 test('bounded data overview and actual read-only restored history',async t=>{
  const f=await fixture(t),{inspectDataOverview,listRestoredHistory,readRestoredHistory}=await import('./userDataBackup.cjs');
