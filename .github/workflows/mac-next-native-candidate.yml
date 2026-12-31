@@ -9,7 +9,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   mac-candidate:
-    if: github.repository == 'makur6371/Vectrail' && github.ref == 'refs/heads/qa/v20-new-home-review-20261231' && (contains(github.event.head_commit.message, '[v20-final-unified]') || contains(github.event.head_commit.message, '[v20-r7-native]') || contains(github.event.head_commit.message, '[v20-r8-native]'))
+    if: github.repository == 'makur6371/Vectrail' && github.ref == 'refs/heads/qa/v20-new-home-review-20261231' && (contains(github.event.head_commit.message, '[v20-final-unified]') || contains(github.event.head_commit.message, '[v20-r7-native]') || contains(github.event.head_commit.message, '[v20-r8-native]') || contains(github.event.head_commit.message, '[v20-r8-mac-paths]'))
     strategy:
       fail-fast: false
       matrix:
@@ -91,6 +91,12 @@ jobs:
           ffprobe -version | head -1
           ffmpeg -version | head -3
           ffmpeg -hide_banner -filters 2>/dev/null | grep drawtext
+      - name: Canonical trusted native temporary root for every subsequent QA shell
+        shell: bash
+        run: |
+          tmp="$(node -e 'process.stdout.write(require("node:fs").realpathSync(require("node:os").tmpdir()))')"
+          test -d "$tmp"
+          printf 'TMPDIR=%s\n' "$tmp" >> "$GITHUB_ENV"
       - run: npm ci
       - run: npm run typecheck
       - id: build

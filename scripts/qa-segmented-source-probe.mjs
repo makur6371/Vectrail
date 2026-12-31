@@ -39,10 +39,19 @@ try{
  const ev=await measure('parent-http-post-execute',()=>httpRequest(port,'POST','/probe',{method:'execute'}));
  const dp=await measure('parent-http-post-debugger',()=>httpRequest(port,'POST','/probe',{method:'debugger'}));
  const denied=await measure('wrong-http-token',()=>httpRequest(port,'GET','/ready',null,wrong));const rejected=await measure('wrong-mailbox-token',()=>mailbox('heartbeat',wrong));const blocked=await measure('non-whitelist-mailbox',()=>mailbox('arbitrary'));
+ // Fixed product data root resolves via HOME on macOS and XDG_DATA_HOME
+ // on Linux. Check the real current writer before normal close, then ensure
+ // the exact previously observed admission directory naturally empties.
+ const profile=mac?path.join(run,'home','Library','Application Support','Vectrail'):path.join(run,'data','Vectrail');
+ const actual=path.join(profile,'.vectrail-writer-admission-v1');assert(fs.existsSync(actual),'Actual platform-specific synthetic writer root missing');
+ assert(fs.realpathSync(actual).startsWith(fs.realpathSync(run)+path.sep),'Refuse profile outside owned fixture');
+ const writers=fs.readdirSync(actual).filter(x=>x.startsWith('writer-'));assert.equal(writers.length,1);
+ const writer=JSON.parse(fs.readFileSync(path.join(actual,writers[0]),'utf8'));assert.equal(writer.pid,child.pid);assert.equal(writer.kind,'desktop');
+ log('actual-fixed-root-writer',{pid:writer.pid,kind:writer.kind});
  await measure('normal-close-request',()=>mailbox('close'));
  await until(()=>child.exitCode!==null||child.signalCode,30000);assert.equal(child.exitCode,0);
- // Natural writer admission is a product proof, not the QA singleton workaround.
- const actual=path.join(run,'data','Vectrail','.vectrail-writer-admission-v1');assert(fs.existsSync(actual));assert(!fs.readdirSync(actual).some(x=>x.startsWith('writer-')||x==='exclusive.json'||x==='gate'));
+ assert(fs.existsSync(actual));assert(!fs.readdirSync(actual).some(x=>x.startsWith('writer-')||x==='exclusive.json'||x==='gate'));
+ log('actual-writer-released',{pid:writer.pid,natural:true});
  assert.equal(denied?.code,403);assert.match(rejected?.error||'',/auth/);assert.match(blocked?.error||'',/refused/);
  assert(get?.body.ready&&post?.body.result.pid===child.pid&&ping?.result.pid===child.pid);
  assert(exec?.result.api&&exec?.result.root&&dbg?.result?.result?.value?.api&&dbg?.result?.result?.value?.root);
