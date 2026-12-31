@@ -21,7 +21,7 @@ export interface ProviderProfile {
   verification: 'untested' | 'verified' | 'failed';
   modelVerification?: Record<string, 'verified' | 'failed'>;
   revision: number;
-  credentialStatus: 'configured' | 'session-only' | 'missing' | 'not-required';
+  credentialStatus: 'configured' | 'session-only' | 'missing' | 'not-required' | 'locked';
 }
 export interface ProviderDraft {
   id?: string;
@@ -38,6 +38,8 @@ export interface ProviderDirectory {
   profiles: ProviderProfile[];
   selected?: { providerId: string; model: string };
   secureStorageAvailable: boolean;
+  /** No system secret-store check is performed during background discovery. */
+  secureStorageStatus?: 'unknown' | 'available' | 'unavailable';
 }
 export const LEGACY_PROFILE_ID = 'legacy-default';
 /** Selection is namespaced; model ids remain the vendor's unmodified id on the wire. */

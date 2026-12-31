@@ -112,7 +112,7 @@ try{
  // Restart: metadata and selection are persisted; memory-only keys explicitly expire.
  const pre=await list(), previous=row(pre,'QA Alpha').credentialStatus;
  await stop();await start();await showSettings('dark',1440,900);
- const post=await list();assert.equal(row(post,'QA Alpha').id,a.id);assert.equal(post.selected.providerId,a.id);assert.equal(row(post,'QA Alpha').credentialStatus,previous==='session-only'?'missing':'configured');assert(!row(post,'QA Beta revised'));
+ const post=await list();assert.equal(row(post,'QA Alpha').id,a.id);assert.equal(post.selected.providerId,a.id);assert.equal(row(post,'QA Alpha').credentialStatus,previous==='session-only'?'missing':'locked');assert(!row(post,'QA Beta revised'));
  await screenshot('restart-list');
  const integrity={wide:1440,narrow:910,providerIdsDistinct:true,modelBrandsVerified: true,addEditSelectDisableDelete:true,modelVerificationTrueAndFailure:true,ASRPreserved:true,rawKeyNeverReturnedOrStored:true,secretStorageAvailable:pre.secureStorageAvailable,afterRestartKey:row(post,'QA Alpha').credentialStatus,explicitMockCalls:calls.length,allLoopback:true};
  fs.writeFileSync(path.join(out,'qa-summary.json'),JSON.stringify(integrity,null,2));console.log('PASS REAL ELECTRON GUI',JSON.stringify(integrity));

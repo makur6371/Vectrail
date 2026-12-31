@@ -9,7 +9,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   mac-candidate:
-    if: github.repository == 'makur6371/Vectrail' && github.ref == 'refs/heads/qa/v20-new-home-review-20261231' && (contains(github.event.head_commit.message, '[v20-final-unified]') || contains(github.event.head_commit.message, '[v20-r7-native]'))
+    if: github.repository == 'makur6371/Vectrail' && github.ref == 'refs/heads/qa/v20-new-home-review-20261231' && (contains(github.event.head_commit.message, '[v20-final-unified]') || contains(github.event.head_commit.message, '[v20-r7-native]') || contains(github.event.head_commit.message, '[v20-r8-native]'))
     strategy:
       fail-fast: false
       matrix:
@@ -115,10 +115,10 @@ jobs:
             esac
           done
           npx vitest run --no-file-parallelism "${minimal_tests[@]}" tests/publicSearchSettings.test.ts tests/composerInbox.test.ts tests/specialistCollaboration.test.ts tests/durable-agent-sessions.test.ts tests/upgrade-user-data.test.ts tests/restored-profile-activation.test.ts tests/workbenchPermissionGate.test.ts tests/supervisor*.test.ts tests/workbenchReferenceImportE2E.test.ts tests/resource-agent-contract.test.ts tests/resource-mcp.test.ts tests/scrub-cache-idle.test.ts tests/v14-agent-connector-plugin.test.ts tests/v14-agent-registry.test.ts tests/v14-agent-session.test.ts tests/v14-desktop-safety-and-deps.test.ts tests/core-safety-p0-p1.test.ts tests/dji-idle-monitor.test.ts tests/magic-overlay-activity.test.ts tests/dji-plugin-and-templates.test.ts tests/ios-import-qa.test.ts tests/ios-import-ui.test.ts tests/ios-usb-service.test.ts tests/ios-wireless.test.ts tests/rembg-matting.test.ts tests/media-import-plugin.test.ts tests/speech-nle-highlights.test.ts tests/cli-daemon.test.ts tests/cli-json-flags.test.ts tests/cli-sequence-lock.test.ts tests/workContext.test.ts
-      - name: R7 real terminal and media safety / process supervision regression
+      - name: R8 real secure storage, terminal and media safety / process supervision regression
         shell: bash
         run: |
-          npx vitest run --no-file-parallelism tests/editor-security.test.ts tests/code-motion-isolation.test.ts tests/project-media-access.test.ts tests/three-runtime-packaging.test.ts
+          npx vitest run --no-file-parallelism tests/editor-security.test.ts tests/code-motion-isolation.test.ts tests/project-media-access.test.ts tests/three-runtime-packaging.test.ts tests/v20-native-provider-directory.test.ts tests/publicSearchSettings.test.ts tests/v20-close-readiness.test.ts tests/v20-durable-user-data.test.ts tests/v20-terminal-director-retry.test.ts tests/supervisorDispatch.test.ts tests/v20-director-partial-timeout.test.ts tests/specialistCollaboration.test.ts
           node --experimental-strip-types --test --test-concurrency=1 tests/full-pi-npm-process.test.mjs
       - name: Independent CLI distribution and real installed bin
         if: success()
@@ -237,10 +237,22 @@ jobs:
           hdiutil detach "$mount"
           trap - EXIT
       - name: Segmented actual source renderer diagnostic (not business gate)
+        id: source-probe
         if: always() && steps.build.outcome == 'success'
         timeout-minutes: 5
         shell: bash
         run: node scripts/qa-segmented-source-probe.mjs
+      - name: Actual source backup, restore, restart and rollback (controlled synthetic dialogue choices; native chooser separately)
+        if: always() && steps.source-probe.outcome == 'success'
+        timeout-minutes: 8
+        id: source-data
+        shell: bash
+        run: node scripts/qa-native-data-source.mjs
+      - name: Actual source 25-turn Agent and durable project coordination (controlled synthetic dialogs and local mock)
+        if: always() && steps.source-probe.outcome == 'success' && steps.source-data.outcome == 'success'
+        timeout-minutes: 12
+        shell: bash
+        run: node scripts/qa-native-longline-source.mjs
       - name: Upload constrained native capability evidence (no whole profile)
         if: always()
         uses: actions/upload-artifact@v4

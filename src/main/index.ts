@@ -19,11 +19,11 @@ import { WorkMemoryRuntime } from './magic/workMemoryRuntime';
 import type {WorkMemoryScope} from '../shared/workMemory';
 import {WorkbenchPermissionGate,type WorkbenchRequest} from './magic/supervisor/permissionGate';
 import {openProfileWriter,runGuardedIpc} from './storage/profileWriterAdmission';
-import { classifyCloseReadiness, waitForCloseReadiness, finishCleanDesktopQuit } from './storage/closeReadiness';
+import { classifyCloseReadiness, waitForCloseReadiness, finishCleanDesktopQuit, hasNativeCloseDialog } from './storage/closeReadiness';
 import { readUiPreferences,patchUiPreferences } from './storage/uiPreferencesStore';
 import { SpecialistWorkbench,type SpecialistRequest } from './magic/specialists/workbench';
 import { listProviderModels, cancelProviderModels } from './providerCatalog';
-import { listProviders, saveProvider, deleteProvider, selectProvider, bindNativeProvider, acquireNativeProvider, markProviderVerification, setProviderSecretStorage } from './providerProfiles';
+import { listProviders, saveProvider, deleteProvider, selectProvider, bindNativeProvider, acquireNativeProvider, markProviderVerification, setProviderSecretStorage, hasNativeProviderCredential, unlockNativeProvider } from './providerProfiles';
 import { providerModelOptionId, type ProviderDraft } from '../shared/providerProfiles';
 import { ProjectWorkspaceService } from './projectWorkspace';
 import { ProjectCoverCache } from './engine/projectCoverCache';
@@ -124,11 +124,15 @@ if (process.argv.includes('--mcp')) {
   const editorFile=path.resolve(__dirname, '../../dist/index.html');
   const expectedEditor=editorDocumentUrl(editorFile,app.isPackaged,process.env.VITE_DEV_SERVER_URL);
   const assertEditor=(event:Electron.IpcMainInvokeEvent|Electron.IpcMainEvent)=>assertTrustedEditorSender(event,mainWindow,expectedEditor);
+  let closeWaiting=false;
+  const nativeCloseDialogs=()=>hasNativeCloseDialog(process.platform,app.commandLine.hasSwitch('headless'),process.env);
   // Every existing renderer command is covered, including future channels by default.
   const registerDataIpc:typeof ipcMain.handle=(channel,handler)=>ipcMain.handle(channel,(event,...args)=>{
     assertEditor(event);
     // The one waitable status IPC still takes the same real admission lease.
-    return (channel==='vectrail:ffmpeg-status'||channel==='vectrail:project-cover')?dataWriteLease.runCloseWaitableProbe(()=>handler(event,...args)):runGuardedIpc(dataWriteLease,channel,()=>handler(event,...args));
+    const waitable=channel==='vectrail:ffmpeg-status'||channel==='vectrail:project-cover';
+    if(waitable&&closeWaiting&&!nativeCloseDialogs())throw Error('Closing is waiting for existing startup checks; no new probe started.');
+    return waitable?dataWriteLease.runCloseWaitableProbe(()=>handler(event,...args)):runGuardedIpc(dataWriteLease,channel,()=>handler(event,...args));
   });
   const registerDataEvent=(channel:string,handler:(event:Electron.IpcMainEvent,...args:any[])=>void)=>ipcMain.on(channel,(event,...args)=>{
     try{assertEditor(event);runGuardedIpc(dataWriteLease,channel,()=>handler(event,...args));}
@@ -201,7 +205,7 @@ if (process.argv.includes('--mcp')) {
   let specialistWorkbench:SpecialistWorkbench|undefined;
   const assertNoWorkbench=()=>{if(attachmentPending||workbenchLease||workbench?.isBusy()||specialistWorkbench?.isBusy()||workbenchPermissions?.isPending()||dataWriteLease.busy||dataWriteLease.writesSealed)throw Error('Finish or stop the Workbench task before changing this project.');};
   const publicSearch=new PublicSearchSettings({available:()=>safeStorage.isEncryptionAvailable()&&(process.platform!=='linux'||safeStorage.getSelectedStorageBackend()!=='basic_text'),encrypt:key=>safeStorage.encryptString(key).toString('base64'),decrypt:blob=>safeStorage.decryptString(Buffer.from(blob,'base64'))});
-  const makePublicWeb=(scope:Omit<WebReadScope,'approve'|'getSearchProvider'>,prompt:string)=>{const original=literalPublicWebUrls(prompt);return createPublicWebCapability({...scope,getSearchProvider:()=>publicSearch.provider(),approve:async request=>{if(!scope.isCurrent()||scope.signal.aborted)return false;if(request.action==='fetch'&&original.has(request.target))return true;if(!mainWindow||mainWindow.isDestroyed()||!mainWindow.isVisible())return false;const r=await dialog.showMessageBox(mainWindow,{type:'question',title:'公开网页访问 / Public web access',message:request.action==='search'?'允许公开搜索？':'允许读取此公开网页？',detail:['Recipient: '+request.recipient,'Target: '+request.target,'Public read only; no private token, file upload, login or media import.',request.mayIncurCost?'The search provider may charge.':'Same-origin redirects only.'].join('\n'),buttons:['取消','允许一次'],cancelId:0,defaultId:0});return r.response===1;}});};
+  const makePublicWeb=(scope:Omit<WebReadScope,'approve'|'getSearchProvider'>,prompt:string)=>{const original=literalPublicWebUrls(prompt);return createPublicWebCapability({...scope,getSearchProvider:()=>publicSearch.provider(),getSearchProviderRef:()=>publicSearch.providerRef(),approve:async request=>{if(!scope.isCurrent()||scope.signal.aborted)return false;if(request.action==='fetch'&&original.has(request.target))return true;if(!mainWindow||mainWindow.isDestroyed()||!mainWindow.isVisible())return false;const r=await dialog.showMessageBox(mainWindow,{type:'question',title:'公开网页访问 / Public web access',message:request.action==='search'?'允许公开搜索？':'允许读取此公开网页？',detail:['Recipient: '+request.recipient,'Target: '+request.target,'Public read only; no private token, file upload, login or media import.',request.mayIncurCost?'The search provider may charge.':'Same-origin redirects only.'].join('\n'),buttons:['取消','允许一次'],cancelId:0,defaultId:0});return r.response===1;}});};
   agentManager.setPublicWebFactory(makePublicWeb);
   const mediaSettings=new MediaCapabilitySettings();
   agentManager.setMediaFactory((session,draft,signal,isCurrent)=>{
@@ -477,8 +481,10 @@ if (process.argv.includes('--mcp')) {
     const closeState=()=>classifyCloseReadiness(dataWriteLease.inFlight,dataWriteLease.closeWaitableInFlight,Boolean(dataWriteLease.busy||dataWriteLease.writesSealed||store.exports.hasPendingWrites()||mediaImportPlugin.hasPendingWrites()||djiPlugin.hasPendingWrites()||iosImport.hasPendingWrites()||agentManager.hasWorkspaceLock()||hasActiveMagicRun()||workbench?.isBusy()||specialistWorkbench?.isBusy()||workbenchPermissions?.isPending()||replayRecorder.isActive()||hasPendingMcpDataWrites()||voiceDubbingPlugin.getHealth().state==='busy'||highlightClipperPlugin.getHealth().state==='busy'||rembgPlugin.getHealth().state==='busy'));
     let pendingClose:AbortController|undefined,closeNotice=false;
     const blockedClose=(win:BrowserWindow,message:string)=>{
-      if(closeNotice||win.isDestroyed())return;closeNotice=true;
+      if(closeNotice||win.isDestroyed())return;
       console.info('[Close] blocked:',message);
+      if(!nativeCloseDialogs())return;
+      closeNotice=true;
       void dialog.showMessageBox(win,{type:'info',title:'Vectrail',message}).catch(()=>undefined).finally(()=>{closeNotice=false;});
     };
     mainWindow.on('close', (e) => {
@@ -489,28 +495,29 @@ if (process.argv.includes('--mcp')) {
         e.preventDefault();blockedClose(mainWindow,'Finish the active backup, import, Agent or export before closing.');return;
       }
       if(state==='waiting'){
-        e.preventDefault();const win=mainWindow,controller=new AbortController();pendingClose=controller;
+        e.preventDefault();const win=mainWindow,controller=new AbortController();pendingClose=controller;closeWaiting=true;
         const prompt=new AbortController();
         console.info('[Close] waiting for startup or FFmpeg checks');
         // A cancellable notice. Never approve closing a dirty project or interrupt a write.
         void (async()=>{
-          const answer=dialog.showMessageBox(win,{type:'info',title:'Vectrail',message:'Waiting for startup or FFmpeg checks to finish before closing.',detail:'The window will close when the checks finish. You can cancel closing.',buttons:['Cancel closing'],cancelId:0,signal:prompt.signal});
-          void answer.then(()=>{if(!prompt.signal.aborted)controller.abort();},()=>controller.abort());
+          const answer=nativeCloseDialogs()?dialog.showMessageBox(win,{type:'info',title:'Vectrail',message:'Waiting for startup or FFmpeg checks to finish before closing.',detail:'The window will close when the checks finish. You can cancel closing.',buttons:['Cancel closing'],cancelId:0,signal:prompt.signal}):undefined;
+          if(answer)void answer.then(()=>{if(!prompt.signal.aborted)controller.abort();},()=>controller.abort());
           const result=await waitForCloseReadiness(closeState,controller.signal);
           prompt.abort();
-          const dismissed=await Promise.race([answer.then(()=>true,()=>false),new Promise<boolean>(resolve=>setTimeout(()=>resolve(false),2000))]);
-          if(pendingClose===controller)pendingClose=undefined;
+          const dismissed=!answer||await Promise.race([answer.then(()=>true,()=>false),new Promise<boolean>(resolve=>setTimeout(()=>resolve(false),2000))]);
+          if(pendingClose===controller){pendingClose=undefined;closeWaiting=false;}
           if(!dismissed){console.info('[Close] waiting dialog did not settle; close cancelled');return;}
           console.info('[Close] readiness:',result);
           if(win.isDestroyed()||controller.signal.aborted)return;
           if(result==='ready'){win.close();return;}
           if(result==='blocked')blockedClose(win,'A backup, import, Agent or export is active. Finish the task and close again.');
           else if(result==='timeout')blockedClose(win,'Startup or FFmpeg checks are still running. Closing was cancelled; try again when they finish.');
-        })().catch(error=>{prompt.abort();if(pendingClose===controller)pendingClose=undefined;console.error('[Close] wait failed:',error);});
+        })().catch(error=>{prompt.abort();if(pendingClose===controller){pendingClose=undefined;closeWaiting=false;}console.error('[Close] wait failed:',error);});
         return;
       }
-      if (process.env.VECTRAIL_CDP_PORT || process.env.VECTRAIL_SKIP_CLOSE_PROMPT === '1') return;
       if (!store.isDirty) return;
+      if(!nativeCloseDialogs()){e.preventDefault();blockedClose(mainWindow,'This headless window has unsaved changes; save explicitly before closing.');return;}
+      if (process.env.VECTRAIL_CDP_PORT || process.env.VECTRAIL_SKIP_CLOSE_PROMPT === '1') return;
       const choice = dialog.showMessageBoxSync(mainWindow, {
         type: 'question',
         buttons: ['Save & Exit', 'Discard Changes', 'Cancel'],
@@ -1315,7 +1322,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   registerDataIpc('vectrail:composer-attachment-context',(event,kind:ComposerScopeKind,model?:string)=>{
     trustDataSender(event);
     const scopeKey=attachmentScope(kind);
-    let textSendReady=false;try{if(scopeKey&&model){const b=bindNativeProvider(model);const lease=acquireNativeProvider(b);lease.release();textSendReady=true;}}catch{/* unknown binding */}
+    let textSendReady=false;try{if(scopeKey&&model){const b=bindNativeProvider(model);textSendReady=hasNativeProviderCredential(b);}}catch{/* unknown binding */}
     return {scopeKey,imageSendReady:false,localReferenceReady:false,textSendReady,explanation:scopeKey?'Text attachments: up to 12 KB per turn with explicit delivery approval. Images/video/audio can be staged only; verified model capability is not yet available.':'Save the project first to create its local attachment inbox.'};
   });
   // Native file selection: paths come from dialog, not renderer. Scope is
@@ -1616,6 +1623,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   });
   registerDataIpc('vectrail:get-cloud-ai', () => redactCloud(getCloudAiConfig()));
   registerDataIpc('vectrail:provider-list', () => listProviders());
+  registerDataIpc('vectrail:provider-unlock', (event,id:string) => {trustDataSender(event);assertNoWorkbench();return unlockNativeProvider(id);});
   registerDataIpc('vectrail:provider-models', (e,draft:ProviderDraft,requestId:string) => {
     if(!mainWindow||e.sender!==mainWindow.webContents||e.senderFrame!==mainWindow.webContents.mainFrame) throw Error('Only the editor can request model catalogs.');
     return listProviderModels(draft,requestId);

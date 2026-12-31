@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { listProviders, saveProvider, selectProvider, deleteProvider, bindNativeProvider, acquireNativeProvider, clearTemporaryProviderKeys, setProviderSecretStorage, markProviderVerification } from '../src/main/providerProfiles';
+import { listProviders, saveProvider, selectProvider, deleteProvider, bindNativeProvider, acquireNativeProvider, clearTemporaryProviderKeys, setProviderSecretStorage, markProviderVerification, unlockNativeProvider, hasNativeProviderCredential } from '../src/main/providerProfiles';
 import { getCloudAiConfig, resolveCloudAsrConfig, saveCloudAiConfig } from '../src/main/settings';
 import { providerModelOptionId, LEGACY_PROFILE_ID, type ProviderDraft } from '../src/shared/providerProfiles';
 import { AgentSessionManager } from '../src/main/magic/agentSessionManager';
@@ -46,6 +46,18 @@ function mockServer(key:string,fails=false) {
   });
 }
 describe('Native provider directory and session binding',()=>{
+  it('background enumeration, selection and binding never touch the OS store; only explicit access unlocks',()=>{
+    encryptedStore();const original=saveProvider(draft('Saved'));const id=original.id;const disk=fs.readFileSync(path.join(cache,'Config','settings.json'),'utf8');
+    let probes=0,decrypts=0;let allow=false;
+    setProviderSecretStorage({available:()=>{probes++;if(!allow)throw Error('Fixture denied');return true},encrypt:s=>Buffer.from(s).toString('base64'),decrypt:s=>{decrypts++;return Buffer.from(s,'base64').toString()}});
+    expect(listProviders()).toMatchObject({secureStorageStatus:'unknown',secureStorageAvailable:false});
+    expect(listProviders().profiles.find(p=>p.id===id)?.credentialStatus).toBe('locked');
+    selectProvider(id,'same/model');const binding=bindNativeProvider();expect(hasNativeProviderCredential(binding)).toBe(true);expect(probes).toBe(0);expect(decrypts).toBe(0);
+    expect(()=>acquireNativeProvider(binding)).toThrow(/could not be unlocked/);expect(probes).toBe(1);expect(decrypts).toBe(0);
+    const beforeReplace=fs.readFileSync(path.join(cache,'Config','settings.json'),'utf8');expect(()=>saveProvider({...draft('Saved'),id})).toThrow(/retained/);expect(fs.readFileSync(path.join(cache,'Config','settings.json'),'utf8')).toBe(beforeReplace);expect(beforeReplace).not.toContain('fake-test-only');
+    allow=true;expect(unlockNativeProvider(id).profiles.find(p=>p.id===id)?.credentialStatus).toBe('configured');expect(decrypts).toBe(1);const n=probes;listProviders();hasNativeProviderCredential(binding);expect(probes).toBe(n);expect(decrypts).toBe(1);
+    const lease=acquireNativeProvider(binding);expect(lease.config.apiKey).toBe('fake-test-only');lease.release();expect(decrypts).toBe(2);expect(disk).not.toContain('fake-test-only');
+  });
   it('migrates the original API account once, without changing speech/ASR or exposing the key',()=>{
     saveCloudAiConfig({baseUrl:'https://legacy.invalid/v1',apiKey:'legacy-fake-secret',model:'legacy-model',asrProvider:'openai'});
     const original=getCloudAiConfig(), originalSpeech=resolveCloudAsrConfig();

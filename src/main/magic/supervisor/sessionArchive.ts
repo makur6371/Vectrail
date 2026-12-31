@@ -6,7 +6,7 @@ import * as path from 'node:path';
 import { randomUUID,createHash } from 'node:crypto';
 export type SessionArchivePage={workspaceId:string;sessionId:string;payload:Record<string,unknown>};
 const MAX=16*1024*1024;
-const tops=new Set(['id','title','provider','externalSessionId','nativeBinding','projectKey','model','effort','reviewBeforeCommit','status','createdAt','updatedAt','activeRunId','items','draft']);
+const tops=new Set(['id','title','provider','externalSessionId','nativeBinding','projectKey','model','effort','reviewBeforeCommit','status','createdAt','updatedAt','activeRunId','lastExecutionReceipt','items','draft']);
 const notCredentialFields=/^(?:apiKey|api_key|secret|password|token|accessToken|refreshToken|authorization|credentialRef)$/i;
 function textId(s:unknown){if(typeof s!=='string'||!s.trim()||s.length>200)throw Error('Invalid archive identity');return s;}
 export function validateSessionArchivePage(page:SessionArchivePage):SessionArchivePage{

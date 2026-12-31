@@ -377,7 +377,7 @@ export const App: React.FC = () => {
     void window.vectrail.getRecentProjects().then(setRecentProjects);
     void window.vectrail.getRecentProjectCards().then(setRecentCards);
     void window.vectrail.listProjectWorkspaces().then(setAllProjectCards).catch(()=>undefined);
-    void window.vectrail.getFfmpegStatus().then(setFfmpegStatus);
+    void window.vectrail.getFfmpegStatus().then(setFfmpegStatus).catch(()=>undefined);
     void window.vectrail.getRecoveryInfo().then(setRecoveryInfo);
     void window.vectrail.getDjiState().then(setDjiState);
     void window.vectrail.listPlugins().then(setPlugins);

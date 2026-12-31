@@ -14,7 +14,7 @@ export type WebApproval={operationId:string;sessionId:string;workspaceId?:string
 export type WebResponse={status:number;contentType:string;contentEncoding?:string;contentLength?:number;location?:string;body:Readable};
 export type WebPinnedRequest={address:string;hostname:string;path:string;headers:Readonly<Record<string,string>>};
 export type WebSearchProvider={kind:'brave';enabled:true;apiKey:string};
-export type WebReadScope={sessionId:string;workspaceId?:string;revision:string;signal:AbortSignal;isCurrent:()=>boolean;approve:(request:Readonly<WebApproval>)=>Promise<boolean>;getSearchProvider:()=>WebSearchProvider|undefined};
+export type WebReadScope={sessionId:string;workspaceId?:string;revision:string;signal:AbortSignal;isCurrent:()=>boolean;approve:(request:Readonly<WebApproval>)=>Promise<boolean>;getSearchProvider:()=>WebSearchProvider|undefined;getSearchProviderRef?:()=>string|undefined};
 export type WebFetchResult={kind:'public-page';sourceUrl:string;title:string;text:string;truncated:boolean;untrusted:true};
 export type WebSearchResult={kind:'public-search';provider:'brave';query:string;results:Array<{title:string;url:string;description:string}>;untrusted:true};
 const abortable=<T>(promise:Promise<T>,signal:AbortSignal)=>new Promise<T>((resolve,reject)=>{
@@ -111,9 +111,14 @@ export function createPublicWebCapability(scope:WebReadScope,transport:WebTransp
  };
  const search=async(input:unknown):Promise<WebSearchResult>=>{
   const query=safeSearchQuery(input);return run(async(signal,approve)=>{
-   const provider=scope.getSearchProvider();if(!provider||provider.kind!=='brave'||provider.enabled!==true||!provider.apiKey)throw Error('No explicitly enabled public search provider configured.');
+   // Production uses a metadata-only identity before approval. Older test hosts
+   // without the ref callback retain their scoped in-memory provider contract.
+   const ref=scope.getSearchProviderRef?.();const prior=scope.getSearchProviderRef?undefined:scope.getSearchProvider();
+   if(scope.getSearchProviderRef?!ref:!prior||prior.kind!=='brave'||prior.enabled!==true||!prior.apiKey)throw Error('No explicitly enabled public search provider configured.');
    await approve('search','api.search.brave.com',query,true);
-   const current=scope.getSearchProvider();if(!current||current.kind!==provider.kind||current.enabled!==true||current.apiKey!==provider.apiKey)throw Error('Search provider changed after approval.');
+   if(scope.getSearchProviderRef&&scope.getSearchProviderRef()!==ref)throw Error('Search provider changed after approval.');
+   const current=scope.getSearchProvider();if(!current||current.kind!=='brave'||current.enabled!==true||!current.apiKey||prior&&current.apiKey!==prior.apiKey)throw Error('Search credential unavailable or changed after approval.');
+   if(scope.getSearchProviderRef&&scope.getSearchProviderRef()!==ref)throw Error('Search provider changed after approval.');
    const url='https://api.search.brave.com/res/v1/web/search?'+new URLSearchParams({q:query,count:'6'}).toString();
    const r=await transport(url,signal,current.apiKey);if(signal.aborted){r.body.destroy();signal.throwIfAborted();}if(r.status>=300&&r.status<400){r.body.destroy();throw Error('Search provider redirect refused.');}
    const body=await boundedText(r,signal,/^application\/(?:json|[^;]+\+json)(?:\s*;|$)/i);let data:unknown;try{data=JSON.parse(body);}catch{throw Error('Malformed public search result.');}

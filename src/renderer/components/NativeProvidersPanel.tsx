@@ -13,9 +13,10 @@ function asDraft(p: ProviderProfile): ProviderDraft {
   return { id: p.id, name:p.name, baseUrl:p.baseUrl, protocol:p.protocol, models:[...p.models], authKind:p.authKind, source:p.source, enabled:p.enabled };
 }
 const blankDraft = (): ProviderDraft => ({ name:'', baseUrl:'', protocol:'openai-chat', models:[], authKind:'api-key', source:'manual', enabled:true });
-type Status = 'missing' | 'untested' | 'verified' | 'failed';
+type Status = 'missing' | 'untested' | 'verified' | 'failed' | 'locked';
 function status(p:ProviderProfile):Status {
   if(p.credentialStatus==='missing')return 'missing';
+  if(p.credentialStatus==='locked')return 'locked';
   if(p.models.some(m=>p.modelVerification?.[m]==='failed'))return 'failed';
   if(p.models.length && p.models.every(m=>p.modelVerification?.[m]==='verified'))return 'verified';
   return 'untested';
@@ -100,8 +101,8 @@ export function NativeProvidersPanel({onUseModel,onOpenPluginCenter}:Props) {
     if(draft?.id===p.id)setDraft(asDraft(updated));
     setNotice({kind:'ok',text:updated.enabled?L('已启用','Enabled'):L('已停用，不会自动切换账户','Disabled; no account fallback')});
   };
-  const statusLabel=(s:Status)=>s==='missing'?L('未配置','Not configured'):s==='untested'?L('待验证','Not verified'):s==='verified'?L('已验证','Verified'):L('测试失败','Test failed');
-  const modelState=(p:ProviderProfile|undefined,model:string):Status=>!p||p.credentialStatus==='missing'?'missing':p.modelVerification?.[model]??'untested';
+  const statusLabel=(s:Status)=>s==='locked'?L('待系统授权','Unlock required'):s==='missing'?L('未配置','Not configured'):s==='untested'?L('待验证','Not verified'):s==='verified'?L('已验证','Verified'):L('测试失败','Test failed');
+  const modelState=(p:ProviderProfile|undefined,model:string):Status=>!p||p.credentialStatus==='missing'?'missing':p.credentialStatus==='locked'?'locked':p.modelVerification?.[model]??'untested';
   const visibleAll=visibleCatalog.length>0&&visibleCatalog.every(m=>catalogChecked.includes(m.id));
   const toggleVisible=()=>setCatalogChecked(prev=>visibleAll?prev.filter(id=>!visibleCatalog.some(m=>m.id===id)):[...new Set([...prev,...visibleCatalog.map(m=>m.id)])]);
   const addCatalogModels=()=>{
@@ -180,12 +181,14 @@ export function NativeProvidersPanel({onUseModel,onOpenPluginCenter}:Props) {
             <option value="none-loopback">{L('本机免密（仅回环地址）','No key (loopback only)')}</option>
           </select></label>
           <div className="np-key">
-            <div className="np-key-head"><KeyRound size={14}/><strong>{noKey?L('本机免密','Local no-key'):draft.authKind==='bearer-token'?L('访问令牌','Access token'):draft.authKind==='gateway-key'?L('网关密钥 / 接口密码','Gateway key'):L('API 密钥','API key')}</strong><span className="np-muted">{noKey?(loopbackUrl(draft.baseUrl)?L('无需密钥','No key required'):L('仅允许本机回环地址','Loopback address only')):connectionChanged?L('需重新填写凭证','Re-enter credential'):keyClear?L('保存时清除','Clear on save'):active?.credentialStatus==='configured'?L('已配置','Configured'):active?.credentialStatus==='session-only'?L('本次运行有效','Session only'):L('未配置','Not configured')}</span>
+            <div className="np-key-head"><KeyRound size={14}/><strong>{noKey?L('本机免密','Local no-key'):draft.authKind==='bearer-token'?L('访问令牌','Access token'):draft.authKind==='gateway-key'?L('网关密钥 / 接口密码','Gateway key'):L('API 密钥','API key')}</strong><span className="np-muted">{noKey?(loopbackUrl(draft.baseUrl)?L('无需密钥','No key required'):L('仅允许本机回环地址','Loopback address only')):connectionChanged?L('需重新填写凭证','Re-enter credential'):keyClear?L('保存时清除','Clear on save'):active?.credentialStatus==='locked'?L('已保存 · 待系统授权','Saved · unlock required'):active?.credentialStatus==='configured'?L('已配置','Configured'):active?.credentialStatus==='session-only'?L('本次运行有效','Session only'):L('未配置','Not configured')}</span>
               {!noKey&&draft.id&&!keyEdit&&!keyClear&&<button type="button" className="np-btn np-quiet" data-testid="provider-key-edit" onClick={()=>{clearCatalog();setKeyEdit(true);}}>{L('修改','Change')}</button>}{!noKey&&draft.id&&!keyEdit&&active?.credentialStatus!=='missing'&&<button type="button" className="np-btn np-quiet" onClick={()=>{clearCatalog();setKeyClear(!keyClear);}}>{keyClear?L('保留原密钥','Keep existing key'):L('清除密钥','Clear key')}</button>}
             </div>
             {!noKey&&keyEdit&&<div className="np-inline"><input data-testid="provider-key" disabled={busy} aria-label="API key" type="password" autoComplete="off" value={draft.apiKey??''} placeholder={L('输入授权密钥','Enter authorized key')} onChange={e=>{clearCatalog();setDraft({...draft,apiKey:e.target.value});}}/>{draft.id&&<button type="button" className="np-btn np-quiet" onClick={()=>{clearCatalog();setKeyEdit(false);const {apiKey,...rest}=draft;void apiKey;setDraft(rest);}}>{L('取消修改','Cancel')}</button>}</div>}
             
-            {!noKey&&directory&&!directory.secureStorageAvailable&&<p className="np-muted">{L('系统安全存储不可用，新密钥仅本次运行有效。','Secure storage unavailable; new keys are session-only.')}</p>}
+            {!noKey&&directory&&directory.secureStorageStatus==='unknown'&&<p className="np-muted">{L('尚未访问系统密钥库；发送、测试或主动解锁时才请求授权。','System credential store not accessed. It will be requested only when sending, testing or unlocking.')}</p>}
+            {!noKey&&active?.credentialStatus==='locked'&&<button type="button" data-testid="provider-unlock" className="np-btn np-quiet" disabled={busy} onClick={()=>void action(async()=>{setDirectory(await window.vectrail.unlockProvider(active.id));})}>{L('解锁已保存密钥','Unlock saved credential')}</button>}
+            {!noKey&&directory&&directory.secureStorageStatus==='unavailable'&&<p className="np-muted">{L('系统安全存储不可用；已保存密钥不会被覆盖。新密钥仅本次运行有效。','Secure storage unavailable; saved credentials retained. New keys are session-only.')}</p>}
           </div>
         </div>
         <div className="np-models">

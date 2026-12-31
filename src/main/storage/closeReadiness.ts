@@ -1,3 +1,8 @@
+/** Explicit Linux headless sessions have no native GTK dialog surface.
+ * Never infer headless from a QA profile or a missing display variable alone. */
+export function hasNativeCloseDialog(platform:NodeJS.Platform,headless:boolean,env:{DISPLAY?:string;WAYLAND_DISPLAY?:string}):boolean{
+ return !(platform==='linux'&&headless&&!env.DISPLAY?.trim()&&!env.WAYLAND_DISPLAY?.trim());
+}
 /** Only explicitly classified, short startup/status probes may defer a close. */
 export type CloseReadiness='ready'|'waiting'|'blocked';
 export function classifyCloseReadiness(inFlight:number,waitable:number,activeWrite:boolean):CloseReadiness{

@@ -36,13 +36,15 @@ function setup(){
     locked=true;
     return {assertCurrent:()=>{if(dirty||refs.get(target.workspaceId)?.revision!==target.revision)throw Error('project changed');},release};
   })};
+  let sequence=0;
+  const preview=(s:Session)=>{const runId='verified-preview-'+(++sequence),id='tool-'+runId;s.draft={status:'previewing',runId};s.items=[...(s.items??[]),{id,kind:'tool',status:'done',toolName:'trim_clip'},{id:'draft-'+runId,kind:'draft',draft:{status:'previewing',runId}}];s.lastExecutionReceipt={runId,kind:'draft',changed:true,toolIds:[id],mutationToolIds:[id]};return structuredClone(s);};
   const manager={
     getSession:(id:string)=>sessions.get(id),
     sendTurn:vi.fn(async(input:{sessionId:string;provider:'cloud';prompt:string;selectedClipIds:string[];reviewBeforeCommit:true;autoApprove:false})=>{
       expect(locked).toBe(true);
       const s=sessions.get(input.sessionId)!;
       subscriber?.({type:'session_updated',session:{...s,status:'running'}});
-      s.draft={status:'previewing'};return structuredClone(s);
+      return preview(s);
     }),
     cancelActiveRun:vi.fn(()=>true),
     commitDraft:vi.fn((id:string)=>{sessions.get(id)!.draft={status:'committed'};return {ok:true,message:'committed'};}),
@@ -51,7 +53,7 @@ function setup(){
   };
   const authorization={assertApproved:vi.fn((_task:unknown,_session:Session)=>{})};
   const bridge=new SupervisorDispatchBridge(kernel,{resolveProject:id=>refs.get(id)!},lock,manager,persist,authorization);
-  return {kernel,persist,refs,lookup,sessions,manager,bridge,lock,release,add,authorization,setDirty:(value:boolean)=>{dirty=value;},isLocked:()=>locked};
+  return {kernel,persist,refs,lookup,sessions,manager,bridge,lock,release,add,authorization,preview,setDirty:(value:boolean)=>{dirty=value;},isLocked:()=>locked};
 }
 describe('atomic checkpoint and actual manager-shaped dispatch adapter',()=>{
   it('checkpoints prior sessions, global home history, and unfinished tasks; no approvals or leases on restore',()=>{
@@ -83,7 +85,7 @@ describe('atomic checkpoint and actual manager-shaped dispatch adapter',()=>{
     f.bridge.onEvent(e=>events.push(e.phase));
     expect((await f.bridge.runNext())?.id).toBe(a.id);expect(f.isLocked()).toBe(true);
     expect(f.manager.sendTurn).toHaveBeenCalledTimes(1);
-    expect(f.manager.sendTurn).toHaveBeenCalledWith({sessionId:'s-a',provider:'cloud',prompt:'trim intro',selectedClipIds:[],reviewBeforeCommit:true,autoApprove:false},false);
+    expect(f.manager.sendTurn).toHaveBeenCalledWith({sessionId:'s-a',provider:'cloud',prompt:'trim intro',selectedClipIds:[],reviewBeforeCommit:true,autoApprove:false},false,undefined,true);
     expect(await f.bridge.runNext()).toBeUndefined();
     expect(events).toContain('review');expect(f.kernel.get(a.id)?.reviewOutcome).toBe('pending-review');expect(f.persist.load()?.tasks.find(t=>t.id===a.id)?.reviewOutcome).toBe('pending-review');const interrupted=new SupervisorKernel(f.lookup);interrupted.restore(f.persist.load()!);expect(interrupted.get(a.id)).toMatchObject({state:'interrupted',reviewOutcome:'interrupted'});expect(interrupted.startNext()).toBeUndefined();expect(f.manager.commitDraft).not.toHaveBeenCalled();
     expect(f.bridge.resolveReview(a.id,'commit')).toMatchObject({state:'succeeded',reviewOutcome:'committed-unsaved'});expect(f.isLocked()).toBe(false);
@@ -102,7 +104,7 @@ describe('atomic checkpoint and actual manager-shaped dispatch adapter',()=>{
   it('newly authorized terminal error can run, but active or unresolved prior preview is not touched',async()=>{
     const f=setup(),s=f.sessions.get('s-a')!;
     s.status='error';s.draft={status:'discarded',runId:'prior-discarded'};
-    f.manager.sendTurn.mockImplementationOnce(async()=>({...s,status:'idle',draft:{status:'previewing',runId:'new-preview'}}));
+    f.manager.sendTurn.mockImplementationOnce(async()=>{s.status='idle';return f.preview(s);});
     const a=f.add();expect((await f.bridge.runNext())?.reviewOutcome).toBe('pending-review');
     expect(f.manager.sendTurn).toHaveBeenCalledTimes(1);f.bridge.resolveReview(a.id,'discard');
     expect(f.isLocked()).toBe(false);f.manager.sendTurn.mockClear();f.manager.discardDraft.mockClear();
@@ -114,6 +116,14 @@ describe('atomic checkpoint and actual manager-shaped dispatch adapter',()=>{
       expect(f.manager.sendTurn).not.toHaveBeenCalled();expect(f.manager.discardDraft).not.toHaveBeenCalled();expect(s).toEqual(original);expect(f.isLocked()).toBe(false);
     }
   });
+  it('text-only editing result and a real read-only no-change result do not succeed or resurrect prior draft',async()=>{
+    const f=setup(),s=f.sessions.get('s-a')!;s.draft={status:'discarded',runId:'old-draft'};s.items=[{id:'old-tool',kind:'tool',status:'done',toolName:'add_title'}];
+    const first=f.add();f.manager.sendTurn.mockImplementationOnce(async()=>({...s,status:'error',lastExecutionReceipt:{runId:'new-text',kind:'text-only',changed:false,toolIds:[],mutationToolIds:[]}}));
+    expect(await f.bridge.runNext()).toMatchObject({state:'failed',executionOutcome:'not-executed',handoff:{resultRefs:[]}});expect(f.isLocked()).toBe(false);expect(f.persist.load()?.tasks.find(t=>t.id===first.id)?.executionOutcome).toBe('not-executed');
+    const second=f.add();f.manager.sendTurn.mockImplementationOnce(async()=>({...s,status:'error',lastExecutionReceipt:{runId:'new-read',kind:'tools-no-change',changed:false,toolIds:['new-query'],mutationToolIds:[]},items:[...s.items!,{id:'new-query',kind:'tool',status:'done',toolName:'get_project'}]}));
+    expect(await f.bridge.runNext()).toMatchObject({state:'failed',executionOutcome:'no-change',handoff:{resultRefs:['new-query']}});expect(f.persist.load()?.tasks.find(t=>t.id===second.id)?.executionOutcome).toBe('no-change');expect(f.manager.discardDraft).not.toHaveBeenCalled();expect(f.isLocked()).toBe(false);
+  });
+  it('rejects an unverified or historical receipt even if a preview label is fabricated',async()=>{const f=setup(),s=f.sessions.get('s-a')!;s.draft={status:'discarded',runId:'old'};s.items=[{id:'old-tool',kind:'tool',status:'done'}];s.lastExecutionReceipt={runId:'old',kind:'draft',changed:true,toolIds:['old-tool'],mutationToolIds:['old-tool']};const t=f.add();f.manager.sendTurn.mockImplementationOnce(async()=>({...s,status:'idle',draft:{status:'previewing',runId:'new'},lastExecutionReceipt:{runId:'new',kind:'draft',changed:true,toolIds:['old-tool'],mutationToolIds:['old-tool']}}));expect(await f.bridge.runNext()).toMatchObject({id:t.id,state:'failed',executionOutcome:'no-change'});expect(f.manager.commitDraft).not.toHaveBeenCalled();expect(f.manager.discardDraft).toHaveBeenCalledTimes(1);expect(f.isLocked()).toBe(false);});
   it('refuses model invocation when independently pinned account/model budget grant is stale',async()=>{
     const f=setup();f.add();
     f.authorization.assertApproved.mockImplementationOnce(()=>{throw Error('provider changed');});

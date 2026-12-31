@@ -21,7 +21,7 @@ const server=http.createServer(async(req,res)=>{
  if(req.method!=='POST'||!['/v1/chat/completions','/v2/chat/completions'].includes(req.url)){res.writeHead(404).end();return;}
  let raw='';for await(const c of req)raw+=c;const body=JSON.parse(raw),names=(body.tools??[]).map(t=>t.function.name);
  const user=JSON.stringify(body.messages?.findLast(m=>m.role==='user')?.content??'');
- const scenario=[...user.matchAll(/MASCOT_DENY_CREATE|MASCOT_APPROVE_CREATE|MASCOT_APPROVE_LOW|MASCOT_STOP|MASCOT_HANDOFF/g)].at(-1)?.[0]??'';
+ const scenario=[...user.matchAll(/MASCOT_DENY_CREATE|MASCOT_APPROVE_CREATE|MASCOT_APPROVE_LOW|MASCOT_STOP|MASCOT_HANDOFF|MASCOT_NO_TOOL/g)].at(-1)?.[0]??'';
  assert(!JSON.stringify(body.messages).includes('本次剪辑结果已验证保存。'));assert(!JSON.stringify(body.messages).includes('Director task submitted; awaiting execution.'));
  observations.push({url:req.url,model:body.model,names,scenario});
  if(body.model!==(req.url==='/v1/chat/completions'?'canonical-test':'canonical-test-b')){res.writeHead(400).end();return;}
@@ -32,6 +32,7 @@ const server=http.createServer(async(req,res)=>{
  const tool=(name,args)=>{packet({role:'assistant',tool_calls:[{index:0,id:'tool-'+observations.length,type:'function',function:{name,arguments:JSON.stringify(args)}}]});packet({},'tool_calls');res.end('data: [DONE]\n\n');};
  const answer=text=>{packet({role:'assistant',content:text});packet({},'stop');res.end('data: [DONE]\n\n');};
  const last=body.messages.at(-1)?.role,previous=body.messages.findLast(m=>Array.isArray(m.tool_calls))?.tool_calls?.[0]?.function?.name;
+ if(scenario==='MASCOT_NO_TOOL'&&names.includes('add_title')&&!names.includes('workspace_list'))return answer('已经实际咨询专项，建立V3并新增第9片段，可以预览待审。');
  if(scenario==='MASCOT_STOP'){await pause(4000);res.end('data: [DONE]\n\n');return;}
  if(scenario&&names.includes('workspace_propose_action')){
   if(scenario==='MASCOT_HANDOFF'){
@@ -379,6 +380,14 @@ try{
    fs.writeFileSync(file,JSON.stringify(page));await start(4);
    const loaded=await ev('window.vectrail.agentGetSession('+JSON.stringify(legacyDirectorId)+')');assert.equal(loaded.status,'error');assert.equal(loaded.draft.status,'discarded');assert.deepEqual(loaded.items,legacyItems);assert.equal(observations.length,before);pass('normal source app restart retains synthetic old R5 terminal director error and 45 historical items, no implicit model call');
  }
+ if(legacyDirectorId&&process.env.VECTRAIL_QA_EXECUTION_PROOF==='1'){
+   const before=observations.length,projectFile=(await ev('window.vectrail.listProjectWorkspaces()')).find(x=>x.workspaceId===handoffTarget).filePath,prior=await ev('window.vectrail.agentGetSession('+JSON.stringify(legacyDirectorId)+')');const bytes=fs.readFileSync(projectFile);
+   if(!await exists('workbench-mode'))await click('workbench-actions');await value('workbench-mode','handoff');await find(()=>ev('document.querySelector("[data-testid=workbench-project]")?.options.length>=3'),'no-tool manual target');await value('workbench-project',handoffTarget);
+   await sendFixture('MASCOT_NO_TOOL 执行剪辑');await find(async()=> (await noticeKinds()).includes('not-executed'),'actual no-tool durable notification',30000);
+   await find(()=>ev('window.vectrail.workbenchGetActive().then(a=>!a)'),'no-tool task settled');assert.equal(observations.length,before+1);assert(!(await exists('workbench-preview-draft')));assert(!(await pose('success')));
+   const after=await ev('window.vectrail.agentGetSession('+JSON.stringify(legacyDirectorId)+')');assert.deepEqual(after.items.slice(0,45),legacyItems);assert.deepEqual(after.draft,prior.draft);assert.equal(after.lastExecutionReceipt.kind,'text-only');assert.equal(after.status,'error');assert(after.items.slice(45).some(i=>i.kind==='assistant'&&i.executionClaim==='unverified'&&i.text.includes('未执行')));assert(!after.items.slice(45).some(i=>i.kind==='tool'||i.kind==='draft'));assert.deepEqual(fs.readFileSync(projectFile),bytes);await shot('truthful-no-tool');
+   pass('old 45-item director sends invented specialist/V3/ninth-clip prose only: actual Home not-executed, no preview, no new tools/draft or project bytes, no extra model retry');
+ }
  const secondHandoffCalls=observations.length;
  if(!await exists('workbench-mode'))await click('workbench-actions');await value('workbench-mode','handoff');
  await find(()=>ev('document.querySelector("[data-testid=workbench-project]")?.options.length>=3'),'manual handoff target choices');await value('workbench-project',handoffTarget);
@@ -386,6 +395,7 @@ try{
  if(legacyDirectorId){const loaded=await ev('window.vectrail.agentGetSession('+JSON.stringify(legacyDirectorId)+')');assert.equal(loaded.id,legacyDirectorId);assert.deepEqual(loaded.items.slice(0,45),legacyItems);assert.equal(loaded.draft.status,'previewing');pass('actual Arrange UI reuses failed director with all 45 historical items, real new specialist and preview');}
  assert(!observations.slice(secondHandoffCalls).some(o=>o.names.includes('workspace_list')));assert(observations.slice(secondHandoffCalls).some(o=>o.names.includes('read_material_facts')));pass('manual Arrange invokes real director and scoped specialist with zero supervisor model calls even when model refuses handoff tool');
  await click('workbench-preview-draft');if(await exists('specialist-close'))await click('specialist-close');await find(()=>exists('btn-agent-commit-draft'),'second director review UI');
+ if(legacyDirectorId&&process.env.VECTRAIL_QA_EXECUTION_PROOF==='1'){await find(()=>ev('Array.from(document.querySelectorAll("[data-testid=agent-unverified-model-prose]")).some(x=>x.parentElement.textContent.includes("未执行"))'),'actual director unverified historical model prose label');pass('director displays factual no-execution status and labels model prose as non-receipt');await shot('director-unverified-model-prose');}
  await click('btn-agent-commit-draft');await find(()=>ev('window.vectrail.getSnapshot().then(s=>s.isDirty&&s.project.clips.some(c=>c.text?.string==="Synthetic mascot title"))'),'real timeline committed, unsaved');
  await click('btn-mode-home');await find(()=>exists('home-workbench'),'home after commit');
  await find(()=>exists('home-task-status-peek'),'read-only progress button');

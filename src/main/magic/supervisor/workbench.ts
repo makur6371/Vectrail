@@ -199,9 +199,8 @@ export class SupervisorWorkbench{
     if(!account?.enabled||account.credentialStatus==='missing'||!account.models.includes(selected.model)||account.modelVerification?.[selected.model]==='failed')throw Error('Selected provider/model is unavailable. Verify its configuration in Settings.');
     const binding=bindNativeProvider(modelSelection);
     if(binding.revision!==expectedTargetRevision||account.revision!==expectedTargetRevision)throw Error('Provider configuration changed; refresh the model list and choose again.');
-    // Validate actual credential/protocol through the existing local lease,
-    // without making any inference or changing the globally selected model.
-    const verified=acquireNativeProvider(binding);verified.release();
+    // A selection does not unlock system credentials. The actual authorized turn
+    // acquires the exact binding and fails closed if the vault refuses access.
     if(binding.providerId===home.binding.providerId&&binding.model===home.binding.model&&binding.revision===home.binding.revision)return structuredClone(home);
     let disk:unknown;try{const st=fs.lstatSync(this.homeFile);if(!st.isFile()||st.isSymbolicLink()||st.size>8*1024*1024)throw Error('invalid history');disk=JSON.parse(fs.readFileSync(this.homeFile,'utf8'));}catch{throw Error('Supervisor history is unavailable; existing data was not replaced.');}
     if(JSON.stringify(disk)!==JSON.stringify([...this.homes.values()]))throw Error('Supervisor history changed outside this process; reload before switching.');
@@ -222,6 +221,7 @@ export class SupervisorWorkbench{
       if(t.state==='running'&&(t.reviewOutcome==='pending-review'||phase==='review'))status='review';
       else if(t.state==='running'&&phase==='preparing')status='preparing';
       else if(t.state==='running'&&phase==='waiting_approval')status='waiting-approval';
+      if(t.state==='failed'&&t.executionOutcome)status=t.executionOutcome;
       if(t.state==='succeeded'){
         const outcome=t.handoff?.summary;
         if(t.reviewOutcome==='saved')status='saved';
@@ -243,7 +243,7 @@ export class SupervisorWorkbench{
   answerTaskStatus(homeId:string,prompt:string):WorkbenchResult|undefined{
     if(!/^(?:开始了吗|开始了没有|现在开始了吗|开工了吗|进度(?:怎么样|如何|呢)|现在进度怎么样|执行了吗|做完了吗|任务怎么样了)[？?。.]?$/.test(prompt.trim()))return;
     const latest=this.getTaskStatuses(homeId)[0];if(!latest)return {statusOnly:true,ok:true,homeSessionId:homeId,summary:'当前没有实际提交的项目导演任务，无法确认已开始。请明确选择项目并授权一次导演执行。',state:'complete'};
-    const labels:Record<string,string>={'queued':'已排队，尚未开始','waiting-approval':'等待授权','preparing':'正在准备项目','running':'项目导演正在执行','review':'真实剪辑草稿已生成，等待审阅，尚未应用','committed-unsaved':'剪辑已应用到时间线，尚无保存确认','saved':'已验证本次剪辑保存','discarded':'草稿已放弃，时间线未改变','turn-completed-no-edit-proof':'导演回合已结束，未确认剪辑变更','failed':'导演执行失败','conflict':'项目发生冲突，未确认完成','interrupted':'任务因退出或中断而未完成，不会自动重跑','cancelled':'任务已停止','cancel-requested':'正在停止'};
+    const labels:Record<string,string>={'queued':'已排队，尚未开始','waiting-approval':'等待授权','preparing':'正在准备项目','running':'项目导演正在执行','review':'真实剪辑草稿已生成，等待审阅，尚未应用','committed-unsaved':'剪辑已应用到时间线，尚无保存确认','saved':'已验证本次剪辑保存','discarded':'草稿已放弃，时间线未改变','turn-completed-no-edit-proof':'导演回合已结束，未确认剪辑变更','not-executed':'模型仅返回文字，没有执行剪辑或生成草稿','no-change':'工具已运行，未生成可核验剪辑变更','failed':'导演执行失败','conflict':'项目发生冲突，未确认完成','interrupted':'任务因退出或中断而未完成，不会自动重跑','cancelled':'任务已停止','cancel-requested':'正在停止'};
     const summary=(latest.projectName?'「'+latest.projectName+'」：':'最近的导演任务：')+(labels[latest.status]??latest.status)+'。'+(latest.partial?' 这是经核验的部分结果，原任务未完整交付；可继续处理。':'');
     return {statusOnly:true,ok:true,homeSessionId:homeId,summary,workspaceId:latest.workspaceId,taskId:latest.taskId,projectSessionId:latest.sessionId,state:'complete'};
   }

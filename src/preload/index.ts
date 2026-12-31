@@ -291,6 +291,7 @@ export interface VectrailBridgeAPI extends FullPiRuntimeBridge {
   getShortcuts: () => Promise<Record<string, string>>;
   saveShortcuts: (map: Record<string, string>) => Promise<Record<string, string>>;
   listProviders: () => Promise<ProviderDirectory>;
+  unlockProvider: (id:string) => Promise<ProviderDirectory>;
   listProviderModels: (draft:ProviderDraft,requestId:string) => Promise<ProviderModelCatalogResult>;
   cancelProviderModels: (requestId:string) => Promise<boolean>;
   saveProvider: (draft: ProviderDraft) => Promise<ProviderProfile>;
@@ -615,6 +616,7 @@ const api: VectrailBridgeAPI = {
   getShortcuts: () => ipcRenderer.invoke('vectrail:get-shortcuts'),
   saveShortcuts: (map) => ipcRenderer.invoke('vectrail:save-shortcuts', map),
   listProviders: () => ipcRenderer.invoke('vectrail:provider-list'),
+  unlockProvider: id => ipcRenderer.invoke('vectrail:provider-unlock',id),
   listProviderModels:(draft,requestId)=>ipcRenderer.invoke('vectrail:provider-models',draft,requestId),
   cancelProviderModels:requestId=>ipcRenderer.invoke('vectrail:provider-models-cancel',requestId),
   saveProvider: draft => ipcRenderer.invoke('vectrail:provider-save', draft),

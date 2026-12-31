@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {BackupWriteLease} from '../src/main/storage/backupWriteLease';
-import {classifyCloseReadiness,waitForCloseReadiness,finishCleanDesktopQuit} from '../src/main/storage/closeReadiness';
+import {classifyCloseReadiness,waitForCloseReadiness,finishCleanDesktopQuit,hasNativeCloseDialog} from '../src/main/storage/closeReadiness';
 const pause=(ms:number)=>new Promise<void>(r=>setTimeout(r,ms));
 describe('data-safe deferred closure',()=>{
  it('waits only for real classified lease and settles naturally',async()=>{const dir=fs.mkdtempSync(path.join(os.tmpdir(),'vectrail-close-test-'));const l=new BackupWriteLease(dir,'desktop');try{const running=l.runCloseWaitableProbe(async()=>{await pause(25)});const read=()=>classifyCloseReadiness(l.inFlight,l.closeWaitableInFlight,false);expect(read()).toBe('waiting');expect(()=>l.close()).toThrow();expect(await waitForCloseReadiness(read,new AbortController().signal,300,5)).toBe('ready');await running;l.close();expect(fs.readdirSync(path.join(dir,'.vectrail-writer-admission-v1'))).toEqual([]);}finally{l.close();fs.rmSync(dir,{recursive:true,force:true});}});
@@ -27,5 +27,17 @@ describe('platform final quit after natural writer release',()=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'vectrail-final-quit-'));const writer=new BackupWriteLease(dir,'desktop');let exits=0,marked=0;
   const app={quit:()=>{exits++;},exit:(_code:number)=>{exits++;}};
   try{expect(()=>finishCleanDesktopQuit('darwin',writer,app,()=>marked++)).toThrow(/sealed/);const unlock=writer.acquireExclusive(()=>({verified:true,reasons:[]}));writer.sealWrites();expect(()=>finishCleanDesktopQuit('darwin',writer,app,()=>marked++)).toThrow();expect(exits).toBe(0);expect(marked).toBe(0);expect(fs.readdirSync(path.join(dir,'.vectrail-writer-admission-v1')).sort()).toHaveLength(2);unlock();writer.close();}finally{writer.close();fs.rmSync(dir,{recursive:true,force:true});}
+ });
+});
+
+describe('native dialog surface',()=>{
+ it('only suppresses native dialogs in explicit display-less Linux headless sessions',()=>{
+  expect(hasNativeCloseDialog('linux',true,{})).toBe(false);
+  expect(hasNativeCloseDialog('linux',true,{DISPLAY:'  ',WAYLAND_DISPLAY:' '})).toBe(false);
+  expect(hasNativeCloseDialog('linux',true,{DISPLAY:':99'})).toBe(true);
+  expect(hasNativeCloseDialog('linux',true,{WAYLAND_DISPLAY:'wayland-0'})).toBe(true);
+  expect(hasNativeCloseDialog('linux',false,{})).toBe(true);
+  expect(hasNativeCloseDialog('darwin',true,{})).toBe(true);
+  expect(hasNativeCloseDialog('win32',true,{})).toBe(true);
  });
 });

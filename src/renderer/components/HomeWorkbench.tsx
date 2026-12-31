@@ -27,6 +27,8 @@ const homeNoticeLabels:Record<HomeNoticeKind,[string,string]>={
  saved:['本次剪辑结果已验证保存。','This editing result has been verified saved.'],
  discarded:['草稿已放弃，正式时间线未改变。','Draft discarded; live timeline unchanged.'],
  failed:['这次任务执行失败，没有确认完成。','This task failed; completion was not verified.'],
+ 'not-executed':['模型仅返回文字，没有实际执行剪辑或生成草稿。','Model returned text only; no editing or actual draft.'],
+ 'no-change':['本轮未产生可核验的剪辑变更；正式时间线未修改。','No verified editing change was produced; live timeline unchanged.'],
  cancelled:['任务已停止。','Task stopped.'],
  interrupted:['之前的任务因退出或中断未完成，没有自动重跑。','Previous task interrupted; it was not restarted automatically.'],
  'turn-completed-no-edit-proof':['导演回合已结束，但没有已保存剪辑的证据。','The director turn ended without proof of a saved edit.'],

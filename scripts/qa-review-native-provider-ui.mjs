@@ -114,7 +114,20 @@ try{
  // Restart: metadata and selection are persisted; memory-only keys explicitly expire.
  const pre=await list(), previous=row(pre,'QA Alpha').credentialStatus;
  await stop();await start();await showSettings('dark',1440,900);
- const post=await list();assert.equal(row(post,'QA Alpha').id,a.id);assert.equal(post.selected.providerId,a.id);assert.equal(row(post,'QA Alpha').credentialStatus,previous==='session-only'?'missing':'configured');assert(!row(post,'QA Beta revised'));
+ const post=await list();assert.equal(row(post,'QA Alpha').id,a.id);assert.equal(post.selected.providerId,a.id);assert.equal(row(post,'QA Alpha').credentialStatus,previous==='session-only'?'missing':'locked');assert(!row(post,'QA Beta revised'));
+ if(process.platform==='darwin'){
+  assert.equal(previous,'configured','Native macOS Keychain permission required; session-only credentials are not full acceptance.');
+  assert.equal(post.secureStorageStatus,'unknown','Ordinary restart must not access the vault');
+  const beforeUnlock=calls.length;
+  await click('provider-open-'+a.id);await click('provider-unlock');
+  await waitFor(async()=>row(await list(),'QA Alpha').credentialStatus==='configured'&&(await list()).secureStorageStatus==='available','Explicit real Keychain unlock (no automatic authorization)');
+  assert.equal(calls.length,beforeUnlock,'Unlock must not call a model');
+  await click('provider-test-workbuddy-DeepSeek-1024-free');await click('provider-confirm');
+  await waitFor(()=>calls.length===beforeUnlock+2,'Actual loopback verification after unlock');
+  assert(calls.slice(beforeUnlock).every(c=>c.authorization==='Bearer fake-alpha-key'));
+  assert(!JSON.stringify(await list()).includes('fake-alpha-key'));
+  console.log('PASS actual macOS persistent secure storage, explicit real unlock and authenticated loopback use after restart');
+ }
  await screenshot('restart-list');
  const integrity={wide:1440,narrow:910,providerIdsDistinct:true,modelBrandsVerified: true,addEditSelectDisableDelete:true,modelVerificationTrueAndFailure:true,ASRPreserved:true,rawKeyNeverReturnedOrStored:true,secretStorageAvailable:pre.secureStorageAvailable,afterRestartKey:row(post,'QA Alpha').credentialStatus,explicitMockCalls:calls.length,allLoopback:true};
  await stop();fs.writeFileSync(path.join(out,'qa-summary.json'),JSON.stringify(integrity,null,2));console.log('PASS REAL ELECTRON GUI',JSON.stringify(integrity));

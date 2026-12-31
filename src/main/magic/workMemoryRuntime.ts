@@ -179,7 +179,7 @@ export class WorkMemoryRuntime {
   try{
    if(!current)this.update(active.scope,active.id,'conflict',revision,'Project changed before task completion.');
    else if(active.pause||result?.items.slice(active.startItems).some(x=>x.kind==='cancelled'))this.update(active.scope,active.id,'paused',revision,'Stopped; explicitly authorize the next attempt.');
-   else if(error||!result||result.status==='error')this.update(active.scope,active.id,'failed',revision,'Task failed; no automatic retry.');
+   else if(error||!result||result.status==='error')this.update(active.scope,active.id,'failed',revision,result?.lastExecutionReceipt?.kind==='text-only'?'Model returned text only; no editing executed. No automatic retry.':result?.lastExecutionReceipt?.kind==='tools-no-change'?'Tools produced no verified new editing draft. No automatic retry.':'Task failed; no automatic retry.');
    else if(result.draft.status==='previewing'&&result.draft.runId!==active.previousRunId){this.update(active.scope,active.id,'review',revision,result.draft.partial?'Partial validated draft awaits explicit review; task is incomplete.':'Draft awaits explicit review.');return;}
    else if(result.draft.status==='committed'&&result.draft.runId!==active.previousRunId){this.committed(result.id,result);return;}
    else this.update(active.scope,active.id,'completed',revision,'Turn completed without changing the timeline.',[],'no-write');

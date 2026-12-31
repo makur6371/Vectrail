@@ -1,4 +1,4 @@
-name: Vectrail R7 clean installed Windows candidate (not release)
+name: Vectrail clean installed Windows candidate (not release)
 on:
   push:
     branches: ['qa/v20-new-home-review-20261231']
@@ -9,7 +9,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   nsis-native:
-    if: github.repository == 'makur6371/Vectrail' && github.ref == 'refs/heads/qa/v20-new-home-review-20261231' && github.event_name == 'push' && contains(github.event.head_commit.message, '[v20-r7-clean-windows]')
+    if: github.repository == 'makur6371/Vectrail' && github.ref == 'refs/heads/qa/v20-new-home-review-20261231' && github.event_name == 'push' && (contains(github.event.head_commit.message, '[v20-r7-clean-windows]') || contains(github.event.head_commit.message, '[v20-r8-native]'))
     runs-on: windows-2025
     timeout-minutes: 90
     env:
@@ -60,7 +60,7 @@ jobs:
         shell: pwsh
         run: ./scripts/qa-win-pristine-profile.ps1 -Stage after-compile
       - name: Prior source validation is separate, not reclassified
-        run: echo "Same product prior R7 source tests passed; source Electron startup diagnostic timed out and remains NOT VERIFIED. This clean runner intentionally performs no preliminary offscreen or source GUI. Final approval still needs all independent gates."
+        run: echo "Previous R7 independent source evidence applies to R7 only; R8 native secure data gate here is separate from independent source tests. This clean runner intentionally performs no preliminary offscreen or source GUI. Final approval still needs all independent gates."
       - name: Pinned official NSIS bounded-copy backport
         shell: bash
         run: node scripts/backport-nsis-known-folder.cjs --apply
@@ -108,7 +108,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: success()
         with:
-          name: vectrail-windows-x64-r7-clean-installed-minimal-only
+          name: vectrail-windows-x64-clean-installed-minimal-only
           path: |
             qa-cache/nsis-review-artifact/Vectrail-Setup-2.0.0.exe
             qa-cache/nsis-review-artifact/makur-vectrail-cli-2.0.0.tgz
@@ -139,10 +139,54 @@ jobs:
         if: always() && env.VECTRAIL_FINAL_MATRIX == '1'
         uses: actions/upload-artifact@v4
         with:
-          name: vectrail-r7-clean-windows-x64-full-pi-candidate-proof
+          name: vectrail-clean-windows-x64-full-pi-candidate-proof
           path: |
             qa-cache/full-pi-*-report.json
             qa-cache/full-pi-candidate-evidence.json
             qa-cache/full-pi-candidate-plan.json
           retention-days: 1
           if-no-files-found: warn
+  r8-source-regression:
+    if: github.repository == 'makur6371/Vectrail' && github.ref == 'refs/heads/qa/v20-new-home-review-20261231' && github.event_name == 'push' && contains(github.event.head_commit.message, '[v20-r8-native]')
+    runs-on: windows-2025
+    timeout-minutes: 25
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.15.0
+          architecture: x64
+      - name: Verify native host / frozen package version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          node -e 'if(process.platform!=="win32"||process.arch!=="x64"||process.version!=="v24.15.0"||require("./package.json").version!=="2.0.0")process.exit(1);console.log(process.platform,process.arch,process.version)'
+          if ($LASTEXITCODE -ne 0) { throw 'Unexpected native toolchain/version' }
+          git rev-parse HEAD
+          New-Item -ItemType Directory -Path 'qa-cache' -Force | Out-Null
+      - name: Pinned actual FFmpeg for installed project and CLI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $dir=Join-Path $PWD 'qa-cache/ffmpeg-win'; New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          $zip=Join-Path $dir 'ffmpeg.zip'
+          curl.exe -fL --max-time 240 https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip -o $zip
+          if ($LASTEXITCODE -ne 0) { throw 'FFmpeg download failed' }
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd') { throw 'Unverified FFmpeg archive' }
+          Expand-Archive $zip -DestinationPath $dir
+          $bin=(Get-ChildItem $dir -Recurse -Filter ffmpeg.exe | Select-Object -First 1).Directory.FullName
+          if (-not (Test-Path "$bin/ffprobe.exe")) { throw 'FFprobe missing' }
+          if (-not (& "$bin/ffmpeg.exe" -hide_banner -filters 2>&1 | Select-String 'drawtext')) { throw 'drawtext missing' }
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - name: Actual native R8 no-execution-evidence, partial draft and durable vault regression
+        shell: bash
+        run: |
+          npx vitest run --no-file-parallelism tests/v20-terminal-director-retry.test.ts tests/supervisorDispatch.test.ts tests/v20-native-provider-directory.test.ts tests/v20-durable-user-data.test.ts tests/v20-director-partial-timeout.test.ts tests/workbenchPermissionGate.test.ts tests/specialistCollaboration.test.ts tests/supervisorWorkbench.test.ts tests/publicSearchSettings.test.ts tests/v20-close-readiness.test.ts
+          node --test --test-concurrency=1 tests/public-web.test.mjs

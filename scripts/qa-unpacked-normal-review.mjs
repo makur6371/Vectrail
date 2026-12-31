@@ -132,7 +132,7 @@ async function run(){
  console.log('PASS actual uninstalled extracted zip first launch, project/video and Windows DPAPI, real local native model, normal quit');
  await withMock(async modelCount=>app(false,async c=>{
    const {call,rpc,snapshot,preview}=c;assert.equal(hash(state.project),original);
-   const directory=await call('listProviders'),p=directory.profiles.find(x=>x.id===state.providerId);assert(p?.credentialStatus==='configured'&&directory.secureStorageAvailable===true&&directory.selected?.providerId===state.providerId&&!JSON.stringify(directory).includes(state.key));
+   const metadata=await call('listProviders');assert(metadata.profiles.find(x=>x.id===state.providerId)?.credentialStatus==='locked'&&metadata.secureStorageStatus==='unknown','Restart must not read DPAPI eagerly');const directory=await call('unlockProvider',state.providerId),p=directory.profiles.find(x=>x.id===state.providerId);assert(p?.credentialStatus==='configured'&&directory.secureStorageAvailable===true&&directory.selected?.providerId===state.providerId&&!JSON.stringify(directory).includes(state.key));
    const old=await call('agentGetSession',state.sessionId);assert(old?.items.some(i=>i.kind==='user'&&i.text==='Synthetic actual unpacked independent native DPAPI history marker'));
    const replay=await call('agentSendTurn',{provider:'cloud',sessionId:state.sessionId,model:'vp:'+encodeURIComponent(state.providerId)+':'+encodeURIComponent(modernModel),prompt:'Read-only unpacked restart credential proof',selectedClipIds:[],reviewBeforeCommit:true});
    assert(replay.status==='idle'&&replay.id===state.sessionId&&replay.items.some(i=>i.kind==='user'&&i.text==='Read-only unpacked restart credential proof'));

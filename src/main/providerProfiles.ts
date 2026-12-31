@@ -8,9 +8,12 @@ type RecordProfile = Omit<ProviderProfile, 'credentialStatus'> & { encrypted?: s
 export interface ProviderStorage { profiles: RecordProfile[]; selected?: { providerId: string; model: string } }
 interface SecretStorage { available(): boolean; encrypt(s: string): string; decrypt(s: string): string }
 let secretStorage: SecretStorage | undefined;
+let secureStorageStatus: NonNullable<ProviderDirectory['secureStorageStatus']> = 'unknown';
+// Track only validated ciphertext identities, never decrypted key material.
+const unlocked = new Map<string,string>();
 const sessionKeys = new Map<string, string>();
 const leases = new Map<string, number>();
-export function setProviderSecretStorage(storage: SecretStorage | undefined): void { secretStorage = storage; }
+export function setProviderSecretStorage(storage: SecretStorage | undefined): void { secretStorage = storage;secureStorageStatus=storage?'unknown':'unavailable';unlocked.clear(); }
 export function clearTemporaryProviderKeys(): void { sessionKeys.clear(); }
 function migrate(): ProviderStorage {
   const saved = readProviderStorage();
@@ -25,21 +28,22 @@ function migrate(): ProviderStorage {
       verification: 'untested', revision: 1, legacyCredential: true }], selected: { providerId: LEGACY_PROFILE_ID, model: old.model } };
   });
 }
-function secureAvailable(): boolean { try { return secretStorage?.available() === true; } catch { return false; } }
+function secureAvailable(): boolean { let available=false;try { available=secretStorage?.available() === true; } catch { /* Explicit access failed. */ } secureStorageStatus=available?'available':'unavailable';if(!available)unlocked.clear();return available; }
 function credential(record: RecordProfile): string {
   if (record.authKind === 'none-loopback') return '';
   if (record.legacyCredential) return getCloudAiConfig().apiKey;
   if (record.temporary) return sessionKeys.get(record.credentialRef) ?? '';
   if (!record.encrypted || !secureAvailable()) return '';
-  try { return secretStorage!.decrypt(record.encrypted); } catch { return ''; }
+  try { const key=secretStorage!.decrypt(record.encrypted);if(key)unlocked.set(record.id,record.encrypted);else unlocked.delete(record.id);return key; } catch { unlocked.delete(record.id);return ''; }
 }
 function publicProfile(record: RecordProfile): ProviderProfile {
   const { encrypted, legacyCredential, temporary, ...profile } = record;
-  return { ...profile, credentialStatus: record.authKind === 'none-loopback' ? 'not-required' : !credential(record) ? 'missing' : temporary ? 'session-only' : 'configured' };
+  const credentialStatus:ProviderProfile['credentialStatus']=record.authKind==='none-loopback'?'not-required':legacyCredential?(getCloudAiConfig().apiKey?'configured':'missing'):temporary?(sessionKeys.has(record.credentialRef)?'session-only':'missing'):encrypted?(secretStorage&&unlocked.get(record.id)===encrypted?'configured':'locked'):'missing';
+  return { ...profile, credentialStatus };
 }
 export function listProviders(): ProviderDirectory {
   const state = migrate();
-  return { profiles: state.profiles.map(publicProfile), selected: state.selected, secureStorageAvailable: secureAvailable() };
+  return { profiles: state.profiles.map(publicProfile), selected: state.selected, secureStorageAvailable: secureStorageStatus==='available', secureStorageStatus };
 }
 function validateDraft(draft: ProviderDraft): Pick<RecordProfile,'name'|'baseUrl'|'protocol'|'models'|'authKind'|'source'|'enabled'> {
   if(!draft.protocol||!draft.authKind)throw Error('Unsupported API protocol or authentication type.');
@@ -80,8 +84,12 @@ export function saveProvider(draft: ProviderDraft): ProviderProfile {
       next.encrypted = undefined;
       next.temporary = false;
       if (supplied) {
-        if (secureAvailable()) next.encrypted = secretStorage!.encrypt(supplied);
-        else { next.temporary = true; newKey = supplied; }
+        if (secureAvailable()) {
+          try { next.encrypted = secretStorage!.encrypt(supplied); } catch { throw Error('System credential storage rejected this request. Existing credentials were retained.'); }
+        } else {
+          if(old?.encrypted||(old?.legacyCredential&&getCloudAiConfig().apiKey))throw Error('System credential storage is locked or unavailable. Existing credentials were retained.');
+          next.temporary = true; newKey = supplied;
+        }
       }
     }
     if (!old && !supplied && fields.authKind !== 'none-loopback') throw new Error('Enter an authorized API key to add a provider.');
@@ -94,6 +102,7 @@ export function saveProvider(draft: ProviderDraft): ProviderProfile {
     sessionKeys.delete(record.credentialRef);
     if (newKey) sessionKeys.set(record.credentialRef, newKey);
   }
+  if(draft.apiKey!==undefined||record.authKind==='none-loopback'){unlocked.delete(record.id);if(record.encrypted&&draft.apiKey?.trim())unlocked.set(record.id,record.encrypted);}
   return publicProfile(record);
 }
 export function deleteProvider(id: string): ProviderDirectory {
@@ -107,13 +116,14 @@ export function deleteProvider(id: string): ProviderDirectory {
     return { profiles: state!.profiles.filter(p => p.id !== id), selected: state!.selected?.providerId === id ? undefined : state!.selected };
   });
   if (ref) sessionKeys.delete(ref);
+  unlocked.delete(id);
   return listProviders();
 }
 export function selectProvider(providerId: string, model: string): ProviderDirectory {
   migrate();
   updateProviderStorage(state => {
     const p = state!.profiles.find(p => p.id === providerId);
-    if (!p?.enabled || !p.models.includes(model) || (p.authKind !== 'none-loopback' && !credential(p))) throw new Error('Provider/model unavailable. Configure the key and choose an enabled model.');
+    if (!p?.enabled || !p.models.includes(model) || publicProfile(p).credentialStatus==='missing') throw new Error('Provider/model unavailable. Configure the key and choose an enabled model.');
     return { ...state!, selected: { providerId, model } };
   });
   return listProviders();
@@ -130,12 +140,21 @@ export function bindNativeProvider(selection?: string, previous?: NativeProvider
     throw new Error('This session is bound to its original provider and model. Start a new session to change providers or configuration.');
   return { providerId: p.id, model: selected.model, revision: p.revision };
 }
+/** Metadata-only readiness; actual use still acquires/decrypts the bound key. */
+export function hasNativeProviderCredential(binding:NativeProviderBinding):boolean {
+  bindNativeProvider(undefined,binding);const p=migrate().profiles.find(p=>p.id===binding.providerId);return Boolean(p&&publicProfile(p).credentialStatus!=='missing');
+}
+export function unlockNativeProvider(providerId:string):ProviderDirectory {
+  const record=migrate().profiles.find(p=>p.id===providerId);if(!record)throw Error('Provider no longer exists.');
+  if(record.authKind!=='none-loopback'&&!credential(record))throw Error('The system credential could not be unlocked; existing settings were retained.');
+  return listProviders();
+}
 export function acquireNativeProvider(binding: NativeProviderBinding): { config: CloudAiConfig; release(): void } {
   bindNativeProvider(undefined, binding);
   const record = migrate().profiles.find(p => p.id === binding.providerId);
   if (!record?.enabled || binding.revision !== record.revision || !record.models.includes(binding.model)) throw new Error('Bound provider changed; start a new session.');
   const key = credential(record);
-  if (!key && record.authKind !== 'none-loopback') throw new Error('The selected provider has no available API key; no fallback will be used.');
+  if (!key && record.authKind !== 'none-loopback') throw new Error(record.encrypted?'The system credential could not be unlocked. Existing credentials retained; no provider request or fallback.':'The selected provider has no available API key; no fallback will be used.');
   const config = { ...providerConnection(record.baseUrl,record.protocol,record.authKind), model: binding.model, apiKey: key };
   leases.set(record.id, (leases.get(record.id) ?? 0) + 1);
   let released = false;

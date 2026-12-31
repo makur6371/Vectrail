@@ -652,6 +652,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
                     className="text-[11.5px] leading-relaxed whitespace-pre-wrap break-words select-text px-1"
                     style={{ color: 'var(--text)' }}
                   >
+                    {item.executionClaim==='unverified'&&<div data-testid="agent-unverified-model-prose" className="mb-1 text-[10px] font-medium" style={{color:'var(--text-dim)'}}>{L('模型文字 · 非工具、剪辑或保存回执','Model prose · not a tool, edit or save receipt')}</div>}
                     <AgentMessageMarkdown text={item.text} streaming={item.streaming} />
                   </div>
                 </div>

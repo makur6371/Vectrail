@@ -149,6 +149,8 @@ export type AgentSessionItem =
       /** Legacy Pi incorrectly concatenated user/tool/history events. Keep that
        * local record as explicit diagnostics, never as normal chat/history. */
       transcriptFormat?: 'chat' | 'legacy-pi-diagnostics';
+      /** Delegated model prose is not evidence of host execution. */
+      executionClaim?: 'unverified';
     }
   | {
       id: string;
@@ -186,6 +188,9 @@ export type AgentSessionItem =
       message: string;
     };
 
+/** Main-owned receipt of the latest explicitly delegated edit turn. Never inferred from prose or historical draft. */
+export interface AgentExecutionReceipt {runId:string;kind:'text-only'|'tools-no-change'|'draft'|'partial-draft';toolIds:string[];mutationToolIds:string[];changed:boolean}
+
 export interface AgentSession {
   id: string;
   title: string;
@@ -200,6 +205,7 @@ export interface AgentSession {
   createdAt: number;
   updatedAt: number;
   activeRunId?: string;
+  lastExecutionReceipt?:AgentExecutionReceipt;
   items: AgentSessionItem[];
   draft: AgentDraftSummary;
 }

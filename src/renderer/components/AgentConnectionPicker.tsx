@@ -19,7 +19,7 @@ function modelName(id: string, fallback: string) {
 export function agentSelectionReady(provider: AgentProviderId, statuses: Props['providerStatuses'], model: string, connectorEnabled: boolean) {
   if (provider === 'local' || (provider !== 'cloud' && !connectorEnabled)) return false;
   const status = statuses[provider];
-  return !!status && status.discoveryStatus === 'ready' && status.loggedIn && status.turnSupported === true
+  return !!status && status.discoveryStatus === 'ready' && (provider==='cloud'||status.loggedIn) && status.turnSupported === true
     && (provider === 'cloud' ? status.models.some(m => m.id === (model || status.currentModel)) : status.availability === 'available');
 }
 export function AgentConnectionPicker({provider, providerStatuses, selectedModel, selectedEffort, connectorEnabled, onChangeProvider, onChangeModel, onChangeEffort, onOpenSettings, onOpenPluginCenter, onRefreshProvider, disabled, collapsed, home}: Props) {

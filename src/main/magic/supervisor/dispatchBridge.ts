@@ -3,6 +3,7 @@
  * an explicit next step, so this file never imports global app instances. */
 import type { AgentTask, Lease, SupervisorKernel } from './kernel';
 import type { SupervisorCheckpointStore } from './persistence';
+import type {AgentExecutionReceipt} from '../../../shared/agentTypes';
 export interface WorkspaceTarget { workspaceId:string;revision:string;canonicalProjectPath:string }
 export interface WorkspacePort { resolveProject(id:string):WorkspaceTarget }
 export interface WorkspaceGuard { assertCurrent():void; release():void }
@@ -16,12 +17,13 @@ export interface ManagerSession<P extends string> {
   id:string;provider:P;projectKey:string;model?:string;effort?:string;
   status:'idle'|'running'|'waiting_approval'|'error';
   activeRunId?:string;
-  items?:readonly {kind:string;id:string;toolName?:string;status?:string;statusText?:string;done?:boolean}[];
+  lastExecutionReceipt?:AgentExecutionReceipt;
+  items?:readonly {kind:string;id:string;toolName?:string;status?:string;statusText?:string;done?:boolean;draft?:{runId?:string;status:string}}[];
   draft:{status:'none'|'previewing'|'committed'|'discarded';summary?:string;partial?:boolean;runId?:string;partialRecovery?:unknown};
 }
 export interface ManagerPort<P extends string,S extends ManagerSession<P>> {
   getSession(id:string):S|undefined;
-  sendTurn(input:{sessionId:string;provider:P;prompt:string;selectedClipIds:string[];reviewBeforeCommit:true;autoApprove:false},specialistGrant?:boolean):Promise<S>;
+  sendTurn(input:{sessionId:string;provider:P;prompt:string;selectedClipIds:string[];reviewBeforeCommit:true;autoApprove:false},specialistGrant?:boolean,attachmentContext?:string,requireDraft?:boolean):Promise<S>;
   cancelActiveRun(id:string):boolean;
   commitDraft(id:string):{ok:boolean;message:string};
   discardDraft(id:string):{ok:boolean;message:string};
@@ -34,8 +36,7 @@ export interface DispatchAuthorizationPort<P extends string,S extends ManagerSes
   assertApproved(task:AgentTask,session:S):void;
 }
 export type DispatchEvent={taskId:string;phase:'preparing'|'running'|'waiting_approval'|'review'|'stopping'|'finished'|'blocked'|`tool-running:${string}`|`tool-completed:${string}`|`tool-error:${string}`|`director-budget:${number}`;callKey?:string;state?:AgentTask['state']};
-const safeSummary='Project Agent completed its turn; open the existing project conversation for details.';
-type Active={lease:Lease;task:AgentTask;guard?:WorkspaceGuard;unsubscribe?:()=>void;preview:boolean;running:boolean;stopped:boolean};
+type Active={lease:Lease;task:AgentTask;guard?:WorkspaceGuard;unsubscribe?:()=>void;preview:boolean;running:boolean;stopped:boolean;resultRefs?:string[]};
 
 export class SupervisorDispatchBridge<P extends string,S extends ManagerSession<P>>{
   private active?:Active;
@@ -45,10 +46,10 @@ export class SupervisorDispatchBridge<P extends string,S extends ManagerSession<
   onEvent(fn:(e:DispatchEvent)=>void){this.listeners.add(fn);return()=>this.listeners.delete(fn);}
   private emit(e:DispatchEvent){for(const fn of this.listeners){try{fn(e);}catch{/* listeners cannot change execution */}}}
   private save(){this.persistence.save(this.kernel.checkpoint());}
-  private end(a:Active,ok:boolean,summary:string,reviewOutcome?:'discarded'|'committed-unsaved'):AgentTask {
+  private end(a:Active,ok:boolean,summary:string,reviewOutcome?:'discarded'|'committed-unsaved',executionOutcome?:'not-executed'|'no-change'):AgentTask {
     // Clear transport callback and host lock, even if persistence fails after
     // final state, without falsely claiming the checkpoint write succeeded.
-    const finished=this.kernel.finish(a.lease,{ok,summary,reviewOutcome});
+    const finished=this.kernel.finish(a.lease,{ok,summary,reviewOutcome,executionOutcome,resultRefs:a.resultRefs});
     try{this.save();return finished;}
     finally{
       a.unsubscribe?.();
@@ -94,6 +95,7 @@ export class SupervisorDispatchBridge<P extends string,S extends ManagerSession<
       previousDraftRunId=session.draft.runId;
       failure='已批准的模型、账号、项目或版本绑定无法验证，请重新确认配置；未启动导演。';
       this.authorization.assertApproved(task,session);
+      const previousReceiptRunId=session.lastExecutionReceipt?.runId;
       const priorTools=new Set((session.items??[]).filter(i=>i.kind==='tool').map(i=>i.id));const seen=new Map<string,string>();let lastBudget='';
       a.unsubscribe=this.manager.onEvent(e=>{
         if(e.type!=='session_updated'||e.session?.id!==task.sessionId||this.active!==a||a.stopped)return;
@@ -103,7 +105,7 @@ export class SupervisorDispatchBridge<P extends string,S extends ManagerSession<
       failure='项目编辑锁或版本在启动前变化，未启动导演。';
       a.guard.assertCurrent();a.running=true;this.emit({taskId:task.id,phase:'running'});
       failure='导演回合无法安全启动或执行；检查原模型连接、会话和项目状态。不会自动重试。';invoked=true;
-      const result=await this.manager.sendTurn({sessionId:session.id,provider:session.provider,prompt:task.instruction,selectedClipIds:[],reviewBeforeCommit:true,autoApprove:false},specialistGrant);
+      const result=await this.manager.sendTurn({sessionId:session.id,provider:session.provider,prompt:task.instruction,selectedClipIds:[],reviewBeforeCommit:true,autoApprove:false},specialistGrant,undefined,true);
       a.running=false;
       if(result.id!==session.id||result.projectKey!==target.canonicalProjectPath||result.provider!==session.provider){
         if(result.draft.status==='previewing')this.manager.discardDraft(session.id);
@@ -112,16 +114,26 @@ export class SupervisorDispatchBridge<P extends string,S extends ManagerSession<
       if(a.stopped){if(result.draft.status==='previewing')this.manager.discardDraft(session.id);return this.end(a,false,'Task cancelled. Uncommitted draft discarded.');}
       failure='导演返回时工程或编辑锁已变化，未确认剪辑结果。';
       a.guard.assertCurrent();
+      const receipt=result.lastExecutionReceipt;
+      const freshReceipt=receipt&&receipt.runId!==previousReceiptRunId&&receipt.runId!==previousDraftRunId;
+      const actualTools=freshReceipt?receipt.toolIds.filter(id=>!priorTools.has(id)&&result.items?.some(i=>i.kind==='tool'&&i.id===id&&i.status==='done')):[];
+      if(freshReceipt&&(receipt.kind==='text-only'||receipt.kind==='tools-no-change')){
+        a.resultRefs=actualTools.slice(0,19);
+        const noTools=receipt.kind==='text-only'&&actualTools.length===0;
+        return this.end(a,false,noTools?'未执行：模型仅返回文字，没有本轮真实工具成果或可审阅草稿。正式时间线未修改，不会自动重试。':'本轮有工具记录，但未产生可核验的剪辑变更和新待审草稿。正式时间线未修改，不会自动重试。',undefined,noTools?'not-executed':'no-change');
+      }
       if(result.status==='error')return this.end(a,false,'导演实际回合失败，详见原项目对话；没有自动重试或确认保存。');
       if(result.status!=='idle')return this.end(a,false,'Project Agent returned without finishing.');
       if(result.draft.status==='previewing'){
+        if(!freshReceipt||!receipt.changed||!['draft','partial-draft'].includes(receipt.kind)||receipt.runId!==result.draft.runId||!receipt.mutationToolIds.some(id=>actualTools.includes(id))||!result.items?.some(i=>i.kind==='draft'&&i.draft?.runId===receipt.runId&&i.draft.status==='previewing')){
+          if(result.draft.runId!==previousDraftRunId)this.manager.discardDraft(session.id);
+          return this.end(a,false,'未找到本轮真实工具与新草稿的对应回执，未确认剪辑结果。',undefined,'no-change');
+        }
         failure='实际草稿的待审检查点未能安全保存；未应用正式项目。';
-        a.preview=true;this.kernel.markPendingReview(a.lease,result.draft.partial===true);this.save();this.emit({taskId:task.id,phase:'review'});
-        // Hold lease + host lock until explicit commit/discard. The checkpoint
-        // remains unfinished; restart never resumes/commits a draft.
+        a.resultRefs=[receipt.runId,...actualTools.slice(0,19)];a.preview=true;this.kernel.markPendingReview(a.lease,result.draft.partial===true,a.resultRefs);this.save();this.emit({taskId:task.id,phase:'review'});
         return this.kernel.get(task.id);
       }
-      return this.end(a,true,safeSummary);
+      return this.end(a,false,'未执行：没有本轮真实剪辑草稿回执，未确认完成。正式时间线未修改，不会自动重试。',undefined,'not-executed');
     } catch {
       // Do not expose dependency/provider exception content to the supervisor.
       if(this.active!==a)throw Error('Checkpoint or lock finalization failed');

@@ -4,7 +4,7 @@ import path from 'node:path';
 import { afterEach,beforeEach,describe,expect,it,vi } from 'vitest';
 import { getDurableDataDir,resolveVectrailAppDataRoot,findFfmpegBinary } from '../src/main/engine/ffmpeg';
 import { getAutoSaveEnabled,getPluginEnabledState,getCloudAiConfig,setAutoSaveEnabled,setPluginEnabledState,addRecentProject,saveCloudAiConfig } from '../src/main/settings';
-import { listProviders,saveProvider,selectProvider,setProviderSecretStorage,clearTemporaryProviderKeys } from '../src/main/providerProfiles';
+import { listProviders,unlockNativeProvider,saveProvider,selectProvider,setProviderSecretStorage,clearTemporaryProviderKeys } from '../src/main/providerProfiles';
 import { listUserTemplates,saveUserTemplate,importUserTemplates,deleteUserTemplate } from '../src/main/engine/templateStore';
 import { ProjectStore } from '../src/main/state';
 import { ProjectWorkspaceService } from '../src/main/projectWorkspace';
@@ -65,17 +65,19 @@ describe('durable user record safety, fixtures only',()=>{
  it('existing provider metadata survives restart, secure vault unavailable declares missing, never writes recovered plaintext',()=>{
    fakeVault();const actual=saveProvider(fakeProvider);selectProvider(actual.id,'synthetic-model');
    clearTemporaryProviderKeys();setProviderSecretStorage(undefined);
-   expect(listProviders().profiles.find(p=>p.id===actual.id)).toMatchObject({credentialStatus:'missing',models:['synthetic-model']});
+   expect(listProviders().profiles.find(p=>p.id===actual.id)).toMatchObject({credentialStatus:'locked',models:['synthetic-model']});
    const stored=fs.readFileSync(settings(),'utf8');expect(stored).not.toContain(fakeProvider.apiKey);
    // Known-good synthetic backup restoration, no production credential access.
    const backup=path.join(root,'fixture-backup.json');fs.writeFileSync(backup,stored);
    fs.writeFileSync(settings(),'{');
    expect(()=>listProviders()).toThrow(/unreadable/);
    fs.copyFileSync(backup,settings());fakeVault();
-   expect(listProviders().profiles.find(p=>p.id===actual.id)?.credentialStatus).toBe('configured');
+   expect(listProviders().profiles.find(p=>p.id===actual.id)?.credentialStatus).toBe('locked');
+   expect(unlockNativeProvider(actual.id).profiles.find(p=>p.id===actual.id)?.credentialStatus).toBe('configured');
    expect(listProviders().selected?.providerId).toBe(actual.id);
    setProviderSecretStorage({available:()=>true,encrypt:s=>s,decrypt:()=>{throw Error('wrong OS vault');}});
-   expect(listProviders().profiles.find(p=>p.id===actual.id)?.credentialStatus).toBe('missing');
+   expect(listProviders().profiles.find(p=>p.id===actual.id)?.credentialStatus).toBe('locked');
+   expect(()=>unlockNativeProvider(actual.id)).toThrow(/could not be unlocked/);
  });
  it('valid custom templates survive reread; invalid or truncated existing file never overwritten',()=>{
    saveUserTemplate(validTemplate);expect(listUserTemplates()[0].id).toBe(validTemplate.id);
