@@ -61,7 +61,31 @@ try{
  const placed=cli('apply','tool','add_clip','--args-file',argFile('clip.json',{asset_id:asset.id,start:0,track:'V1'}));
  const clip=placed.result.added.find(c=>c.kind!=='audio');
  cli('cut','--clip',clip.id,'--time','1.5');
- cli('apply','resource','od_edu_stat','--start','1.5','--params-file',argFile('motion.json',{title:'Vectrail package',subtitle:'Installed CLI',duration:1.5,themeId:'telemetry'}));
+ const beforeEvidence=cli('inspect','snapshot');
+ const firstHalf=beforeEvidence.project.clips.find(c=>c.id===clip.id);
+ assert.ok(firstHalf&&Math.abs(firstHalf.duration-1.5)<0.05);
+ assert.ok(Number.isFinite(asset.duration)&&Math.abs(asset.duration-3)<0.1);
+ const percent=Math.round(firstHalf.duration/asset.duration*100);
+ assert.equal(percent,50);
+ const motionParams={title:'Synthetic split progress',subtitle:percent+'%|First half of synthetic fixture',duration:1.5,themeId:'telemetry'};
+ // The new factual resource contract must reject the old shortcut without evidence.
+ assert.throws(()=>cli('apply','resource','od_edu_stat','--start','1.5','--params-file',argFile('motion.json',motionParams)),/Evidence required/);
+ const afterDenied=cli('inspect','snapshot');
+ assert.deepEqual(afterDenied.project,beforeEvidence.project);
+ assert.equal(afterDenied.canUndo,beforeEvidence.canUndo);
+ step('Factual resource missing evidence rejected without project mutation');
+ // Use the explicit MCP tool path of the installed CLI, with the real synthetic
+ // media and first split clip IDs. This number is computed from their measured durations.
+ const declaredEvidence=[{kind:'asset',ref:asset.id},{kind:'clip',ref:firstHalf.id}];
+ const motion=cli('apply','tool','apply_editing_resource','--args-file',argFile('motion-with-evidence.json',{
+   resource_id:'od_edu_stat',start:1.5,parameters:motionParams,evidence_refs:declaredEvidence
+ })).result;
+ assert.ok(motion.ok&&motion.project_changed);
+ assert.deepEqual(motion.declared_evidence_refs,declaredEvidence);
+ assert.match(motion.evidence_status,/not independently verified/);
+ assert.equal(motion.applied_parameters.subtitle,motionParams.subtitle);
+ assert.ok(motion.affected_clips.length>0);
+ step('Factual resource with actual synthetic asset/clip evidence applied');
  let newest=first;
  for(let i=0;i<12;i++){newest=await event();if(newest.revision>first.revision&&newest.snapshot.project.clips.some(c=>c.start>=1.5))break;}
  assert.ok(newest.revision>first.revision);step('Media import / add clip / split / real Code Motion / live SSE');
