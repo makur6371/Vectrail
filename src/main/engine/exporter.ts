@@ -1,7 +1,8 @@
-import { spawn, ChildProcess } from 'node:child_process';
+import { execFile, spawn, ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { Clip, ExportJobInfo, ExportSettings, LumaKeyConfig, MaskConfig, MediaAsset, Project, TextStyle, Transcript } from '../../shared/types';
 import {
   clipEnd,
@@ -20,10 +21,58 @@ import { buildAssCaptionsDocument, buildCaptionBlocks } from '../../shared/capti
 import { normalizeCrop, sortedKeyframes, transformAt, zoomedOffset } from '../../shared/zoomMove';
 import { trackAudioActivity, WaveformEnvelopeInput } from '../../shared/audioLevels';
 import { detectSilenceCandidates, mapTranscriptToTimeline } from '../../shared/transcriptEdit';
-import { checkHardwareEncoders, FFMPEG_BIN, getFilterComplexFileFlag, resolveDrawtextFontOption, runFfmpegBuffer } from './ffmpeg';
+import { checkHardwareEncoders, FFMPEG_BIN, FFPROBE_BIN, getFilterComplexFileFlag, hasFfmpegFilter, resolveDrawtextFontOption, runFfmpegBuffer } from './ffmpeg';
 import { encodeRgbaPng } from './boardGenerator';
 
-function formatFfmpegFailure(stderr: string, code: number | null): string {
+const execFileAsync = promisify(execFile);
+
+export interface ExportStartOptions {
+  /** Optional test/fault-injection hook executed after ffprobe verification and before atomic promote. */
+  beforePromote?: (stagingPath: string) => Promise<void> | void;
+  /** Skip ffprobe verification only if explicitly requested in synthetic unit mocks. */
+  skipProbeVerification?: boolean;
+}
+
+async function verifyStagingExportWithProbe(
+  stagingFile: string,
+  format: ExportSettings['format']
+): Promise<void> {
+  const { stdout } = await execFileAsync(
+    FFPROBE_BIN,
+    ['-v', 'error', '-show_format', '-show_streams', '-of', 'json', stagingFile],
+    { windowsHide: true, timeout: 15000 }
+  );
+  const parsed = JSON.parse(stdout) as {
+    format?: { duration?: string };
+    streams?: Array<{ codec_type?: string }>;
+  };
+  const streams = parsed.streams ?? [];
+  if (format === 'audio') {
+    if (!streams.some((s) => s.codec_type === 'audio')) {
+      throw new Error('Staged export probe failed: missing audio stream.');
+    }
+  } else if (!streams.some((s) => s.codec_type === 'video')) {
+    throw new Error('Staged export probe failed: missing video stream.');
+  }
+  const duration = Number(parsed.format?.duration ?? '0');
+  if (!Number.isFinite(duration) || duration <= 0) {
+    throw new Error('Staged export probe failed: invalid output duration.');
+  }
+}
+
+export function formatFfmpegFailure(stderr: string, code: number | null): string {
+  // A missing filter is a capability problem, not a graph problem. FFmpeg echoes
+  // the entire filter graph into stderr, so surface a short actionable message
+  // instead of dumping kilobytes of graph into the error text.
+  const missingFilter = /No such filter: '([^']+)'|Filter not found/i.exec(stderr);
+  if (missingFilter) {
+    const filterName = missingFilter[1] ?? 'unknown';
+    const hint =
+      filterName === 'drawtext'
+        ? 'The active FFmpeg build has no drawtext filter (no libfreetype), so text clips cannot be rendered. Install an FFmpeg build with freetype support or remove the text clip.'
+        : `The active FFmpeg build does not provide the "${filterName}" filter.`;
+    return `FFmpeg is missing a required filter: ${hint}`;
+  }
   const lines = stderr
     .split(/\r?\n/)
     .map((l) => l.trim())
@@ -31,7 +80,9 @@ function formatFfmpegFailure(stderr: string, code: number | null): string {
   const diagLines = lines.filter(
     (l) =>
       /error|invalid|failed|no such|unable|cannot|changed without/i.test(l) &&
-      !/^conversion failed!?$/i.test(l)
+      !/^conversion failed!?$/i.test(l) &&
+      // Drop filter-graph echo lines: a single line can be many kilobytes.
+      l.length < 1200
   );
   const tail = stderr.slice(-800).trim();
   if (diagLines.length > 0) {
@@ -1147,7 +1198,8 @@ export class ExportManager {
     settings: ExportSettings,
     targetFile: string,
     transcripts: Record<string, Transcript> = {},
-    waveforms: Record<string, WaveformEnvelopeInput> = {}
+    waveforms: Record<string, WaveformEnvelopeInput> = {},
+    options?: ExportStartOptions
   ): Promise<ExportJobInfo> {
     const project =
       settings.rangeOnly && rawProject.playRange
@@ -1157,9 +1209,16 @@ export class ExportManager {
     const totalDuration = Math.max(0.1, projectDuration(project));
     const size = computeExportRenderSize(project, settings.shape, settings.height);
     const id = newId();
+    const resolvedTarget = path.resolve(targetFile);
+    const targetDir = path.dirname(resolvedTarget);
+    const targetExt = path.extname(resolvedTarget) || (settings.format === 'audio' ? '.wav' : '.mp4');
+    const stagingFile = path.join(
+      targetDir,
+      `.vectrail-export-${id}-${process.pid}-${Date.now()}.tmp${targetExt}`
+    );
     const info: ExportJobInfo = {
       id,
-      file: targetFile,
+      file: resolvedTarget,
       status: 'running',
       progress: 0,
       sizeLabel: settings.format === 'audio' ? 'audio' : `${size.width}x${size.height}`,
@@ -1170,12 +1229,23 @@ export class ExportManager {
 
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vectrail-export-'));
     try {
+      fs.mkdirSync(targetDir, { recursive: true });
+      // Pre-flight: a text clip needs the `drawtext` filter. Some FFmpeg builds
+      // (e.g. the ffmpeg-static linux-x64 asset) ship without libfreetype, so
+      // fail fast with an actionable message instead of a 4 KB filter-graph dump.
+      const needsDrawtext = project.clips.some((clip) => clip.kind === 'text');
+      if (needsDrawtext && !(await hasFfmpegFilter('drawtext'))) {
+        throw new Error(
+          `The active FFmpeg build has no "drawtext" filter (built without libfreetype), so text clips cannot be exported. ` +
+            `Install an FFmpeg build with freetype support (Dependency Doctor -> official source) or remove the text clip.`
+        );
+      }
       const args = await this.buildFfmpegArgs(
         project,
         settings,
         size,
         totalDuration,
-        targetFile,
+        stagingFile,
         tmpDir,
         transcripts,
         waveforms
@@ -1204,31 +1274,56 @@ export class ExportManager {
         proc.on('error', reject);
         proc.on('close', (code) => {
           if (entry.cancelled) {
-            try {
-              if (fs.existsSync(targetFile)) fs.unlinkSync(targetFile);
-            } catch {
-              // ignore
-            }
             resolve();
             return;
           }
           if (code === 0) {
-            info.progress = 1;
-            info.status = 'done';
-            this.emit();
             resolve();
           } else {
             reject(new Error(formatFfmpegFailure(stderr, code)));
           }
         });
       });
+
+      if (entry.cancelled) {
+        return { ...info };
+      }
+      if (!fs.existsSync(stagingFile) || fs.statSync(stagingFile).size <= 0) {
+        throw new Error('FFmpeg completed without producing a valid staging output file.');
+      }
+      if (!options?.skipProbeVerification) {
+        await verifyStagingExportWithProbe(stagingFile, settings.format);
+      }
+      if (entry.cancelled) {
+        return { ...info };
+      }
+      if (options?.beforePromote) {
+        await options.beforePromote(stagingFile);
+      }
+      if (entry.cancelled) {
+        return { ...info };
+      }
+      fs.renameSync(stagingFile, resolvedTarget);
+      info.progress = 1;
+      info.status = 'done';
+      this.emit();
     } catch (err) {
+      try {
+        if (fs.existsSync(stagingFile)) fs.unlinkSync(stagingFile);
+      } catch {
+        // ignore staging cleanup failure
+      }
       if (!entry.cancelled) {
         info.status = 'failed';
         info.error = err instanceof Error ? err.message : String(err);
         this.emit();
       }
     } finally {
+      try {
+        if (fs.existsSync(stagingFile)) fs.unlinkSync(stagingFile);
+      } catch {
+        // ignore staging cleanup error
+      }
       if (process.env.VECTRAIL_KEEP_TMP !== '1') fs.rmSync(tmpDir, { recursive: true, force: true });
     }
     return { ...info };

@@ -8,7 +8,10 @@ files:
   - dist/**/*
   - dist-electron/**/*
   - package.json
+afterPack: scripts/check-native-agent-package.cjs
 extraResources:
+  - from: resources/native-agent
+    to: native-agent
   - from: build/Base.mp4
     to: Base.mp4
   - from: build/icon.png
@@ -39,6 +42,26 @@ nsis:
   createStartMenuShortcut: true
 portable:
   artifactName: Vectrail-Windows-Portable-${version}-${arch}.exe
+mac:
+  icon: build/icon.png
+  category: public.app-category.video
+  target:
+    - target: dmg
+      arch:
+        - x64
+        - arm64
+dmg:
+  artifactName: Vectrail-macOS-${version}-${arch}.dmg
+linux:
+  icon: build/icon.png
+  category: AudioVideo
+  target:
+    - target: AppImage
+      arch:
+        - x64
+        - arm64
+appImage:
+  artifactName: Vectrail-Linux-${version}-${arch}.AppImage
 fileAssociations:
   - ext: vectrail
     name: Vectrail Project

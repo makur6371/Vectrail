@@ -9,13 +9,68 @@ import { newId, standardFPS } from '../../shared/project';
 
 const execFileAsync = promisify(execFile);
 
-function findBinary(name: 'ffmpeg' | 'ffprobe'): string {
+export function resolveVectrailAppDataRoot(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+  homeDir: string = os.homedir()
+): string {
+  if (platform === 'win32') {
+    const appData = env.APPDATA ?? path.join(homeDir, 'AppData', 'Roaming');
+    return path.join(appData, 'Vectrail');
+  }
+  if (platform === 'darwin') {
+    return path.join(homeDir, 'Library', 'Application Support', 'Vectrail');
+  }
+  const xdgData = env.XDG_DATA_HOME?.trim() || path.join(homeDir, '.local', 'share');
+  return path.join(xdgData, 'Vectrail');
+}
+
+function resolveAppDataRoot(): string {
+  const override = process.env.VECTRAIL_CACHE_DIR ?? process.env.EDITROOM_CACHE_DIR;
+  if (override && override.trim()) return override.trim();
+  return resolveVectrailAppDataRoot();
+}
+
+function readManagedToolchainBinDir(): { mode?: string; binDir?: string } | undefined {
+  try {
+    const activeFile = path.join(resolveAppDataRoot(), 'Toolchain', 'ffmpeg', 'active.json');
+    if (!fs.existsSync(activeFile)) return undefined;
+    return JSON.parse(fs.readFileSync(activeFile, 'utf8')) as { mode?: string; binDir?: string };
+  } catch {
+    return undefined;
+  }
+}
+
+export function findFfmpegBinary(name: 'ffmpeg' | 'ffprobe'): string {
   const exe = process.platform === 'win32' ? `${name}.exe` : name;
   const candidates: string[] = [];
+  const active = readManagedToolchainBinDir();
+  if (active?.mode !== 'system' && active?.binDir) {
+    candidates.push(path.join(active.binDir, exe));
+  }
   if (process.resourcesPath) {
     candidates.push(path.join(process.resourcesPath, 'ffmpeg', exe));
   }
   candidates.push(path.resolve(process.cwd(), 'resources', 'ffmpeg', exe));
+
+  const pathDirs = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean);
+  if (active?.mode === 'system') {
+    for (const d of pathDirs) {
+      const p = path.join(d, exe);
+      if (fs.existsSync(p)) return p;
+    }
+  } else {
+    for (const d of pathDirs) {
+      candidates.push(path.join(d, exe));
+    }
+  }
+
+  if (process.platform === 'darwin') {
+    candidates.push(path.join('/opt/homebrew/bin', exe), path.join('/usr/local/bin', exe));
+  } else if (process.platform === 'linux') {
+    candidates.push(path.join('/usr/bin', exe), path.join('/usr/local/bin', exe));
+  }
+
   if (process.platform === 'win32') {
     const localAppData = process.env.LOCALAPPDATA ?? path.join(os.homedir(), 'AppData', 'Local');
     const wingetBase = path.join(localAppData, 'Microsoft', 'WinGet', 'Packages');
@@ -34,14 +89,30 @@ function findBinary(name: 'ffmpeg' | 'ffprobe'): string {
       }
     }
   }
+  if (active?.mode === 'system') {
+    const pathDirs = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean);
+    for (const d of pathDirs) {
+      const p = path.join(d, exe);
+      if (fs.existsSync(p)) return p;
+    }
+  }
   for (const c of candidates) {
     if (fs.existsSync(c)) return c;
   }
   return exe;
 }
 
-export let FFMPEG_BIN = findBinary('ffmpeg');
-export let FFPROBE_BIN = findBinary('ffprobe');
+export let FFMPEG_BIN = findFfmpegBinary('ffmpeg');
+export let FFPROBE_BIN = findFfmpegBinary('ffprobe');
+
+export function refreshFfmpegBinaries(): { ffmpegPath: string; ffprobePath: string } {
+  FFMPEG_BIN = findFfmpegBinary('ffmpeg');
+  FFPROBE_BIN = findFfmpegBinary('ffprobe');
+  cachedEncoders = undefined;
+  filterFlagCache = undefined;
+  ffmpegFilterListCache = undefined;
+  return { ffmpegPath: FFMPEG_BIN, ffprobePath: FFPROBE_BIN };
+}
 
 export interface FfmpegStatus {
   available: boolean;
@@ -65,8 +136,7 @@ function findWingetBin(): string | undefined {
 }
 
 export async function getFfmpegStatus(): Promise<FfmpegStatus> {
-  FFMPEG_BIN = findBinary('ffmpeg');
-  FFPROBE_BIN = findBinary('ffprobe');
+  refreshFfmpegBinaries();
   const canWinget = Boolean(findWingetBin());
   try {
     const { stdout } = await execFileAsync(FFMPEG_BIN, ['-version'], { windowsHide: true, timeout: 6000 });
@@ -86,6 +156,45 @@ export async function getFfmpegStatus(): Promise<FfmpegStatus> {
       canWinget,
     };
   }
+}
+
+let ffmpegFilterListCache: Set<string> | undefined;
+
+/**
+ * Names of the filters the active FFmpeg binary actually provides.
+ *
+ * Capability must be probed from the live binary, never inferred from the
+ * version string: e.g. the ffmpeg-static linux-x64 build is FFmpeg 7.0.2 and
+ * ships without libfreetype, so it has no `drawtext` filter and any timeline
+ * containing a text clip fails to export.
+ */
+export async function getFfmpegFilterNames(): Promise<Set<string>> {
+  if (ffmpegFilterListCache) return ffmpegFilterListCache;
+  try {
+    const { stdout } = await execFileAsync(FFMPEG_BIN, ['-hide_banner', '-filters'], {
+      windowsHide: true,
+      timeout: 8000,
+    });
+    const names = new Set<string>();
+    for (const line of stdout.split(/\r?\n/)) {
+      // Filter lines look like: " T.C drawtext   V->V   Draw text ...".
+      const match = /^\s*[TSC.]+\s+([A-Za-z0-9_]+)\s/.exec(line);
+      if (match) names.add(match[1]);
+    }
+    ffmpegFilterListCache = names;
+  } catch {
+    ffmpegFilterListCache = new Set<string>();
+  }
+  return ffmpegFilterListCache;
+}
+
+export async function hasFfmpegFilter(name: string): Promise<boolean> {
+  const names = await getFfmpegFilterNames();
+  return names.has(name);
+}
+
+export function resetFfmpegFilterCache(): void {
+  ffmpegFilterListCache = undefined;
 }
 
 export async function installFfmpegWithWinget(): Promise<{ ok: boolean; message: string; status: FfmpegStatus }> {
@@ -127,8 +236,7 @@ export function getCacheDir(sub: string): string {
     fs.mkdirSync(dir, { recursive: true });
     return dir;
   }
-  const appData = process.env.APPDATA ?? path.join(os.homedir(), 'AppData', 'Roaming');
-  const primary = path.join(appData, 'Vectrail', sub);
+  const primary = path.join(resolveVectrailAppDataRoot(), sub);
   try {
     fs.mkdirSync(primary, { recursive: true });
     return primary;
@@ -432,42 +540,90 @@ const WIN_FONT_MAP: Record<string, string[]> = {
   'times new roman': ['timesbd.ttf', 'times.ttf'],
 };
 
+export function getDrawtextFontCandidates(
+  text: string,
+  fontName?: string,
+  bold = false,
+  platform: NodeJS.Platform = process.platform
+): string[] {
+  const hasNonAscii = /[^\x00-\x7F]/.test(text);
+  if (platform === 'win32') {
+    const winPreferred: string[] = [];
+    if (fontName) {
+      const mapped = WIN_FONT_MAP[fontName.trim().toLowerCase()];
+      if (mapped) {
+        const ordered = bold ? mapped : [...mapped].reverse();
+        ordered.forEach((f) => winPreferred.push(path.join('C:\\Windows\\Fonts', f)));
+      }
+    }
+    return hasNonAscii
+      ? [
+          ...winPreferred,
+          'C:\\Windows\\Fonts\\msyh.ttc',
+          'C:\\Windows\\Fonts\\simhei.ttf',
+          'C:\\Windows\\Fonts\\segoeui.ttf',
+          'C:\\Windows\\Fonts\\arial.ttf',
+        ]
+      : [
+          ...winPreferred,
+          'C:\\Windows\\Fonts\\segoeui.ttf',
+          'C:\\Windows\\Fonts\\arial.ttf',
+          'C:\\Windows\\Fonts\\msyh.ttc',
+        ];
+  }
+  if (platform === 'darwin') {
+    return hasNonAscii
+      ? [
+          '/System/Library/Fonts/PingFang.ttc',
+          '/System/Library/Fonts/STHeiti Medium.ttc',
+          '/System/Library/Fonts/STHeiti Light.ttc',
+          '/System/Library/Fonts/Hiragino Sans GB.ttc',
+          '/Library/Fonts/Arial Unicode.ttf',
+          '/System/Library/Fonts/Helvetica.ttc',
+        ]
+      : [
+          '/System/Library/Fonts/SFNS.ttf',
+          '/System/Library/Fonts/HelveticaNeue.ttc',
+          '/System/Library/Fonts/Helvetica.ttc',
+          '/System/Library/Fonts/PingFang.ttc',
+        ];
+  }
+  return hasNonAscii
+    ? [
+        '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc',
+        '/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc',
+        '/usr/share/fonts/truetype/noto/NotoSansSC-Regular.ttf',
+        '/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc',
+        '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+        '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf',
+      ]
+    : [
+        '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+        '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf',
+        '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc',
+        '/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc',
+      ];
+}
+
+export function resolveDrawtextFontPath(
+  text: string,
+  fontName?: string,
+  bold = false,
+  platform: NodeJS.Platform = process.platform,
+  existsFn: (p: string) => boolean = fs.existsSync
+): string | undefined {
+  const candidates = getDrawtextFontCandidates(text, fontName, bold, platform);
+  return candidates.find((p) => existsFn(p));
+}
+
 /**
  * Resolves an explicit fontfile option for FFmpeg `drawtext` so Windows builds never rely on Fontconfig.
  */
 export function resolveDrawtextFontOption(text: string, fontName?: string, bold = false): string {
-  const hasNonAscii = /[^\x00-\x7F]/.test(text);
-  const winPreferred: string[] = [];
-  if (process.platform === 'win32' && fontName) {
-    const mapped = WIN_FONT_MAP[fontName.trim().toLowerCase()];
-    if (mapped) {
-      const ordered = bold ? mapped : [...mapped].reverse();
-      ordered.forEach((f) => winPreferred.push(path.join('C:\\Windows\\Fonts', f)));
-    }
-  }
-  const candidates =
-    process.platform === 'win32'
-      ? hasNonAscii
-        ? [
-            ...winPreferred,
-            'C:\\Windows\\Fonts\\msyh.ttc',
-            'C:\\Windows\\Fonts\\simhei.ttf',
-            'C:\\Windows\\Fonts\\segoeui.ttf',
-            'C:\\Windows\\Fonts\\arial.ttf',
-          ]
-        : [
-            ...winPreferred,
-            'C:\\Windows\\Fonts\\segoeui.ttf',
-            'C:\\Windows\\Fonts\\arial.ttf',
-            'C:\\Windows\\Fonts\\msyh.ttc',
-          ]
-      : ['/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf', '/System/Library/Fonts/Helvetica.ttc'];
-
-  for (const fontPath of candidates) {
-    if (fs.existsSync(fontPath)) {
-      const escaped = fontPath.replace(/\\/g, '/').replace(':', '\\:');
-      return `:fontfile='${escaped}'`;
-    }
+  const fontPath = resolveDrawtextFontPath(text, fontName, bold);
+  if (fontPath) {
+    const escaped = fontPath.replace(/\\/g, '/').replace(':', '\\:');
+    return `:fontfile='${escaped}'`;
   }
   return '';
 }
@@ -558,19 +714,32 @@ async function canOpenEncoder(encoder: string): Promise<boolean> {
   }
 }
 
+export function hardwareEncoderCandidates(
+  platform: NodeJS.Platform = process.platform
+): { h264: string[]; hevc: string[] } {
+  if (platform === 'darwin') {
+    return { h264: ['h264_videotoolbox'], hevc: ['hevc_videotoolbox'] };
+  }
+  if (platform === 'linux') {
+    return { h264: ['h264_nvenc', 'h264_vaapi', 'h264_qsv'], hevc: ['hevc_nvenc', 'hevc_vaapi', 'hevc_qsv'] };
+  }
+  return { h264: ['h264_nvenc', 'h264_qsv', 'h264_amf'], hevc: ['hevc_nvenc', 'hevc_qsv', 'hevc_amf'] };
+}
+
 export async function checkHardwareEncoders(): Promise<{ h264: string; hevc: string }> {
   if (cachedEncoders) return cachedEncoders;
   try {
     const { stdout } = await execFileAsync(FFMPEG_BIN, ['-v', 'quiet', '-encoders'], { windowsHide: true });
+    const candidates = hardwareEncoderCandidates();
     let h264 = 'libx264';
-    for (const candidate of ['h264_nvenc', 'h264_qsv', 'h264_amf']) {
+    for (const candidate of candidates.h264) {
       if (stdout.includes(candidate) && (await canOpenEncoder(candidate))) {
         h264 = candidate;
         break;
       }
     }
     let hevc = 'libx265';
-    for (const candidate of ['hevc_nvenc', 'hevc_qsv', 'hevc_amf']) {
+    for (const candidate of candidates.hevc) {
       if (stdout.includes(candidate) && (await canOpenEncoder(candidate))) {
         hevc = candidate;
         break;

@@ -50,6 +50,7 @@ interface ViewerScreenProps {
   onJumpEdit?: (forward: boolean) => void;
   onToggleLoop: () => void;
   onImport: () => void;
+  readOnly?: boolean;
 }
 
 export const ViewerScreen: React.FC<ViewerScreenProps> = ({
@@ -76,6 +77,7 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
   onJumpEdit,
   onToggleLoop,
   onImport,
+  readOnly = false,
 }) => {
   const { L } = useI18n();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -176,7 +178,7 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
       compositorRef.current.syncMediaElements(project, viewTime, false);
       compositorRef.current.renderFrame(canvas, project, viewTime, transcripts, false);
     }
-  }, [project, viewTime, playing, transcripts, activeSource]);
+  }, [project, viewTime, playing, transcripts, activeSource, scrubStrips]);
 
   const maxPreviewLongSide = 1920;
   const previewScale = Math.min(1, maxPreviewLongSide / Math.max(1, project.width, project.height));
@@ -301,43 +303,58 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
       ref={containerRef}
       aria-label={L('监视器预览区', 'Video Viewer')}
       data-testid="viewer-panel"
-      className="flex-1 flex flex-col min-w-0 h-full"
+      className="vectrail-viewer flex-1 flex flex-col min-w-0 h-full"
       style={{ background: 'var(--bg)' }}
     >
       <div
-        className={`flex-1 relative flex p-4 min-h-0 ${viewerZoom ? 'overflow-auto items-center justify-center' : 'overflow-hidden items-center justify-center'}`}
+        className={`flex-1 relative flex p-4 min-h-0 ${viewerZoom ? 'overflow-auto items-start justify-start' : 'overflow-hidden items-center justify-center'}`}
       >
         {!hasClips && !activeSource && project.assets.length === 0 ? (
-          <div
-            role="button"
-            tabIndex={0}
-            aria-label={L('点击或按 Ctrl+I 导入媒体', 'Click or press Ctrl+I to import media')}
-            onClick={onImport}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                onImport();
-              }
-            }}
-            className="w-full max-w-md h-52 rounded-xl flex flex-col items-center justify-center cursor-pointer vt-hover transition-colors"
-            style={{ background: 'var(--panel)', border: '1px dashed var(--outline)' }}
-          >
-            <Film size={28} strokeWidth={1.3} style={{ color: 'var(--text-dim)' }} className="mb-3" />
-            <div className="text-[13px] font-medium" style={{ color: 'var(--text)' }}>
-              {L('将视频、音频或图片拖到此处', 'Drop video, audio or images anywhere')}
+          readOnly ? (
+            <div
+              className="w-full max-w-md h-52 rounded-xl flex flex-col items-center justify-center px-6 text-center"
+              style={{ background: 'var(--panel)', border: '1px dashed var(--outline)' }}
+            >
+              <Film size={28} strokeWidth={1.3} style={{ color: 'var(--text-dim)' }} className="mb-3" />
+              <div className="text-[13px] font-medium" style={{ color: 'var(--text)' }}>
+                {L('等待 CLI / Agent 导入素材并开始剪辑', 'Waiting for CLI / Agent to import media & edit')}
+              </div>
+              <div className="text-[11px] mt-1.5" style={{ color: 'var(--text-faint)' }}>
+                {L('浏览器为实时只读审片视图，剪辑操作通过 SSE 自动同步', 'Browser review updates live via SSE as CLI commands run')}
+              </div>
             </div>
-            <div className="text-[11px] mt-1" style={{ color: 'var(--text-faint)' }}>
-              {L('或点击此处 / 按 Ctrl+I 导入', 'or click here / press Ctrl+I to import')}
+          ) : (
+            <div
+              role="button"
+              tabIndex={0}
+              aria-label={L('点击或按 Ctrl+I 导入媒体', 'Click or press Ctrl+I to import media')}
+              onClick={onImport}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  onImport();
+                }
+              }}
+              className="w-full max-w-md h-52 rounded-xl flex flex-col items-center justify-center cursor-pointer vt-hover transition-colors"
+              style={{ background: 'var(--panel)', border: '1px dashed var(--outline)' }}
+            >
+              <Film size={28} strokeWidth={1.3} style={{ color: 'var(--text-dim)' }} className="mb-3" />
+              <div className="text-[13px] font-medium" style={{ color: 'var(--text)' }}>
+                {L('将视频、音频或图片拖到此处', 'Drop video, audio or images anywhere')}
+              </div>
+              <div className="text-[11px] mt-1" style={{ color: 'var(--text-faint)' }}>
+                {L('或点击此处 / 按 Ctrl+I 导入', 'or click here / press Ctrl+I to import')}
+              </div>
             </div>
-          </div>
+          )
         ) : (
           <div
-            className="relative flex items-center justify-center w-full h-full"
-            style={{ maxWidth: '100%', maxHeight: '100%' }}
+            className={viewerZoom ? "relative flex items-start justify-start m-auto" : "relative flex items-center justify-center w-full h-full"}
+            style={viewerZoom ? undefined : { containerType: 'size', minWidth: 0, minHeight: 0 }}
           >
             <div
               data-magic-anchor="viewer"
-              className="relative max-w-full max-h-full"
+              className="relative shrink-0"
               style={
                 viewerZoom
                   ? {
@@ -345,7 +362,9 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
                       height: Math.round((project.height * viewerZoom) / (window.devicePixelRatio || 1)),
                       flexShrink: 0,
                     }
-                  : { aspectRatio: `${project.width} / ${project.height}`, height: '100%', maxHeight: '100%' }
+                  : { aspectRatio: `${project.width} / ${project.height}`,
+                      width: `min(100cqw, calc(100cqh * ${project.width / project.height}))`,
+                      height: `min(100cqh, calc(100cqw * ${project.height / project.width}))` }
               }
             >
               <canvas
@@ -389,7 +408,7 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
                     </span>
                   )}
                   <span
-                    className="mono-num px-2 py-0.5 rounded-full text-[10px]"
+                    className="viewer-resolution-label mono-num px-2 py-0.5 rounded-full text-[10px]"
                     style={{ background: 'rgba(16,17,20,0.76)', color: '#D4D4D0', border: '1px solid rgba(255,255,255,0.14)' }}
                   >
                     {project.width}x{project.height} · {project.fps}fps
@@ -542,7 +561,7 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
       </div>
 
       <div
-        className="flex items-center justify-between px-4 h-11 shrink-0"
+        className="viewer-transport flex items-center justify-between px-4 h-11 shrink-0"
         style={{ background: 'var(--transport)', borderTop: '1px solid var(--stroke)' }}
       >
         <div className="flex items-center gap-2">

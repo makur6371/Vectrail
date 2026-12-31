@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
@@ -40,7 +41,69 @@ function readSettingsFile(): PersistedSettings {
 function writeSettingsFile(data: PersistedSettings): void {
   const file = settingsFilePath();
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify(data, null, 2), 'utf8');
+  const tmp = `${file}.tmp-${process.pid}-${randomBytes(8).toString('hex')}`;
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(tmp, 'wx', 0o600);
+    fs.writeFileSync(fd, JSON.stringify(data, null, 2), 'utf8');
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+    fs.renameSync(tmp, file);
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+    try { fs.unlinkSync(tmp); } catch { /* already renamed or never created */ }
+  }
+}
+
+/** Serialize read-modify-write across Desktop and CLI so independent settings
+ * patches cannot overwrite one another. A live lock is never stolen. */
+function withSettingsLock<T>(run: () => T): T {
+  const lock = `${settingsFilePath()}.lock`;
+  fs.mkdirSync(path.dirname(lock), { recursive: true });
+  const deadline = Date.now() + 2500;
+  const wait = new Int32Array(new SharedArrayBuffer(4));
+  let fd: number;
+  while (true) {
+    try { fd = fs.openSync(lock, 'wx', 0o600); break; } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      try {
+        const stat = fs.statSync(lock);
+        // Only recover a sufficiently old lock whose recorded process exited.
+        if (Date.now() - stat.mtimeMs > 30000) {
+          // Only one contender may reclaim an abandoned lock; recheck the
+          // current owner after acquiring the recovery guard.
+          const guard = `${lock}.recover`;
+          let recoveryFd: number | undefined;
+          try {
+            recoveryFd = fs.openSync(guard, 'wx', 0o600);
+            if (Date.now() - fs.statSync(lock).mtimeMs > 30000) {
+              const owner = Number(fs.readFileSync(lock, 'utf8'));
+              if (Number.isInteger(owner) && owner > 0) {
+                try { process.kill(owner, 0); } catch (e) {
+                  if ((e as NodeJS.ErrnoException).code === 'ESRCH') fs.unlinkSync(lock);
+                }
+              }
+            }
+          } catch { /* another recovery or normal release */ } finally {
+            if (recoveryFd !== undefined) {
+              fs.closeSync(recoveryFd);
+              fs.unlinkSync(guard);
+            }
+          }
+        }
+      } catch { /* owner may have released it already */ }
+      if (Date.now() >= deadline) throw new Error('Settings are busy in another Vectrail process. Try again.');
+      Atomics.wait(wait, 0, 0, 20);
+    }
+  }
+  try {
+    fs.writeFileSync(fd, String(process.pid), 'utf8');
+    return run();
+  } finally {
+    fs.closeSync(fd);
+    fs.unlinkSync(lock);
+  }
 }
 
 export function getCloudAiConfig(): CloudAiConfig {
@@ -57,18 +120,20 @@ export function getCloudAiConfig(): CloudAiConfig {
 }
 
 export function saveCloudAiConfig(config: Partial<CloudAiConfig>): CloudAiConfig {
-  const current = readSettingsFile();
-  const next: CloudAiConfig = {
-    baseUrl: (config.baseUrl ?? current.cloudAi?.baseUrl ?? DEFAULT_CLOUD_AI.baseUrl).trim() || DEFAULT_CLOUD_AI.baseUrl,
-    apiKey: (config.apiKey ?? current.cloudAi?.apiKey ?? '').trim(),
-    model: (config.model ?? current.cloudAi?.model ?? DEFAULT_CLOUD_AI.model).trim() || DEFAULT_CLOUD_AI.model,
-    asrProvider: (config.asrProvider ?? current.cloudAi?.asrProvider) === 'elevenlabs' ? 'elevenlabs' : 'openai',
-    asrBaseUrl: (config.asrBaseUrl ?? current.cloudAi?.asrBaseUrl ?? '').trim(),
-    asrApiKey: (config.asrApiKey ?? current.cloudAi?.asrApiKey ?? '').trim(),
-    asrModel: (config.asrModel ?? current.cloudAi?.asrModel ?? '').trim(),
-  };
-  writeSettingsFile({ ...current, cloudAi: next });
-  return next;
+  return withSettingsLock(() => {
+    const current = readSettingsFile();
+    const next: CloudAiConfig = {
+      baseUrl: (config.baseUrl ?? current.cloudAi?.baseUrl ?? DEFAULT_CLOUD_AI.baseUrl).trim() || DEFAULT_CLOUD_AI.baseUrl,
+      apiKey: (config.apiKey ?? current.cloudAi?.apiKey ?? '').trim(),
+      model: (config.model ?? current.cloudAi?.model ?? DEFAULT_CLOUD_AI.model).trim() || DEFAULT_CLOUD_AI.model,
+      asrProvider: (config.asrProvider ?? current.cloudAi?.asrProvider) === 'elevenlabs' ? 'elevenlabs' : 'openai',
+      asrBaseUrl: (config.asrBaseUrl ?? current.cloudAi?.asrBaseUrl ?? '').trim(),
+      asrApiKey: (config.asrApiKey ?? current.cloudAi?.asrApiKey ?? '').trim(),
+      asrModel: (config.asrModel ?? current.cloudAi?.asrModel ?? '').trim(),
+    };
+    writeSettingsFile({ ...current, cloudAi: next });
+    return next;
+  });
 }
 
 export function resolveCloudAsrConfig(cfg = getCloudAiConfig()): {
@@ -94,9 +159,11 @@ export function getAutoSaveEnabled(): boolean {
 }
 
 export function setAutoSaveEnabled(enabled: boolean): boolean {
-  const current = readSettingsFile();
-  writeSettingsFile({ ...current, autoSave: enabled });
-  return enabled;
+  return withSettingsLock(() => {
+    const current = readSettingsFile();
+    writeSettingsFile({ ...current, autoSave: enabled });
+    return enabled;
+  });
 }
 
 export function getMagicAnimated(): boolean {
@@ -104,9 +171,11 @@ export function getMagicAnimated(): boolean {
 }
 
 export function setMagicAnimated(enabled: boolean): boolean {
-  const current = readSettingsFile();
-  writeSettingsFile({ ...current, magicAnimated: enabled });
-  return enabled;
+  return withSettingsLock(() => {
+    const current = readSettingsFile();
+    writeSettingsFile({ ...current, magicAnimated: enabled });
+    return enabled;
+  });
 }
 
 export function getPluginEnabledState(pluginId: string, defaultEnabled = true): boolean {
@@ -116,10 +185,12 @@ export function getPluginEnabledState(pluginId: string, defaultEnabled = true): 
 }
 
 export function setPluginEnabledState(pluginId: string, enabled: boolean): boolean {
-  const current = readSettingsFile();
-  const nextMap = { ...(current.pluginsEnabled ?? {}), [pluginId]: enabled };
-  writeSettingsFile({ ...current, pluginsEnabled: nextMap });
-  return enabled;
+  return withSettingsLock(() => {
+    const current = readSettingsFile();
+    const nextMap = { ...(current.pluginsEnabled ?? {}), [pluginId]: enabled };
+    writeSettingsFile({ ...current, pluginsEnabled: nextMap });
+    return enabled;
+  });
 }
 
 export function defaultDjiDownloadDir(): string {
@@ -138,20 +209,22 @@ export function getDjiPluginSettings(): DjiPluginSettings {
 }
 
 export function saveDjiPluginSettings(patch: Partial<DjiPluginSettings>): DjiPluginSettings {
-  const current = readSettingsFile();
-  const merged = {
-    ...getDjiPluginSettings(),
-    ...patch,
-  };
-  const next: DjiPluginSettings = {
-    downloadDir: merged.downloadDir.trim() || defaultDjiDownloadDir(),
-    autoImportToProject: Boolean(merged.autoImportToProject),
-    concurrency: merged.concurrency === 2 ? 2 : 1,
-    restoreWifiOnDisconnect: Boolean(merged.restoreWifiOnDisconnect),
-    rememberedCameras: Array.isArray(merged.rememberedCameras) ? merged.rememberedCameras.slice(0, 8) : [],
-  };
-  writeSettingsFile({ ...current, djiImport: next });
-  return next;
+  return withSettingsLock(() => {
+    const current = readSettingsFile();
+    const merged = {
+      ...getDjiPluginSettings(),
+      ...patch,
+    };
+    const next: DjiPluginSettings = {
+      downloadDir: merged.downloadDir.trim() || defaultDjiDownloadDir(),
+      autoImportToProject: Boolean(merged.autoImportToProject),
+      concurrency: merged.concurrency === 2 ? 2 : 1,
+      restoreWifiOnDisconnect: Boolean(merged.restoreWifiOnDisconnect),
+      rememberedCameras: Array.isArray(merged.rememberedCameras) ? merged.rememberedCameras.slice(0, 8) : [],
+    };
+    writeSettingsFile({ ...current, djiImport: next });
+    return next;
+  });
 }
 
 export function defaultMediaImportDir(): string {
@@ -176,27 +249,29 @@ export function getMediaImportSettings(): MediaImportPluginSettings {
 }
 
 export function saveMediaImportSettings(patch: Partial<MediaImportPluginSettings>): MediaImportPluginSettings {
-  const current = readSettingsFile();
-  const merged = {
-    ...getMediaImportSettings(),
-    ...patch,
-  };
-  const preferred = merged.preferredEngine;
-  const next: MediaImportPluginSettings = {
-    downloadDir: (merged.downloadDir ?? '').trim() || defaultMediaImportDir(),
-    cookiesFilePath: (merged.cookiesFilePath ?? '').trim(),
-    enablePublicFallback: Boolean(merged.enablePublicFallback),
-    preferredEngine:
-      preferred === 'dtk-native' || preferred === 'yt-dlp' || preferred === 'bugpk' ? preferred : 'auto',
-    preferredMaxHeight:
-      typeof merged.preferredMaxHeight === 'number' && merged.preferredMaxHeight >= 0
-        ? merged.preferredMaxHeight
-        : 1080,
-    autoImportToProject: Boolean(merged.autoImportToProject),
-    concurrentDownloads: merged.concurrentDownloads === 2 ? 2 : 1,
-  };
-  writeSettingsFile({ ...current, mediaImport: next });
-  return next;
+  return withSettingsLock(() => {
+    const current = readSettingsFile();
+    const merged = {
+      ...getMediaImportSettings(),
+      ...patch,
+    };
+    const preferred = merged.preferredEngine;
+    const next: MediaImportPluginSettings = {
+      downloadDir: (merged.downloadDir ?? '').trim() || defaultMediaImportDir(),
+      cookiesFilePath: (merged.cookiesFilePath ?? '').trim(),
+      enablePublicFallback: Boolean(merged.enablePublicFallback),
+      preferredEngine:
+        preferred === 'dtk-native' || preferred === 'yt-dlp' || preferred === 'bugpk' ? preferred : 'auto',
+      preferredMaxHeight:
+        typeof merged.preferredMaxHeight === 'number' && merged.preferredMaxHeight >= 0
+          ? merged.preferredMaxHeight
+          : 1080,
+      autoImportToProject: Boolean(merged.autoImportToProject),
+      concurrentDownloads: merged.concurrentDownloads === 2 ? 2 : 1,
+    };
+    writeSettingsFile({ ...current, mediaImport: next });
+    return next;
+  });
 }
 
 export function getRecentProjects(): string[] {
@@ -205,17 +280,21 @@ export function getRecentProjects(): string[] {
 }
 
 export function addRecentProject(filePath: string): string[] {
-  const resolved = path.resolve(filePath);
-  const current = readSettingsFile();
-  const next = [resolved, ...(current.recentProjects ?? []).filter((p) => p !== resolved)].slice(0, 8);
-  writeSettingsFile({ ...current, recentProjects: next });
-  return next;
+  return withSettingsLock(() => {
+    const resolved = path.resolve(filePath);
+    const current = readSettingsFile();
+    const next = [resolved, ...(current.recentProjects ?? []).filter((p) => p !== resolved)].slice(0, 8);
+    writeSettingsFile({ ...current, recentProjects: next });
+    return next;
+  });
 }
 
 export function clearRecentProjects(): string[] {
-  const current = readSettingsFile();
-  writeSettingsFile({ ...current, recentProjects: [] });
-  return [];
+  return withSettingsLock(() => {
+    const current = readSettingsFile();
+    writeSettingsFile({ ...current, recentProjects: [] });
+    return [];
+  });
 }
 
 function compareSemver(a: string, b: string): number {

@@ -678,13 +678,17 @@ async function transcribeWithLocalWhisper(asset: MediaAsset, language = 'auto'):
   }
 }
 
-export async function transcribeMediaAsset(asset: MediaAsset, language = 'auto'): Promise<Transcript> {
+export async function transcribeMediaAsset(
+  asset: MediaAsset,
+  language = 'auto',
+  options: { allowCloud?: boolean } = {}
+): Promise<Transcript> {
   const cached = getCachedTranscript(asset.path);
   if (cached && cached.words.length > 0) return cached;
 
   const asr = resolveCloudAsrConfig(getCloudAiConfig());
   let cloudErr: unknown;
-  if (asr.apiKey) {
+  if (options.allowCloud !== false && asr.apiKey) {
     try {
       const transcript = await transcribeWithCloudApi(asset, language, asr);
       saveCachedTranscript(asset.path, transcript);
@@ -703,6 +707,9 @@ export async function transcribeMediaAsset(asset: MediaAsset, language = 'auto')
 
   if (cloudErr) {
     throw cloudErr instanceof Error ? cloudErr : new Error(String(cloudErr));
+  }
+  if (options.allowCloud === false) {
+    throw new Error('Draft transcription requires cached or local Whisper transcription. Run authorized cloud ASR separately before editing.');
   }
   throw new Error('Configure a Cloud AI / ASR API Key in Settings (preferred) or install FFmpeg with whisper filter.');
 }

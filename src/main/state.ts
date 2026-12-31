@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -47,6 +48,9 @@ export interface EditorSnapshot {
   playing: boolean;
   canUndo: boolean;
   canRedo: boolean;
+  missingAssetIds: string[];
+  lastSaveError?: string;
+  lastRecoveryError?: string;
   agentCursor?: AgentCursorState;
   actionHistory: ActionHistoryEntry[];
   replayCapture: ReplayCaptureStatus;
@@ -57,6 +61,116 @@ export interface EditorSnapshot {
   transcripts: Record<string, Transcript>;
   sceneTags: Record<string, string[]>;
   exports: ExportJobInfo[];
+}
+
+export interface RecoverySnapshotInfo {
+  filePath?: string;
+  title: string;
+  savedAt: number;
+  clipCount: number;
+  assetCount: number;
+}
+
+export interface WriteFileAtomicOptions {
+  faultInject?: 'before-write' | 'before-rename';
+}
+
+export interface RelinkBatchReport {
+  relinked: Array<{ assetId: string; oldPath: string; newPath: string }>;
+  unresolved: Array<{ assetId: string; path: string; reason: string }>;
+}
+
+export interface PortableExportReport {
+  projectFile: string;
+  mediaDir: string;
+  copiedAssets: Array<{ assetId: string; sourcePath: string; portablePath: string; relativePath: string }>;
+  missingAssets: Array<{ assetId: string; path: string }>;
+}
+
+export function writeFileAtomicSync(
+  targetPath: string,
+  content: string,
+  options?: WriteFileAtomicOptions
+): void {
+  const resolved = path.resolve(targetPath);
+  const dir = path.dirname(resolved);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(resolved)}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`
+  );
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(tmpPath, 'wx');
+    if (options?.faultInject === 'before-write') {
+      throw new Error('Injected fault before atomic write');
+    }
+    fs.writeFileSync(fd, content, 'utf8');
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+    if (options?.faultInject === 'before-rename') {
+      throw new Error('Injected fault before atomic rename');
+    }
+    fs.renameSync(tmpPath, resolved);
+  } catch (err) {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore fd close error
+      }
+    }
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore tmp cleanup failure
+    }
+    throw err;
+  }
+}
+
+function resolvePortableRelativePath(baseDir: string, rawRelative: string): string {
+  const segments = rawRelative.split(/[\\/]+/).filter(Boolean);
+  return path.resolve(baseDir, ...segments);
+}
+
+function indexFilesInSearchDirs(dirs: string[], maxDepth = 4): Map<string, string[]> {
+  const byLowerName = new Map<string, string[]>();
+  const visited = new Set<string>();
+  const walk = (dir: string, depth: number) => {
+    if (depth > maxDepth) return;
+    let real: string;
+    try {
+      real = fs.realpathSync(dir);
+    } catch {
+      return;
+    }
+    if (visited.has(real)) return;
+    visited.add(real);
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(real, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (ent.name.startsWith('.')) continue;
+      const full = path.join(real, ent.name);
+      if (ent.isDirectory()) {
+        walk(full, depth + 1);
+      } else if (ent.isFile()) {
+        const key = ent.name.toLowerCase();
+        const list = byLowerName.get(key) ?? [];
+        list.push(full);
+        byLowerName.set(key, list);
+      }
+    }
+  };
+  for (const d of dirs) {
+    if (d && fs.existsSync(d)) walk(d, 0);
+  }
+  return byLowerName;
 }
 
 export function createDefaultUiState(): EditorUiState {
@@ -170,16 +284,22 @@ export class ProjectStore {
   redoEntries: ActionHistoryEntry[] = [];
   replayCapture: ReplayCaptureStatus = { active: false, frames: 0 };
   uiState: EditorUiState = createDefaultUiState();
+  lastSaveError?: string;
+  lastRecoveryError?: string;
   private actionSeq = 0;
   readonly exports: ExportManager;
   readonly scrubCache: ScrubCacheManager;
   private listeners = new Set<(snap: EditorSnapshot) => void>();
+  private projectSavedListeners = new Set<(oldKey: string, newKey: string) => void>();
   private uiCommandListeners = new Set<(cmd: EditorUiCommand) => void>();
   private agentClearTimer?: NodeJS.Timeout;
   private autoSaveTimer?: NodeJS.Timeout;
+  private recoveryTimer?: NodeJS.Timeout;
   private pendingWarmups = new Set<Promise<void>>();
+  private untitledToken = `untitled-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
-  constructor() {
+  /** Draft stores are transactions, never owners of on-disk projects or recovery state. */
+  constructor(readonly isDraft = false) {
     this.project = createEmptyProject();
     this.exports = new ExportManager(() => this.emit());
     this.scrubCache = new ScrubCacheManager((assetId, strip) => {
@@ -193,9 +313,23 @@ export class ProjectStore {
     return 'Untitled';
   }
 
+  get sessionProjectKey(): string {
+    return this.filePath ? path.resolve(this.filePath) : this.untitledToken;
+  }
+
+  getMissingAssetIds(): string[] {
+    return this.project.assets.filter((a) => !fs.existsSync(a.path)).map((a) => a.id);
+  }
+
   onChange(fn: (snap: EditorSnapshot) => void): () => void {
     this.listeners.add(fn);
     return () => this.listeners.delete(fn);
+  }
+
+  /** A successful Save/Save As is distinct from opening or creating a project. */
+  onProjectSaved(fn: (oldKey: string, newKey: string) => void): () => void {
+    this.projectSavedListeners.add(fn);
+    return () => this.projectSavedListeners.delete(fn);
   }
 
   snapshot(): EditorSnapshot {
@@ -208,6 +342,9 @@ export class ProjectStore {
       playing: this.playing,
       canUndo: this.undoStack.length > 0,
       canRedo: this.redoStack.length > 0,
+      missingAssetIds: this.getMissingAssetIds(),
+      ...(this.lastSaveError ? { lastSaveError: this.lastSaveError } : {}),
+      ...(this.lastRecoveryError ? { lastRecoveryError: this.lastRecoveryError } : {}),
       agentCursor: this.agentCursor,
       actionHistory: this.undoEntries.map((e, i) => ({ ...e, index: i })),
       replayCapture: { ...this.replayCapture },
@@ -325,6 +462,7 @@ export class ProjectStore {
     if (before) this.pushHistoryStep(before, meta);
     this.isDirty = true;
     this.scheduleAutoSave();
+    this.scheduleRecoverySnapshot();
     this.emit();
   }
 
@@ -335,10 +473,12 @@ export class ProjectStore {
     if (before) this.pushHistoryStep(before, meta);
     this.isDirty = true;
     this.scheduleAutoSave();
+    this.scheduleRecoverySnapshot();
     this.emit();
   }
 
   private scheduleAutoSave(): void {
+    if (this.isDraft) return;
     if (this.autoSaveTimer) clearTimeout(this.autoSaveTimer);
     if (!this.filePath || !getAutoSaveEnabled()) return;
     this.autoSaveTimer = setTimeout(() => {
@@ -346,11 +486,125 @@ export class ProjectStore {
       if (this.filePath && this.isDirty && getAutoSaveEnabled()) {
         try {
           this.saveToFile();
-        } catch {
-          // ignore background autosave failure
+        } catch (err) {
+          this.lastSaveError = err instanceof Error ? err.message : String(err);
+          this.emit();
         }
       }
     }, 2500);
+  }
+
+  private recoveryFilePath(): string {
+    return path.join(getCacheDir('Recovery'), 'autosave-recovery.json');
+  }
+
+  private scheduleRecoverySnapshot(): void {
+    if (this.isDraft) return;
+    if (process.env.VECTRAIL_DISABLE_RECOVERY === '1') return;
+    if (this.recoveryTimer) clearTimeout(this.recoveryTimer);
+    this.recoveryTimer = setTimeout(() => {
+      this.recoveryTimer = undefined;
+      if (!this.isDirty) return;
+      try {
+        const payload = {
+          filePath: this.filePath,
+          title: this.title,
+          savedAt: Date.now(),
+          project: cloneProject(this.project),
+        };
+        writeFileAtomicSync(this.recoveryFilePath(), JSON.stringify(payload));
+        if (this.lastRecoveryError) {
+          this.lastRecoveryError = undefined;
+          this.emit();
+        }
+      } catch (err) {
+        this.lastRecoveryError = err instanceof Error ? err.message : String(err);
+        this.emit();
+      }
+    }, 1200);
+  }
+
+  getRecoveryInfo(): RecoverySnapshotInfo | null {
+    if (this.isDraft) return null;
+    try {
+      const fp = this.recoveryFilePath();
+      if (!fs.existsSync(fp)) return null;
+      const raw = JSON.parse(fs.readFileSync(fp, 'utf8')) as {
+        filePath?: string;
+        title?: string;
+        savedAt?: number;
+        project?: Project;
+      };
+      if (!raw?.project || !Array.isArray(raw.project.clips)) return null;
+      return {
+        filePath: raw.filePath,
+        title: raw.title || 'Untitled',
+        savedAt: raw.savedAt || Date.now(),
+        clipCount: raw.project.clips.length,
+        assetCount: Array.isArray(raw.project.assets) ? raw.project.assets.length : 0,
+      };
+    } catch (err) {
+      this.lastRecoveryError = err instanceof Error ? err.message : String(err);
+      return null;
+    }
+  }
+
+  restoreRecoverySnapshot(): boolean {
+    if (this.isDraft) return false;
+    try {
+      const fp = this.recoveryFilePath();
+      if (!fs.existsSync(fp)) return false;
+      const raw = JSON.parse(fs.readFileSync(fp, 'utf8')) as {
+        filePath?: string;
+        project?: Project;
+      };
+      if (!raw?.project) return false;
+      if (raw.filePath) {
+        const projDir = path.dirname(path.resolve(raw.filePath));
+        for (const a of raw.project.assets ?? []) {
+          if (!fs.existsSync(a.path) && a.relativePath) {
+            const candidate = resolvePortableRelativePath(projDir, a.relativePath);
+            if (fs.existsSync(candidate)) a.path = candidate;
+          }
+        }
+      }
+      sanitizeProject(raw.project);
+      this.project = raw.project;
+      this.filePath = raw.filePath;
+      this.isDirty = true;
+      this.lastSaveError = undefined;
+      this.lastRecoveryError = undefined;
+      this.playhead = 0;
+      this.playing = false;
+      this.undoStack = [];
+      this.redoStack = [];
+      this.undoEntries = [];
+      this.redoEntries = [];
+      this.emit();
+      for (const a of raw.project.assets) {
+        void this.warmAsset(a);
+      }
+      return true;
+    } catch (err) {
+      this.lastRecoveryError = err instanceof Error ? err.message : String(err);
+      this.emit();
+      return false;
+    }
+  }
+
+  clearRecoverySnapshot(): void {
+    if (this.isDraft) return;
+    if (this.recoveryTimer) {
+      clearTimeout(this.recoveryTimer);
+      this.recoveryTimer = undefined;
+    }
+    this.lastRecoveryError = undefined;
+    try {
+      const fp = this.recoveryFilePath();
+      if (fs.existsSync(fp)) fs.unlinkSync(fp);
+    } catch {
+      // ignore cleanup failure
+    }
   }
 
   undo(): boolean {
@@ -361,6 +615,8 @@ export class ProjectStore {
     if (entry) this.redoEntries.push(entry);
     this.project = prev;
     this.isDirty = true;
+    this.scheduleAutoSave();
+    this.scheduleRecoverySnapshot();
     this.emit();
     return true;
   }
@@ -373,6 +629,8 @@ export class ProjectStore {
     if (entry) this.undoEntries.push(entry);
     this.project = next;
     this.isDirty = true;
+    this.scheduleAutoSave();
+    this.scheduleRecoverySnapshot();
     this.emit();
     return true;
   }
@@ -393,6 +651,7 @@ export class ProjectStore {
     }
     this.isDirty = true;
     this.scheduleAutoSave();
+    this.scheduleRecoverySnapshot();
     this.emit();
     return true;
   }
@@ -450,17 +709,18 @@ export class ProjectStore {
   }
 
   createDraftClone(): ProjectStore {
-    const draft = new ProjectStore();
+    const draft = new ProjectStore(true);
     draft.project = cloneProject(this.project);
     draft.filePath = this.filePath;
     draft.playhead = this.playhead;
-    draft.waveforms = { ...this.waveforms };
-    draft.thumbs = { ...this.thumbs };
-    draft.scrubStrips = { ...this.scrubStrips };
-    draft.clipAnalyses = { ...this.clipAnalyses };
-    draft.musicAnalyses = { ...this.musicAnalyses };
-    draft.transcripts = { ...this.transcripts };
-    draft.sceneTags = { ...this.sceneTags };
+    // Nested arrays/records can be mutated by transcript and media analysis tools.
+    draft.waveforms = structuredClone(this.waveforms);
+    draft.thumbs = structuredClone(this.thumbs);
+    draft.scrubStrips = structuredClone(this.scrubStrips);
+    draft.clipAnalyses = structuredClone(this.clipAnalyses);
+    draft.musicAnalyses = structuredClone(this.musicAnalyses);
+    draft.transcripts = structuredClone(this.transcripts);
+    draft.sceneTags = structuredClone(this.sceneTags);
     return draft;
   }
 
@@ -480,13 +740,16 @@ export class ProjectStore {
     });
     this.isDirty = true;
     this.scheduleAutoSave();
+    this.scheduleRecoverySnapshot();
     this.emit();
   }
 
   newProject(): void {
     this.project = createEmptyProject();
     this.filePath = undefined;
+    this.untitledToken = `untitled-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     this.isDirty = false;
+    this.lastSaveError = undefined;
     this.playhead = 0;
     this.playing = false;
     this.undoStack = [];
@@ -498,32 +761,69 @@ export class ProjectStore {
     this.scrubStrips = {};
     this.transcripts = {};
     this.sceneTags = {};
+    this.clearRecoverySnapshot();
     this.emit();
   }
 
-  saveToFile(targetPath?: string): string {
+  saveToFile(targetPath?: string, options?: WriteFileAtomicOptions): string {
+    if (this.isDraft) throw new Error('Cannot save an uncommitted draft. Commit it through the editor first.');
     const outPath = targetPath ?? this.filePath;
     if (!outPath) throw new Error('No file path specified for saving project.');
-    const projDir = path.dirname(path.resolve(outPath));
-    for (const a of this.project.assets) {
+    if (this.autoSaveTimer) {
+      clearTimeout(this.autoSaveTimer);
+      this.autoSaveTimer = undefined;
+    }
+    const oldKey = this.sessionProjectKey;
+    const resolvedOut = path.resolve(outPath);
+    const projDir = path.dirname(resolvedOut);
+    const serializable = cloneProject(this.project);
+    for (const a of serializable.assets) {
       a.relativePath = path.relative(projDir, a.path).replace(/\\/g, '/');
     }
-    fs.mkdirSync(projDir, { recursive: true });
-    fs.writeFileSync(outPath, JSON.stringify(this.project, null, 2), 'utf8');
-    this.filePath = path.resolve(outPath);
-    this.isDirty = false;
-    addRecentProject(this.filePath);
-    this.emit();
-    return this.filePath;
+    try {
+      writeFileAtomicSync(resolvedOut, JSON.stringify(serializable, null, 2), options);
+      this.filePath = resolvedOut;
+      this.isDirty = false;
+      this.lastSaveError = undefined;
+      this.clearRecoverySnapshot();
+      addRecentProject(this.filePath);
+      const newKey = this.sessionProjectKey;
+      if (oldKey !== newKey) {
+        for (const fn of this.projectSavedListeners) fn(oldKey, newKey);
+      }
+      this.emit();
+      return this.filePath;
+    } catch (err) {
+      this.lastSaveError = err instanceof Error ? err.message : String(err);
+      this.emit();
+      throw err;
+    }
+  }
+
+  dispose(): void {
+    this.projectSavedListeners.clear();
+    if (this.autoSaveTimer) {
+      clearTimeout(this.autoSaveTimer);
+      this.autoSaveTimer = undefined;
+    }
+    if (this.recoveryTimer) {
+      clearTimeout(this.recoveryTimer);
+      this.recoveryTimer = undefined;
+    }
+    if (this.agentClearTimer) {
+      clearTimeout(this.agentClearTimer);
+      this.agentClearTimer = undefined;
+    }
   }
 
   openFromFile(filePath: string): void {
+    if (this.isDraft) throw new Error('Cannot open a different project inside an editing draft.');
     const resolved = path.resolve(filePath);
     const raw = JSON.parse(fs.readFileSync(resolved, 'utf8')) as Project;
     const projDir = path.dirname(resolved);
     for (const a of raw.assets) {
       if (!fs.existsSync(a.path) && a.relativePath) {
-        const candidate = path.resolve(projDir, a.relativePath);
+        const candidate = resolvePortableRelativePath(projDir, a.relativePath);
         if (fs.existsSync(candidate)) a.path = candidate;
       }
     }
@@ -532,6 +832,7 @@ export class ProjectStore {
     this.filePath = resolved;
     addRecentProject(resolved);
     this.isDirty = false;
+    this.lastSaveError = undefined;
     this.playhead = 0;
     this.playing = false;
     this.undoStack = [];
@@ -539,6 +840,7 @@ export class ProjectStore {
     this.undoEntries = [];
     this.redoEntries = [];
     this.scrubStrips = {};
+    this.clearRecoverySnapshot();
     this.emit();
     for (const a of raw.assets) {
       void this.warmAsset(a);
@@ -606,6 +908,166 @@ export class ProjectStore {
     const updated = this.project.assets.find((a) => a.id === assetID);
     if (updated) void this.warmAsset(updated);
     return updated;
+  }
+
+  async relinkAsset(assetID: string, nextPath: string): Promise<MediaAsset | undefined> {
+    const resolved = path.resolve(nextPath);
+    if (!fs.existsSync(resolved)) {
+      throw new Error(`Selected media file does not exist: ${resolved}`);
+    }
+    const existing = this.project.assets.find((a) => a.id === assetID);
+    if (!existing) throw new Error(`Unknown asset: ${assetID}`);
+    const probed = await probeMediaAsset(resolved);
+    this.scrubCache.forget(assetID);
+    delete this.scrubStrips[assetID];
+    this.mutate(
+      (p) => {
+        const target = p.assets.find((a) => a.id === assetID);
+        if (!target) return;
+        target.path = resolved;
+        target.name = path.basename(resolved);
+        target.duration = probed.duration;
+        target.width = probed.width;
+        target.height = probed.height;
+        target.fps = probed.fps;
+        target.hasAudio = probed.hasAudio;
+        if (probed.hasAlpha !== undefined) target.hasAlpha = probed.hasAlpha;
+        delete target.playablePath;
+      },
+      true,
+      { actor: 'User', role: 'User', label: `Relinked ${path.basename(resolved)}`, assetID }
+    );
+    const updated = this.project.assets.find((a) => a.id === assetID);
+    if (updated) void this.warmAsset(updated);
+    return updated;
+  }
+
+  async relinkMissingAssets(searchDirs: string[]): Promise<RelinkBatchReport> {
+    const missing = this.project.assets.filter((a) => !fs.existsSync(a.path));
+    const relinked: RelinkBatchReport['relinked'] = [];
+    const unresolved: RelinkBatchReport['unresolved'] = [];
+    if (!missing.length) return { relinked, unresolved };
+
+    const indexed = indexFilesInSearchDirs(searchDirs);
+    const draft = cloneProject(this.project);
+    const warmedIds: string[] = [];
+
+    for (const asset of missing) {
+      const target = draft.assets.find((a) => a.id === asset.id);
+      if (!target) continue;
+      let matchedPath: string | undefined;
+      if (asset.relativePath) {
+        for (const dir of searchDirs) {
+          const candidate = resolvePortableRelativePath(path.resolve(dir), asset.relativePath);
+          if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+            matchedPath = candidate;
+            break;
+          }
+        }
+      }
+      if (!matchedPath) {
+        const baseName = path.basename(asset.path).toLowerCase();
+        const hits = indexed.get(baseName) ?? [];
+        if (hits.length === 1) {
+          matchedPath = hits[0];
+        } else if (hits.length > 1) {
+          unresolved.push({
+            assetId: asset.id,
+            path: asset.path,
+            reason: `Ambiguous matches (${hits.length}) for ${path.basename(asset.path)}; use explicit relink --asset`,
+          });
+          continue;
+        }
+      }
+      if (!matchedPath) {
+        unresolved.push({
+          assetId: asset.id,
+          path: asset.path,
+          reason: 'Not found in search directories',
+        });
+        continue;
+      }
+      const probed = await probeMediaAsset(matchedPath);
+      const oldPath = target.path;
+      target.path = matchedPath;
+      target.name = path.basename(matchedPath);
+      target.duration = probed.duration;
+      target.width = probed.width;
+      target.height = probed.height;
+      target.fps = probed.fps;
+      target.hasAudio = probed.hasAudio;
+      if (probed.hasAlpha !== undefined) target.hasAlpha = probed.hasAlpha;
+      delete target.playablePath;
+      this.scrubCache.forget(asset.id);
+      delete this.scrubStrips[asset.id];
+      relinked.push({ assetId: asset.id, oldPath, newPath: matchedPath });
+      warmedIds.push(asset.id);
+    }
+
+    if (relinked.length > 0) {
+      this.replaceProject(draft, true, {
+        actor: 'User',
+        role: 'User',
+        label: `Relinked ${relinked.length} missing asset(s)`,
+      });
+      for (const id of warmedIds) {
+        const updated = this.project.assets.find((a) => a.id === id);
+        if (updated) void this.warmAsset(updated);
+      }
+    }
+    return { relinked, unresolved };
+  }
+
+  exportPortableProject(
+    targetDir: string,
+    options?: { projectFileName?: string }
+  ): PortableExportReport {
+    if (this.isDraft) throw new Error('Cannot export an uncommitted draft. Commit it through the editor first.');
+    const resolvedDir = path.resolve(targetDir);
+    const mediaDir = path.join(resolvedDir, 'media');
+    fs.mkdirSync(mediaDir, { recursive: true });
+
+    const rawName = (options?.projectFileName?.trim() || `${this.title || 'project'}.vectrail`).replace(
+      /[\\/:*?"<>|]/g,
+      '-'
+    );
+    const fileName = rawName.toLowerCase().endsWith('.vectrail') ? rawName : `${rawName}.vectrail`;
+    const projectFile = path.join(resolvedDir, fileName);
+
+    const portable = cloneProject(this.project);
+    const copiedAssets: PortableExportReport['copiedAssets'] = [];
+    const missingAssets: PortableExportReport['missingAssets'] = [];
+    const usedNames = new Set<string>();
+
+    for (const asset of portable.assets) {
+      if (!fs.existsSync(asset.path)) {
+        missingAssets.push({ assetId: asset.id, path: asset.path });
+        continue;
+      }
+      const base = path.basename(asset.path).replace(/[\\/:*?"<>|]/g, '-');
+      let destName = base;
+      if (usedNames.has(destName.toLowerCase())) {
+        const ext = path.extname(base);
+        const stem = path.basename(base, ext);
+        destName = `${stem}-${asset.id.slice(0, 6)}${ext}`;
+      }
+      usedNames.add(destName.toLowerCase());
+      const destPath = path.join(mediaDir, destName);
+      fs.copyFileSync(asset.path, destPath);
+      const rel = path.posix.join('media', destName);
+      copiedAssets.push({
+        assetId: asset.id,
+        sourcePath: asset.path,
+        portablePath: destPath,
+        relativePath: rel,
+      });
+      asset.path = destPath;
+      asset.relativePath = rel;
+      delete asset.playablePath;
+    }
+
+    writeFileAtomicSync(projectFile, JSON.stringify(portable, null, 2));
+    return { projectFile, mediaDir, copiedAssets, missingAssets };
   }
 
   deleteAsset(assetID: string): void {
@@ -691,7 +1153,7 @@ export class ProjectStore {
   async transcribeAsset(assetID: string, language = 'auto'): Promise<Transcript> {
     const asset = this.project.assets.find((a) => a.id === assetID);
     if (!asset) throw new Error(`Unknown asset: ${assetID}`);
-    const tr = await transcribeMediaAsset(asset, language);
+    const tr = await transcribeMediaAsset(asset, language, { allowCloud: !this.isDraft });
     this.transcripts[asset.id] = tr;
     this.emit();
     return tr;

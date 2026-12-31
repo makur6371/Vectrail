@@ -15,6 +15,17 @@ import {
 import { buildMagicPlan, buildReplayPlan } from '../shared/magicPlan';
 import { MagicBackend } from '../main/magic/agentConnect';
 import { AppThemeName, THEMES } from '../shared/themes';
+import type {
+  AgentApprovalDecision,
+  AgentAttachment,
+  AgentProviderId,
+  AgentProviderStatus,
+  AgentResultRef,
+  AgentSession,
+  RecentProjectCard,
+  WorkspaceMode,
+} from '../shared/agentTypes';
+import { allProviderMeta } from '../shared/agentRuntimes';
 import {
   addTrack,
   clipEnd,
@@ -41,7 +52,7 @@ import {
   splitClipsAt,
   trackLabel,
 } from '../shared/project';
-import { EditorSnapshot } from '../main/state';
+import { EditorSnapshot, RecoverySnapshotInfo } from '../main/state';
 import type { FfmpegStatus } from '../main/engine/ffmpeg';
 import type { ReplayCaptureResult } from '../main/engine/replayRecorder';
 import type { DjiPluginStateSnapshot, PluginSummary } from '../shared/djiTypes';
@@ -49,6 +60,8 @@ import { formatEventCombo, mergeShortcutBindings, ShortcutActionId } from '../sh
 import { AudioMixer } from './engine/audioMixer';
 import { useI18n } from './i18n';
 import { TitleBar } from './components/TitleBar';
+import { AgentStudioPanel } from './components/AgentStudioPanel';
+import { WorkspaceHome } from './components/WorkspaceHome';
 import { LibraryView } from './components/LibraryView';
 import { applyResourcePreset, createResourceValues, EditingResourceBrowser, EditingResourceSettings, EditingResourceStage, type AppliedResource, type ResourceValues } from './components/EditingResourceLibrary';
 import { resourcePresets, type ResourcePreset } from './components/resourceCatalog';
@@ -147,6 +160,19 @@ function loadLayout() {
 
 const THEME_STORAGE_KEY = 'vectrail.theme.v1';
 const DARK_THEME_STORAGE_KEY = 'vectrail.lastDarkTheme.v1';
+const WORKSPACE_MODE_KEY = 'vectrail.workspaceMode.v1';
+
+function loadInitialWorkspaceMode(): WorkspaceMode {
+  try {
+    const q = new URLSearchParams(window.location.search).get('mode');
+    if (q === 'home' || q === 'edit' || q === 'agent') return q;
+    const saved = localStorage.getItem(WORKSPACE_MODE_KEY);
+    if (saved === 'home' || saved === 'edit' || saved === 'agent') return saved;
+  } catch {
+    // ignore
+  }
+  return 'agent';
+}
 
 function loadSavedTheme(): AppThemeName {
   try {
@@ -225,6 +251,56 @@ export const App: React.FC = () => {
   const [ffmpegInstalling, setFfmpegInstalling] = useState(false);
   const [djiState, setDjiState] = useState<DjiPluginStateSnapshot | null>(null);
   const [plugins, setPlugins] = useState<PluginSummary[]>([]);
+  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>(loadInitialWorkspaceMode);
+  const [recentCards, setRecentCards] = useState<RecentProjectCard[]>([]);
+  const [agentProvider, setAgentProvider] = useState<AgentProviderId>(() => {
+    try {
+      const saved = localStorage.getItem('vectrail.agentProvider.v1');
+      if (saved && allProviderMeta().some((p) => p.id === saved)) return saved as AgentProviderId;
+    } catch {
+      // ignore
+    }
+    return 'cloud';
+  });
+  const [agentProviderStatuses, setAgentProviderStatuses] = useState<Partial<Record<AgentProviderId, AgentProviderStatus>>>({});
+  const [discoveringProvider, setDiscoveringProvider] = useState<AgentProviderId | null>(null);
+  const [agentConnectorEnabled, setAgentConnectorEnabled] = useState(false);
+  const [agentSessions, setAgentSessions] = useState<AgentSession[]>([]);
+  const [activeAgentSessionId, setActiveAgentSessionId] = useState<string | null>(null);
+  const [agentModel, setAgentModel] = useState('');
+  const [agentEffort, setAgentEffort] = useState('');
+  const [agentReviewBeforeCommit, setAgentReviewBeforeCommit] = useState(false);
+  const [agentDraftProject, setAgentDraftProject] = useState<Project | null>(null);
+  const [agentSidebarCollapsed, setAgentSidebarCollapsed] = useState(false);
+  const [agentChatWidth, setAgentChatWidth] = useState<number | null>(() => {
+    try {
+      const raw = localStorage.getItem('vectrail.agentChatWidth');
+      const width = raw === null ? NaN : Number(raw);
+      return Number.isFinite(width) ? Math.max(290, Math.min(480, width)) : null;
+    } catch { return null; }
+  });
+  useEffect(() => {
+    try {
+      if (agentChatWidth === null) localStorage.removeItem('vectrail.agentChatWidth');
+      else localStorage.setItem('vectrail.agentChatWidth', String(agentChatWidth));
+    } catch { /* preferences unavailable */ }
+  }, [agentChatWidth]);
+  const [agentPreviewLeft, setAgentPreviewLeft] = useState<boolean>(() => {
+    try {
+      const stored = localStorage.getItem('vectrail.agentPreviewLeft');
+      if (stored === '0') return false;
+      if (stored === '1') return true;
+      // New users: a large preview on the left with the Agent panel on the
+      // right. An explicit 0/1 preference from an earlier session always wins.
+      return true;
+    } catch {
+      return true;
+    }
+  });
+  const [agentMediaOpen, setAgentMediaOpen] = useState(false);
+  const [agentInspectorOpen, setAgentInspectorOpen] = useState(false);
+  const [timelineCollapsed, setTimelineCollapsed] = useState(true);
+  const [recoveryInfo, setRecoveryInfo] = useState<RecoverySnapshotInfo | null>(null);
   const activeMagicRunIdRef = useRef<string | null>(null);
   const magicPhaseRef = useRef<'idle' | 'thinking' | 'showing'>('idle');
   const replayRecordRef = useRef<{ importResult: boolean } | null>(null);
@@ -276,9 +352,25 @@ export const App: React.FC = () => {
     void window.vectrail.getShortcuts().then(setShortcutMap);
     void window.vectrail.getMagicAnimated().then(setMagicAnimated);
     void window.vectrail.getRecentProjects().then(setRecentProjects);
+    void window.vectrail.getRecentProjectCards().then(setRecentCards);
     void window.vectrail.getFfmpegStatus().then(setFfmpegStatus);
+    void window.vectrail.getRecoveryInfo().then(setRecoveryInfo);
     void window.vectrail.getDjiState().then(setDjiState);
     void window.vectrail.listPlugins().then(setPlugins);
+    void window.vectrail.agentListSessions(true).then((list) => {
+      setAgentSessions(list);
+      if (list[0]?.id) setActiveAgentSessionId(list[0].id);
+    });
+    setDiscoveringProvider(agentProvider);
+    void window.vectrail
+      .agentGetConnectorState()
+      .then((st) => setAgentConnectorEnabled(st.enabled))
+      .catch(() => undefined);
+    void window.vectrail
+      .agentDiscoverAll(false)
+      .then(setAgentProviderStatuses)
+      .catch(() => undefined)
+      .finally(() => setDiscoveringProvider(null));
     const unsub = window.vectrail.onSnapshot((next) => {
       const prev = snapRef.current;
       if (next.playing && prev?.playing && Math.abs(next.playhead - prev.playhead) > 1e-4) {
@@ -286,6 +378,24 @@ export const App: React.FC = () => {
         externalSeekEpochRef.current += 1;
       }
       setSnap(next);
+    });
+    const unsubAgent = window.vectrail.onAgentEvent((ev) => {
+      if (ev.type === 'provider_status' && ev.providerStatus) {
+        setAgentProviderStatuses((prev) => ({ ...prev, [ev.providerStatus!.provider]: ev.providerStatus }));
+      } else if (ev.type === 'session_updated' && ev.session) {
+        setAgentSessions((prev) => {
+          const idx = prev.findIndex((s) => s.id === ev.session!.id);
+          if (idx >= 0) {
+            const next = [...prev];
+            next[idx] = ev.session!;
+            return next;
+          }
+          return [ev.session!, ...prev];
+        });
+        setActiveAgentSessionId((cur) => cur ?? ev.session!.id);
+      } else if (ev.type === 'draft_preview') {
+        setAgentDraftProject(ev.draftProject ?? null);
+      }
     });
     const unsubDji = window.vectrail.onDjiState(setDjiState);
     const unsubReplay = window.vectrail.onReplayRequest((req) => {
@@ -371,6 +481,7 @@ export const App: React.FC = () => {
     });
     return () => {
       unsub();
+      unsubAgent();
       unsubDji();
       unsubReplay();
       window.clearInterval(replayPoll);
@@ -378,6 +489,14 @@ export const App: React.FC = () => {
       unsubMcpActivity();
     };
   }, []);
+
+  useEffect(() => {
+    if (!snap) return;
+    void window.vectrail.agentListSessions(true).then((list) => {
+      setAgentSessions(list);
+      setActiveAgentSessionId((cur) => (cur && list.some((s) => s.id === cur) ? cur : list[0]?.id ?? null));
+    });
+  }, [snap?.filePath, snap?.title]);
 
   useEffect(() => {
     const unsubUiCommand = window.vectrail.onUiCommand((cmd) => {
@@ -951,10 +1070,141 @@ export const App: React.FC = () => {
   }
 
   const selectedClip = snap.project.clips.find((c) => c.id === selectedIds[0]);
-  const displayProject = magicPreviewProj ?? snap.project;
+  const displayProject = agentDraftProject ?? magicPreviewProj ?? snap.project;
+
+  const changeWorkspaceMode = (nextMode: WorkspaceMode) => {
+    setWorkspaceMode(nextMode);
+    try {
+      localStorage.setItem(WORKSPACE_MODE_KEY, nextMode);
+    } catch {
+      // ignore
+    }
+    if (nextMode === 'home') {
+      void window.vectrail.getRecentProjectCards().then(setRecentCards);
+    }
+  };
+
+  const refreshAgentProvider = (prov: AgentProviderId) => {
+    setDiscoveringProvider(prov);
+    void window.vectrail
+      .agentDiscoverProvider(prov, true)
+      .then((st) => setAgentProviderStatuses((prev) => ({ ...prev, [prov]: st })))
+      .finally(() => setDiscoveringProvider((cur) => (cur === prov ? null : cur)));
+  };
+
+  const refreshAgentConnectorState = () => {
+    void window.vectrail
+      .agentGetConnectorState()
+      .then((st) => {
+        setAgentConnectorEnabled(st.enabled);
+        if (st.enabled) {
+          setDiscoveringProvider(agentProvider);
+          void window.vectrail
+            .agentDiscoverAll(true)
+            .then(setAgentProviderStatuses)
+            .catch(() => undefined)
+            .finally(() => setDiscoveringProvider(null));
+        }
+      })
+      .catch(() => undefined);
+  };
+
+  const selectAgentProvider = (p: AgentProviderId) => {
+    setAgentProvider(p);
+    let savedModel = '';
+    let savedEffort = '';
+    try {
+      savedModel = (JSON.parse(localStorage.getItem('vectrail.agentModel.byProvider') || '{}') as Record<string, string>)[p] || '';
+      savedEffort = (JSON.parse(localStorage.getItem('vectrail.agentEffort.byProvider') || '{}') as Record<string, string>)[p] || '';
+    } catch {
+      // ignore
+    }
+    setAgentModel(savedModel);
+    setAgentEffort(savedEffort);
+    try {
+      localStorage.setItem('vectrail.agentProvider.v1', p);
+    } catch {
+      // ignore
+    }
+    if (!agentProviderStatuses[p]) refreshAgentProvider(p);
+  };
+
+  const activeAgentSession =
+    agentSessions.find((s) => s.id === activeAgentSessionId) ?? agentSessions[0] ?? null;
+
+  const handleAgentNewSession = async () => {
+    const created = await window.vectrail.agentCreateSession(agentProvider, agentModel || undefined, agentEffort || undefined);
+    setActiveAgentSessionId(created.id);
+  };
+
+  const handleAgentSendTurn = async (promptText: string, attachments: AgentAttachment[]) => {
+    let sid = activeAgentSession?.id;
+    if (!sid) {
+      const created = await window.vectrail.agentCreateSession(agentProvider, agentModel || undefined, agentEffort || undefined);
+      sid = created.id;
+      setActiveAgentSessionId(created.id);
+    }
+    try {
+      await window.vectrail.agentSendTurn({
+        sessionId: sid,
+        provider: agentProvider,
+        prompt: promptText,
+        selectedClipIds: selectedIds,
+        attachments,
+        model: agentModel || undefined,
+        effort: agentEffort || undefined,
+        reviewBeforeCommit: agentReviewBeforeCommit,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast(msg.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, ''), 'error');
+    }
+  };
+
+  const handleAgentResultRef = (ref: AgentResultRef) => {
+    if (ref.kind === 'clip' && ref.id) {
+      setSelectedIds([ref.id]);
+      setResourceReveal({ clipId: ref.id });
+      setTimelineCollapsed(false);
+      if (ref.time !== undefined) void window.vectrail.setPlayhead(ref.time);
+    } else if (ref.kind === 'asset' && ref.id) {
+      const asset = displayProject.assets.find((a) => a.id === ref.id);
+      if (asset) setPinnedSource({ asset, time: 0 });
+      if (workspaceMode === 'agent') setAgentMediaOpen(true);
+    } else if (ref.time !== undefined) {
+      void window.vectrail.setPlayhead(ref.time);
+    }
+  };
+
+  // btn-agent-toggle-all-panels is provided by the focused TitleBar menu.
+  const allAgentEditPanelsOpen = agentMediaOpen && agentInspectorOpen && !timelineCollapsed;
+  const immersivePreview = !agentMediaOpen && !agentInspectorOpen && timelineCollapsed && !resourceOpen;
+  const toggleAllAgentEditPanels = () => {
+    if (allAgentEditPanelsOpen) {
+      setAgentMediaOpen(false);
+      setAgentInspectorOpen(false);
+      setTimelineCollapsed(true);
+    } else {
+      setAgentMediaOpen(true);
+      setAgentInspectorOpen(true);
+      setTimelineCollapsed(false);
+    }
+  };
 
   const workerNameFor = (b: MagicBackend): string =>
     b === 'claude' ? 'Claude' : b === 'codex' ? 'Codex' : b === 'cloud' ? 'Cloud AI' : 'Local';
+
+  const toggleAgentPreviewSide = () => {
+    setAgentPreviewLeft((v) => {
+      const next = !v;
+      try {
+        localStorage.setItem('vectrail.agentPreviewLeft', next ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
 
   const handleStopMagic = () => {
     if (magicShow?.kind === 'replay') {
@@ -1388,6 +1638,9 @@ export const App: React.FC = () => {
     { id: 'save', category: L('项目', 'Project'), label: L('保存项目', 'Save Project'), shortcut: 'Ctrl+S', run: () => void window.vectrail.saveProjectDialog(false) },
     { id: 'export', category: L('项目', 'Project'), label: L('导出视频 / 工程', 'Export Video / NLE'), shortcut: 'Ctrl+E', run: () => setModal('export') },
     { id: 'magic', category: 'AI', label: L('打开 / 收起 Magic 工作台', 'Toggle Magic AI Studio'), shortcut: 'Ctrl+K', run: () => setMagicOpen((v) => !v) },
+    { id: 'mode-home', category: L('工作区', 'Workspace'), label: L('切换到项目主页', 'Switch to Workspace Home'), run: () => changeWorkspaceMode('home') },
+    { id: 'mode-agent', category: L('工作区', 'Workspace'), label: L('切换到 Agent 剪辑模式', 'Switch to Agent Editing Mode'), run: () => changeWorkspaceMode('agent') },
+    { id: 'mode-edit', category: L('工作区', 'Workspace'), label: L('切换到普通时间线剪辑', 'Switch to Timeline Edit Mode'), run: () => changeWorkspaceMode('edit') },
     { id: 'magic-templates', category: 'AI', label: L('打开 Magic 模板配方库', 'Open Magic Templates Studio'), run: () => { setMagicPanelTab('templates'); setMagicOpen(true); } },
     { id: 'rembg', category: 'AI', label: L('打开 AI 智能人像抠图 (rembg)', 'Open AI Portrait Cutout (rembg)'), run: () => setModal('rembg') },
     { id: 'highlights', category: 'AI', label: L('打开高光拆条插件', 'Open Highlight Clipper'), run: () => setModal('highlights') },
@@ -1451,6 +1704,8 @@ export const App: React.FC = () => {
         exportsList={snap.exports}
         mcpRunning={mcpRunning}
         isLightTheme={THEMES[theme].isLight}
+        workspaceMode={workspaceMode}
+        onChangeWorkspaceMode={changeWorkspaceMode}
         magicOpen={magicOpen}
         magicBackend={magicBackend}
         magicStatus={activeMagicStatus}
@@ -1462,19 +1717,28 @@ export const App: React.FC = () => {
         onOpen={() =>
           void window.vectrail.openProjectDialog().then(() => {
             void window.vectrail.getRecentProjects().then(setRecentProjects);
+            void window.vectrail.getRecentProjectCards().then(setRecentCards);
           })
         }
         onOpenRecent={(fp) =>
           void window.vectrail.openProjectPath(fp).then(() => {
             void window.vectrail.getRecentProjects().then(setRecentProjects);
+            void window.vectrail.getRecentProjectCards().then(setRecentCards);
           })
         }
         onClearRecents={() => void window.vectrail.clearRecentProjects().then(setRecentProjects)}
         onSave={() =>
           void window.vectrail.saveProjectDialog(false).then(() => {
             void window.vectrail.getRecentProjects().then(setRecentProjects);
+            void window.vectrail.getRecentProjectCards().then(setRecentCards);
           })
         }
+        onSaveAs={() => void window.vectrail.saveProjectDialog(true).then(() => {
+          void window.vectrail.getRecentProjects().then(setRecentProjects);
+          void window.vectrail.getRecentProjectCards().then(setRecentCards);
+        })}
+        onToggleProfessional={toggleAllAgentEditPanels}
+        professionalOpen={allAgentEditPanelsOpen}
         onImport={() => void window.vectrail.importFilesDialog()}
         onUndo={() => void window.vectrail.undo()}
         onRedo={() => void window.vectrail.redo()}
@@ -1492,6 +1756,10 @@ export const App: React.FC = () => {
         }}
         onOpenMagic={() => {
           setMagicNote(null);
+          if (workspaceMode === 'home') {
+            changeWorkspaceMode('agent');
+            return;
+          }
           if (activeMagicStatus && !magicOpen) {
             setMagicPanelTab('activity');
           }
@@ -1565,7 +1833,7 @@ export const App: React.FC = () => {
                 color: THEMES[theme].isLight ? '#7A2714' : '#FFFFFF',
               }}
             >
-              {L('设置', 'Settings')}
+              {L('依赖源设置', 'Dependency Sources')}
             </button>
             <button
               onClick={() => setFfmpegBannerDismissed(true)}
@@ -1577,6 +1845,574 @@ export const App: React.FC = () => {
         </div>
       )}
 
+      {recoveryInfo && (
+        <div
+          data-testid="recovery-banner"
+          className="px-3 py-1.5 flex items-center justify-between gap-3 text-[11px] shrink-0"
+          style={{
+            background: THEMES[theme].isLight ? '#EFF6FF' : '#132133',
+            borderBottom: '1px solid rgba(59, 130, 246, 0.35)',
+            color: THEMES[theme].isLight ? '#1E3A8A' : '#BFDBFE',
+          }}
+        >
+          <span>
+            {L(
+              `检测到未保存的工程恢复快照（${recoveryInfo.title} · ${recoveryInfo.clipCount} 片段），是否恢复？`,
+              `Unsaved recovery snapshot found (${recoveryInfo.title} · ${recoveryInfo.clipCount} clip(s)). Restore it?`
+            )}
+          </span>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() =>
+                void window.vectrail.restoreRecovery().then((next) => {
+                  setSnap(next);
+                  setRecoveryInfo(null);
+                  showToast(L('已恢复未保存工程', 'Restored recovery snapshot'));
+                })
+              }
+              data-testid="btn-restore-recovery"
+              className="px-2.5 py-0.5 rounded font-semibold"
+              style={{ background: 'var(--accent)', color: '#FFFFFF' }}
+            >
+              {L('恢复工程', 'Restore')}
+            </button>
+            <button
+              type="button"
+              onClick={() => void window.vectrail.discardRecovery().then(() => setRecoveryInfo(null))}
+              className="px-2 py-0.5 rounded opacity-80 hover:opacity-100"
+            >
+              {L('丢弃', 'Discard')}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {snap.missingAssetIds?.length > 0 && (
+        <div
+          data-testid="missing-assets-banner"
+          className="px-3 py-1.5 flex items-center justify-between gap-3 text-[11px] shrink-0"
+          style={{
+            background: THEMES[theme].isLight ? '#FEF2F2' : '#311517',
+            borderBottom: '1px solid rgba(239, 68, 68, 0.4)',
+            color: THEMES[theme].isLight ? '#991B1B' : '#FECACA',
+          }}
+        >
+          <span>
+            {L(
+              `当前工程有 ${snap.missingAssetIds.length} 个素材文件缺失或已移动，原有时间线片段已保留。`,
+              `${snap.missingAssetIds.length} media file(s) are missing or moved; timeline edits are preserved.`
+            )}
+          </span>
+          <button
+            type="button"
+            data-testid="btn-relink-missing-asset"
+            onClick={() =>
+              void window.vectrail.relinkAssetDialog(snap.missingAssetIds[0]).then((next) => {
+                setSnap(next);
+              })
+            }
+            className="px-2.5 py-0.5 rounded font-semibold shrink-0"
+            style={{ background: '#EF4444', color: '#FFFFFF' }}
+          >
+            {L('重新定位缺失素材', 'Locate Missing Media')}
+          </button>
+        </div>
+      )}
+
+      {workspaceMode === 'home' ? (
+        <WorkspaceHome
+          project={snap.project}
+          projectTitle={snap.title}
+          projectFilePath={snap.filePath}
+          isDirty={snap.isDirty}
+          missingAssetIds={snap.missingAssetIds}
+          thumbs={snap.thumbs}
+          recentCards={recentCards}
+          plugins={plugins}
+          provider={agentProvider}
+          providerStatuses={agentProviderStatuses}
+          connectorEnabled={agentConnectorEnabled}
+          onOpenPluginCenter={() => setModal('marketplace')}
+          selectedModel={agentModel}
+          selectedEffort={agentEffort}
+          onChangeProvider={selectAgentProvider}
+          onChangeModel={setAgentModel}
+          onChangeEffort={setAgentEffort}
+          onStartAgentTask={(promptText, target, attachments) => {
+            void (async () => {
+              if (target === 'new') {
+                await window.vectrail.newProject();
+              } else if (target !== 'current' && target) {
+                await window.vectrail.openProjectPath(target);
+              }
+              changeWorkspaceMode('agent');
+              await handleAgentSendTurn(promptText, attachments);
+            })();
+          }}
+          onEnterProject={(mode) => changeWorkspaceMode(mode)}
+          onNewProject={(enterMode = 'agent') => {
+            void window.vectrail.newProject().then(() => {
+              changeWorkspaceMode(enterMode);
+            });
+          }}
+          onOpenProjectDialog={() => {
+            void window.vectrail.openProjectDialog().then((next) => {
+              setSnap(next);
+              void window.vectrail.getRecentProjects().then(setRecentProjects);
+              void window.vectrail.getRecentProjectCards().then(setRecentCards);
+              if (next.filePath) changeWorkspaceMode('agent');
+            });
+          }}
+          onOpenProjectPath={(fp, enterMode = 'agent') => {
+            void window.vectrail.openProjectPath(fp).then((next) => {
+              setSnap(next);
+              void window.vectrail.getRecentProjects().then(setRecentProjects);
+              void window.vectrail.getRecentProjectCards().then(setRecentCards);
+              changeWorkspaceMode(enterMode);
+            });
+          }}
+          onImportMedia={() => void window.vectrail.importFilesDialog()}
+          onRelinkAsset={(assetId) =>
+            void window.vectrail.relinkAssetDialog(assetId).then((next) => setSnap(next))
+          }
+          onTogglePlugin={(pluginId, enabled) => {
+            void window.vectrail.setPluginEnabled(pluginId, enabled).then((next) => {
+              setPlugins(next);
+              refreshAgentConnectorState();
+              void window.vectrail.getDjiState().then(setDjiState);
+            });
+          }}
+          onOpenPluginAction={(pluginId) => {
+            if (pluginId === 'apple-ios-import') setModal('ios');
+            else if (pluginId === 'dji-wireless-import') setModal('dji');
+            else if (pluginId === 'universal-media-import') setModal('media');
+            else if (pluginId === 'highlight-clipper') setModal('highlights');
+            else if (pluginId === 'voice-dubbing') setModal('dubbing');
+            else if (pluginId === 'rembg-matting') setModal('rembg');
+            else setModal('marketplace');
+          }}
+          onOpenMarketplace={() => {
+            void window.vectrail.listPlugins().then(setPlugins);
+            setModal('marketplace');
+          }}
+          onOpenSettings={() => setModal('settings')}
+          onApplyTemplatePrompt={(tplPrompt) => {
+            changeWorkspaceMode('agent');
+            void handleAgentSendTurn(tplPrompt, []);
+          }}
+          onPreviewResource={(preset) => {
+            changeWorkspaceMode('agent');
+            setAgentMediaOpen(true);
+            setAgentInspectorOpen(true);
+            setResourceOpen(true);
+            selectResource(preset);
+          }}
+        />
+      ) : workspaceMode === 'agent' ? (
+        <div
+          className="agent-workspace-frame flex-1 flex min-h-0 overflow-hidden p-2.5 gap-1.5"
+          data-testid="agent-workspace"
+          style={{ flexDirection: agentPreviewLeft ? 'row-reverse' : 'row' }}
+        >
+          <AgentStudioPanel
+            project={displayProject}
+            assets={displayProject.assets}
+            selectedIds={selectedIds}
+            playhead={snap.playhead}
+            width={agentChatWidth === null ? "clamp(290px, 27vw, 400px)" : `clamp(290px, ${agentChatWidth}px, min(480px, 42vw))`}
+            collapsed={agentSidebarCollapsed}
+            side={agentPreviewLeft ? 'right' : 'left'}
+            onToggleSide={toggleAgentPreviewSide}
+            provider={agentProvider}
+            providerStatuses={agentProviderStatuses}
+            discoveringProvider={discoveringProvider}
+            connectorEnabled={agentConnectorEnabled}
+            onOpenPluginCenter={() => setModal('marketplace')}
+            sessions={agentSessions}
+            activeSession={activeAgentSession}
+            selectedModel={agentModel}
+            selectedEffort={agentEffort}
+            reviewBeforeCommit={agentReviewBeforeCommit}
+            onChangeProvider={selectAgentProvider}
+            onChangeModel={setAgentModel}
+            onChangeEffort={setAgentEffort}
+            onToggleReviewBeforeCommit={setAgentReviewBeforeCommit}
+            onRefreshProvider={refreshAgentProvider}
+            onSelectSession={(sid) => setActiveAgentSessionId(sid)}
+            onNewSession={() => void handleAgentNewSession()}
+            onDeleteSession={(sid) => {
+              void window.vectrail.agentDeleteSession(sid).then((ok) => {
+                if (ok) {
+                  setAgentSessions((prev) => prev.filter((s) => s.id !== sid));
+                  if (activeAgentSessionId === sid) setActiveAgentSessionId(null);
+                }
+              });
+            }}
+            onSendTurn={(p, atts) => void handleAgentSendTurn(p, atts)}
+            onCancelRun={() => void window.vectrail.agentCancelRun(activeAgentSession?.id)}
+            onResolveApproval={(sid, reqId, dec: AgentApprovalDecision) =>
+              void window.vectrail.agentResolveApproval(sid, reqId, dec)
+            }
+            onCommitDraft={(sid) =>
+              void window.vectrail.agentCommitDraft(sid).then((res) => {
+                setSnap(res.snapshot);
+                setAgentDraftProject(null);
+                showToast(res.message);
+              })
+            }
+            onDiscardDraft={(sid) =>
+              void window.vectrail.agentDiscardDraft(sid).then((res) => {
+                setSnap(res.snapshot);
+                setAgentDraftProject(null);
+                showToast(res.message);
+              })
+            }
+            onUndoLast={() => void window.vectrail.undo()}
+            onOpenSettings={() => setModal('settings')}
+            onImportMedia={() => void window.vectrail.importFilesDialog()}
+            onSelectResultRef={handleAgentResultRef}
+            onToggleCollapse={() => setAgentSidebarCollapsed((v) => !v)}
+          />
+          {!agentSidebarCollapsed && (
+            <div
+              onMouseDown={(e) => {
+                e.preventDefault();
+                const startX = e.clientX;
+                const initW = e.currentTarget.previousElementSibling?.getBoundingClientRect().width ?? 376;
+                const onMove = (ev: MouseEvent) => {
+                  const delta = agentPreviewLeft ? -(ev.clientX - startX) : ev.clientX - startX;
+                  const nextW = Math.min(480, Math.max(290, initW + delta));
+                  setAgentChatWidth(nextW);
+                };
+                const onUp = () => {
+                  window.removeEventListener('mousemove', onMove);
+                  window.removeEventListener('mouseup', onUp);
+                };
+                window.addEventListener('mousemove', onMove);
+                window.addEventListener('mouseup', onUp);
+              }}
+              role="separator" aria-orientation="vertical" tabIndex={0}
+              aria-label={L('调整对话宽度','Resize chat')}
+              onDoubleClick={() => setAgentChatWidth(null)}
+              onKeyDown={(e) => {
+                if (e.key === 'Home') { e.preventDefault(); setAgentChatWidth(null); return; }
+                if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+                e.preventDefault();
+                const actual = e.currentTarget.previousElementSibling?.getBoundingClientRect().width ?? 376;
+                const delta = (e.key === 'ArrowRight' ? 20 : -20) * (agentPreviewLeft ? -1 : 1);
+                setAgentChatWidth(Math.min(480, Math.max(290, actual + delta)));
+              }}
+              className="w-1.5 shrink-0 cursor-col-resize rounded-full hover:bg-[var(--accent)]/50 transition-colors"
+              style={{ background: 'transparent' }}
+              title={L('拖拽调整宽度，双击恢复','Drag to resize; double-click to reset')}
+            />
+          )}
+          <div className="agent-preview-card relative flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden rounded-[20px]"
+               data-immersive={immersivePreview ? 'true' : 'false'}
+               style={{border:'1px solid var(--stroke)',background:'var(--panel)'}}>
+            {immersivePreview && agentDraftProject && <span className="absolute top-3 left-3 z-20 px-2 py-1 rounded text-[11px]"
+              style={{background:'var(--panel)',color:'var(--accent)'}}>{L('草稿预览','Draft preview')}</span>}
+            {!immersivePreview && <div
+              className="px-3 py-1.5 flex items-center justify-between gap-x-3 gap-y-1 flex-wrap shrink-0 text-[11px]"
+              style={{ background: 'var(--panel)', borderBottom: '1px solid var(--stroke)' }}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="mono-num text-[10.5px] truncate" style={{ color: 'var(--text-dim)' }}>
+                  {displayProject.width}×{displayProject.height} · {displayProject.fps}fps · {displayProject.clips.length} {L('片段', 'clips')}
+                </span>
+                {agentDraftProject && (
+                  <span
+                    className="px-1.5 py-0.5 rounded text-[10px] font-medium"
+                    style={{ background: 'rgba(255, 74, 28, 0.14)', color: 'var(--accent)' }}
+                  >
+                    {L('实时草稿预览', 'Live Draft Preview')}
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={toggleAllAgentEditPanels}
+                  data-testid="btn-agent-collapse-edit-tools"
+                  aria-pressed={allAgentEditPanelsOpen}
+                  className="px-2 py-0.5 rounded text-[10.5px] font-semibold transition-colors"
+                  style={{
+                    background: allAgentEditPanelsOpen ? 'rgba(255, 74, 28, 0.14)' : 'var(--button)',
+                    color: allAgentEditPanelsOpen ? 'var(--accent)' : 'var(--text)',
+                    border: `1px solid ${allAgentEditPanelsOpen ? 'var(--accent)' : 'var(--stroke)'}`,
+                  }}
+                  title={L('一键展开或收起素材、属性与时间线三处手动剪辑区', 'Expand or collapse Media, Inspector, and Timeline together')}
+                >
+                  {allAgentEditPanelsOpen ? L('收起专业编辑','Hide tools') : L('专业编辑','Edit tools')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAgentMediaOpen((v) => !v)}
+                  data-testid="btn-agent-drawer-media"
+                  aria-pressed={agentMediaOpen}
+                  title={L("项目媒体","Project media")}
+                  className="px-2 py-0.5 rounded text-[10.5px] font-medium"
+                  style={{
+                    background: agentMediaOpen ? 'var(--raised)' : 'transparent',
+                    color: agentMediaOpen ? 'var(--text)' : 'var(--text-dim)',
+                    border: agentMediaOpen ? '1px solid var(--stroke)' : '1px solid transparent',
+                  }}
+                >
+                  {L('媒体', 'Media')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAgentInspectorOpen((v) => !v)}
+                  data-testid="btn-agent-drawer-inspector"
+                  aria-pressed={agentInspectorOpen}
+                  className="px-2 py-0.5 rounded text-[10.5px] font-medium"
+                  style={{
+                    background: agentInspectorOpen ? 'var(--raised)' : 'transparent',
+                    color: agentInspectorOpen ? 'var(--text)' : 'var(--text-dim)',
+                    border: agentInspectorOpen ? '1px solid var(--stroke)' : '1px solid transparent',
+                  }}
+                >
+                  {L('属性', 'Inspector')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTimelineCollapsed((v) => !v)}
+                  data-testid="btn-agent-toggle-timeline"
+                  aria-pressed={!timelineCollapsed}
+                  className="px-2 py-0.5 rounded text-[10.5px] font-medium"
+                  style={{
+                    background: !timelineCollapsed ? 'var(--raised)' : 'transparent',
+                    color: !timelineCollapsed ? 'var(--text)' : 'var(--text-dim)',
+                    border: !timelineCollapsed ? '1px solid var(--stroke)' : '1px solid transparent',
+                  }}
+                >
+                  {L('时间线','Timeline')}
+                </button>
+              </div>
+            </div>}
+
+            <div className="flex-1 flex min-h-0 overflow-hidden">
+              {agentMediaOpen && (
+                <div
+                  data-testid="agent-media-panel"
+                  className="w-[clamp(168px,16vw,224px)] shrink-0 min-h-0 flex flex-col overflow-hidden"
+                  style={{ borderRight: '1px solid var(--stroke)', background: 'var(--panel)' }}
+                >
+                  <div className="flex shrink-0 items-center gap-1 border-b px-2 py-1" style={{ borderColor: 'var(--stroke)' }}>
+                    <button type="button" className="vt-btn px-2 py-0.5 text-[11px]" disabled={resourceBusy}
+                      aria-pressed={!resourceOpen} onClick={closeResourceBrowser}>{L('项目媒体', 'Media')}</button>
+                    <button type="button" className="vt-btn px-2 py-0.5 text-[11px] font-semibold" disabled={resourceBusy}
+                      style={resourceOpen ? { borderColor: 'var(--accent)', color: 'var(--accent)' } : undefined}
+                      onClick={() => { if (resourceOpen) closeResourceBrowser(); else setResourceOpen(true); }}>
+                      {L('公共素材库', 'Resources')}
+                    </button>
+                  </div>
+                  {resourceOpen ? (
+                    <EditingResourceBrowser
+                      zh={locale === 'zh'}
+                      selected={resourceSelection?.preset ?? null}
+                      onSelect={selectResource}
+                      onClose={closeResourceBrowser}
+                      locked={resourceBusy}
+                      applied={appliedResource?.clipId && !snap.project.clips.some((c) => c.id === appliedResource.clipId) ? null : appliedResource}
+                      onReveal={revealResourceClip}
+                    />
+                  ) : (
+                    <div className="min-h-0 flex-1 overflow-hidden">
+                      <LibraryView
+                        assets={displayProject.assets}
+                        thumbs={snap.thumbs}
+                        sceneTags={snap.sceneTags ?? {}}
+                        transcripts={snap.transcripts ?? {}}
+                        fps={displayProject.fps}
+                        width="100%"
+                        activeSourceId={pinnedSource?.asset.id}
+                        djiEnabled={Boolean(djiState?.enabled)}
+                        onOpenDjiImport={() => setModal('dji')}
+                        onImport={() => void window.vectrail.importFilesDialog()}
+                        onImportFolder={() => void window.vectrail.importFolderDialog()}
+                        onAddAsset={handleAddAsset}
+                        onAddText={handleAddText}
+                        onAddSolid={handleAddSolid}
+                        onHoverPreview={setSourcePreview}
+                        onSelectSource={(asset) => setPinnedSource({ asset, time: 0 })}
+                        onAutoEdit={() => void handleAgentSendTurn('Make a beat-synced highlight cut.', [])}
+                        onTranscribeAsset={(id) => void handleTranscribeAsset(id)}
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+              <div className="relative flex flex-1 min-w-0 min-h-0">
+                <ViewerScreen
+                  project={displayProject}
+                  playhead={snap.playhead}
+                  livePlayheadRef={livePlayheadRef}
+                  liveMeterRef={liveMeterRef}
+                  playing={snap.playing}
+                  loop={loop}
+                  meter={meter}
+                  transcripts={snap.transcripts ?? {}}
+                  scrubStrips={snap.scrubStrips}
+                  selectedClip={immersivePreview ? undefined : selectedClip}
+                  shuttleRate={shuttleRate}
+                  skimTime={skim ? skimTime : null}
+                  sourcePreview={sourcePreview}
+                  pinnedSource={pinnedSource}
+                  onChangePinnedSource={setPinnedSource}
+                  onInsertSourceRange={(asset, inT, outT) => handleAddAsset(asset, inT, outT)}
+                  onMutate={mutate}
+                  onTogglePlay={() => void window.vectrail.setPlaying(!snap.playing)}
+                  onSeek={(t) => void window.vectrail.setPlayhead(t)}
+                  onStep={(frames) =>
+                    void window.vectrail.setPlayhead(Math.max(0, activePlayhead() + frames / snap.project.fps))
+                  }
+                  onJumpEdit={(forward) => {
+                    const target = nearestEditPoint(snap.project, activePlayhead(), forward);
+                    if (target !== undefined) void window.vectrail.setPlayhead(target);
+                  }}
+                  onToggleLoop={() => setLoop((l) => !l)}
+                  onImport={() => void window.vectrail.importFilesDialog()}
+                />
+                {resourceOpen && resourceSelection && (
+                  <EditingResourceStage
+                    key={resourceSelection.preset.id}
+                    preset={resourceSelection.preset}
+                    values={resourceSelection.values}
+                    zh={locale === 'zh'}
+                    project={snap.project}
+                    onClose={() => selectResource(null)}
+                    locked={resourceBusy}
+                  />
+                )}
+              </div>
+              {(agentInspectorOpen || (resourceOpen && resourceSelection)) && (
+                <div data-testid="agent-inspector-panel" className="shrink-0 min-h-0 overflow-hidden" style={{ borderLeft: '1px solid var(--stroke)' }}>
+                  {resourceOpen && resourceSelection ? (
+                    <EditingResourceSettings
+                      preset={resourceSelection.preset}
+                      values={resourceSelection.values}
+                      zh={locale === 'zh'}
+                      width={252}
+                      project={snap.project}
+                      playhead={snap.playhead}
+                      selectedIds={selectedIds}
+                      busy={resourceBusy}
+                      error={resourceError}
+                      onChange={(patch) => {
+                        setResourceError('');
+                        setResourceSelection((item) => (item ? { ...item, values: { ...item.values, ...patch } } : null));
+                      }}
+                      onApply={() => void applySelectedResource()}
+                    />
+                  ) : (
+                    <InspectorView
+                    project={displayProject}
+                    selectedClip={selectedClip}
+                    transcripts={snap.transcripts}
+                    playhead={snap.playhead}
+                    copiedGrade={copiedGrade}
+                    width={252}
+                    tab={inspectorTab}
+                    onTabChange={setInspectorTab}
+                    onUpdateClip={(id, fn) =>
+                      mutate((p) => {
+                        const c = p.clips.find((x) => x.id === id);
+                        if (c) fn(c);
+                      })
+                    }
+                    onUpdateSequence={(fn) => mutate(fn)}
+                    onSeek={(t) => void window.vectrail.setPlayhead(t)}
+                    onCopyGrade={(grade) => {
+                      setCopiedGrade(grade);
+                      showToast(L('已复制调色参数', 'Color grade copied'));
+                    }}
+                    onFreezeFrame={(id) => mutate((p) => freezeFrameClip(p, id, activePlayhead(), 2))}
+                    onReverseClip={(id) => mutate((p) => reverseClipGroup(p, id))}
+                    onDetachAudio={(id) => mutate((p) => detachAudioLinks(p, [id]))}
+                    onTranscribeAll={() => void handleTranscribeAll()}
+                    onOpenRembg={() => setModal('rembg')}
+                  />
+                  )}
+                </div>
+              )}
+            </div>
+
+            {timelineCollapsed ? (!immersivePreview && (
+              <button type="button" onClick={() => setTimelineCollapsed(false)}
+                className="h-8 px-3 flex items-center justify-between shrink-0 text-[11px] vt-hover"
+                style={{background:'var(--panel)',borderTop:'1px solid var(--stroke)',color:'var(--text-dim)'}}
+                title={L('展开时间线','Expand timeline')}>
+                <span>{L('时间线','Timeline')} · {displayProject.clips.length} {L('片段','clips')}</span>
+                <span className="mono-num">{formatTimecode(snap.playhead,displayProject.fps)} ↑</span>
+              </button>
+            )) : (
+              <>
+                <div
+                  onMouseDown={(e) => startSplitDrag('timeline', e)}
+                  onDoubleClick={() => setLayout((prev) => ({ ...prev, timelineH: DEFAULT_LAYOUT.timelineH }))}
+                  className="h-1 shrink-0 cursor-row-resize hover:bg-[var(--accent)]/50 transition-colors"
+                  style={{ background: 'var(--stroke)' }}
+                />
+                <TimelinePanel
+                  reveal={resourceReveal}
+                  project={displayProject}
+                  playhead={snap.playhead}
+                  livePlayheadRef={livePlayheadRef}
+                  playing={snap.playing}
+                  selectedIds={selectedIds}
+                  theme={theme}
+                  tool={tool}
+                  snapping={snapping}
+                  sticky={sticky}
+                  showStrip={showStrip}
+                  skim={skim}
+                  audioScrub={audioScrub}
+                  zoomPx={zoomPx}
+                  height={Math.min(layout.timelineH, 260)}
+                  copiedGrade={copiedGrade}
+                  thumbs={snap.thumbs}
+                  waveforms={snap.waveforms}
+                  agentCursor={snap.agentCursor}
+                  onSetTool={setTool}
+                  onToggleSnap={() => setSnapping((s) => !s)}
+                  onToggleSticky={() => setSticky((s) => !s)}
+                  onToggleStrip={() => setShowStrip((s) => !s)}
+                  onToggleSkim={() => setSkim((s) => !s)}
+                  onToggleAudioScrub={() => setAudioScrub((s) => !s)}
+                  onSetZoom={setZoomPx}
+                  onZoomToFit={handleZoomToFit}
+                  onSeek={(t) => void window.vectrail.setPlayhead(t)}
+                  onSkimTime={setSkimTime}
+                  onScrubAudio={(t) => mixerRef.current?.scrubAt(displayProject, t)}
+                  onSelectClips={setSelectedIds}
+                  onMutate={mutate}
+                  onSplitAtPlayhead={handleSplitAtPlayhead}
+                  onDeleteSelected={handleDeleteSelected}
+                  onAddText={handleAddText}
+                  onAddMarker={() =>
+                    mutate((p) => {
+                      if (!p.markers) p.markers = [];
+                      p.markers.push({ id: newId(), time: activePlayhead(), name: 'Marker', color: 'orange' });
+                    })
+                  }
+                  onAutoEdit={() => void handleAgentSendTurn('Make a beat-synced highlight cut.', [])}
+                  onCloseAllGaps={() => mutate((p) => closeAllGaps(p))}
+                  onEvenLevels={() => mutate((p) => evenOutAudioLevels(p))}
+                  onDropAsset={handleDropAssetOnTimeline}
+                  onCopyGrade={setCopiedGrade}
+                  onDuplicateClip={(clipID) => mutate((p) => { duplicateClips(p, [clipID]); })}
+                  onFreezeFrame={(clipID) => mutate((p) => { freezeFrameClip(p, clipID, activePlayhead(), 2); })}
+                  onReverseClip={(clipID) => mutate((p) => { reverseClipGroup(p, clipID); })}
+                  onDetachAudio={(clipID) => mutate((p) => { detachAudioLinks(p, [clipID]); })}
+                />
+              </>
+            )}
+          </div>
+        </div>
+      ) : (
+        <>
       <main className="flex-1 flex min-h-0" aria-label={L('编辑工作区', 'Editor Workspace')}>
         <div className="flex min-h-0 shrink-0 flex-col" style={{ width: layout.libraryW, background: 'var(--panel)' }}>
           <div className="flex shrink-0 items-center gap-1 border-b px-2 py-1.5" style={{ borderColor: 'var(--stroke)' }}>
@@ -1860,6 +2696,8 @@ export const App: React.FC = () => {
           })
         }
       />
+        </>
+      )}
 
       {dropActive && (
         <div
@@ -1953,6 +2791,7 @@ export const App: React.FC = () => {
           onTogglePlugin={async (pluginId, enabled) => {
             const next = await window.vectrail.setPluginEnabled(pluginId, enabled);
             setPlugins(next);
+            refreshAgentConnectorState();
             void window.vectrail.getDjiState().then(setDjiState);
           }}
           onOpenDjiImport={() => setModal('dji')}
@@ -1981,6 +2820,17 @@ export const App: React.FC = () => {
           onOpenMarketplace={() => {
             void window.vectrail.listPlugins().then(setPlugins);
             setModal('marketplace');
+          }}
+          onUseAgentModel={(provider, model, effort) => {
+            setAgentProvider(provider);
+            setAgentModel(model || '');
+            setAgentEffort(effort || '');
+            try {
+              localStorage.setItem('vectrail.agentProvider.v1', provider);
+            } catch {
+              // ignore
+            }
+            showToast(`已选择 ${provider}${model ? ` · ${model}` : ''}${effort ? ` · ${effort}` : ''}`, 'info');
           }}
           onUpdateShortcuts={(next) => {
             setShortcutMap(next);

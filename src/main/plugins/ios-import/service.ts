@@ -1,13 +1,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { ProjectStore } from '../../state';
 import type { MediaAsset, Project } from '../../../shared/types';
 import { cloneProject } from '../../../shared/project';
 import type { IosImportState,IosReceiveRequest,IosStagedFile } from '../../../shared/iosImportTypes';
 import type { VectrailPlugin } from '../types';
+import { extractThumbnailStrip } from '../../engine/ffmpeg';
 import { iosUsbService } from './usbService';
-import { LocalSendReceiver,listLocalSendInterfaces,type LocalSendEvent } from './wireless';
+import { NekoDropWatcher, type NekoDropEvent } from './nekodrop';
+import { LocalSendReceiver,getLocalSendInterfaceStatus,type LocalSendEvent } from './wireless';
 
 export interface VerifiedIosFile {id:string;path:string;name:string;size:number}
 const importUnsupportedExtensions=new Set(['.heic','.heif','.dng']);
@@ -20,7 +22,10 @@ export function verifyIosTransferFile(root:string,file:VerifiedIosFile):Verified
     throw new Error('Transferred file is outside the import folder, unsupported, incomplete or changed');
   return {...file,path:resolved,name:path.basename(resolved)};
 }
-class ImportDraft extends ProjectStore {override async warmAsset(_asset:MediaAsset):Promise<void>{}}
+class ImportDraft extends ProjectStore {
+  constructor(){super(true);}
+  override async warmAsset(_asset:MediaAsset):Promise<void>{}
+}
 /** Probe through the existing import engine without mutating the open project until all selected files are valid. */
 export async function importVerifiedIosFiles(store:ProjectStore,files:VerifiedIosFile[],assertCurrent:()=>boolean=()=>true) {
   if(!files.length)throw new Error('Select at least one verified file');
@@ -32,18 +37,20 @@ export async function importVerifiedIosFiles(store:ProjectStore,files:VerifiedIo
   });
   const original=store.project, signature=JSON.stringify(original),filePath=store.filePath;
   const draft=new ImportDraft();draft.project=cloneProject(original);
-  const result=await draft.importFiles(files.map(f=>f.path));
-  if(files.some(file=>!result.some(asset=>path.resolve(asset.path)===path.resolve(file.path))))
-    throw new Error('Some originals are not supported by the current media engine; originals retained on disk, no timeline or library changes made');
-  if(files.some((f,i)=>{const stat=fs.statSync(f.path);return !stat.isFile()||stat.size!==signatures[i].size||stat.mtimeMs!==signatures[i].mtimeMs;}))
-    throw new Error('Copied original changed during verification; no library changes made');
-  if(!assertCurrent()||store.project!==original||store.filePath!==filePath||JSON.stringify(store.project)!==signature)
-    throw new Error('Project changed during import; no library changes were made');
-  if(JSON.stringify(draft.project)!==signature) {
-    store.replaceProject(draft.project,true,{label:'Import iPhone originals',role:'User',actor:'iPhone Import'});
-    for(const asset of result)if(!original.assets.some(a=>a.id===asset.id))void store.warmAsset(asset).catch(()=>{});
-  }
-  return result;
+  try {
+    const result=await draft.importFiles(files.map(f=>f.path));
+    if(files.some(file=>!result.some(asset=>path.resolve(asset.path)===path.resolve(file.path))))
+      throw new Error('Some originals are not supported by the current media engine; originals retained on disk, no timeline or library changes made');
+    if(files.some((f,i)=>{const stat=fs.statSync(f.path);return !stat.isFile()||stat.size!==signatures[i].size||stat.mtimeMs!==signatures[i].mtimeMs;}))
+      throw new Error('Copied original changed during verification; no library changes made');
+    if(!assertCurrent()||store.project!==original||store.filePath!==filePath||JSON.stringify(store.project)!==signature)
+      throw new Error('Project changed during import; no library changes were made');
+    if(JSON.stringify(draft.project)!==signature) {
+      store.replaceProject(draft.project,true,{label:'Import iPhone originals',role:'User',actor:'iPhone Import'});
+      for(const asset of result)if(!original.assets.some(a=>a.id===asset.id))void store.warmAsset(asset).catch(()=>{});
+    }
+    return result;
+  } finally { draft.dispose(); }
 }
 type Staged=IosStagedFile&VerifiedIosFile&{root:string};
 export class IosImportPlugin implements VectrailPlugin {
@@ -55,8 +62,15 @@ export class IosImportPlugin implements VectrailPlugin {
   private usbJobId?:string;private usbProgress?:IosImportState['usbProgress'];private wifiDir?:string;private request?:IosReceiveRequest;private receiving=false;
   private wifiStarting=false;private wifiReceived=0;private wifiTotal=0;private progressFiles=new Map<string,number>();
   private staged=new Map<string,Staged>();private errors:string[]=[];private busyImport=false;private readonly wireless:LocalSendReceiver;
+  private readonly nekodrop:NekoDropWatcher;
+  private nekodropStagingDir?:string;
+  private nekodropInboxDir:string;
+  private nekodropDetected=0;
+  private nekodropDuplicates=0;
   constructor(private store:ProjectStore,private root:string,private onState:(state:IosImportState)=>void=()=>{}) {
     this.wireless=new LocalSendReceiver(event=>this.handleWifi(event));
+    this.nekodropInboxDir=path.join(this.root,'NekoDrop-Inbox');
+    this.nekodrop=new NekoDropWatcher(event=>this.handleNekodrop(event));
   }
   init(){this.enabled=true;}
   async dispose(){this.enabled=false;await this.closeDialog();}
@@ -67,17 +81,25 @@ export class IosImportPlugin implements VectrailPlugin {
   private sameProject(){return this.openedProject===this.store.project&&this.openedPath===this.store.filePath;}
   snapshot():IosImportState {
     const status=this.wireless.getStatus();
+    const lan=this.opened?getLocalSendInterfaceStatus():{interfaces:[]};
     return {opened:this.opened,enabled:this.enabled,destinationRoot:this.root,projectTitle:this.store.snapshot().title,projectChanged:this.opened&&!this.sameProject(),
       driverAvailable:this.driverAvailable,usbMessage:this.usbMessage,devices:this.devices,media:this.media,selectedDevice:this.selectedDevice,usbJobId:this.usbJobId,usbProgress:this.usbProgress,
-      interfaces:this.opened?listLocalSendInterfaces():[],wifi:{running:status.running,host:status.host,port:status.port,alias:status.alias,
+      interfaces:lan.interfaces,wifi:{interfaceError:'error' in lan?lan.error:undefined,running:status.running,host:status.host,port:status.port,alias:status.alias,
         request:this.request,receiving:this.receiving,received:this.wifiReceived,total:this.wifiTotal},
-      staged:Array.from(this.staged.values(),({id,name,size,source,imported,importSupported,savedPath})=>({id,name,size,source,imported,importSupported,savedPath})),errors:this.errors,busyImport:this.busyImport};
+      nekodrop:{
+        watching:this.nekodrop.isWatching(),
+        inboxDir:this.nekodrop.getInboxDir()||this.nekodropInboxDir,
+        detectedFiles:this.nekodropDetected,
+        skippedDuplicates:this.nekodropDuplicates,
+      },
+      staged:Array.from(this.staged.values(),({id,name,size,source,imported,importSupported,savedPath,sha256,thumbDataUrl})=>({id,name,size,source,imported,importSupported,savedPath,sha256,thumbDataUrl})),errors:this.errors,busyImport:this.busyImport};
   }
   openDialog(){if(!this.enabled)throw new Error('Enable the iPhone import plugin first');if(!this.opened){this.opened=true;this.generation++;this.openedProject=this.store.project;this.openedPath=this.store.filePath;this.errors=[];}this.publish();return this.snapshot();}
   async closeDialog(){
     this.opened=false;this.generation++;
     if(this.usbJobId)iosUsbService.cancel(this.usbJobId);
     this.usbJobId=undefined;this.usbProgress=undefined;this.devices=[];this.media=[];this.selectedDevice=undefined;
+    await this.stopNekodrop();
     await this.stopWifi();this.publish();return this.snapshot();
   }
   async scanUsb(){
@@ -94,8 +116,79 @@ export class IosImportPlugin implements VectrailPlugin {
     if(this.opened&&gen===this.generation&&this.selectedDevice===deviceId){this.media=media;this.publish();}
     return this.snapshot();
   }
-  private stage(root:string,file:VerifiedIosFile,source:'usb'|'wifi'){
-    try {const verified=verifyIosTransferFile(root,file),id=randomUUID();this.staged.set(id,{...verified,id,root,source,imported:false,savedPath:verified.path,importSupported:!importUnsupportedExtensions.has(path.extname(verified.path).toLowerCase())});}catch(e){this.addError(e);}
+  private computeSha256Sync(filePath:string):string|undefined {
+    try {
+      const fd=fs.openSync(filePath,'r');
+      try {
+        const hasher=createHash('sha256');
+        const buf=Buffer.allocUnsafe(256*1024);
+        let pos=0;
+        while(true){
+          const read=fs.readSync(fd,buf,0,buf.length,pos);
+          if(read<=0)break;
+          hasher.update(buf.subarray(0,read));
+          pos+=read;
+        }
+        return hasher.digest('hex');
+      } finally {fs.closeSync(fd);}
+    } catch {return undefined;}
+  }
+  private stage(root:string,file:VerifiedIosFile,source:'usb'|'wifi'|'nekodrop',explicitSha256?:string){
+    try {
+      const verified=verifyIosTransferFile(root,file);
+      const sha256=explicitSha256 ?? (verified.size>=512 ? this.computeSha256Sync(verified.path) : undefined);
+      if(sha256 && verified.size>=512 && [...this.staged.values()].some(s=>s.sha256===sha256)){
+        if(source==='nekodrop') this.nekodropDuplicates++;
+        return;
+      }
+      const id=randomUUID();
+      const ext=path.extname(verified.path).toLowerCase();
+      const importSupported=!importUnsupportedExtensions.has(ext);
+      this.staged.set(id,{...verified,id,root,source,imported:false,savedPath:verified.path,importSupported,sha256});
+      if(importSupported && verified.size>=256){
+        const isVideo=ext==='.mov'||ext==='.mp4'||ext==='.m4v'||ext==='.avi'||ext==='.mkv'||ext==='.webm';
+        void extractThumbnailStrip({id,path:verified.path,name:verified.name,kind:isVideo?'video':'image',duration:1,width:0,height:0,fps:30,hasAudio:false},1)
+          .then(strip=>{
+            const item=this.staged.get(id);
+            if(item && strip[0]){item.thumbDataUrl=strip[0];this.publish();}
+          })
+          .catch(()=>{});
+      }
+    }catch(e){this.addError(e);}
+  }
+  async startNekodrop(inboxDir?:string){
+    this.requireOpen();
+    const targetInbox=(inboxDir?.trim()||this.nekodropInboxDir);
+    this.nekodropInboxDir=path.resolve(targetInbox);
+    this.nekodropStagingDir=this.transferDir();
+    const existingHashes=[...this.staged.values()].map(s=>s.sha256).filter((h):h is string=>Boolean(h));
+    this.nekodrop.seedKnownHashes(existingHashes);
+    await this.nekodrop.start(this.nekodropInboxDir,this.nekodropStagingDir);
+    this.publish();
+    return this.snapshot();
+  }
+  async scanNekodrop(){
+    this.requireOpen();
+    await this.nekodrop.scanOnce();
+    this.publish();
+    return this.snapshot();
+  }
+  async stopNekodrop(){
+    await this.nekodrop.stop();
+    this.publish();
+    return this.snapshot();
+  }
+  private handleNekodrop(event:NekoDropEvent){
+    if(!this.opened||!this.enabled)return;
+    if(event.type==='staged'&&this.nekodropStagingDir){
+      this.nekodropDetected++;
+      this.stage(this.nekodropStagingDir,event.file,'nekodrop',event.file.sha256);
+    } else if(event.type==='duplicate'){
+      this.nekodropDuplicates++;
+    } else if(event.type==='rejected'){
+      this.addError(`NekoDrop rejected ${event.name}: ${event.reason}`);
+    }
+    this.publish();
   }
   async copyUsb(deviceId:string,ids:string[]){
     this.requireOpen();if(this.usbJobId)throw new Error('USB copy already running');
@@ -115,7 +208,9 @@ export class IosImportPlugin implements VectrailPlugin {
   cancelUsb(){if(this.usbJobId)iosUsbService.cancel(this.usbJobId);return this.snapshot();}
   async startWifi(host:string){
     this.requireOpen();if(this.wifiStarting||this.wireless.getStatus().running)throw new Error('Stop the existing receiver first');
-    if(!listLocalSendInterfaces().some(i=>i.address===host))throw new Error('Select an available private LAN address');
+    const lan=getLocalSendInterfaceStatus();
+    if(lan.error)throw new Error(lan.error);
+    if(!lan.interfaces.some(i=>i.address===host))throw new Error('Select an available private LAN address');
     this.wifiDir=this.transferDir();this.request=undefined;this.receiving=false;this.wifiReceived=0;this.wifiTotal=0;
     const gen=this.generation;this.wifiStarting=true;
     try{await this.wireless.start({host,destinationDir:this.wifiDir,alias:'Vectrail'});if(!this.opened||gen!==this.generation)await this.stopWifi();}finally{this.wifiStarting=false;}

@@ -4,6 +4,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { CloudAiConfig, ExportSettings, Project, ReplayRequest } from '../shared/types';
 import type { EditorUiCommand, EditorUiState } from '../shared/types';
+import type {
+  AgentApprovalDecision,
+  AgentProviderId,
+  AgentSendTurnInput,
+  RecentProjectCard,
+} from '../shared/agentTypes';
+import type { DependencySourceId } from '../shared/dependencyTypes';
 import type { DjiPluginSettings } from '../shared/djiTypes';
 import type { MediaImportPluginSettings, VideoImportMedia } from '../shared/mediaImportTypes';
 import type { ReferencePointerOptions, ReferenceTitleOptions } from '../shared/referenceLaunchEffects';
@@ -16,7 +23,7 @@ import { applyZhouReference, previewZhouBackdrop } from './engine/referenceZhou'
 import type { ReferenceGrid } from '../shared/referenceGrid';
 import { placeReferenceGrid, referenceGridPng } from './engine/referenceGrid';
 import type { CodeMotionSpec } from '../shared/codeMotionTemplates';
-import { addTrack, computeExportRenderSize, makeClipsForAsset, resolveOverlaps, snapFrame } from '../shared/project';
+import { addTrack, computeExportRenderSize, makeClipsForAsset, projectDuration, resolveOverlaps, snapFrame } from '../shared/project';
 import { previewCodeMotionFrames, renderCodeMotionVideo } from './engine/codeMotion';
 import { placeOpenDesignMotion, previewOpenDesignMotion, openDesignPreviewDocument } from './engine/openDesignPlacement';
 import { applyEditingResource } from './mcp/resourceTools';
@@ -42,6 +49,7 @@ import {
 import { downloadWhisperModel, getWhisperStatus, WhisperStatus } from './engine/analyzer';
 import { detectSpeechCutsCloudFirst } from './engine/cloudSpeech';
 import { FfmpegStatus, getFfmpegStatus, installFfmpegWithWinget } from './engine/ffmpeg';
+import { DependencyManager } from './engine/dependencyManager';
 import { buildFcpxml, exportJianyingDraft } from './engine/nleExport';
 import { buildAssCaptionsDocument, buildCaptionBlocks, buildSrtCaptionsDocument } from '../shared/captions';
 import { MCP_DEFAULT_PORT, MCPServer } from './mcp/server';
@@ -62,6 +70,7 @@ import {
   runMagicPrompt,
   testCloudAiConnection,
 } from './magic/agentConnect';
+import { AgentSessionManager } from './magic/agentSessionManager';
 import { PluginManager } from './plugins/manager';
 import { IosImportPlugin } from './plugins/ios-import/service';
 import { DjiWirelessImportService } from './plugins/dji-wireless-import/service';
@@ -69,11 +78,18 @@ import { MediaImportService } from './plugins/media-import/service';
 import { HighlightClipperService } from './plugins/highlight-clipper/service';
 import { VoiceDubbingService } from './plugins/voice-dubbing/service';
 import { RembgCutoutRequest, RembgMattingService } from './plugins/rembg-matting/service';
+import { AgentConnectorPlugin } from './plugins/agent-connector/service';
 
 if (process.argv.includes('--mcp')) {
   const port = Number.parseInt(process.env.VECTRAIL_MCP_PORT || process.env.EDITROOM_MCP_PORT || '', 10) || MCP_DEFAULT_PORT;
   runStdioMcpBridge(port);
 } else {
+  const isolatedCache = process.env.VECTRAIL_CACHE_DIR ?? process.env.EDITROOM_CACHE_DIR;
+  if (isolatedCache) {
+    const userDataDir = path.join(isolatedCache, 'ElectronUserData');
+    fs.mkdirSync(userDataDir, { recursive: true });
+    app.setPath('userData', userDataDir);
+  }
   if (process.platform === 'win32') {
     app.commandLine.appendSwitch('no-sandbox');
     app.commandLine.appendSwitch('disable-gpu-sandbox');
@@ -103,7 +119,16 @@ if (process.argv.includes('--mcp')) {
 
   const store = new ProjectStore();
   const mcpServer = new MCPServer(store);
+  const dependencyManager = new DependencyManager();
+  const agentConnectorPlugin = new AgentConnectorPlugin();
+  const agentManager = new AgentSessionManager(store, mcpServer, agentConnectorPlugin);
+  agentManager.onEvent((ev) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('vectrail:agent-event', ev);
+    }
+  });
   const pluginManager = new PluginManager();
+  pluginManager.register(agentConnectorPlugin);
   const djiPlugin = new DjiWirelessImportService(store);
   pluginManager.register(djiPlugin);
   const mediaImportPlugin = new MediaImportService(store);
@@ -129,7 +154,7 @@ if (process.argv.includes('--mcp')) {
   });
   pluginManager.register(iosImport);
 
-  const gotSingleInstanceLock = app.requestSingleInstanceLock();
+  const gotSingleInstanceLock = isolatedCache ? true : app.requestSingleInstanceLock();
   if (!gotSingleInstanceLock) {
     app.quit();
   } else {
@@ -276,6 +301,42 @@ if (process.argv.includes('--mcp')) {
     }
     mainWindow.webContents.on('console-message', (_e, level, message) => {
       if (level >= 2) console.error('[Renderer]', message);
+    });
+    mainWindow.on('close', (e) => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      if (process.env.VECTRAIL_CDP_PORT || process.env.VECTRAIL_SKIP_CLOSE_PROMPT === '1') return;
+      if (!store.isDirty) return;
+      const choice = dialog.showMessageBoxSync(mainWindow, {
+        type: 'question',
+        buttons: ['Save & Exit', 'Discard Changes', 'Cancel'],
+        defaultId: 0,
+        cancelId: 2,
+        title: 'Unsaved Changes',
+        message: `Save changes to "${store.title}" before closing?`,
+        detail: 'Unsaved timeline edits will be lost if discarded.',
+      });
+      if (choice === 2) {
+        e.preventDefault();
+        return;
+      }
+      if (choice === 0) {
+        if (store.filePath) {
+          store.saveToFile();
+        } else {
+          const saveRes = dialog.showSaveDialogSync(mainWindow, {
+            title: 'Save Vectrail Project',
+            defaultPath: `${store.title}.vectrail`,
+            filters: [{ name: 'Vectrail Project', extensions: ['vectrail'] }],
+          });
+          if (!saveRes) {
+            e.preventDefault();
+            return;
+          }
+          store.saveToFile(saveRes);
+        }
+      } else {
+        store.clearRecoverySnapshot();
+      }
     });
   };
 
@@ -458,7 +519,10 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
       return new Response(result.body as ReadableStream, { status: result.status, headers });
     });
 
-    mcpServer.start(MCP_DEFAULT_PORT);
+    const rawMcpPort = process.env.VECTRAIL_MCP_PORT ?? process.env.EDITROOM_MCP_PORT;
+    const parsedMcpPort = rawMcpPort !== undefined ? Number.parseInt(rawMcpPort, 10) : Number.NaN;
+    const startupMcpPort = Number.isFinite(parsedMcpPort) && parsedMcpPort >= 0 ? parsedMcpPort : MCP_DEFAULT_PORT;
+    mcpServer.start(startupMcpPort);
     void pluginManager.initAll();
     if (process.env.VECTRAIL_DISABLE_A11Y !== '1') {
       app.setAccessibilitySupportEnabled(true);
@@ -483,6 +547,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
 
   app.on('before-quit', () => { void iosImport.dispose(); });
   app.on('window-all-closed', () => {
+    store.dispose();
     void pluginManager.disposeAll();
     mcpServer.stop();
     if (process.platform !== 'darwin') app.quit();
@@ -594,17 +659,91 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
       properties: ['openFile'],
     });
     if (!res.canceled && res.filePaths[0]) {
+      agentManager.clearPendingDraft();
       store.openFromFile(res.filePaths[0]);
     }
     return store.snapshot();
   });
   ipcMain.handle('vectrail:open-path', (_e, filePath: string) => {
     if (fs.existsSync(filePath)) {
+      agentManager.clearPendingDraft();
       store.openFromFile(filePath);
     }
     return store.snapshot();
   });
+  ipcMain.handle('vectrail:get-recovery-info', () => store.getRecoveryInfo());
+  ipcMain.handle('vectrail:restore-recovery', () => {
+    agentManager.clearPendingDraft();
+    store.restoreRecoverySnapshot();
+    return store.snapshot();
+  });
+  ipcMain.handle('vectrail:discard-recovery', () => {
+    store.clearRecoverySnapshot();
+    return null;
+  });
+  ipcMain.handle('vectrail:relink-asset-dialog', async (_e, assetID: string) => {
+    if (!mainWindow) return store.snapshot();
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: 'Locate Missing Media File',
+      properties: ['openFile'],
+      filters: [
+        {
+          name: 'Media Files',
+          extensions: ['mp4', 'mov', 'mkv', 'webm', 'mxf', 'avi', 'mp3', 'wav', 'm4a', 'aac', 'flac', 'png', 'jpg', 'jpeg', 'webp'],
+        },
+      ],
+    });
+    if (!res.canceled && res.filePaths[0]) {
+      await store.relinkAsset(assetID, res.filePaths[0]);
+    }
+    return store.snapshot();
+  });
+  ipcMain.handle('vectrail:relink-asset', async (_e, assetID: string, nextPath: string) => {
+    await store.relinkAsset(assetID, nextPath);
+    return store.snapshot();
+  });
   ipcMain.handle('vectrail:get-recents', () => getRecentProjects());
+  ipcMain.handle('vectrail:get-recent-cards', (): RecentProjectCard[] => {
+    const recents = getRecentProjects();
+    return recents.map((fp) => {
+      const fallbackTitle = path.basename(fp, path.extname(fp)) || 'Untitled';
+      try {
+        const stat = fs.statSync(fp);
+        const parsed = JSON.parse(fs.readFileSync(fp, 'utf8')) as Partial<Project>;
+        const width = typeof parsed.width === 'number' ? parsed.width : 1920;
+        const height = typeof parsed.height === 'number' ? parsed.height : 1080;
+        const fps = typeof parsed.fps === 'number' ? parsed.fps : 30;
+        const clips = Array.isArray(parsed.clips) ? parsed.clips : [];
+        const assets = Array.isArray(parsed.assets) ? parsed.assets : [];
+        const duration = clips.length > 0 ? projectDuration({ ...(parsed as Project), clips }) : 0;
+        return {
+          filePath: fp,
+          title: fallbackTitle,
+          updatedAt: stat.mtimeMs,
+          width,
+          height,
+          fps,
+          duration,
+          clipCount: clips.length,
+          assetCount: assets.length,
+          exists: true,
+        };
+      } catch {
+        return {
+          filePath: fp,
+          title: fallbackTitle,
+          updatedAt: 0,
+          width: 1920,
+          height: 1080,
+          fps: 30,
+          duration: 0,
+          clipCount: 0,
+          assetCount: 0,
+          exists: fs.existsSync(fp),
+        };
+      }
+    });
+  });
   ipcMain.handle('vectrail:clear-recents', () => clearRecentProjects());
   ipcMain.handle('vectrail:save-dialog', async (_e, saveAs = false) => {
     if (!mainWindow) return store.snapshot();
@@ -623,6 +762,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     return store.snapshot();
   });
   ipcMain.handle('vectrail:new-project', () => {
+    agentManager.clearPendingDraft();
     store.newProject();
     return store.snapshot();
   });
@@ -815,6 +955,52 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   });
   ipcMain.handle('vectrail:get-magic-animated', () => getMagicAnimated());
   ipcMain.handle('vectrail:set-magic-animated', (_e, enabled: boolean) => setMagicAnimated(enabled));
+  ipcMain.handle('vectrail:agent-discover-provider', (_e, provider: AgentProviderId, forceRefresh = false) =>
+    agentManager.discoverProvider(provider, forceRefresh)
+  );
+  ipcMain.handle('vectrail:agent-discover-all', (_e, forceRefresh = false) =>
+    agentManager.discoverAllProviders(forceRefresh)
+  );
+  ipcMain.handle('vectrail:agent-get-connector-state', () => ({
+    enabled: agentConnectorPlugin.isEnabled(),
+    pluginId: agentConnectorPlugin.id,
+    providers: agentConnectorPlugin.runtimeMeta(),
+  }));
+  ipcMain.handle('vectrail:agent-get-model-catalog', () => agentConnectorPlugin.catalog());
+  ipcMain.handle('vectrail:agent-test-model', (_e, provider: AgentProviderId, model?: string, effort?: string) =>
+    agentConnectorPlugin.testModel(provider, model, effort)
+  );
+  ipcMain.handle('vectrail:agent-list-sessions', (_e, projectOnly = false) =>
+    agentManager.listSessions(projectOnly)
+  );
+  ipcMain.handle('vectrail:agent-get-session', (_e, sessionId: string) =>
+    agentManager.getSession(sessionId)
+  );
+  ipcMain.handle('vectrail:agent-create-session', (_e, provider: AgentProviderId, model?: string, effort?: string) =>
+    agentManager.createSession(provider, model, effort)
+  );
+  ipcMain.handle('vectrail:agent-delete-session', (_e, sessionId: string) =>
+    agentManager.deleteSession(sessionId)
+  );
+  ipcMain.handle('vectrail:agent-send-turn', (_e, input: AgentSendTurnInput) =>
+    agentManager.sendTurn(input)
+  );
+  ipcMain.handle('vectrail:agent-cancel-run', (_e, sessionId?: string) =>
+    agentManager.cancelActiveRun(sessionId)
+  );
+  ipcMain.handle(
+    'vectrail:agent-resolve-approval',
+    (_e, sessionId: string, requestId: string, decision: AgentApprovalDecision) =>
+      agentManager.resolveApproval(sessionId, requestId, decision)
+  );
+  ipcMain.handle('vectrail:agent-commit-draft', (_e, sessionId: string) => ({
+    ...agentManager.commitDraft(sessionId),
+    snapshot: store.snapshot(),
+  }));
+  ipcMain.handle('vectrail:agent-discard-draft', (_e, sessionId: string) => ({
+    ...agentManager.discardDraft(sessionId),
+    snapshot: store.snapshot(),
+  }));
   ipcMain.handle('vectrail:auto-edit', async () => {
     await callMCPTool('auto_edit', {}, store, 'Vectrail');
   });
@@ -832,6 +1018,51 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   });
   ipcMain.handle('vectrail:install-ffmpeg', async () => {
     return installFfmpegWithWinget();
+  });
+  ipcMain.handle('vectrail:deps-doctor', () => dependencyManager.runDoctor());
+  ipcMain.handle('vectrail:deps-probe-speed', () => dependencyManager.probeSourcesSpeed());
+  ipcMain.handle('vectrail:deps-install', (_e, sourceId: DependencySourceId) =>
+    dependencyManager.installFromSource(sourceId, (ev) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('vectrail:deps-progress', ev);
+      }
+    })
+  );
+  ipcMain.handle('vectrail:deps-cancel', () => dependencyManager.cancelInstall());
+  ipcMain.handle('vectrail:deps-use-system', () => dependencyManager.useSystemFfmpeg());
+  ipcMain.handle('vectrail:deps-import-offline', async (_e, localPath?: string) => {
+    let chosen = localPath;
+    if (!chosen) {
+      if (!mainWindow) return null;
+      const res = await dialog.showOpenDialog(mainWindow, {
+        title: 'Import FFmpeg Archive (.zip) or Folder',
+        properties: ['openFile'],
+        filters: [
+          { name: 'FFmpeg ZIP Archive', extensions: ['zip'] },
+          { name: 'All Files', extensions: ['*'] },
+        ],
+      });
+      if (res.canceled || !res.filePaths[0]) return null;
+      chosen = res.filePaths[0];
+    }
+    return dependencyManager.importOfflineFfmpeg(chosen, (ev) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('vectrail:deps-progress', ev);
+      }
+    });
+  });
+  ipcMain.handle('vectrail:deps-import-offline-dir', async () => {
+    if (!mainWindow) return null;
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: 'Select Folder Containing ffmpeg & ffprobe',
+      properties: ['openDirectory'],
+    });
+    if (res.canceled || !res.filePaths[0]) return null;
+    return dependencyManager.importOfflineFfmpeg(res.filePaths[0], (ev) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('vectrail:deps-progress', ev);
+      }
+    });
   });
   ipcMain.handle('vectrail:get-shortcuts', () => loadSavedShortcuts());
   ipcMain.handle('vectrail:save-shortcuts', (_e, map: Record<string, string>) => {
@@ -868,6 +1099,15 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   registerIos('reject',(sessionId:string)=>iosImport.confirmWifi(sessionId,false));
   registerIos('stop-wifi',()=>iosImport.stopWifi());
   registerIos('import',(ids:string[])=>iosImport.importSelected(ids));
+  registerIos('start-nekodrop',(inboxDir?:string)=>iosImport.startNekodrop(inboxDir));
+  registerIos('scan-nekodrop',()=>iosImport.scanNekodrop());
+  registerIos('stop-nekodrop',()=>iosImport.stopNekodrop());
+  registerIos('pick-nekodrop-dir',async()=>{
+    if(!mainWindow)return iosImport.snapshot();
+    const res=await dialog.showOpenDialog(mainWindow,{title:'Select NekoDrop 3.8.6 Output Folder',properties:['openDirectory','createDirectory'],defaultPath:iosImport.snapshot().nekodrop?.inboxDir});
+    if(!res.canceled&&res.filePaths[0])return iosImport.startNekodrop(res.filePaths[0]);
+    return iosImport.snapshot();
+  });
   ipcMain.handle('vectrail:dji-get-state', () => djiPlugin.snapshot());
   ipcMain.handle('vectrail:dji-refresh-env', () => djiPlugin.refreshEnvironment());
   ipcMain.handle('vectrail:dji-install-bleak', () => djiPlugin.installBleakDependency());

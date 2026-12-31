@@ -19,7 +19,11 @@ interface FileState extends LocalSendFile{sha256?:string;token:string;state:'wai
 interface Session{pending:LocalSendPending;files:Map<string,FileState>;approved:boolean;response:ServerResponse;timer:ReturnType<typeof setTimeout>;cancelled:boolean;busy:number;requests:Set<IncomingMessage>;}
 const local=(ip:string)=>{const [a,b]=ip.split('.').map(Number);return isIPv4(ip)&&(a===10||a===172&&b>=16&&b<=31||a===192&&b===168||a===169&&b===254||a===127);};
 const ipv4num=(ip:string)=>ip.split('.').reduce((n,c)=>(n<<8)|Number(c),0);
-export function listLocalSendInterfaces(){return Object.entries(networkInterfaces()).flatMap(([name,list])=>(list??[]).filter(n=>n.family==='IPv4'&&!n.internal&&local(n.address)).map(n=>({name,address:n.address,netmask:n.netmask})));}
+export function getLocalSendInterfaceStatus(read:typeof networkInterfaces=networkInterfaces):{interfaces:{name:string;address:string;netmask:string}[];error?:string}{
+  try{return {interfaces:Object.entries(read()).flatMap(([name,list])=>(list??[]).filter(n=>n.family==='IPv4'&&!n.internal&&local(n.address)).map(n=>({name,address:n.address,netmask:n.netmask})))};}
+  catch(error){return {interfaces:[],error:'Unable to enumerate trusted LAN interfaces: '+(error instanceof Error?error.message:String(error))};}
+}
+export function listLocalSendInterfaces(){return getLocalSendInterfaceStatus().interfaces;}
 function str(x:unknown,max=255):x is string{return typeof x==='string'&&x.length>0&&x.length<=max&&!/[\x00-\x1f\x7f]/.test(x);}
 function obj(x:unknown):x is Record<string,unknown>{return !!x&&typeof x==='object'&&!Array.isArray(x);}
 function safeName(name:unknown):name is string {return str(name,180)&&!/[<>:"/\\|?*]/.test(name)&&!/[. ]$/.test(name)&&!name.startsWith('.')&&!/^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)/i.test(name)&&extensions.has(path.extname(name).toLowerCase());}

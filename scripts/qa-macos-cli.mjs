@@ -1,0 +1,33 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import assert from 'node:assert/strict';
+import {spawn,execFile} from 'node:child_process';
+import {promisify} from 'node:util';
+const exec=promisify(execFile), root=process.cwd(), run=path.join(root,'qa-cache','actual-cli'), cli=path.join(root,'dist-electron/cli/index.js');
+fs.mkdirSync(run,{recursive:true}); const runtime=path.join(run,'runtime'), project=path.join(run,'测试 项目.vectrail'), source=path.join(root,'qa-cache/source.mp4');
+const child=spawn(process.execPath,[cli,'serve','--foreground','--runtime-dir',runtime,'--create',project,'--width','640','--height','360','--fps','24'],{stdio:['ignore','pipe','pipe']});
+const abort=new AbortController(); let stderr='', procExit=false, reader;
+child.stderr.on('data',d=>stderr+=d.toString());child.on('exit',()=>procExit=true);
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+const execute=async(...args)=>{const {stdout}=await exec(process.execPath,[cli,...args,'--runtime-dir',runtime],{timeout:120000,maxBuffer:20*1024*1024});const out=JSON.parse(stdout);assert.equal(out.ok,true,JSON.stringify(out).slice(0,300)); console.log('PASS CLI',args.slice(0,3).join(' '));return out;};
+try{
+ const state=await new Promise((resolve,reject)=>{let buf='';const timer=setTimeout(()=>reject(new Error('serve timeout '+stderr)),10000);child.stdout.on('data',d=>{buf+=d.toString();try{const s=JSON.parse(buf);clearTimeout(timer);resolve(s)}catch{}});child.on('exit',code=>{clearTimeout(timer);reject(new Error('server exited '+code+' '+stderr))})});
+ assert.equal(state.ok,true);const url=new URL(state.url);console.log('PASS actual daemon started on loopback:',url.hostname, 'port',url.port);
+ const snapUrl=new URL('/api/review/snapshot',url);snapUrl.search=url.search;
+ const html=await fetch(url,{signal:AbortSignal.timeout(5000)});assert.equal(html.status,200);assert.match(await html.text(),/id="root"/);console.log('PASS live browser HTML');
+ assert.equal((await fetch(new URL('/api/review/snapshot',url))).status,403);
+ const eventUrl=new URL('/api/review/events',url);eventUrl.search=url.search;
+ const sse=await fetch(eventUrl,{signal:abort.signal});assert.equal(sse.status,200);assert.match(sse.headers.get('content-type'),/text\/event-stream/);reader=sse.body.getReader(); let revisions=[],buffer='';
+ const watch=(async()=>{try{while(true){const {done,value}=await reader.read();if(done)break;buffer+=new TextDecoder().decode(value,{stream:true});for(let idx;(idx=buffer.indexOf('\n\n'))>=0;){const block=buffer.slice(0,idx);buffer=buffer.slice(idx+2);const line=block.split('\n').find(l=>l.startsWith('data: '));if(line)revisions.push(JSON.parse(line.slice(6)).revision)}}}catch(e){if(!abort.signal.aborted)throw e}})();
+ const imported=await execute('import',source); const assetId=imported.result.imported[0].id; assert(assetId);
+ const ad=await execute('apply','tool','add_clip','--args',JSON.stringify({asset_id:assetId,start:0,track:'V1'}));const clipId=ad.result.added.find(c=>c.kind==='video').id;assert(clipId);
+ await execute('cut',clipId,'1.5');
+ await execute('apply','tool','add_title','--args',JSON.stringify({text:'macOS 测试字幕',start:.25,duration:1.5,track:'V2',x:.5,y:.76,size:56,color:'#FFFFFF',stroke_width:2,stroke_color:'#000000'}));
+ await wait(200);const snap=await (await fetch(snapUrl)).json(); assert(snap.revision>1); assert(snap.snapshot.project.clips.some(c=>c.kind==='text')); assert(snap.snapshot.project.assets[0].path.startsWith('vectrail-asset://')); assert(revisions.length>=5); console.log('PASS SSE',revisions,'title+split+whitelist');
+ const mediaId=snap.snapshot.project.assets[0].path.replace('vectrail-asset://','');const mediaUrl=new URL('/api/media/'+mediaId,url);mediaUrl.search=url.search;const range=await fetch(mediaUrl,{headers:{Range:'bytes=0-127'}});assert.equal(range.status,206);assert.equal((await range.arrayBuffer()).byteLength,128);console.log('PASS live media range');
+ const out=path.join(run,'title-export.mp4');await execute('export','--out',out,'--height','360','--quality','web','--codec','h264'); const {stdout}=await exec('ffprobe',['-v','error','-show_format','-show_streams','-of','json',out]);const p=JSON.parse(stdout);assert.equal(p.streams.find(s=>s.codec_type==='video').codec_name,'h264');assert.equal(p.streams.find(s=>s.codec_type==='audio').codec_name,'aac');assert(Number(p.format.duration)>=2.9);assert.equal(p.streams.find(s=>s.codec_type==='video').width,640);console.log('PASS rendered MP4 actual ffprobe', JSON.stringify({duration:p.format.duration,streams:p.streams.map(s=>({type:s.codec_type,codec:s.codec_name,width:s.width,height:s.height})),size:p.format.size}));
+ await execute('undo');const reverted=await (await fetch(snapUrl)).json();assert.equal(reverted.snapshot.project.clips.some(c=>c.kind==='text'),false);console.log('PASS undo title');await execute('redo');const redone=await (await fetch(snapUrl)).json();assert.equal(redone.snapshot.project.clips.some(c=>c.kind==='text'),true);console.log('PASS redo title');await execute('save');
+ const before=JSON.parse(fs.readFileSync(project,'utf8'));assert(before.clips.some(c=>c.kind==='text'));console.log('PASS project persisted');
+ const {stdout:frame}=await exec('ffmpeg',['-v','error','-ss','0.8','-i',out,'-frames:v','1','-y',path.join(run,'title-frame.png')]);
+ abort.abort(); await watch; await execute('stop');await wait(150); console.log('PASS loopback stop, processExit=',procExit);
+}catch(e){console.error('FAIL',e.message);console.error(stderr.slice(-500));process.exitCode=1;}finally{abort.abort();await reader?.cancel().catch(()=>{});if(!procExit)child.kill('SIGTERM');}

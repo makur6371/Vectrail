@@ -1,6 +1,7 @@
 import { ALL_FORMATS, Input, InputVideoTrack, UrlSource, VideoSample, VideoSampleSink } from 'mediabunny';
 import type { MediaAsset } from '../../shared/types';
 import { playbackSourcePath } from '../../shared/mediaSource';
+import { resolveMediaUrl } from './mediaUrl';
 
 export interface DecodedVideoFrameEntry {
   frame: VideoFrame;
@@ -132,7 +133,7 @@ export class WebCodecsVideoProvider {
   }
 
   private mediaUrl(filePath: string): string {
-    return `vectrail-media://local?path=${encodeURIComponent(filePath)}`;
+    return resolveMediaUrl(filePath);
   }
 
   private evictIfNeeded(): void {

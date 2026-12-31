@@ -1,6 +1,8 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowLeft,
+  PanelTop,
   Blocks,
   CheckCircle2,
   ChevronDown,
@@ -9,9 +11,11 @@ import {
   Download,
   FolderOpen,
   History,
+  Home,
   Languages,
   Loader2,
   Minus,
+  MoreHorizontal,
   Moon,
   Plus,
   Redo2,
@@ -24,6 +28,7 @@ import {
   X,
 } from 'lucide-react';
 import { ActionHistoryEntry, ExportJobInfo, MagicBackend, MagicStage, ReplayCaptureStatus } from '../../shared/types';
+import type { WorkspaceMode } from '../../shared/agentTypes';
 import { useI18n } from '../i18n';
 import { ActionHistoryPopover } from './ActionHistoryPopover';
 
@@ -35,6 +40,8 @@ interface TitleBarProps {
   exportsList: ExportJobInfo[];
   mcpRunning: boolean;
   isLightTheme?: boolean;
+  workspaceMode?: WorkspaceMode;
+  onChangeWorkspaceMode?: (mode: WorkspaceMode) => void;
   magicOpen?: boolean;
   magicBackend?: MagicBackend;
   magicStatus?: { worker: string; stage: MagicStage; status?: string } | null;
@@ -47,6 +54,9 @@ interface TitleBarProps {
   onOpenRecent?: (filePath: string) => void;
   onClearRecents?: () => void;
   onSave: () => void;
+  onSaveAs?: () => void;
+  onToggleProfessional?: () => void;
+  professionalOpen?: boolean;
   onImport: () => void;
   onUndo: () => void;
   onRedo: () => void;
@@ -71,6 +81,8 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   exportsList,
   mcpRunning,
   isLightTheme = false,
+  workspaceMode = 'edit',
+  onChangeWorkspaceMode,
   magicOpen = false,
   magicBackend = 'local',
   magicStatus = null,
@@ -83,6 +95,9 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   onOpenRecent,
   onClearRecents,
   onSave,
+  onSaveAs,
+  onToggleProfessional,
+  professionalOpen = false,
   onImport,
   onUndo,
   onRedo,
@@ -98,10 +113,25 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   onCancelExport,
   onShowExportInExplorer,
 }) => {
-  const { locale, toggleLocale, L } = useI18n();
+  const { toggleLocale, L } = useI18n();
   const [exportsOpen, setExportsOpen] = useState(false);
   const [recentsOpen, setRecentsOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [utilitiesOpen, setUtilitiesOpen] = useState(false);
+  const utilitiesRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!utilitiesOpen) return;
+    const outside = (e: MouseEvent) => {
+      if (!utilitiesRef.current?.contains(e.target as Node)) setUtilitiesOpen(false);
+    };
+    const key = (e: KeyboardEvent) => { if (e.key === 'Escape') setUtilitiesOpen(false); };
+    document.addEventListener('mousedown', outside);
+    document.addEventListener('keydown', key);
+    return () => {
+      document.removeEventListener('mousedown', outside);
+      document.removeEventListener('keydown', key);
+    };
+  }, [utilitiesOpen]);
   const [dismissedFinished, setDismissedFinished] = useState(false);
   const activeExport = exportsList.find((j) => j.status === 'running');
   const waitingCount = exportsList.filter((j) => j.status === 'waiting').length;
@@ -133,18 +163,114 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   const btnClass =
     'titlebar-nodrag vt-hover inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] transition-colors';
 
+  // The Agent workspace is intentionally a viewing-and-conversation mode.
+  // File operations and advanced actions remain one menu away; the ordinary
+  // editor keeps its existing full toolbar.
+  if (workspaceMode === 'agent') {
+    const menuAction = (
+      id: string, label: string, icon: React.ReactNode, run: () => void,
+      shortcut?: string, disabled = false,
+    ) => (
+      <button key={id} type="button" data-testid={id} disabled={disabled}
+              className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-md text-left text-[12px] vt-hover disabled:opacity-40"
+              onClick={() => { setUtilitiesOpen(false); run(); }}>
+        {icon}<span className="min-w-0 flex-1">{label}</span>
+        {shortcut && <span className="mono-num shrink-0 text-[10px]" style={{color:'var(--text-dim)'}}>{shortcut}</span>}
+      </button>
+    );
+    const groupLabel = (text: string) => <div className="px-2.5 pt-2 pb-1 text-[10px] font-medium" style={{color:'var(--text-faint)'}}>{text}</div>;
+    const divider = <div className="my-1" style={{borderTop:'1px solid var(--stroke)'}}/>;
+    return (
+      <header role="banner" aria-label={L('沉浸式编辑工具栏','Focused editor title bar')}
+              data-testid="titlebar" data-immersive="true"
+              className="titlebar-drag grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center px-3 h-10 shrink-0"
+              style={{background:'var(--bg)'}}>
+        <div className="flex items-center gap-2 min-w-0 titlebar-nodrag justify-self-start">
+          <button type="button" onClick={() => onChangeWorkspaceMode?.('home')} data-testid="btn-mode-home"
+                  className="vt-hover p-1.5 rounded-md" title={L('返回首页','Back to home')} aria-label={L('返回首页','Back to home')}>
+            <ArrowLeft size={16}/>
+          </button>
+          <div className="relative min-w-0">
+            {historyOpen && <ActionHistoryPopover entries={actionHistory}
+              captureActive={replayCapture.active} captureFrames={replayCapture.frames} busy={replayBusy}
+              onClose={() => setHistoryOpen(false)}
+              onUndoTo={(index) => {setHistoryOpen(false);onUndoTo?.(index);}}
+              onReplay={(from,to,opts) => {setHistoryOpen(false);onReplayActions?.(from,to,opts);}}/>}
+          </div>
+        </div>
+        <div data-testid="project-title" role="status" className="flex items-center justify-center gap-2 min-w-0 max-w-[35vw] text-[12px]"
+             style={{color:'var(--text-dim)'}} title={title}>
+          <span className="truncate font-medium" style={{color:'var(--text)'}}>{title}</span>
+          {isDirty && <span className="shrink-0 text-[10px]" style={{color:'var(--text-dim)'}} aria-label={L('未保存更改','Unsaved changes')}>
+            · {L('未保存','Unsaved')}
+          </span>}
+        </div>
+        <div className="titlebar-nodrag flex items-center justify-self-end gap-1 shrink-0">
+          {activeExport && <span className="mono-num text-[10px] mr-1" role="status" style={{color:'var(--text-dim)'}}>{L('导出','Export')} {Math.round(activeExport.progress*100)}%</span>}
+          {!activeExport && hasFailed && !dismissedFinished && <AlertTriangle size={13} color="#FF7A6B" aria-label={L('导出失败','Export failed')}/>}
+          <div className="relative" ref={utilitiesRef}>
+            <button type="button" onClick={() => setUtilitiesOpen((v) => !v)} aria-expanded={utilitiesOpen}
+                    data-testid="btn-titlebar-more" title={L('项目与更多操作','Project and more actions')}
+                    aria-label={L('项目与更多操作','Project and more actions')}
+                    className="vt-hover p-1.5 rounded-md">
+              <MoreHorizontal size={18}/>
+            </button>
+            {utilitiesOpen && <div className="absolute right-0 top-8 z-50 w-[264px] p-1.5 rounded-xl shadow-xl max-h-[calc(100vh-60px)] overflow-y-auto"
+                                   style={{background:'var(--sheet)',border:'1px solid var(--sheet-field-stroke)'}} data-testid="immersive-more-menu">
+              {groupLabel(L('工程','Project'))}
+              {menuAction('btn-new-project',L('新建工程','New project'),<Plus size={14}/>,onNew)}
+              {menuAction('btn-open-project',L('打开工程…','Open project…'),<FolderOpen size={14}/>,onOpen)}
+              {menuAction('btn-save-project',L('保存工程','Save project'),<Save size={14}/>,onSave,'Ctrl+S')}
+              {onSaveAs && menuAction('btn-save-as-project',L('另存为…','Save as…'),<Save size={14}/>,onSaveAs,'Ctrl+Shift+S')}
+              {menuAction('btn-import-media',L('导入素材…','Import media…'),<Plus size={14}/>,onImport,'Ctrl+I')}
+              {menuAction('btn-export',L('导出视频或工程…','Export video or project…'),<Download size={14}/>,onOpenExport,'Ctrl+E')}
+              {exportsList.length>0 && menuAction('btn-export-tasks',L('导出任务','Export tasks'),<Clock size={14}/>,()=>setExportsOpen(true))}
+              {divider}{groupLabel(L('编辑','Editing'))}
+              {onToggleProfessional && menuAction('btn-agent-toggle-all-panels',professionalOpen?L('收起剪辑工具','Hide editing tools'):L('展开剪辑工具','Show editing tools'),<PanelTop size={14}/>,onToggleProfessional)}
+              {onChangeWorkspaceMode && menuAction('btn-mode-edit',L('专业编辑模式','Timeline editor'),<PanelTop size={14}/>,()=>onChangeWorkspaceMode('edit'))}
+              {menuAction('btn-undo',L('撤销','Undo'),<Undo2 size={14}/>,onUndo,'Ctrl+Z',!canUndo)}
+              {menuAction('btn-redo',L('重做','Redo'),<Redo2 size={14}/>,onRedo,'Ctrl+Shift+Z',!canRedo)}
+              {menuAction('btn-action-history',L('操作历史与回放','Action history and replay'),<History size={14}/>,()=>setHistoryOpen(true))}
+              {divider}{groupLabel(L('应用','App'))}
+              {menuAction('btn-settings',L('设置','Settings'),<Settings size={14}/>,onOpenSettings)}
+              {onOpenMarketplace && menuAction('btn-marketplace',L('插件中心','Plugin center'),<Blocks size={14}/>,onOpenMarketplace)}
+              {onOpenCommandPalette && menuAction('btn-command-palette',L('命令面板','Command palette'),<Command size={14}/>,onOpenCommandPalette,'Ctrl+Shift+P')}
+              {menuAction('btn-locale',L('切换语言 · English','Switch language · 中文'),<Languages size={14}/>,toggleLocale)}
+              {onToggleLightDark && menuAction('btn-theme',isLightTheme?L('深色主题','Dark theme'):L('浅色主题','Light theme'),isLightTheme?<Moon size={14}/>:<Sun size={14}/>,onToggleLightDark)}
+            </div>}
+            {exportsOpen && <div className="absolute right-0 top-8 z-50 w-72 p-2 rounded-xl max-h-72 overflow-y-auto shadow-xl"
+                                 style={{background:'var(--sheet)',border:'1px solid var(--sheet-field-stroke)'}}>
+              <div className="flex items-center justify-between px-2 py-1 text-[12px] font-medium">
+                {L('导出任务','Exports')} <button type="button" onClick={()=>setExportsOpen(false)} className="vt-hover p-1 rounded" title={L('关闭','Close')}><X size={13}/></button>
+              </div>
+              {exportsList.map(item=><div key={item.id} className="flex items-center gap-2 px-2 py-2 text-[11px]" style={{borderTop:'1px solid var(--stroke)'}}>
+                <div className="min-w-0 flex-1"><div className="truncate">{item.file.split(/[\\/]/).pop()}</div>
+                  <span style={{color:'var(--text-dim)'}}>{item.status==='running'?Math.round(item.progress*100)+'%':item.error||item.status}</span></div>
+                {(item.status==='running'||item.status==='waiting') && <button type="button" onClick={()=>onCancelExport(item.id)} title={L('取消导出','Cancel export')}><X size={13}/></button>}
+                {item.status==='done'&&onShowExportInExplorer&&<button type="button" onClick={()=>onShowExportInExplorer(item.file)} title={L('打开文件位置','Show file')}><FolderOpen size={13}/></button>}
+              </div>)}
+            </div>}
+          </div>
+          <button type="button" onClick={() => window.vectrail.minimizeWindow()} title={L('最小化','Minimize')} aria-label={L('最小化窗口','Minimize window')} data-testid="btn-win-minimize" className="vt-hover p-1.5 rounded"><Minus size={14}/></button>
+          <button type="button" onClick={() => window.vectrail.maximizeWindow()} title={L('最大化或还原','Maximize or restore')} aria-label={L('最大化或还原窗口','Maximize or restore window')} data-testid="btn-win-maximize" className="vt-hover p-1.5 rounded"><Square size={12}/></button>
+          <button type="button" onClick={() => window.vectrail.closeWindow()} title={L('关闭','Close')} aria-label={L('关闭窗口','Close window')} data-testid="btn-win-close" className="vt-win-close p-1.5 rounded"><X size={14}/></button>
+        </div>
+      </header>
+    );
+  }
+
   return (
     <header
       role="banner"
       aria-label={L('顶部工具栏', 'Vectrail Title Bar')}
       data-testid="titlebar"
-      className="titlebar-drag grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2 px-3 h-10 shrink-0"
+      className="vectrail-titlebar titlebar-drag grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2 px-3 h-10 shrink-0"
       style={{
         background: 'var(--panel)',
         borderBottom: '1px solid var(--stroke)',
       }}
     >
-      <div className="flex items-center gap-1.5 min-w-0 justify-self-start whitespace-nowrap">
+      <div className="titlebar-primary flex items-center gap-0.5 min-w-0 justify-self-start whitespace-nowrap">
         <span
           className="text-[12px] font-semibold tracking-tight mr-1.5 flex items-center gap-1.5 shrink-0"
           style={{ color: 'var(--text)' }}
@@ -167,7 +293,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
               fill="var(--accent)"
             />
           </svg>
-          Vectrail
+          <span className="titlebar-brand">Vectrail</span>
         </span>
         <button
           className={btnClass}
@@ -177,7 +303,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           data-testid="btn-new-project"
           title={L('新建项目', 'New Project')}
         >
-          {L('新建', 'New')}
+          <Plus size={13} strokeWidth={1.6}/><span className="titlebar-action-label">{L('新建','New')}</span>
         </button>
         <div className="relative titlebar-nodrag flex items-center">
           <button
@@ -188,7 +314,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
             data-testid="btn-open-project"
             title={L('打开项目', 'Open Project')}
           >
-            <FolderOpen size={13} strokeWidth={1.5} /> {L('打开', 'Open')}
+            <FolderOpen size={13} strokeWidth={1.5}/><span className="titlebar-action-label">{L('打开','Open')}</span>
           </button>
           {recentProjects.length > 0 && onOpenRecent && (
             <button
@@ -254,7 +380,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           data-testid="btn-save-project"
           title={L('保存项目 (Ctrl+S)', 'Save Project (Ctrl+S)')}
         >
-          <Save size={13} strokeWidth={1.5} /> {L('保存', 'Save')}
+          <Save size={13} strokeWidth={1.5}/><span className="titlebar-action-label">{L('保存','Save')}</span>
         </button>
         <button
           className="titlebar-nodrag vt-btn inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] transition-colors"
@@ -264,7 +390,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           data-testid="btn-import-media"
           title={L('导入媒体 (Ctrl+I)', 'Import Media (Ctrl+I)')}
         >
-          <Plus size={13} strokeWidth={1.6} /> {L('导入', 'Import')}
+          <Plus size={13} strokeWidth={1.6}/><span className="titlebar-action-label">{L('导入','Import')}</span>
         </button>
         <div className="h-3.5 w-px mx-1" style={{ background: 'var(--stroke)' }} />
         <button
@@ -304,14 +430,6 @@ export const TitleBar: React.FC<TitleBarProps> = ({
             title={L('操作日志 / 批量撤回 / 回放录制', 'Action log, batch undo & replay recording')}
           >
             <History size={13} strokeWidth={1.5} />
-            {actionHistory.length > 0 && (
-              <span
-                className="mono-num text-[9px] px-1 rounded-full leading-[14px]"
-                style={{ background: 'var(--raised)', color: 'var(--text-dim)' }}
-              >
-                {actionHistory.length > 99 ? '99+' : actionHistory.length}
-              </span>
-            )}
             {replayCapture.active && (
               <span
                 className="w-1.5 h-1.5 rounded-full animate-pulse"
@@ -340,24 +458,63 @@ export const TitleBar: React.FC<TitleBarProps> = ({
         </div>
       </div>
 
-      <div
-        role="status"
-        aria-label={L('当前项目名称', 'Current Project Title')}
-        data-testid="project-title"
-        className="flex items-center justify-center gap-1.5 text-[12px] font-medium justify-self-center min-w-0 max-w-[260px]"
-        style={{ color: 'var(--text-dim)' }}
-      >
-        <span className="truncate">{title}</span>
-        {isDirty && (
-          <span
-            className="inline-block w-1.5 h-1.5 rounded-full shrink-0"
-            style={{ background: 'var(--text-faint)' }}
-            aria-label={L('未保存更改', 'Unsaved changes')}
-          />
+      <div className="flex items-center justify-center gap-2 justify-self-center min-w-0">
+        {onChangeWorkspaceMode && (
+          <div
+            role="tablist"
+            aria-label={L('工作区模式', 'Workspace Mode')}
+            className="titlebar-nodrag inline-flex items-center gap-0.5 p-0.5 rounded-lg shrink-0"
+            style={{ background: 'var(--bg)', border: '1px solid var(--stroke)' }}
+          >
+            {(
+              [
+                { id: 'home', label: L('主页', 'Home'), icon: <Home size={11} /> },
+                { id: 'edit', label: L('剪辑', 'Edit'), icon: null },
+                { id: 'agent', label: 'Agent', icon: <Sparkles size={11} /> },
+              ] as const
+            ).map((m) => {
+              const active = workspaceMode === m.id;
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  data-testid={`btn-mode-${m.id}`}
+                  onClick={() => onChangeWorkspaceMode(m.id)}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10.5px] font-semibold transition-colors"
+                  style={{
+                    background: active ? 'var(--raised)' : 'transparent',
+                    color: active ? 'var(--text)' : 'var(--text-dim)',
+                    border: active ? '1px solid var(--stroke)' : '1px solid transparent',
+                  }}
+                >
+                  {m.icon}
+                  <span>{m.label}</span>
+                </button>
+              );
+            })}
+          </div>
         )}
+        <div
+          role="status"
+          aria-label={L('当前项目名称', 'Current Project Title')}
+          data-testid="project-title"
+          className="titlebar-project-name flex items-center gap-1.5 text-[11.5px] font-medium min-w-0 max-w-[180px]"
+          style={{ color: 'var(--text-dim)' }}
+        >
+          <span className="truncate">{title}</span>
+          {isDirty && (
+            <span
+              className="inline-block w-1.5 h-1.5 rounded-full shrink-0"
+              style={{ background: 'var(--text-faint)' }}
+              aria-label={L('未保存更改', 'Unsaved changes')}
+            />
+          )}
+        </div>
       </div>
 
-      <div className="flex items-center gap-1.5 justify-self-end whitespace-nowrap shrink-0">
+      <div className="titlebar-secondary flex items-center gap-1 justify-self-end whitespace-nowrap shrink-0">
         {visibleExports && (
           <div className="relative titlebar-nodrag">
             <button
@@ -511,7 +668,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
             border: `1px solid ${magicOpen ? 'var(--accent)' : 'var(--stroke)'}`,
           }}
           onClick={onOpenMagic}
-          title={magicOpen ? L('收起 Magic 侧边面板', 'Collapse Magic Side Panel') : L('打开 Magic 侧边面板', 'Open Magic Side Panel')}
+          title={`${magicOpen ? L('收起 Magic 侧边面板', 'Collapse Magic Side Panel') : L('打开 Magic 侧边面板', 'Open Magic Side Panel')} · ${magicModeMeta.label}`}
         >
           {magicStatus ? (
             <>
@@ -521,20 +678,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           ) : (
             <>
               <Sparkles size={12} strokeWidth={1.6} style={{ color: magicOpen ? '#FFFFFF' : 'var(--accent)' }} />
-              <span>Magic</span>
-              <span
-                className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded-full text-[10px] font-medium"
-                style={{
-                  background: magicOpen ? 'rgba(255,255,255,0.18)' : 'var(--raised)',
-                  color: magicOpen ? '#FFFFFF' : 'var(--text-dim)',
-                }}
-              >
-                <span
-                  className="w-1.5 h-1.5 rounded-full shrink-0"
-                  style={{ background: magicOpen ? '#FFFFFF' : magicModeMeta.dot }}
-                />
-                <span className="min-w-[28px] text-center">{magicModeMeta.label}</span>
-              </span>
+              <span className="titlebar-action-label">Magic</span>
             </>
           )}
         </button>
@@ -554,43 +698,36 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           {L('导出', 'Export')}
         </button>
 
-        {onOpenCommandPalette && (
-          <button
-            className={btnClass}
-            style={{ color: 'var(--text-dim)' }}
-            onClick={onOpenCommandPalette}
-            aria-label={L('命令面板 (Ctrl+Shift+P)', 'Command Palette (Ctrl+Shift+P)')}
-            data-testid="btn-command-palette"
-            title={L('命令面板 (Ctrl+Shift+P)', 'Command Palette (Ctrl+Shift+P)')}
-          >
-            <Command size={13} strokeWidth={1.6} />
+        <div className="relative titlebar-nodrag" ref={utilitiesRef}>
+          <button type="button" onClick={() => setUtilitiesOpen((v) => !v)}
+                  aria-label={L('更多工具','More tools')} aria-expanded={utilitiesOpen}
+                  data-testid="btn-titlebar-more"
+                  className={btnClass} style={{color:'var(--text-dim)'}} title={L('更多工具','More tools')}>
+            <MoreHorizontal size={15}/>
           </button>
-        )}
-
-        <button
-          className="titlebar-nodrag vt-hover inline-flex items-center gap-1 px-2 py-1 rounded-full text-[10.5px] font-medium transition-colors"
-          style={{ background: 'var(--field)', color: 'var(--text-dim)', border: '1px solid var(--stroke)' }}
-          onClick={toggleLocale}
-          aria-label={L('切换界面语言 (当前中文)', 'Switch Language (Current EN)')}
-          data-testid="btn-locale"
-          title={L('Switch to English', '切换为中文')}
-        >
-          <Languages size={12} strokeWidth={1.6} />
-          <span>{locale === 'zh' ? '中文' : 'EN'}</span>
-        </button>
-
-        {onToggleLightDark && (
-          <button
-            className={btnClass}
-            style={{ color: 'var(--text-dim)' }}
-            onClick={onToggleLightDark}
-            aria-label={isLightTheme ? L('切换深色主题', 'Switch to Dark Theme') : L('切换浅色主题', 'Switch to Light Theme')}
-            data-testid="btn-theme"
-            title={isLightTheme ? L('切换深色主题', 'Switch to Dark Theme') : L('切换浅色主题', 'Switch to Light Theme')}
-          >
-            {isLightTheme ? <Moon size={13} strokeWidth={1.6} /> : <Sun size={13} strokeWidth={1.6} />}
-          </button>
-        )}
+          {utilitiesOpen && (
+            <div className="absolute right-0 top-8 z-50 w-52 rounded-lg p-1.5 shadow-xl"
+                 style={{background:'var(--sheet)', border:'1px solid var(--sheet-field-stroke)'}}>
+              {onOpenCommandPalette && (
+                <button type="button" onClick={() => {setUtilitiesOpen(false);onOpenCommandPalette();}}
+                        data-testid="btn-command-palette" className="w-full flex items-center gap-2 p-2 rounded text-left text-[12px] vt-hover">
+                  <Command size={13}/><span className="flex-1">{L('命令面板','Command palette')}</span><span className="mono-num text-[10px]" style={{color:'var(--text-dim)'}}>Ctrl+Shift+P</span>
+                </button>
+              )}
+              <button type="button" onClick={() => {setUtilitiesOpen(false);toggleLocale();}}
+                      data-testid="btn-locale" className="w-full flex items-center gap-2 p-2 rounded text-left text-[12px] vt-hover">
+                <Languages size={13}/>{L('切换语言 · English','Switch language · 中文')}
+              </button>
+              {onToggleLightDark && (
+                <button type="button" onClick={() => {setUtilitiesOpen(false);onToggleLightDark();}}
+                        data-testid="btn-theme" className="w-full flex items-center gap-2 p-2 rounded text-left text-[12px] vt-hover">
+                  {isLightTheme ? <Moon size={13}/> : <Sun size={13}/>}
+                  {isLightTheme ? L('深色主题','Dark theme') : L('浅色主题','Light theme')}
+                </button>
+              )}
+            </div>
+          )}
+        </div>
 
         {onOpenMarketplace && (
           <button
@@ -609,14 +746,11 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           className={btnClass}
           style={{ color: mcpRunning ? 'var(--text)' : 'var(--text-dim)' }}
           onClick={onOpenSettings}
-          aria-label={L('设置与 MCP', 'Settings & MCP')}
+          aria-label={L('设置','Settings')}
           data-testid="btn-settings"
-          title={L('设置与 MCP', 'Settings & MCP')}
+          title={L('设置','Settings')}
         >
           <Settings size={14} strokeWidth={1.5} />
-          {mcpRunning && (
-            <span className="inline-block w-1.5 h-1.5 rounded-full" style={{ background: '#30D158' }} />
-          )}
         </button>
 
         <div className="titlebar-nodrag flex items-center ml-1">

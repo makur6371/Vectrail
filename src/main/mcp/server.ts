@@ -1,4 +1,7 @@
 import http from 'node:http';
+import crypto from 'node:crypto';
+import os from 'node:os';
+import { isDraftToolAvailable } from './draftSafety';
 import fs from 'node:fs';
 import path from 'node:path';
 import { AddressInfo } from 'node:net';
@@ -7,6 +10,7 @@ import { getCacheDir } from '../engine/ffmpeg';
 import { getVectrailVersion } from '../version';
 import { ExternalMcpActivityEvent } from '../../shared/types';
 import { callMCPTool, MCP_INSTRUCTIONS, MCP_TOOL_DEFINITIONS } from './tools';
+import { isToolAvailable, pluginIdForTool } from './pluginToolGate';
 import { readMcpBatchFailure } from './batchOutcome';
 
 export const MCP_DEFAULT_PORT = 47920;
@@ -67,6 +71,18 @@ interface JsonRpcRequest {
   params?: Record<string, unknown>;
 }
 
+export interface McpDraftCapability {
+  readonly token: string;
+  /** Only this path goes into child configurations; never the token itself. */
+  readonly capabilityFile: string;
+}
+interface ScopedDraft extends McpDraftCapability {
+  store: ProjectStore;
+  inFlight: number;
+  authenticated: boolean;
+  onTool?: (name: string, args: Record<string, unknown>, store: ProjectStore, resultText: string, isError: boolean) => void;
+}
+
 export interface MCPClientInfo {
   id: string;
   name: string;
@@ -78,16 +94,8 @@ export class MCPServer {
   private store: ProjectStore;
   private onStatusChange?: () => void;
   private onExternalTool?: (ev: ExternalMcpActivityEvent) => void;
-  private magicDraft?: {
-    store: ProjectStore;
-    onTool?: (
-      name: string,
-      args: Record<string, unknown>,
-      draftStore: ProjectStore,
-      resultText: string,
-      isError: boolean
-    ) => void;
-  };
+  private magicDraft?: ScopedDraft;
+  private liveInFlight = 0;
   running = false;
   listeningPort?: number;
   problem?: string;
@@ -99,17 +107,34 @@ export class MCPServer {
     this.onStatusChange = onStatusChange;
   }
 
-  setMagicDraft(
-    draftStore?: ProjectStore,
-    onTool?: (
-      name: string,
-      args: Record<string, unknown>,
-      draftStore: ProjectStore,
-      resultText: string,
-      isError: boolean
-    ) => void
-  ): void {
-    this.magicDraft = draftStore ? { store: draftStore, onTool } : undefined;
+  setMagicDraft(draftStore: ProjectStore, onTool?: ScopedDraft['onTool']): McpDraftCapability {
+    if (!draftStore.isDraft) throw new Error('External Agent edits require an isolated draft store.');
+    if (this.magicDraft || this.liveInFlight > 0) throw new Error('Another MCP editing operation is active. Wait for it to finish.');
+    const token = crypto.randomBytes(32).toString('hex');
+    // The temporary directory is private on POSIX and under the current
+    // user's temp directory on Windows. The child only sees the file path.
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'vectrail-mcp-run-'));
+    const capabilityFile = path.join(directory, 'capability');
+    try {
+      fs.writeFileSync(capabilityFile, token, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+    } catch {
+      try { fs.rmdirSync(directory); } catch { /* best effort */ }
+      throw new Error('Could not prepare the private MCP editing capability.');
+    }
+    this.magicDraft = { token, capabilityFile, store: draftStore, onTool, inFlight: 0, authenticated: false };
+    return { token, capabilityFile };
+  }
+
+  /** Closing one exact scope cannot accidentally close a later editing turn. */
+  closeMagicDraft(token: string): { closed: boolean; inFlight: number; authenticated: boolean } {
+    const active = this.magicDraft;
+    if (!active || active.token !== token) return { closed: false, inFlight: 0, authenticated: false };
+    this.magicDraft = undefined;
+    try {
+      if (fs.existsSync(active.capabilityFile)) fs.unlinkSync(active.capabilityFile);
+      fs.rmdirSync(path.dirname(active.capabilityFile));
+    } catch { /* In-memory revocation is authoritative even if cleanup fails. */ }
+    return { closed: true, inFlight: active.inFlight, authenticated: active.authenticated };
   }
 
   setExternalToolListener(cb?: (ev: ExternalMcpActivityEvent) => void): void {
@@ -158,6 +183,7 @@ export class MCPServer {
   }
 
   stop(): void {
+    if (this.magicDraft) this.closeMagicDraft(this.magicDraft.token);
     if (!this.server) return;
     this.server.close();
     this.server = undefined;
@@ -183,7 +209,7 @@ export class MCPServer {
 
   private async handleHttp(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     res.setHeader('Access-Control-Allow-Origin', 'http://127.0.0.1');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Mcp-Session-Id, X-Vectrail-Client, X-Editroom-Client');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Mcp-Session-Id, X-Vectrail-Client, X-Editroom-Client, X-Vectrail-Draft-Token');
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
       res.end();
@@ -214,7 +240,11 @@ export class MCPServer {
 
     const rawHeader = req.headers['x-vectrail-client'] ?? req.headers['x-editroom-client'];
     const clientHeader = typeof rawHeader === 'string' && rawHeader.trim() ? rawHeader.trim() : '';
-    const response = await this.handleRpc(rpc, clientHeader);
+    const rawToken = req.headers['x-vectrail-draft-token'];
+    // A duplicated/empty malformed header must never become an ordinary
+    // tokenless call. Pass an invalid sentinel to the same fail-closed check.
+    const token = rawToken === undefined ? undefined : typeof rawToken === 'string' ? rawToken : '';
+    const response = await this.handleRpc(rpc, clientHeader, token);
     if (response === null) {
       res.writeHead(202);
       res.end();
@@ -224,10 +254,20 @@ export class MCPServer {
     res.end(JSON.stringify(response));
   }
 
-  async handleRpc(rpc: JsonRpcRequest, fallbackClient = ''): Promise<Record<string, unknown> | null> {
+  async handleRpc(rpc: JsonRpcRequest, fallbackClient = '', draftToken?: string): Promise<Record<string, unknown> | null> {
     const id = rpc.id ?? null;
     const method = rpc.method ?? '';
     const params = rpc.params ?? {};
+    const active = this.magicDraft;
+    const denied = (message: string) => ({ jsonrpc: '2.0', id, error: { code: -32001, message } });
+    // Revoked, wrong or malformed capabilities are rejected before any method
+    // can inspect/mutate a project. Never fall back to the ordinary live store.
+    if (draftToken !== undefined && (!active || !/^[0-9a-f]{64}$/.test(draftToken) ||
+        !crypto.timingSafeEqual(Buffer.from(draftToken), Buffer.from(active.token)))) {
+      return denied('The editing session capability is invalid or expired.');
+    }
+    const scopedDraft = draftToken === undefined ? undefined : active;
+    if (scopedDraft) scopedDraft.authenticated = true;
 
     if (method === 'notifications/initialized' || method.startsWith('notifications/')) {
       return null;
@@ -262,18 +302,35 @@ export class MCPServer {
       return {
         jsonrpc: '2.0',
         id,
-        result: { tools: MCP_TOOL_DEFINITIONS },
+        // Both plugin permission and the current transaction capability constrain the tool palette.
+        result: { tools: MCP_TOOL_DEFINITIONS.filter((tool) => isToolAvailable(tool.name) && (!scopedDraft || isDraftToolAvailable(tool.name))) },
       };
     }
 
     if (method === 'tools/call') {
+      if (active && !scopedDraft) return denied('An editing transaction is active. Ordinary MCP calls are paused until it ends.');
+      if (scopedDraft && scopedDraft.inFlight > 0) return denied('Another tool is executing in this editing transaction. Wait and retry.');
       const name = String(params.name ?? '');
       const args = (params.arguments as Record<string, unknown> | undefined) ?? {};
+      // Real enforcement: a disabled plugin's tool cannot be executed at all.
+      if (!isToolAvailable(name)) {
+        const owner = pluginIdForTool(name);
+        return {
+          jsonrpc: '2.0',
+          id,
+          error: {
+            code: -32601,
+            message: `The "${name}" tool is unavailable because the "${owner}" plugin is disabled. Enable it in the plugin center first.`,
+          },
+        };
+      }
       const clientName = fallbackClient || [...this.clients.values()].pop()?.name || 'Agent';
       this.clients.set(clientName, { id: clientName, name: clientName, lastSeen: Date.now() });
       this.onStatusChange?.();
+      const activeStore = scopedDraft?.store ?? this.store;
+      if (scopedDraft) scopedDraft.inFlight++;
+      else this.liveInFlight++;
       try {
-        const activeStore = this.magicDraft?.store ?? this.store;
         const content = await callMCPTool(name, args, activeStore, clientName);
         const resultText = content
           .filter((c): c is { type: 'text'; text: string } => c.type === 'text')
@@ -281,10 +338,11 @@ export class MCPServer {
           .join(' ')
           .replace(/\s+/g, ' ')
           .trim();
+        if (scopedDraft && this.magicDraft !== scopedDraft) return denied('The editing session has ended.');
         const batchFailure = readMcpBatchFailure(name, resultText);
         const isError = batchFailure !== null;
-        if (this.magicDraft) {
-          this.magicDraft.onTool?.(name, args, activeStore, batchFailure ?? resultText, isError);
+        if (scopedDraft) {
+          scopedDraft.onTool?.(name, args, activeStore, batchFailure ?? resultText, isError);
         } else {
           this.onExternalTool?.({
             id: `ext-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -298,8 +356,9 @@ export class MCPServer {
         return { jsonrpc: '2.0', id, result: { content, isError } };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        if (this.magicDraft) {
-          this.magicDraft.onTool?.(name, args, this.magicDraft.store, msg, true);
+        if (scopedDraft && this.magicDraft !== scopedDraft) return denied('The editing session has ended.');
+        if (scopedDraft) {
+          scopedDraft.onTool?.(name, args, scopedDraft.store, msg, true);
         } else {
           this.onExternalTool?.({
             id: `ext-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -315,6 +374,9 @@ export class MCPServer {
           id,
           result: { content: [{ type: 'text', text: msg }], isError: true },
         };
+      } finally {
+        if (scopedDraft) scopedDraft.inFlight--;
+        else this.liveInFlight--;
       }
     }
 

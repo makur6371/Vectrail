@@ -1,4 +1,6 @@
+import { assertDraftToolSafe } from './draftSafety';
 import { discoverEditingResources, getEditingResource, previewEditingResource, applyEditingResource } from './resourceTools';
+import { isPluginEnabled, pluginIdForTool } from './pluginToolGate';
 import { MAKUR_MATERIALS_AGENT_GUIDANCE } from '../../shared/makurMaterials';
 import { VIDEO_STYLE_AGENT_GUIDANCE } from '../../shared/videoStyleLibrary';
 import { openDesignCodeMotionSpec, normalizeOpenDesignClipSettings, openDesignPresets } from '../../shared/openDesignPresets';
@@ -103,6 +105,7 @@ import {
   extractFrameJpeg,
   extractWaveform,
   measureAudioLoudness,
+  resolveVectrailAppDataRoot,
 } from '../engine/ffmpeg';
 import { MediaImportService } from '../plugins/media-import/service';
 import { HighlightClipperService } from '../plugins/highlight-clipper/service';
@@ -1087,6 +1090,8 @@ function resolveMediaImportService(store: ProjectStore): MediaImportService {
 }
 
 function resolveHighlightClipperService(store: ProjectStore): HighlightClipperService {
+  // Registered renderer plugin owns the live store. A draft must never call it.
+  if (store.isDraft) return new HighlightClipperService(store);
   if (registeredHighlightClipperService) return registeredHighlightClipperService;
   const fallback = new HighlightClipperService(store);
   registeredHighlightClipperService = fallback;
@@ -1483,8 +1488,7 @@ const textOut = (text: string): MCPContentBlock[] => [{ type: 'text', text }];
 const jsonOut = (val: unknown): MCPContentBlock[] => textOut(JSON.stringify(val, null, 2));
 
 function userSkillsDir(): string {
-  const appData = process.env.APPDATA ?? path.join(os.homedir(), 'AppData', 'Roaming');
-  return path.join(appData, 'Vectrail', 'Skills');
+  return path.join(resolveVectrailAppDataRoot(), 'Skills');
 }
 
 function describeMcpAction(
@@ -1615,6 +1619,16 @@ export async function callMCPTool(
   store: ProjectStore,
   clientName = 'Agent'
 ): Promise<MCPContentBlock[]> {
+  assertDraftToolSafe(store, name, args);
+  // The single execution entry for every agent path (MCP over HTTP, the
+  // legacy cloud loop, run_mcp_batch recursion and the CLI/Pi adapters).
+  // A plugin that is switched off must not be callable at all.
+  const owner = pluginIdForTool(name);
+  if (owner && !isPluginEnabled(owner)) {
+    throw new Error(
+      `The "${name}" tool is unavailable because the "${owner}" plugin is disabled. Enable it in the plugin center first.`
+    );
+  }
   return runWithActionMeta(describeMcpAction(name, args, clientName), () =>
     executeMCPTool(name, args, store, clientName)
   );
@@ -3676,13 +3690,24 @@ async function executeMCPTool(
       if (boardRaw && !VALID_BOARD_STYLES.includes(boardRaw)) {
         throw new Error(`board_style must be one of ${VALID_BOARD_STYLES.join(', ')}.`);
       }
+      if (args.use_rembg && !isPluginEnabled('rembg-matting')) {
+        throw new Error(
+          'apply_template was asked to use rembg, but the "rembg-matting" plugin is disabled. Enable it in the plugin center first.'
+        );
+      }
       const res = await executeTemplateBlueprint(store, {
         templateId,
         targetSeconds: asNum(args.target_seconds),
         boardStyle: boardRaw,
         renderMotion: args.render_motion !== false,
         useRembg: Boolean(args.use_rembg),
-        rembgService: args.use_rembg ? resolveRembgMattingService(store) : undefined,
+        // apply_template can pull in the rembg service directly, so the
+        // plugin switch has to be honoured here too - not only on the
+        // rembg_* tools.
+        rembgService:
+          args.use_rembg && isPluginEnabled('rembg-matting')
+            ? resolveRembgMattingService(store)
+            : undefined,
         locale: args.locale === 'zh' ? 'zh' : 'en',
         recordHistory: true,
       });
@@ -4152,7 +4177,7 @@ async function executeMCPTool(
         removeFillers,
         removeRetakes,
         minGapSec,
-        preferCloud: true,
+        preferCloud: !store.isDraft,
       });
       let candidates = detected.candidates;
       let activeMode: string = detected.mode;
@@ -4297,6 +4322,7 @@ async function executeMCPTool(
         minDuration: asNum(args.min_duration),
         maxDuration: asNum(args.max_duration),
         maxClips: asNum(args.max_clips),
+        preferCloud: !store.isDraft,
       });
       let inserted: { insertedClips: number; timelineStart: number; timelineEnd: number } | undefined;
       if (args.apply_to_timeline && highlights.length) {

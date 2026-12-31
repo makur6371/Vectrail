@@ -1,6 +1,7 @@
 import type { PluginSummary } from '../../shared/djiTypes';
 import { getPluginEnabledState, setPluginEnabledState } from '../settings';
 import type { RegisteredPluginRecord, VectrailPlugin } from './types';
+import { setPluginEnabledResolver } from '../mcp/pluginToolGate';
 
 export class PluginManager {
   private readonly plugins = new Map<string, RegisteredPluginRecord>();
@@ -18,8 +19,13 @@ export class PluginManager {
         descriptionZh: plugin.descriptionZh,
         enabled,
         healthy: true,
+        recommended: plugin.recommended ?? false,
+        permissions: plugin.permissions ?? [],
       },
     });
+    // Keep the MCP tool gate in sync with the real plugin state, so a
+    // disabled plugin really loses its tools.
+    setPluginEnabledResolver((pluginId) => this.isEnabled(pluginId));
   }
 
   async initAll(): Promise<void> {

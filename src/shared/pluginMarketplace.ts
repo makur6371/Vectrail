@@ -54,6 +54,34 @@ export const MARKETPLACE_CATEGORIES: MarketplaceCategoryTab[] = [
 
 export const PLUGIN_MARKETPLACE_CATALOG: MarketplacePluginEntry[] = [
   {
+    id: 'agent-connector',
+    runtimePluginId: 'agent-connector',
+    category: 'workflow',
+    status: 'built_in',
+    version: '2.0.0',
+    author: 'Vectrail Official',
+    name: 'Agent Connector & Model Access',
+    nameZh: 'Agent 连接器与模型接入',
+    tagline: 'Discover local agents & real models, then edit with them',
+    taglineZh: '发现本机 Agent 与真实模型，并直接在 Vectrail 内剪辑',
+    description:
+      'Official technical plugin. Detects local agent runtimes (Codex, Claude, OpenCode, Pi, Antigravity, MiniMax, …), lists real model catalogs including the Magpie gateway, and bridges multi-turn runs into Vectrail. Disabled by default; enable to connect. No credentials are read or copied and no Plus inference is started.',
+    descriptionZh:
+      '官方技术插件。检测本机 Agent 运行时（Codex、Claude、OpenCode、Pi、Antigravity、MiniMax 等），列出真实模型目录（含 Magpie 网关），并把多轮运行桥接进 Vectrail。默认停用，启用后连接。不读取或复制任何凭据，不启动 Plus 推理。',
+    capabilities: [
+      'Runtime auto-discovery with honest installed / available / missing status',
+      'Real model catalog (per-agent, free-tier flagged) via Magpie read-only',
+      'Multi-turn editing bridge with approval / undo / save & project safety',
+    ],
+    capabilitiesZh: [
+      '运行时自动发现，如实区分已安装 / 可用 / 缺失',
+      '经 Magpie 只读获取真实模型目录（按 Agent、标注免费额度）',
+      '多轮剪辑桥接，含审批 / 撤销 / 保存与工程安全',
+    ],
+    tags: ['Codex', 'Claude', 'OpenCode', 'Magpie'],
+    actionType: 'roadmap',
+  },
+  {
     id: 'media-link-import',
     runtimePluginId: 'media-link-import',
     category: 'workflow',

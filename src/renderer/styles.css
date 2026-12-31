@@ -139,3 +139,71 @@ input[type="checkbox"] {
   accent-color: var(--accent);
   cursor: pointer;
 }
+
+
+/* At the 1080 px minimum window, preserve all core controls without
+   colliding with the workspace switcher or native window buttons. */
+.vectrail-titlebar .titlebar-primary button,
+.vectrail-titlebar .titlebar-secondary button { flex-shrink: 0; }
+@media (max-width: 1320px) {
+  .vectrail-titlebar .titlebar-action-label { display: none; }
+  .vectrail-titlebar .titlebar-primary > button,
+  .vectrail-titlebar .titlebar-primary > div > button,
+  .vectrail-titlebar .titlebar-secondary > button { padding-inline: 6px; }
+  .vectrail-titlebar .titlebar-project-name { max-width: 110px; }
+}
+@media (max-width: 1150px) {
+  .vectrail-titlebar .titlebar-brand { display: none; }
+  .vectrail-titlebar .titlebar-project-name { max-width: 80px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { scroll-behavior: auto !important; }
+}
+
+/* In split-view, let transport groups wrap instead of overlapping or hiding
+   playback controls. Uses the viewer's own width, not the window width. */
+.vectrail-viewer { container-type: inline-size; }
+@container (max-width: 580px) {
+  .viewer-transport { height: auto; min-height: 44px; padding: 4px 8px; flex-wrap: wrap; justify-content: center; gap: 2px 10px; }
+  .viewer-transport > div { flex-shrink: 0; }
+  .viewer-transport [data-testid="btn-viewer-guides"] span { display: none; }
+}
+@container (max-width: 310px) {
+  .viewer-transport > div { gap: 3px; }
+  .viewer-transport > div:last-child > div:first-child { width: 20px; }
+  .viewer-transport button { padding-inline: 3px; }
+}
+
+.vectrail-timeline, .vectrail-library { container-type: inline-size; }
+.timeline-toolbar button { white-space: nowrap; flex-shrink: 0; }
+.timeline-agent-state { min-width: 0; max-width: 150px; }
+@container (max-width: 1040px) {
+  .timeline-toolbar { height: auto; min-height: 36px; padding: 3px 7px; flex-wrap: wrap; gap: 2px 8px; }
+  .timeline-toolbar > div { min-width: 0; flex-wrap: nowrap; gap: 3px; }
+  .timeline-toolbar .timeline-tool-label { display: none; }
+  .timeline-toolbar button { padding-inline: 5px; }
+  .timeline-agent-state { max-width: 120px; }
+}
+@container (max-width: 240px) {
+  .library-toolbar { height: auto; min-height: 36px; flex-wrap: wrap; padding: 5px 7px; gap: 3px; }
+  .library-toolbar > div { flex-wrap: wrap; gap: 3px; }
+  .library-toolbar .library-tool-label { display: none; }
+}
+
+/* Focused Agent mode reserves the canvas for viewing. Transport is still
+   operable by hover or keyboard focus, without a persistent toolbar. */
+.agent-preview-card[data-immersive="true"] .vectrail-viewer { position: relative; }
+.agent-preview-card[data-immersive="true"] .viewer-transport {
+  position: absolute; bottom: 8px; left: 8px; right: 8px; z-index: 15;
+  border: 1px solid var(--stroke); border-radius: 12px;
+  opacity: 0; transition: opacity 120ms ease;
+}
+.agent-preview-card[data-immersive="true"] .viewer-transport:hover,
+.agent-preview-card[data-immersive="true"] .viewer-transport:focus-within { opacity: 1; }
+.agent-preview-card[data-immersive="true"] .viewer-resolution-label { display: none; }
+@media (hover: none) {
+  .agent-preview-card[data-immersive="true"] .viewer-transport { opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .agent-preview-card[data-immersive="true"] .viewer-transport { transition: none; }
+}

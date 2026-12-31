@@ -29,6 +29,7 @@ import {
 } from '../../shared/types';
 import { AppThemeName, THEMES } from '../../shared/themes';
 import type { MagicBackend } from '../../main/magic/agentConnect';
+import type { AgentProviderId, AgentProviderStatus } from '../../shared/agentTypes';
 import { MCPStatusInfo } from '../../preload';
 import { buildMcpSetupPrompt } from '../../shared/mcpPrompt';
 import { computeExportRenderSize, formatTimecode, projectDuration } from '../../shared/project';
@@ -40,7 +41,9 @@ import type { PluginSummary } from '../../shared/djiTypes';
 import type { EditorSnapshot } from '../../main/state';
 import { PreviewCompositor } from '../engine/compositor';
 import { useI18n } from '../i18n';
+import { DependencyCenterPanel } from './DependencyCenterPanel';
 import { TemplateStudio } from './TemplateStudio';
+import { ModelsProvidersPanel } from './ModelsProvidersPanel';
 
 const THEME_LABELS_ZH: Record<AppThemeName, string> = {
   dark: '深黑',
@@ -525,21 +528,6 @@ function formatClockTime(ts: number): string {
   return `${hh}:${mm}:${ss}`;
 }
 
-const MAGIC_AGENT_MODELS: Record<'claude' | 'codex', Array<{ id: string; label: string; labelZh?: string }>> = {
-  claude: [
-    { id: '', label: 'CLI Default', labelZh: 'CLI 默认' },
-    { id: 'claude-sonnet-4-6', label: 'Sonnet 4.6' },
-    { id: 'claude-opus-4-6', label: 'Opus 4.6' },
-    { id: 'claude-haiku-4-5', label: 'Haiku 4.5' },
-  ],
-  codex: [
-    { id: '', label: 'CLI Default', labelZh: 'CLI 默认' },
-    { id: 'gpt-5.4', label: 'GPT-5.4' },
-    { id: 'gpt-5.2', label: 'GPT-5.2' },
-    { id: 'gpt-5.3-codex', label: 'GPT-5.3 Codex' },
-  ],
-};
-
 const MAGIC_EFFORTS = [
   { id: '', label: 'Default', labelZh: '默认思考' },
   { id: 'low', label: 'Low', labelZh: '低' },
@@ -625,6 +613,7 @@ export const MagicPopover: React.FC<{
   const [mentionIndex, setMentionIndex] = useState(0);
   const [recordFilter, setRecordFilter] = useState<'all' | MagicBackend | 'external'>('all');
   const [expandedRunId, setExpandedRunId] = useState<string | null>(() => records[0]?.id ?? null);
+  const [cliDiscovery, setCliDiscovery] = useState<Partial<Record<'claude' | 'codex', AgentProviderStatus>>>({});
 
   useEffect(() => {
     void window.vectrail.getCloudAiConfig().then((cfg) => {
@@ -633,6 +622,15 @@ export const MagicPopover: React.FC<{
       setCloudModel(cfg.model || 'gpt-4o-mini');
     });
   }, []);
+
+  useEffect(() => {
+    if (backend !== 'claude' && backend !== 'codex') return;
+    if (cliDiscovery[backend]) return;
+    void window.vectrail
+      .agentDiscoverProvider(backend, false)
+      .then((st) => setCliDiscovery((prev) => ({ ...prev, [backend]: st })))
+      .catch(() => undefined);
+  }, [backend, cliDiscovery]);
 
   useEffect(() => {
     if (records[0]?.id && (isRunning || !expandedRunId)) {
@@ -1093,11 +1091,18 @@ export const MagicPopover: React.FC<{
                       style={{ background: 'var(--button)', color: 'var(--text)', border: '1px solid var(--stroke)' }}
                       title={L('模型', 'Model')}
                     >
-                      {MAGIC_AGENT_MODELS[backend].map((m) => (
-                        <option key={m.id || 'default'} value={m.id} style={{ background: 'var(--panel)', color: 'var(--text)' }}>
-                          {locale === 'zh' && m.labelZh ? m.labelZh : m.label}
-                        </option>
-                      ))}
+                      <option value="" style={{ background: 'var(--panel)', color: 'var(--text)' }}>
+                        {cliDiscovery[backend]?.currentModel
+                          ? `${L('CLI 默认', 'CLI Default')} (${cliDiscovery[backend]!.currentModel})`
+                          : L('CLI 默认模型', 'CLI Default')}
+                      </option>
+                      {(cliDiscovery[backend]?.models ?? [])
+                        .filter((m) => m.id)
+                        .map((m) => (
+                          <option key={m.id} value={m.id} style={{ background: 'var(--panel)', color: 'var(--text)' }}>
+                            {m.displayName}
+                          </option>
+                        ))}
                     </select>
                     <select
                       value={cliEffort}
@@ -1119,6 +1124,11 @@ export const MagicPopover: React.FC<{
                         </option>
                       ))}
                     </select>
+                    {cliDiscovery[backend]?.discoveryStatus === 'error' && cliDiscovery[backend]?.discoveryError && (
+                      <span className="text-[10px] text-red-400 truncate max-w-[180px]" title={cliDiscovery[backend]!.discoveryError}>
+                        {cliDiscovery[backend]!.discoveryError}
+                      </span>
+                    )}
                   </>
                 )}
               </div>
@@ -1501,6 +1511,53 @@ export const MagicNotePopover: React.FC<{
   );
 };
 
+type SettingsCategoryId =
+  | 'general'
+  | 'providers'
+  | 'audio'
+  | 'storage'
+  | 'dependencies'
+  | 'advanced'
+  | 'shortcuts'
+  | 'about';
+
+const SETTINGS_CATEGORIES: Array<{
+  id: SettingsCategoryId;
+  label: string;
+  labelZh: string;
+  desc: string;
+  descZh: string;
+}> = [
+  { id: 'general', label: 'General', labelZh: '通用', desc: 'Appearance, language, workspace', descZh: '外观、语言、工作区' },
+  { id: 'providers', label: 'Models & Providers', labelZh: '模型与提供商', desc: 'Local agents and API providers', descZh: '本机 Agent 与 API 供应商' },
+  { id: 'audio', label: 'Audio & Subtitles', labelZh: '音频与字幕', desc: 'ASR service and local models', descZh: 'ASR 服务与本地模型' },
+  { id: 'storage', label: 'Project & Storage', labelZh: '项目与存储', desc: 'Auto-save and recovery', descZh: '自动保存与恢复' },
+  { id: 'dependencies', label: 'Dependencies & Performance', labelZh: '依赖与性能', desc: 'FFmpeg, fonts and toolchain', descZh: 'FFmpeg、字体与工具链' },
+  { id: 'advanced', label: 'Advanced Connections', labelZh: '高级连接', desc: 'MCP and external agents', descZh: 'MCP 与外部 Agent' },
+  { id: 'shortcuts', label: 'Shortcuts', labelZh: '快捷键', desc: 'Keyboard operations', descZh: '键盘操作' },
+  { id: 'about', label: 'About & Updates', labelZh: '关于与更新', desc: 'Version and updates', descZh: '版本与更新' },
+];
+
+const SettingsGroup: React.FC<{
+  title: string;
+  hint?: string;
+  children: React.ReactNode;
+}> = ({ title, hint, children }) => (
+  <section className="space-y-2">
+    <div>
+      <div className="text-[11px] font-semibold tracking-[0.04em]" style={{ color: 'var(--text-dim)' }}>
+        {title}
+      </div>
+      {hint && (
+        <div className="text-[10.5px] mt-0.5 leading-relaxed" style={{ color: 'var(--text-faint)' }}>
+          {hint}
+        </div>
+      )}
+    </div>
+    {children}
+  </section>
+);
+
 export const SettingsModal: React.FC<{
   theme: AppThemeName;
   shortcutMap: Record<string, string>;
@@ -1508,36 +1565,55 @@ export const SettingsModal: React.FC<{
   onChangeMagicAnimated?: (enabled: boolean) => void;
   onPluginsChange?: (plugins: PluginSummary[]) => void;
   onOpenMarketplace?: () => void;
+  onUseAgentModel?: (provider: AgentProviderId, model: string, effort: string) => void;
   onUpdateShortcuts: (next: Record<string, string>) => void;
   onChangeTheme: (t: AppThemeName) => void;
   onFfmpegChange?: (status: FfmpegStatus) => void;
   onClose: () => void;
-}> = ({ theme, shortcutMap, magicAnimated = true, onChangeMagicAnimated, onPluginsChange, onOpenMarketplace, onUpdateShortcuts, onChangeTheme, onFfmpegChange, onClose }) => {
+}> = ({
+  theme,
+  shortcutMap,
+  magicAnimated = true,
+  onChangeMagicAnimated,
+  onOpenMarketplace,
+  onUseAgentModel,
+  onUpdateShortcuts,
+  onChangeTheme,
+  onFfmpegChange,
+  onClose,
+}) => {
   const { locale, setLocale, L } = useI18n();
-  const [tab, setTab] = useState<'general' | 'shortcuts'>('general');
+  const [category, setCategory] = useState<SettingsCategoryId>('general');
   const [mcp, setMcp] = useState<MCPStatusInfo | null>(null);
-  const [plugins, setPlugins] = useState<PluginSummary[]>([]);
   const [whisper, setWhisper] = useState<WhisperStatus | null>(null);
-  const [ffmpeg, setFfmpeg] = useState<FfmpegStatus | null>(null);
-  const [ffmpegBusy, setFfmpegBusy] = useState(false);
-  const [ffmpegMsg, setFfmpegMsg] = useState('');
-  const [cloudAi, setCloudAi] = useState<CloudAiConfig>({ baseUrl: 'https://api.openai.com/v1', apiKey: '', model: 'gpt-4o-mini' });
+  const [cloudAi, setCloudAi] = useState<CloudAiConfig>({
+    baseUrl: 'https://api.openai.com/v1',
+    apiKey: '',
+    model: 'gpt-4o-mini',
+  });
+  // Saving is only allowed once the real configuration has been loaded, so a
+  // stale default snapshot can never overwrite the user's stored values.
+  const [cloudLoaded, setCloudLoaded] = useState(false);
   const [cloudStatus, setCloudStatus] = useState('');
-  const [cloudBusy, setCloudBusy] = useState(false);
+  const [asrBusy, setAsrBusy] = useState(false);
+  const [asrExpanded, setAsrExpanded] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
   const [updateBusy, setUpdateBusy] = useState(false);
-  const [dlBusy, setDlBusy] = useState(false);
-  const [dlErr, setDlErr] = useState('');
   const [autoSave, setAutoSave] = useState(true);
   const [copiedPrompt, setCopiedPrompt] = useState(false);
   const [recordingId, setRecordingId] = useState<ShortcutActionId | null>(null);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
 
   useEffect(() => {
     void window.vectrail.getMcpStatus().then(setMcp);
-    void window.vectrail.listPlugins().then(setPlugins);
     void window.vectrail.getWhisperStatus().then(setWhisper);
-    void window.vectrail.getFfmpegStatus().then(setFfmpeg);
-    void window.vectrail.getCloudAiConfig().then(setCloudAi);
+    void window.vectrail
+      .getCloudAiConfig()
+      .then((cfg) => {
+        setCloudAi(cfg);
+        setCloudLoaded(true);
+      })
+      .catch(() => undefined);
     void window.vectrail.getAutoSave().then(setAutoSave);
   }, []);
 
@@ -1561,38 +1637,52 @@ export const SettingsModal: React.FC<{
   }, [recordingId, shortcutMap, onUpdateShortcuts]);
 
   const bindings = mergeShortcutBindings(shortcutMap);
+  const active = SETTINGS_CATEGORIES.find((c) => c.id === category)!;
+
+  const saveAsr = async () => {
+    if (!cloudLoaded) return;
+    setAsrBusy(true);
+    try {
+      // Only the ASR fields are written here. Sending the whole object would
+      // overwrite a model/key change made in Models & Providers with this
+      // panel's stale snapshot.
+      const saved = await window.vectrail.saveCloudAiConfig({
+        asrProvider: cloudAi.asrProvider,
+        asrModel: cloudAi.asrModel,
+        asrBaseUrl: cloudAi.asrBaseUrl,
+        asrApiKey: cloudAi.asrApiKey,
+      });
+      setCloudAi(saved);
+      setWhisper(await window.vectrail.getWhisperStatus());
+      setCloudStatus(L('已保存', 'Saved'));
+    } catch (err) {
+      setCloudStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAsrBusy(false);
+    }
+  };
+
+  const chipStyle = (selected: boolean) => ({
+    background: selected ? 'var(--raised)' : 'var(--sheet-field)',
+    color: selected ? 'var(--text)' : 'var(--text-dim)',
+    border: selected ? '1px solid var(--accent)' : '1px solid var(--sheet-field-stroke)',
+  });
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px]">
       <div
         role="dialog"
         aria-modal="true"
-        aria-label={L('设置与 MCP', 'Settings')}
+        aria-label={L('设置', 'Settings')}
         data-testid="settings-dialog"
-        className="w-[520px] max-h-[82vh] flex flex-col rounded-xl p-4 space-y-3 shadow-2xl"
+        className="w-[1040px] max-w-[96vw] h-[min(720px,90vh)] flex flex-col rounded-xl shadow-2xl overflow-hidden"
         style={{ background: 'var(--sheet)', border: '1px solid var(--sheet-field-stroke)' }}
       >
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <span className="text-[13px] font-semibold mr-2">{L('设置', 'Settings')}</span>
-            <div role="tablist" aria-label={L('设置分类', 'Settings Tabs')} className="flex items-center gap-1">
-              {(['general', 'shortcuts'] as const).map((t) => (
-                <button
-                  key={t}
-                  role="tab"
-                  aria-selected={tab === t}
-                  onClick={() => setTab(t)}
-                  className="vt-hover px-2.5 py-0.5 rounded text-[11px]"
-                  style={{
-                    background: tab === t ? 'var(--raised)' : 'transparent',
-                    color: tab === t ? 'var(--text)' : 'var(--text-dim)',
-                  }}
-                >
-                  {t === 'general' ? L('通用', 'General') : L('快捷键', 'Shortcuts')}
-                </button>
-              ))}
-            </div>
-          </div>
+        <div
+          className="flex items-center justify-between px-5 py-3 shrink-0"
+          style={{ borderBottom: '1px solid var(--stroke)' }}
+        >
+          <span className="text-[14px] font-semibold">{L('设置', 'Settings')}</span>
           <button
             onClick={onClose}
             aria-label={L('关闭设置窗口', 'Close Settings Dialog')}
@@ -1603,595 +1693,576 @@ export const SettingsModal: React.FC<{
           </button>
         </div>
 
-        {tab === 'general' ? (
-          <div className="space-y-4 overflow-y-auto pr-1">
-            <div>
-          <div className="text-[10px] font-semibold tracking-[0.08em] mb-2" style={{ color: 'var(--text-dim)' }}>
-            {L('外观主题', 'APPEARANCE')}
-          </div>
-          <div className="flex gap-2">
-            {(Object.keys(THEMES) as AppThemeName[]).map((name) => (
-              <button
-                key={name}
-                onClick={() => onChangeTheme(name)}
-                className="vt-btn flex-1 py-1.5 rounded text-[11px] capitalize"
-                style={{
-                  background: theme === name ? 'var(--accent)' : 'var(--sheet-field)',
-                  color: theme === name ? '#FFF' : 'var(--text)',
-                  border: theme === name ? '1px solid var(--accent)' : '1px solid var(--sheet-field-stroke)',
-                }}
-              >
-                {locale === 'zh' ? THEME_LABELS_ZH[name] : name}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div>
-          <div className="text-[10px] font-semibold tracking-[0.08em] mb-2" style={{ color: 'var(--text-dim)' }}>
-            {L('界面语言', 'INTERFACE LANGUAGE')}
-          </div>
-          <div className="flex gap-2">
-            {(
-              [
-                { id: 'zh', label: '简体中文' },
-                { id: 'en', label: 'English' },
-              ] as const
-            ).map((opt) => (
-              <button
-                key={opt.id}
-                onClick={() => setLocale(opt.id)}
-                className="vt-btn flex-1 py-1.5 rounded text-[11px] font-medium"
-                style={{
-                  background: locale === opt.id ? 'var(--accent)' : 'var(--sheet-field)',
-                  color: locale === opt.id ? '#FFF' : 'var(--text)',
-                  border: locale === opt.id ? '1px solid var(--accent)' : '1px solid var(--sheet-field-stroke)',
-                }}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div>
-          <div className="text-[10px] font-semibold tracking-[0.08em] mb-2" style={{ color: 'var(--text-dim)' }}>
-            {L('云端 AI（OpenAI 兼容接口）', 'CLOUD AI (OPENAI-COMPATIBLE API)')}
-          </div>
-          <div
-            className="p-2.5 rounded space-y-2"
-            style={{ background: 'var(--sheet-field)', border: '1px solid var(--sheet-field-stroke)' }}
+        <div className="flex flex-1 min-h-0">
+          <nav
+            aria-label={L('设置分类', 'Settings categories')}
+            data-testid="settings-nav"
+            className="w-[214px] shrink-0 overflow-y-auto py-3 pl-3 pr-2 space-y-0.5"
+            style={{ borderRight: '1px solid var(--stroke)' }}
           >
-            <div className="grid grid-cols-2 gap-2 text-[11px]">
-              <label>
-                {L('接口地址 (Base URL)', 'Base URL')}
-                <input
-                  value={cloudAi.baseUrl}
-                  onChange={(e) => setCloudAi({ ...cloudAi, baseUrl: e.target.value })}
-                  placeholder="https://api.openai.com/v1"
-                  className="mono-num mt-1 w-full px-2 py-1 rounded outline-none"
-                  style={{ background: 'var(--field)', border: '1px solid var(--stroke)', color: 'var(--text)' }}
-                />
-              </label>
-              <label>
-                {L('模型 (Model)', 'Model')}
-                <input
-                  value={cloudAi.model}
-                  onChange={(e) => setCloudAi({ ...cloudAi, model: e.target.value })}
-                  placeholder="gpt-4o-mini"
-                  className="mono-num mt-1 w-full px-2 py-1 rounded outline-none"
-                  style={{ background: 'var(--field)', border: '1px solid var(--stroke)', color: 'var(--text)' }}
-                />
-              </label>
-            </div>
-            <label className="block text-[11px]">
-              {L('API 密钥 (API Key)', 'API Key')}
-              <input
-                type="password"
-                value={cloudAi.apiKey}
-                onChange={(e) => setCloudAi({ ...cloudAi, apiKey: e.target.value })}
-                placeholder="sk-..."
-                className="mono-num mt-1 w-full px-2 py-1 rounded outline-none"
-                style={{ background: 'var(--field)', border: '1px solid var(--stroke)', color: 'var(--text)' }}
-              />
-            </label>
-            <div className="grid grid-cols-2 gap-2 text-[11px] pt-1">
-              <label>
-                {L('云端语音转录 (ASR Provider)', 'Cloud ASR Provider')}
-                <select
-                  value={cloudAi.asrProvider ?? 'openai'}
-                  onChange={(e) =>
-                    setCloudAi({
-                      ...cloudAi,
-                      asrProvider: e.target.value === 'elevenlabs' ? 'elevenlabs' : 'openai',
-                    })
-                  }
-                  className="mt-1 w-full px-2 py-1 rounded outline-none"
-                  style={{ background: 'var(--field)', border: '1px solid var(--stroke)', color: 'var(--text)' }}
-                >
-                  <option value="openai">{L('OpenAI 兼容 (Whisper / Groq / 硅基)', 'OpenAI-Compatible (Whisper / Groq)')}</option>
-                  <option value="elevenlabs">ElevenLabs Scribe</option>
-                </select>
-              </label>
-              <label>
-                {L('ASR 模型 (选填)', 'ASR Model (Optional)')}
-                <input
-                  value={cloudAi.asrModel ?? ''}
-                  onChange={(e) => setCloudAi({ ...cloudAi, asrModel: e.target.value })}
-                  placeholder={(cloudAi.asrProvider ?? 'openai') === 'elevenlabs' ? 'scribe_v1' : 'whisper-1'}
-                  className="mono-num mt-1 w-full px-2 py-1 rounded outline-none"
-                  style={{ background: 'var(--field)', border: '1px solid var(--stroke)', color: 'var(--text)' }}
-                />
-              </label>
-            </div>
-            <div className="grid grid-cols-2 gap-2 text-[11px]">
-              <label>
-                {L('独立 ASR 接口 (留空复用上方 URL)', 'ASR Base URL (Optional)')}
-                <input
-                  value={cloudAi.asrBaseUrl ?? ''}
-                  onChange={(e) => setCloudAi({ ...cloudAi, asrBaseUrl: e.target.value })}
-                  placeholder={(cloudAi.asrProvider ?? 'openai') === 'elevenlabs' ? 'https://api.elevenlabs.io' : L('留空复用 Base URL', 'Reuse Base URL')}
-                  className="mono-num mt-1 w-full px-2 py-1 rounded outline-none"
-                  style={{ background: 'var(--field)', border: '1px solid var(--stroke)', color: 'var(--text)' }}
-                />
-              </label>
-              <label>
-                {L('独立 ASR Key (留空复用上方 Key)', 'ASR API Key (Optional)')}
-                <input
-                  value={cloudAi.asrApiKey ?? ''}
-                  onChange={(e) => setCloudAi({ ...cloudAi, asrApiKey: e.target.value })}
-                  placeholder={L('留空复用 API Key', 'Reuse API Key')}
-                  className="mono-num mt-1 w-full px-2 py-1 rounded outline-none"
-                  style={{ background: 'var(--field)', border: '1px solid var(--stroke)', color: 'var(--text)' }}
-                />
-              </label>
-            </div>
-            <div className="flex items-center justify-between pt-0.5">
-              <span className="text-[10px]" style={{ color: 'var(--text-dim)' }}>
-                {cloudStatus || L('优先用于云端转录、智能去废话、高光拆条与魔法剪辑', 'Used for Cloud ASR, Smart Cut, Highlights & Magic')}
-              </span>
-              <div className="flex gap-1.5">
+            {SETTINGS_CATEGORIES.map((c) => {
+              const isActive = c.id === category;
+              return (
                 <button
-                  disabled={cloudBusy}
-                  onClick={async () => {
-                    setCloudBusy(true);
-                    setCloudStatus(L('测试中...', 'Testing...'));
-                    const saved = await window.vectrail.saveCloudAiConfig(cloudAi);
-                    setCloudAi(saved);
-                    const res = await window.vectrail.testCloudAiConnection(saved);
-                    setCloudStatus(res.message);
-                    void window.vectrail.getWhisperStatus().then(setWhisper);
-                    setCloudBusy(false);
+                  key={c.id}
+                  onClick={() => setCategory(c.id)}
+                  aria-current={isActive ? 'page' : undefined}
+                  data-testid={`settings-nav-${c.id}`}
+                  className="w-full text-left px-2.5 py-2 rounded-lg"
+                  style={{
+                    background: isActive ? 'var(--raised)' : 'transparent',
+                    borderLeft: isActive ? '2px solid var(--accent)' : '2px solid transparent',
                   }}
-                  className="vt-btn px-2.5 py-1 rounded text-[11px]"
-                  style={{ background: 'var(--button)', color: 'var(--text)' }}
                 >
-                  {L('测试', 'Test')}
+                  <div
+                    className="text-[12px] font-medium"
+                    style={{ color: isActive ? 'var(--text)' : 'var(--text-dim)' }}
+                  >
+                    {L(c.labelZh, c.label)}
+                  </div>
+                  <div className="text-[10px] leading-snug mt-0.5" style={{ color: 'var(--text-faint)' }}>
+                    {L(c.descZh, c.desc)}
+                  </div>
                 </button>
-                <button
-                  onClick={async () => {
-                    const saved = await window.vectrail.saveCloudAiConfig(cloudAi);
-                    setCloudAi(saved);
-                    void window.vectrail.getWhisperStatus().then(setWhisper);
-                    setCloudStatus(L('已保存', 'Saved'));
-                  }}
-                  className="px-2.5 py-1 rounded text-[11px] font-medium"
-                  style={{ background: 'var(--accent)', color: '#FFF' }}
-                >
-                  {L('保存', 'Save')}
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
+              );
+            })}
+          </nav>
 
-        <div>
-          <div className="flex items-center justify-between mb-2">
-            <span className="text-[10px] font-semibold tracking-[0.08em]" style={{ color: 'var(--text-dim)' }}>
-              {L('MCP 服务与 AI 智能体接入', 'MCP SERVER & AI AGENTS')}
-            </span>
-            {mcp && (
-              <label className="flex items-center gap-1.5 text-[11px]">
-                <input
-                  type="checkbox"
-                  checked={mcp.enabled}
-                  onChange={async (e) => setMcp(await window.vectrail.setMcpEnabled(e.target.checked))}
-                />
-                {L('启用', 'Enabled')}
-              </label>
-            )}
-          </div>
-          {mcp && (
+          <div className="flex-1 min-w-0 flex flex-col">
             <div
-              className="px-2.5 py-2 rounded mb-2 space-y-1"
-              style={{ background: 'var(--sheet-field)', color: 'var(--text-dim)', border: '1px solid var(--sheet-field-stroke)' }}
+              className="px-5 pt-4 pb-3 shrink-0"
+              style={{ borderBottom: '1px solid var(--stroke)' }}
             >
-              <div className="mono-num text-[11px] flex items-center justify-between gap-2">
-                <span className="truncate">{mcp.endpoint}</span>
-                <span className="shrink-0 font-semibold" style={{ color: mcp.running ? '#30D158' : 'var(--text-faint)' }}>
-                  {mcp.running ? L('监听中', 'LISTENING') : L('已关闭', 'OFF')}
-                </span>
-              </div>
-              {mcp.bridgePath && (
-                <div className="mono-num text-[10px] truncate" style={{ color: 'var(--text-faint)' }} title={mcp.bridgePath}>
-                  stdio: {mcp.bridgePath}
-                </div>
-              )}
-              {mcp.clients.length > 0 && (
-                <div className="text-[10px]" style={{ color: '#30D158' }}>
-                  {L('已连接客户端：', 'Active clients: ')}
-                  {mcp.clients.map((c) => c.name).join(' · ')}
-                </div>
-              )}
-            </div>
-          )}
-          <div
-            className="flex items-center justify-between gap-3 px-2.5 py-2.5 rounded"
-            style={{ background: 'var(--sheet-field)', border: '1px solid var(--sheet-field-stroke)' }}
-          >
-            <div className="min-w-0">
-              <div className="text-[11.5px] font-medium">
-                {L('一键复制 MCP 配置指令', 'Copy MCP Setup Prompt')}
-              </div>
-              <div className="text-[10px] leading-relaxed" style={{ color: 'var(--text-faint)' }}>
-                {L(
-                  '适用于 Claude Code、Codex、WorkBuddy、Cursor、Windsurf、Cherry Studio 等任意 Agent。复制后发送给目标 Agent，由它按自身格式自动完成配置，想配给谁就配给谁。',
-                  'Works with Claude Code, Codex, WorkBuddy, Cursor, Windsurf, Cherry Studio, or any custom Agent. Paste it to your Agent so it configures Vectrail MCP itself.'
-                )}
+              <div className="text-[15px] font-semibold">{L(active.labelZh, active.label)}</div>
+              <div className="text-[11px] mt-0.5" style={{ color: 'var(--text-faint)' }}>
+                {L(active.descZh, active.desc)}
               </div>
             </div>
-            <button
-              onClick={() => {
-                const text = buildMcpSetupPrompt({
-                  endpoint: mcp?.endpoint,
-                  bridgePath: mcp?.bridgePath,
-                  portFile: mcp?.portFile,
-                  stdioCommand: mcp?.stdioCommand,
-                  stdioArgs: mcp?.stdioArgs,
-                  stdioEnv: mcp?.stdioEnv,
-                });
-                void navigator.clipboard.writeText(text);
-                setCopiedPrompt(true);
-                setTimeout(() => setCopiedPrompt(false), 1600);
-              }}
-              className="vt-btn shrink-0 inline-flex items-center gap-1 px-3 py-1.5 rounded text-[11px] font-medium"
-              style={{ background: 'var(--button)', color: 'var(--text)' }}
-            >
-              {copiedPrompt ? <Check size={11} /> : <Copy size={11} />}
-              {copiedPrompt ? L('已复制指令', 'Copied') : L('复制配置指令', 'Copy Prompt')}
-            </button>
-          </div>
-        </div>
 
-            <div>
-              <div className="text-[10px] font-semibold tracking-[0.08em] mb-2" style={{ color: 'var(--text-dim)' }}>
-                {L('FFmpeg 媒体引擎', 'FFMPEG MEDIA ENGINE')}
-              </div>
-              <div
-                className="flex items-center justify-between gap-2 px-2.5 py-2 rounded"
-                style={{ background: 'var(--sheet-field)', border: '1px solid var(--sheet-field-stroke)' }}
-              >
-                <div className="min-w-0">
-                  <div className="text-[11px] font-medium">
-                    {ffmpeg?.available ? L('FFmpeg 与 FFprobe 已就绪', 'FFmpeg & FFprobe ready') : L('未检测到 FFmpeg', 'FFmpeg not detected')}
+            <div
+              data-testid="settings-content"
+              className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden px-5 py-4 space-y-6"
+            >
+              {category === 'general' && (
+                <SettingsGroup title={L('外观', 'Appearance')}>
+                  <div className="text-[11px] mb-2" style={{ color: 'var(--text-dim)' }}>
+                    {L('外观主题', 'Theme')}
                   </div>
-                  <div className="mono-num text-[10px] truncate" style={{ color: 'var(--text-faint)' }}>
-                    {ffmpeg?.available
-                      ? ffmpeg.version || ffmpeg.ffmpegPath
-                      : L('用于缩略图提取、MKV/MOV 代理、Whisper 字幕与 MP4 导出', 'Required for thumbnails, MKV/MOV proxies, Whisper, and MP4 export')}
+                  <div className="flex flex-wrap gap-2">
+                    {(Object.keys(THEMES) as AppThemeName[]).map((name) => {
+                      const selected = theme === name;
+                      return (
+                        <button
+                          key={name}
+                          onClick={() => onChangeTheme(name)}
+                          aria-pressed={selected}
+                          data-testid={`settings-theme-${name}`}
+                          className="vt-btn inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded text-[11px]"
+                          style={chipStyle(selected)}
+                        >
+                          {selected && <Check size={11} />}
+                          {locale === 'zh' ? THEME_LABELS_ZH[name] : name}
+                        </button>
+                      );
+                    })}
                   </div>
-                  {ffmpegMsg && (
-                    <div className="text-[10px] mt-0.5" style={{ color: ffmpeg?.available ? '#22A849' : '#DC2626' }}>
-                      {ffmpegMsg}
+                </SettingsGroup>
+              )}
+
+              {category === 'general' && (
+                <SettingsGroup title={L('语言', 'Language')}>
+                  <div className="flex flex-wrap gap-2">
+                    {(
+                      [
+                        { id: 'zh', label: '简体中文' },
+                        { id: 'en', label: 'English' },
+                      ] as const
+                    ).map((opt) => {
+                      const selected = locale === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          onClick={() => setLocale(opt.id)}
+                          aria-pressed={selected}
+                          data-testid={`settings-locale-${opt.id}`}
+                          className="vt-btn inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded text-[11px] font-medium"
+                          style={chipStyle(selected)}
+                        >
+                          {selected && <Check size={11} />}
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </SettingsGroup>
+              )}
+
+              {category === 'general' && (
+                <SettingsGroup title={L('工作区', 'Workspace')}>
+                  <label
+                    className="flex items-center justify-between px-2.5 py-2 rounded cursor-pointer"
+                    style={{ background: 'var(--sheet-field)', border: '1px solid var(--sheet-field-stroke)' }}
+                  >
+                    <div className="min-w-0 pr-3">
+                      <div className="text-[11.5px] font-medium">
+                        {L('显示 AI 动画与光标', 'Show AI animations & cursors')}
+                      </div>
+                      <div className="text-[10px]" style={{ color: 'var(--text-faint)' }}>
+                        {L(
+                          '扫描框、闪烁光点、幽灵预览与实时 AI 协作光标',
+                          'Scan brackets, shimmer dots, ghost previews, and live AI cursors'
+                        )}
+                      </div>
                     </div>
-                  )}
-                </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  {!ffmpeg?.available && ffmpeg?.canWinget && (
-                    <button
-                      disabled={ffmpegBusy}
-                      onClick={async () => {
-                        setFfmpegBusy(true);
-                        setFfmpegMsg(L('正在通过 WinGet 安装 Gyan.FFmpeg...', 'Installing Gyan.FFmpeg via WinGet...'));
-                        try {
-                          const res = await window.vectrail.installFfmpeg();
-                          setFfmpeg(res.status);
-                          onFfmpegChange?.(res.status);
-                          setFfmpegMsg(res.message);
-                          if (res.status.available) {
-                            setWhisper(await window.vectrail.getWhisperStatus());
-                          }
-                        } finally {
-                          setFfmpegBusy(false);
-                        }
+                    <input
+                      type="checkbox"
+                      checked={magicAnimated}
+                      onChange={async (e) => {
+                        const val = await window.vectrail.setMagicAnimated(e.target.checked);
+                        onChangeMagicAnimated?.(val);
                       }}
-                      className="px-2.5 py-1 rounded text-[11px] font-medium"
-                      style={{ background: 'var(--accent)', color: '#FFFFFF' }}
-                    >
-                      {ffmpegBusy ? L('安装中...', 'Installing...') : L('通过 WinGet 安装', 'Install via WinGet')}
-                    </button>
-                  )}
-                  {!ffmpeg?.available && (
-                    <button
-                      onClick={() => void window.vectrail.openExternalUrl('https://www.gyan.dev/ffmpeg/builds/')}
-                      className="vt-btn px-2 py-1 rounded text-[11px]"
-                      style={{ background: 'var(--button)', color: 'var(--text)' }}
-                    >
-                      {L('指南', 'Guide')}
-                    </button>
-                  )}
-                  <button
-                    disabled={ffmpegBusy}
-                    onClick={async () => {
-                      const st = await window.vectrail.getFfmpegStatus();
-                      setFfmpeg(st);
-                      onFfmpegChange?.(st);
-                      setWhisper(await window.vectrail.getWhisperStatus());
-                      setFfmpegMsg(st.available ? L('已验证可用。', 'Verified.') : L('仍未在 PATH 或 WinGet 中找到。', 'Still not found on PATH or WinGet.'));
-                    }}
-                    className="vt-btn px-2 py-1 rounded text-[11px]"
-                    style={{ background: 'var(--button)', color: 'var(--text)' }}
-                    title={L('重新检测 FFmpeg', 'Recheck FFmpeg')}
-                  >
-                    <RefreshCw size={11} />
-                  </button>
-                </div>
-              </div>
-            </div>
+                    />
+                  </label>
+                </SettingsGroup>
+              )}
 
-            <div>
-              <div className="text-[10px] font-semibold tracking-[0.08em] mb-2" style={{ color: 'var(--text-dim)' }}>
-                {L('Whisper 语音转写', 'WHISPER SPEECH TRANSCRIPTION')}
-              </div>
-              <div
-                className="flex items-center justify-between px-2.5 py-2 rounded"
-                style={{ background: 'var(--sheet-field)', border: '1px solid var(--sheet-field-stroke)' }}
-              >
-                <div>
-                  <div className="text-[11px] font-medium">
-                    {whisper?.cloudReady
-                      ? L(`云端 ASR 已就绪 (${whisper.cloudProvider === 'elevenlabs' ? 'ElevenLabs' : 'OpenAI 兼容'} · ${whisper.cloudModel || 'whisper-1'})`, `Cloud ASR Ready (${whisper.cloudModel || 'whisper-1'})`)
-                      : whisper?.modelName
-                      ? L(`本地兜底模型已就绪: ${whisper.modelName}`, `Local fallback ready: ${whisper.modelName}`)
-                      : L('未配置云端 ASR Key（也不必下本地模型，填好上方云端 Key 即可）', 'Configure Cloud AI / ASR Key above (or download local fallback)')}
-                  </div>
-                  <div className="mono-num text-[10px]" style={{ color: 'var(--text-faint)' }}>
-                    {whisper?.cloudReady
-                      ? L('转写优先走云端 API，不占本机算力', 'Transcriptions run via Cloud API first')
-                      : whisper?.supported
-                      ? L('本地 FFmpeg whisper.cpp 兜底可用', 'Local FFmpeg whisper.cpp fallback available')
-                      : L('建议优先在上方配置云端 ASR Key', 'Recommend configuring Cloud ASR Key above')}
-                  </div>
-                  {dlErr && <div className="text-[10px] text-red-400 mt-0.5">{dlErr}</div>}
-                </div>
-                <button
-                  disabled={dlBusy || !whisper?.supported}
-                  onClick={async () => {
-                    setDlBusy(true);
-                    setDlErr('');
-                    try {
-                      await window.vectrail.downloadWhisperModel('tiny');
-                      setWhisper(await window.vectrail.getWhisperStatus());
-                    } catch (err) {
-                      setDlErr(err instanceof Error ? err.message : String(err));
-                    } finally {
-                      setDlBusy(false);
-                    }
-                  }}
-                  className="vt-btn px-2.5 py-1 rounded text-[11px]"
-                  style={{ background: 'var(--button)', color: 'var(--text)' }}
-                >
-                  {dlBusy ? L('下载中...', 'Downloading...') : whisper?.modelPath ? L('已就绪', 'Ready') : L('下载 Tiny 模型 (75 MB)', 'Download Tiny (75 MB)')}
-                </button>
-              </div>
-            </div>
-
-            <div>
-              <div className="text-[10px] font-semibold tracking-[0.08em] mb-2" style={{ color: 'var(--text-dim)' }}>
-                {L('工程与更新', 'PROJECT & UPDATES')}
-              </div>
-              <label
-                className="flex items-center justify-between px-2.5 py-2 rounded mb-2 cursor-pointer"
-                style={{ background: 'var(--sheet-field)', border: '1px solid var(--sheet-field-stroke)' }}
-              >
-                <div>
-                  <div className="text-[11px] font-medium">{L('自动保存已保存的工程', 'Auto-save saved projects')}</div>
-                  <div className="text-[10px]" style={{ color: 'var(--text-faint)' }}>
-                    {L('自动将编辑写入已打开的 .vectrail 工程文件', 'Automatically writes edits to the opened .vectrail file')}
-                  </div>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={autoSave}
-                  onChange={async (e) => setAutoSave(await window.vectrail.setAutoSave(e.target.checked))}
+              {category === 'providers' && (
+                <ModelsProvidersPanel
+                  onOpenPluginCenter={onOpenMarketplace}
+                  onUseModel={onUseAgentModel}
                 />
-              </label>
-              <label
-                className="flex items-center justify-between px-2.5 py-2 rounded mb-2 cursor-pointer"
-                style={{ background: 'var(--sheet-field)', border: '1px solid var(--sheet-field-stroke)' }}
-              >
-                <div>
-                  <div className="text-[11px] font-medium">{L('显示 AI 动画与光标', 'Show AI animations & cursors')}</div>
-                  <div className="text-[10px]" style={{ color: 'var(--text-faint)' }}>
-                    {L('扫描框、闪烁光点、幽灵预览与实时 AI 协作光标', 'Scan brackets, shimmer dots, ghost previews, and live AI cursors')}
-                  </div>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={magicAnimated}
-                  onChange={async (e) => {
-                    const val = await window.vectrail.setMagicAnimated(e.target.checked);
-                    onChangeMagicAnimated?.(val);
-                  }}
-                />
-              </label>
-              <div
-                className="flex items-center justify-between px-2.5 py-2 rounded"
-                style={{ background: 'var(--sheet-field)', border: '1px solid var(--sheet-field-stroke)' }}
-              >
-                <div>
-                  <div className="text-[11px] font-medium">Vectrail v{__VECTRAIL_VERSION__} · Built by Makur</div>
-                  <div className="text-[10px]" style={{ color: 'var(--text-faint)' }}>
-                    {updateInfo
-                      ? updateInfo.error
-                        ? updateInfo.error
-                        : updateInfo.hasUpdate
-                        ? L(`发现新版本 v${updateInfo.latestVersion}`, `New version v${updateInfo.latestVersion} available`)
-                        : L(`已是最新版本 (v${updateInfo.currentVersion})`, `Up to date (v${updateInfo.currentVersion})`)
-                      : L('灵感源自 macOS 版 Editroom', 'Inspired by Editroom for macOS')}
-                  </div>
-                </div>
-                <div className="flex gap-1.5">
-                  {updateInfo?.hasUpdate && updateInfo.releaseUrl && (
-                    <button
-                      onClick={() => void window.vectrail.openExternalUrl(updateInfo.releaseUrl!)}
-                      className="px-2.5 py-1 rounded text-[11px] font-medium"
-                      style={{ background: 'var(--accent)', color: '#FFF' }}
-                    >
-                      {L('下载更新', 'Download')}
-                    </button>
-                  )}
-                  <button
-                    disabled={updateBusy}
-                    onClick={async () => {
-                      setUpdateBusy(true);
-                      setUpdateInfo(await window.vectrail.checkForUpdates());
-                      setUpdateBusy(false);
-                    }}
-                    className="vt-btn inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px]"
-                    style={{ background: 'var(--button)', color: 'var(--text)' }}
-                  >
-                    <RefreshCw size={11} className={updateBusy ? 'animate-spin' : ''} />
-                    {L('检查更新', 'Check')}
-                  </button>
-                </div>
-              </div>
+              )}
 
-              {plugins.length > 0 && (
-                <div className="pt-2">
-                  <div className="flex items-center justify-between mb-2">
-                    <div className="text-[10px] font-semibold tracking-[0.08em]" style={{ color: 'var(--text-dim)' }}>
-                      {L('扩展插件', 'PLUGINS')}
-                    </div>
-                    {onOpenMarketplace && (
-                      <button
-                        onClick={() => {
-                          onClose();
-                          onOpenMarketplace();
-                        }}
-                        className="vt-btn px-2 py-0.5 rounded text-[10px] font-medium"
-                        style={{ background: 'var(--button)', color: 'var(--accent)' }}
-                      >
-                        {L('打开插件市场', 'Open Marketplace')}
-                      </button>
+              {category === 'audio' && (
+                <>
+                  <SettingsGroup
+                    title={L('云端语音转录', 'Cloud speech transcription')}
+                    hint={L(
+                      '转写优先走云端 API，不占本机算力。',
+                      'Transcriptions run via the cloud API first.'
                     )}
+                  >
+                    <div className="grid grid-cols-2 gap-2 text-[11px]">
+                      <label>
+                        {L('ASR Provider', 'ASR Provider')}
+                        <select
+                          value={cloudAi.asrProvider ?? 'openai'}
+                          data-testid="settings-asr-provider"
+                          onChange={(e) =>
+                            setCloudAi({
+                              ...cloudAi,
+                              asrProvider: e.target.value === 'elevenlabs' ? 'elevenlabs' : 'openai',
+                            })
+                          }
+                          className="mt-1 w-full px-2 py-1 rounded outline-none"
+                          style={{ background: 'var(--field)', border: '1px solid var(--stroke)', color: 'var(--text)' }}
+                        >
+                          <option value="openai">
+                            {L('OpenAI 兼容 (Whisper / Groq / 硅基)', 'OpenAI-Compatible (Whisper / Groq)')}
+                          </option>
+                          <option value="elevenlabs">ElevenLabs Scribe</option>
+                        </select>
+                      </label>
+                      <label>
+                        {L('ASR 模型 (选填)', 'ASR Model (Optional)')}
+                        <input
+                          value={cloudAi.asrModel ?? ''}
+                          data-testid="settings-asr-model"
+                          onChange={(e) => setCloudAi({ ...cloudAi, asrModel: e.target.value })}
+                          placeholder={(cloudAi.asrProvider ?? 'openai') === 'elevenlabs' ? 'scribe_v1' : 'whisper-1'}
+                          className="mono-num mt-1 w-full px-2 py-1 rounded outline-none"
+                          style={{ background: 'var(--field)', border: '1px solid var(--stroke)', color: 'var(--text)' }}
+                        />
+                      </label>
+                    </div>
+                    <div className="flex items-center justify-between gap-3 pt-1">
+                      <span className="text-[10px]" style={{ color: 'var(--text-dim)' }}>
+                        {cloudStatus ||
+                          L(
+                            'ASR 复用「模型与提供商 · API 供应商」中的接口地址与密钥。',
+                            'ASR reuses the Base URL and key from Models & Providers.'
+                          )}
+                      </span>
+                      <button
+                        disabled={asrBusy || !cloudLoaded}
+                        onClick={() => void saveAsr()}
+                        data-testid="settings-asr-save"
+                        className="vt-btn px-2.5 py-1 rounded text-[11px] font-medium shrink-0"
+                        style={{ background: 'var(--button)', color: 'var(--text)' }}
+                      >
+                        {L('保存', 'Save')}
+                      </button>
+                    </div>
+                  </SettingsGroup>
+
+                  <SettingsGroup title={L('独立 ASR 覆盖（可选）', 'Independent ASR override (optional)')}>
+                    <button
+                      onClick={() => setAsrExpanded((v) => !v)}
+                      aria-expanded={asrExpanded}
+                      data-testid="settings-asr-override-toggle"
+                      className="vt-btn inline-flex items-center gap-1 text-[11px]"
+                      style={{ color: 'var(--text-dim)' }}
+                    >
+                      {asrExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                      {L('展开', 'Expand')}
+                    </button>
+                    {asrExpanded && (
+                      <div className="grid grid-cols-2 gap-2 text-[11px] mt-2">
+                        <label>
+                          {L('独立 ASR 接口 (留空复用)', 'ASR Base URL (optional)')}
+                          <input
+                            value={cloudAi.asrBaseUrl ?? ''}
+                            onChange={(e) => setCloudAi({ ...cloudAi, asrBaseUrl: e.target.value })}
+                            placeholder={L('留空复用 Base URL', 'Reuse Base URL')}
+                            className="mono-num mt-1 w-full px-2 py-1 rounded outline-none"
+                            style={{ background: 'var(--field)', border: '1px solid var(--stroke)', color: 'var(--text)' }}
+                          />
+                        </label>
+                        <label>
+                          {L('独立 ASR Key (留空复用)', 'ASR API Key (optional)')}
+                          <input
+                            type="password"
+                            value={cloudAi.asrApiKey ?? ''}
+                            onChange={(e) => setCloudAi({ ...cloudAi, asrApiKey: e.target.value })}
+                            placeholder={L('留空复用 API Key', 'Reuse API Key')}
+                            className="mono-num mt-1 w-full px-2 py-1 rounded outline-none"
+                            style={{ background: 'var(--field)', border: '1px solid var(--stroke)', color: 'var(--text)' }}
+                          />
+                        </label>
+                      </div>
+                    )}
+                  </SettingsGroup>
+
+                  <SettingsGroup title={L('本地模型状态', 'Local model status')}>
+                    <div
+                      className="px-2.5 py-2 rounded"
+                      style={{ background: 'var(--sheet-field)', border: '1px solid var(--sheet-field-stroke)' }}
+                    >
+                      <div className="text-[11.5px] font-medium">
+                        {whisper?.cloudReady
+                          ? L(
+                              `云端 ASR 已就绪 (${whisper.cloudProvider === 'elevenlabs' ? 'ElevenLabs' : 'OpenAI 兼容'} · ${whisper.cloudModel || 'whisper-1'})`,
+                              `Cloud ASR ready (${whisper.cloudModel || 'whisper-1'})`
+                            )
+                          : whisper?.modelName
+                          ? L(`本地兜底模型已就绪: ${whisper.modelName}`, `Local fallback ready: ${whisper.modelName}`)
+                          : L('未配置云端 ASR Key', 'No cloud ASR key configured')}
+                      </div>
+                      <div className="text-[10px] mt-0.5" style={{ color: 'var(--text-faint)' }}>
+                        {whisper?.supported
+                          ? L('本地 FFmpeg whisper.cpp 兜底可用', 'Local FFmpeg whisper.cpp fallback available')
+                          : L(
+                              '本地兜底模型需要带 whisper 滤镜的 FFmpeg，可在「依赖与性能」中查看与安装。',
+                              'The local fallback needs an FFmpeg build with the whisper filter - see Dependencies & Performance.'
+                            )}
+                      </div>
+                    </div>
+                  </SettingsGroup>
+                </>
+              )}
+
+              {category === 'storage' && (
+                <SettingsGroup title={L('自动保存与恢复', 'Auto-save & recovery')}>
+                  <label
+                    className="flex items-center justify-between px-2.5 py-2 rounded cursor-pointer"
+                    style={{ background: 'var(--sheet-field)', border: '1px solid var(--sheet-field-stroke)' }}
+                  >
+                    <div className="min-w-0 pr-3">
+                      <div className="text-[11.5px] font-medium">
+                        {L('自动保存已保存的工程', 'Auto-save saved projects')}
+                      </div>
+                      <div className="text-[10px]" style={{ color: 'var(--text-faint)' }}>
+                        {L(
+                          '自动将编辑写入已打开的 .vectrail 工程文件',
+                          'Automatically writes edits to the opened .vectrail file'
+                        )}
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={autoSave}
+                      data-testid="settings-autosave"
+                      onChange={async (e) => setAutoSave(await window.vectrail.setAutoSave(e.target.checked))}
+                    />
+                  </label>
+                  <div
+                    className="px-2.5 py-2 rounded"
+                    style={{ background: 'var(--sheet-field)', border: '1px solid var(--sheet-field-stroke)' }}
+                  >
+                    <div className="text-[11.5px] font-medium">{L('崩溃恢复快照', 'Crash recovery snapshot')}</div>
+                    <div className="text-[10px]" style={{ color: 'var(--text-faint)' }}>
+                      {L(
+                        '编辑过程中会写入恢复快照，异常退出后可在「打开工程」时恢复未保存的改动。',
+                        'A recovery snapshot is written while editing so unsaved changes can be restored.'
+                      )}
+                    </div>
                   </div>
-                  <div className="space-y-1.5">
-                    {plugins.map((plg) => (
-                      <label
-                        key={plg.id}
-                        className="flex items-center justify-between gap-3 px-2.5 py-2 rounded cursor-pointer"
+                </SettingsGroup>
+              )}
+
+              {category === 'dependencies' && (
+                <SettingsGroup
+                  title={L('依赖体检与安装', 'Dependency doctor & install')}
+                  hint={L(
+                    '统一体检 FFmpeg / FFprobe / Whisper / yt-dlp / Python / 字体 / 磁盘，并支持官方源、国内镜像与离线导入。',
+                    'One doctor for FFmpeg / FFprobe / Whisper / yt-dlp / Python / fonts / disk, with official, China-mirror and offline sources.'
+                  )}
+                >
+                  <DependencyCenterPanel
+                    onDoctorUpdated={() => {
+                      void window.vectrail.getFfmpegStatus().then((st) => {
+                        onFfmpegChange?.(st);
+                      });
+                      void window.vectrail.getWhisperStatus().then(setWhisper);
+                    }}
+                  />
+                </SettingsGroup>
+              )}
+
+              {category === 'advanced' && (
+                <SettingsGroup title={L('MCP 服务与 AI 智能体接入', 'MCP server & AI agents')}>
+                  <button
+                    onClick={() => setAdvancedOpen((v) => !v)}
+                    aria-expanded={advancedOpen}
+                    data-testid="settings-advanced-toggle"
+                    className="vt-btn inline-flex items-center gap-1 text-[11px]"
+                    style={{ color: 'var(--text-dim)' }}
+                  >
+                    {advancedOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                    {L('展开高级连接设置', 'Show advanced connections')}
+                  </button>
+                  {advancedOpen && (
+                    <div className="space-y-2 mt-2">
+                      {mcp && (
+                        <label className="flex items-center gap-1.5 text-[11px]">
+                          <input
+                            type="checkbox"
+                            checked={mcp.enabled}
+                            onChange={async (e) => setMcp(await window.vectrail.setMcpEnabled(e.target.checked))}
+                          />
+                          {L('启用 MCP 服务', 'Enable the MCP server')}
+                        </label>
+                      )}
+                      {mcp && (
+                        <div
+                          className="px-2.5 py-2 rounded space-y-1"
+                          style={{
+                            background: 'var(--sheet-field)',
+                            color: 'var(--text-dim)',
+                            border: '1px solid var(--sheet-field-stroke)',
+                          }}
+                        >
+                          <div className="mono-num text-[11px] flex items-center justify-between gap-2">
+                            <span className="truncate">{mcp.endpoint}</span>
+                            <span
+                              className="shrink-0 font-semibold"
+                              style={{ color: mcp.running ? '#30D158' : 'var(--text-faint)' }}
+                            >
+                              {mcp.running ? L('监听中', 'LISTENING') : L('已关闭', 'OFF')}
+                            </span>
+                          </div>
+                          {mcp.bridgePath && (
+                            <div
+                              className="mono-num text-[10px] truncate"
+                              style={{ color: 'var(--text-faint)' }}
+                              title={mcp.bridgePath}
+                            >
+                              stdio: {mcp.bridgePath}
+                            </div>
+                          )}
+                          {mcp.clients.length > 0 && (
+                            <div className="text-[10px]" style={{ color: '#30D158' }}>
+                              {L('已连接客户端：', 'Active clients: ')}
+                              {mcp.clients.map((c) => c.name).join(' · ')}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                      <div
+                        className="flex items-center justify-between gap-3 px-2.5 py-2.5 rounded"
                         style={{ background: 'var(--sheet-field)', border: '1px solid var(--sheet-field-stroke)' }}
                       >
                         <div className="min-w-0">
-                          <div className="flex items-center gap-2 text-[11px] font-medium">
-                            <span>{locale === 'zh' ? plg.nameZh : plg.name}</span>
-                            <span className="text-[9.5px] mono-num" style={{ color: 'var(--text-faint)' }}>
-                              v{plg.version}
-                            </span>
-                            {!plg.healthy && (
-                              <span className="text-[9.5px]" style={{ color: '#FF453A' }}>
-                                {plg.error || L('异常', 'Error')}
-                              </span>
+                          <div className="text-[11.5px] font-medium">
+                            {L('一键复制 MCP 配置指令', 'Copy MCP setup prompt')}
+                          </div>
+                          <div className="text-[10px] leading-relaxed" style={{ color: 'var(--text-faint)' }}>
+                            {L(
+                              '适用于 Claude Code、Codex、WorkBuddy、Cursor 等任意 Agent；由目标 Agent 按自身格式完成配置。',
+                              'Works with Claude Code, Codex, WorkBuddy, Cursor or any custom Agent.'
                             )}
                           </div>
-                          <div className="text-[10px]" style={{ color: 'var(--text-faint)' }}>
-                            {locale === 'zh' ? plg.descriptionZh : plg.description}
-                          </div>
                         </div>
-                        <input
-                          type="checkbox"
-                          checked={plg.enabled}
-                          onChange={async (e) => {
-                            const next = await window.vectrail.setPluginEnabled(plg.id, e.target.checked);
-                            setPlugins(next);
-                            onPluginsChange?.(next);
+                        <button
+                          onClick={() => {
+                            const text = buildMcpSetupPrompt({
+                              endpoint: mcp?.endpoint,
+                              bridgePath: mcp?.bridgePath,
+                              portFile: mcp?.portFile,
+                              stdioCommand: mcp?.stdioCommand,
+                              stdioArgs: mcp?.stdioArgs,
+                              stdioEnv: mcp?.stdioEnv,
+                            });
+                            void navigator.clipboard.writeText(text);
+                            setCopiedPrompt(true);
+                            setTimeout(() => setCopiedPrompt(false), 1600);
                           }}
-                        />
-                      </label>
+                          data-testid="settings-copy-mcp"
+                          className="vt-btn shrink-0 inline-flex items-center gap-1 px-3 py-1.5 rounded text-[11px] font-medium"
+                          style={{ background: 'var(--button)', color: 'var(--text)' }}
+                        >
+                          {copiedPrompt ? <Check size={11} /> : <Copy size={11} />}
+                          {copiedPrompt ? L('已复制', 'Copied') : L('复制', 'Copy')}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </SettingsGroup>
+              )}
+
+              {category === 'shortcuts' && (
+                <SettingsGroup title={L('键盘快捷键', 'Keyboard shortcuts')}>
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px]" style={{ color: 'var(--text-dim)' }}>
+                      {L('点击任意快捷键条目并按下新的组合键。', 'Click any binding and press a new key combination.')}
+                    </span>
+                    <button
+                      onClick={() => {
+                        const defaults: Record<string, string> = {};
+                        DEFAULT_SHORTCUTS.forEach((b) => (defaults[b.id] = b.combo));
+                        onUpdateShortcuts(defaults);
+                      }}
+                      className="vt-btn px-2.5 py-1 rounded text-[10.5px]"
+                      style={{ background: 'var(--button)', color: 'var(--text)' }}
+                    >
+                      {L('恢复默认', 'Reset Defaults')}
+                    </button>
+                  </div>
+                  <div className="space-y-1 mt-2">
+                    {bindings.map((b) => (
+                      <div
+                        key={b.id}
+                        className="flex items-center justify-between px-2.5 py-1.5 rounded"
+                        style={{ background: 'var(--sheet-field)', border: '1px solid var(--sheet-field-stroke)' }}
+                      >
+                        <span className="text-[11px]">{locale === 'zh' ? SHORTCUT_LABELS_ZH[b.id] : b.label}</span>
+                        <div className="flex items-center gap-1">
+                          <button
+                            onClick={() => setRecordingId(b.id)}
+                            className="mono-num px-2 py-0.5 rounded text-[10px]"
+                            style={{
+                              background: recordingId === b.id ? 'var(--raised)' : 'var(--button)',
+                              color: recordingId === b.id ? 'var(--text)' : b.combo ? 'var(--text)' : 'var(--text-faint)',
+                              border: recordingId === b.id ? '1px solid var(--accent)' : '1px solid transparent',
+                            }}
+                          >
+                            {recordingId === b.id ? L('请按键...', 'Press key...') : b.combo || L('未设置', 'None')}
+                          </button>
+                          {b.combo && (
+                            <button
+                              onClick={() => onUpdateShortcuts({ ...shortcutMap, [b.id]: '' })}
+                              className="p-1 rounded hover:opacity-80"
+                              style={{ color: 'var(--text-faint)' }}
+                              title={L('清除快捷键', 'Clear shortcut')}
+                            >
+                              <X size={11} />
+                            </button>
+                          )}
+                        </div>
+                      </div>
                     ))}
                   </div>
-                </div>
+                </SettingsGroup>
+              )}
+
+              {category === 'about' && (
+                <>
+                  <SettingsGroup title={L('版本', 'Version')}>
+                    <div
+                      className="flex items-center justify-between px-2.5 py-2 rounded"
+                      style={{ background: 'var(--sheet-field)', border: '1px solid var(--sheet-field-stroke)' }}
+                    >
+                      <div className="min-w-0">
+                        <div className="text-[11.5px] font-medium">
+                          Vectrail v{__VECTRAIL_VERSION__} · Built by Makur
+                        </div>
+                        <div className="text-[10px]" style={{ color: 'var(--text-faint)' }}>
+                          {updateInfo
+                            ? updateInfo.error
+                              ? updateInfo.error
+                              : updateInfo.hasUpdate
+                              ? L(
+                                  `发现新版本 v${updateInfo.latestVersion}`,
+                                  `New version v${updateInfo.latestVersion} available`
+                                )
+                              : L(`已是最新版本 (v${updateInfo.currentVersion})`, `Up to date (v${updateInfo.currentVersion})`)
+                            : L('灵感源自 macOS 版 Editroom', 'Inspired by Editroom for macOS')}
+                        </div>
+                      </div>
+                      <div className="flex gap-1.5 shrink-0">
+                        {updateInfo?.hasUpdate && updateInfo.releaseUrl && (
+                          <button
+                            onClick={() => void window.vectrail.openExternalUrl(updateInfo.releaseUrl!)}
+                            className="px-2.5 py-1 rounded text-[11px] font-medium"
+                            style={{ background: 'var(--button)', color: 'var(--text)' }}
+                          >
+                            {L('下载更新', 'Download')}
+                          </button>
+                        )}
+                        <button
+                          disabled={updateBusy}
+                          onClick={async () => {
+                            setUpdateBusy(true);
+                            setUpdateInfo(await window.vectrail.checkForUpdates());
+                            setUpdateBusy(false);
+                          }}
+                          data-testid="settings-check-update"
+                          className="vt-btn inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px]"
+                          style={{ background: 'var(--button)', color: 'var(--text)' }}
+                        >
+                          <RefreshCw size={11} className={updateBusy ? 'animate-spin' : ''} />
+                          {L('检查更新', 'Check')}
+                        </button>
+                      </div>
+                    </div>
+                  </SettingsGroup>
+
+                  <SettingsGroup title={L('插件', 'Plugins')}>
+                    <div
+                      className="flex items-center justify-between px-2.5 py-2 rounded"
+                      style={{ background: 'var(--sheet-field)', border: '1px solid var(--sheet-field-stroke)' }}
+                    >
+                      <div className="min-w-0 pr-3">
+                        <div className="text-[11.5px] font-medium">{L('插件中心', 'Plugin center')}</div>
+                        <div className="text-[10px]" style={{ color: 'var(--text-faint)' }}>
+                          {L(
+                            '在插件中心统一启用或停用扩展插件。',
+                            'Enable or disable extensions in the plugin center.'
+                          )}
+                        </div>
+                      </div>
+                      {onOpenMarketplace && (
+                        <button
+                          onClick={() => {
+                            onClose();
+                            onOpenMarketplace();
+                          }}
+                          data-testid="settings-open-plugin-center"
+                          className="vt-btn shrink-0 px-2.5 py-1 rounded text-[11px] font-medium"
+                          style={{ background: 'var(--button)', color: 'var(--text)' }}
+                        >
+                          {L('打开', 'Open')}
+                        </button>
+                      )}
+                    </div>
+                  </SettingsGroup>
+                </>
               )}
             </div>
           </div>
-        ) : (
-          <div className="flex-1 min-h-0 flex flex-col space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="text-[11px]" style={{ color: 'var(--text-dim)' }}>
-                {L('点击任意快捷键条目并按下新的组合键。', 'Click any binding and press a new key combination.')}
-              </span>
-              <button
-                onClick={() => {
-                  const defaults: Record<string, string> = {};
-                  DEFAULT_SHORTCUTS.forEach((b) => (defaults[b.id] = b.combo));
-                  onUpdateShortcuts(defaults);
-                }}
-                className="vt-btn px-2 py-0.5 rounded text-[10px]"
-                style={{ background: 'var(--button)', color: 'var(--chip)' }}
-              >
-                {L('恢复默认', 'Reset Defaults')}
-              </button>
-            </div>
-            <div className="flex-1 overflow-y-auto space-y-1 pr-1">
-              {bindings.map((b) => (
-                <div
-                  key={b.id}
-                  className="flex items-center justify-between px-2.5 py-1.5 rounded"
-                  style={{ background: 'var(--sheet-field)', border: '1px solid var(--sheet-field-stroke)' }}
-                >
-                  <span className="text-[11px]">{locale === 'zh' ? SHORTCUT_LABELS_ZH[b.id] : b.label}</span>
-                  <div className="flex items-center gap-1">
-                    <button
-                      onClick={() => setRecordingId(b.id)}
-                      className="mono-num px-2 py-0.5 rounded text-[10px]"
-                      style={{
-                        background: recordingId === b.id ? 'var(--accent)' : 'var(--button)',
-                        color: recordingId === b.id ? '#FFF' : b.combo ? 'var(--text)' : 'var(--text-faint)',
-                      }}
-                    >
-                      {recordingId === b.id ? L('请按键...', 'Press key...') : b.combo || L('未设置', 'None')}
-                    </button>
-                    {b.combo && (
-                      <button
-                        onClick={() => onUpdateShortcuts({ ...shortcutMap, [b.id]: '' })}
-                        className="p-1 rounded hover:opacity-80"
-                        style={{ color: 'var(--text-faint)' }}
-                        title={L('清除快捷键', 'Clear shortcut')}
-                      >
-                        <X size={11} />
-                      </button>
-                    )}
-                    {b.combo !== DEFAULT_SHORTCUTS.find((d) => d.id === b.id)?.combo && (
-                      <button
-                        onClick={() => {
-                          const defCombo = DEFAULT_SHORTCUTS.find((d) => d.id === b.id)?.combo ?? '';
-                          onUpdateShortcuts({ ...shortcutMap, [b.id]: defCombo });
-                        }}
-                        className="p-1 rounded hover:opacity-80"
-                        style={{ color: 'var(--text-dim)' }}
-                        title={L('恢复默认', 'Restore default')}
-                      >
-                        <RotateCcw size={10} />
-                      </button>
-                    )}
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
+        </div>
       </div>
     </div>
   );
 };
+

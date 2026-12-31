@@ -24,7 +24,7 @@ interface LibraryViewProps {
   sceneTags: Record<string, string[]>;
   transcripts: Record<string, Transcript>;
   fps: number;
-  width?: number;
+  width?: number | string;
   activeSourceId?: string;
   djiEnabled?: boolean;
   djiActiveDownloads?: number;
@@ -148,7 +148,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       aria-label={L('媒体库面板', 'Media Library')}
       data-testid="library-panel"
       data-magic-anchor="library"
-      className="flex flex-col h-full shrink-0 min-w-0 overflow-hidden"
+      className="vectrail-library flex flex-col h-full shrink-0 min-w-0 overflow-hidden"
       style={{ width, background: 'var(--panel)' }}
       onContextMenu={(e) => {
         if ((e.target as HTMLElement).closest('[data-magic-asset]')) return;
@@ -157,7 +157,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       }}
     >
       <div
-        className="flex items-center justify-between px-3 h-9 shrink-0"
+        className="library-toolbar flex items-center justify-between px-3 h-9 shrink-0"
         style={{ borderBottom: '1px solid var(--stroke)' }}
       >
         <span className="text-[10px] font-semibold tracking-[0.08em]" style={{ color: 'var(--text-dim)' }}>
@@ -197,7 +197,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               style={{ background: 'var(--button)', color: 'var(--text)' }}
               title={L('智能一键剪辑', 'Auto Edit Montage')}
             >
-              <Sparkles size={10} style={{ color: 'var(--accent)' }} /> {L('智能', 'Auto')}
+              <Sparkles size={10} style={{ color: 'var(--accent)' }} /> <span className="library-tool-label">{L('智能','Auto')}</span>
             </button>
           )}
           {onImportFolder && (
@@ -223,7 +223,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               title={L('从 DJI 相机无线导入', 'Wireless Import from DJI Camera')}
             >
               <Wifi size={11} strokeWidth={1.7} style={{ color: 'var(--accent)' }} />
-              <span>DJI</span>
+              <span className="library-tool-label">DJI</span>
               {djiActiveDownloads > 0 && (
                 <span
                   className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full animate-pulse"

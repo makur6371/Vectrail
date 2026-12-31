@@ -23,6 +23,7 @@ import {
   filterMarketplacePlugins,
 } from '../../shared/pluginMarketplace';
 import { useI18n } from '../i18n';
+import { PluginDetailPanel } from './PluginDetailPanel';
 
 const WISHLIST_STORAGE_KEY = 'vectrail.marketplace.wishlist.v1';
 
@@ -84,6 +85,7 @@ export const PluginMarketplaceModal: React.FC<PluginMarketplaceModalProps> = ({
   const [query, setQuery] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [wishlist, setWishlist] = useState<string[]>(loadWishlist);
+  const [selectedPluginId, setSelectedPluginId] = useState<string | null>(null);
 
   const runtimeMap = useMemo(() => {
     const map = new Map<string, PluginSummary>();
@@ -98,6 +100,39 @@ export const PluginMarketplaceModal: React.FC<PluginMarketplaceModalProps> = ({
 
   const installedCount = PLUGIN_MARKETPLACE_CATALOG.filter((p) => p.status !== 'coming_soon').length;
   const roadmapCount = PLUGIN_MARKETPLACE_CATALOG.filter((p) => p.status === 'coming_soon').length;
+
+  const selectedRuntime = useMemo(() => {
+    if (!selectedPluginId) return undefined;
+    const entry = PLUGIN_MARKETPLACE_CATALOG.find((e) => e.runtimePluginId === selectedPluginId);
+    if (!entry?.runtimePluginId) return undefined;
+    return runtimeMap.get(entry.runtimePluginId);
+  }, [selectedPluginId, runtimeMap]);
+
+  const selectedEntry = useMemo(
+    () => PLUGIN_MARKETPLACE_CATALOG.find((e) => e.runtimePluginId === selectedPluginId),
+    [selectedPluginId]
+  );
+
+  const openActionFor = (actionType: string | undefined) => {
+    switch (actionType) {
+      case 'open_dji':
+        return onOpenDjiImport;
+      case 'open_ios':
+        return onOpenIosImport;
+      case 'open_media':
+        return onOpenMediaImport;
+      case 'open_highlights':
+        return onOpenHighlights;
+      case 'open_dubbing':
+        return onOpenDubbing;
+      case 'open_rembg':
+        return onOpenRembg;
+      case 'open_templates':
+        return onOpenTemplates;
+      default:
+        return undefined;
+    }
+  };
 
   const toggleWishlist = (id: string) => {
     setWishlist((prev) => {
@@ -201,7 +236,8 @@ export const PluginMarketplaceModal: React.FC<PluginMarketplaceModalProps> = ({
           </div>
         </div>
 
-        <div className="flex-1 min-h-0 overflow-y-auto p-4">
+        <div className="flex-1 min-h-0 flex overflow-hidden">
+        <div className="flex-1 min-w-0 overflow-y-auto p-4">
           {filtered.length === 0 ? (
             <div
               className="flex flex-col items-center justify-center py-14 rounded-lg text-center"
@@ -224,10 +260,15 @@ export const PluginMarketplaceModal: React.FC<PluginMarketplaceModalProps> = ({
                 return (
                   <div
                     key={item.id}
+                    onClick={() => {
+                      if (item.runtimePluginId) setSelectedPluginId(item.runtimePluginId);
+                    }}
+                    data-testid={`plugin-card-${item.id}`}
                     className="flex flex-col justify-between gap-3 p-3.5 rounded-xl"
                     style={{
                       background: 'var(--sheet-field)',
                       border: `1px solid ${isComingSoon ? 'var(--stroke)' : 'var(--sheet-field-stroke)'}`,
+                      cursor: item.runtimePluginId ? 'pointer' : 'default',
                     }}
                   >
                     <div className="space-y-2">
@@ -435,6 +476,32 @@ export const PluginMarketplaceModal: React.FC<PluginMarketplaceModalProps> = ({
               })}
             </div>
           )}
+        </div>
+        {selectedRuntime && (
+          <aside
+            className="w-[320px] shrink-0 overflow-y-auto p-4 space-y-3"
+            style={{ borderLeft: '1px solid var(--stroke)' }}
+            data-testid="plugin-detail-panel"
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-semibold" style={{ color: 'var(--text-dim)' }}>
+                {L('插件详情与设置', 'Plugin details & settings')}
+              </span>
+              <button
+                onClick={() => setSelectedPluginId(null)}
+                className="vt-hover p-0.5 rounded"
+                style={{ color: 'var(--text-faint)' }}
+                aria-label={L('关闭详情', 'Close details')}
+              >
+                <X size={13} />
+              </button>
+            </div>
+            <PluginDetailPanel
+              plugin={selectedRuntime}
+              onOpenPlugin={openActionFor(selectedEntry?.actionType)}
+            />
+          </aside>
+        )}
         </div>
       </div>
     </div>

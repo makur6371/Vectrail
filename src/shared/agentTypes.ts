@@ -1,0 +1,233 @@
+import type { MagicStage, Project } from './types';
+
+/** A local CLI/runtime that can drive an editing agent loop. Kept separate from
+ *  the model provider that actually answers requests. */
+export type AgentRuntimeId =
+  | 'codex'
+  | 'claude'
+  | 'pi'
+  | 'workbuddy'
+  | 'minimax'
+  | 'cortex'
+  | 'antigravity'
+  | 'opencode';
+
+/** The selector surfaced in the UI: concrete runtimes plus the non-CLI built-ins. */
+export type AgentProviderId = AgentRuntimeId | 'cloud' | 'local';
+
+/** How Vectrail talks to a runtime process. */
+export type AgentRuntimeProtocol =
+  | 'codex-app-server'
+  | 'claude-stream-json'
+  | 'acp'
+  | 'pi-json'
+  | 'print-json'
+  | 'print-text'
+  | 'builtin';
+
+/** Honest availability ladder: missing binary < installed-but-unverified < usable. */
+export type AgentAvailability = 'available' | 'installed' | 'missing';
+
+export type WorkspaceMode = 'home' | 'edit' | 'agent';
+
+export interface AgentModelOption {
+  id: string;
+  displayName: string;
+  description?: string;
+  isDefault?: boolean;
+  supportedEfforts?: string[];
+  defaultEffort?: string;
+  source: 'discovered' | 'cli-config' | 'manual';
+}
+
+export interface AgentProviderStatus {
+  provider: AgentProviderId;
+  installed: boolean;
+  /**
+   * The resolved executable actually starts and identifies itself as this
+   * runtime. False means the binary exists but is not usable (a WindowsApps
+   * alias stub, or a different program that shares the command name).
+   */
+  invocable?: boolean;
+  /** The runtime has usable provider/auth configuration for this session. */
+  configured?: boolean;
+  /**
+   * Advisory warning that the resolved binary may be a different program that
+   * shares the command name (e.g. another `pi` on PATH). Surfaced so the UI
+   * can be honest without hiding a runtime that genuinely works.
+   */
+  identityWarning?: string;
+  binaryPath?: string;
+  version?: string;
+  loggedIn: boolean;
+  authSummary?: string;
+  currentModel?: string;
+  currentEffort?: string;
+  models: AgentModelOption[];
+  discoveryStatus: 'ready' | 'error';
+  discoveryError?: string;
+  checkedAt: number;
+  // --- v2.0 additive fields (backward compatible for older persisted statuses) ---
+  runtimeId?: AgentRuntimeId;
+  /** The model vendor this runtime routes to, clarifying runtime vs model provider. */
+  modelProvider?: string;
+  availability?: AgentAvailability;
+  modelSource?: AgentModelOption['source'] | 'none';
+  /** Whether sign-in status was actually probed (vs. simply unknown). */
+  authKnown?: boolean;
+  protocol?: AgentRuntimeProtocol;
+  /** True only when Vectrail ships a real multi-turn editing adapter for this runtime. */
+  turnSupported?: boolean;
+  installHint?: string;
+  docsUrl?: string;
+}
+
+export interface AgentAttachment {
+  kind: 'asset' | 'clip' | 'playhead' | 'range' | 'marker';
+  id?: string;
+  label: string;
+  detail?: string;
+}
+
+export interface AgentResultRef {
+  kind: 'clip' | 'asset' | 'time' | 'track';
+  id?: string;
+  label: string;
+  time?: number;
+  detail?: string;
+}
+
+export interface AgentApprovalItem {
+  requestId: string;
+  kind: 'command' | 'file_change' | 'user_input' | 'permission';
+  title: string;
+  detail?: string;
+  command?: string;
+  status: 'pending' | 'approved' | 'approved_session' | 'declined';
+}
+
+export interface AgentDraftSummary {
+  status: 'none' | 'previewing' | 'committed' | 'discarded';
+  runId?: string;
+  summary: string;
+  changedClips: number;
+  changedAssets: number;
+  durationSec?: number;
+}
+
+export type AgentSessionItem =
+  | {
+      id: string;
+      kind: 'user';
+      timestamp: number;
+      text: string;
+      attachments?: AgentAttachment[];
+    }
+  | {
+      id: string;
+      kind: 'progress';
+      timestamp: number;
+      stage: MagicStage;
+      statusText: string;
+      done?: boolean;
+    }
+  | {
+      id: string;
+      kind: 'assistant';
+      timestamp: number;
+      text: string;
+      reasoning?: string;
+      streaming?: boolean;
+    }
+  | {
+      id: string;
+      kind: 'tool';
+      timestamp: number;
+      toolName: string;
+      argsSummary?: string;
+      resultSummary?: string;
+      status: 'running' | 'done' | 'error';
+      durationMs?: number;
+      resultRefs?: AgentResultRef[];
+    }
+  | {
+      id: string;
+      kind: 'approval';
+      timestamp: number;
+      approval: AgentApprovalItem;
+    }
+  | {
+      id: string;
+      kind: 'draft';
+      timestamp: number;
+      draft: AgentDraftSummary;
+    }
+  | {
+      id: string;
+      kind: 'error';
+      timestamp: number;
+      message: string;
+    }
+  | {
+      id: string;
+      kind: 'cancelled';
+      timestamp: number;
+      message: string;
+    };
+
+export interface AgentSession {
+  id: string;
+  title: string;
+  provider: AgentProviderId;
+  externalSessionId?: string;
+  projectKey: string;
+  model?: string;
+  effort?: string;
+  reviewBeforeCommit?: boolean;
+  status: 'idle' | 'running' | 'waiting_approval' | 'error';
+  createdAt: number;
+  updatedAt: number;
+  activeRunId?: string;
+  items: AgentSessionItem[];
+  draft: AgentDraftSummary;
+}
+
+export interface AgentSessionEvent {
+  type: 'session_updated' | 'draft_preview' | 'provider_status';
+  session?: AgentSession;
+  draftProject?: Project;
+  focusAssetId?: string;
+  providerStatus?: AgentProviderStatus;
+}
+
+export interface AgentSendTurnInput {
+  sessionId?: string;
+  provider: AgentProviderId;
+  prompt: string;
+  selectedClipIds: string[];
+  attachments?: AgentAttachment[];
+  model?: string;
+  effort?: string;
+  reviewBeforeCommit?: boolean;
+  /**
+   * Explicit opt-in for the agent CLI's own auto-approve mode. Off by default
+   * because it bypasses the runtime's permission prompts; the user has to
+   * ask for it per turn.
+   */
+  autoApprove?: boolean;
+}
+
+export type AgentApprovalDecision = 'approved' | 'approved_session' | 'declined';
+
+export interface RecentProjectCard {
+  filePath: string;
+  title: string;
+  updatedAt: number;
+  width: number;
+  height: number;
+  fps: number;
+  duration: number;
+  clipCount: number;
+  assetCount: number;
+  exists: boolean;
+}

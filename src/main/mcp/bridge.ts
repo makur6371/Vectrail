@@ -9,8 +9,15 @@ const MCP_DEFAULT_PORT = 47920;
 function resolveRuntimeDir(): string {
   const override = process.env.VECTRAIL_CACHE_DIR ?? process.env.EDITROOM_CACHE_DIR;
   if (override) return path.join(override, 'Runtime');
-  const appData = process.env.APPDATA ?? path.join(os.homedir(), 'AppData', 'Roaming');
-  return path.join(appData, 'Vectrail', 'Runtime');
+  if (process.platform === 'win32') {
+    const appData = process.env.APPDATA ?? path.join(os.homedir(), 'AppData', 'Roaming');
+    return path.join(appData, 'Vectrail', 'Runtime');
+  }
+  if (process.platform === 'darwin') {
+    return path.join(os.homedir(), 'Library', 'Application Support', 'Vectrail', 'Runtime');
+  }
+  const xdgData = process.env.XDG_DATA_HOME?.trim() || path.join(os.homedir(), '.local', 'share');
+  return path.join(xdgData, 'Vectrail', 'Runtime');
 }
 
 function resolveActivePort(explicitPort?: number): number {
@@ -29,8 +36,23 @@ function resolveActivePort(explicitPort?: number): number {
   return MCP_DEFAULT_PORT;
 }
 
+function readDraftToken(): string | undefined {
+  const file = process.env.VECTRAIL_MCP_DRAFT_CAPABILITY_FILE;
+  if (file === undefined) return undefined;
+  // Stale or unreadable scoped configuration must never send a tokenless
+  // request. The file carries the secret, not CLI flags or global settings.
+  try {
+    const token = fs.readFileSync(file, 'utf8').trim();
+    if (!/^[0-9a-f]{64}$/.test(token)) throw new Error('invalid');
+    return token;
+  } catch {
+    throw new Error('The Vectrail editing session has ended or is unavailable.');
+  }
+}
+
 function forwardToServer(line: string, port: number): Promise<string | undefined> {
   return new Promise((resolve, reject) => {
+    const token = readDraftToken();
     const data = Buffer.from(line, 'utf8');
     const req = http.request(
       {
@@ -42,6 +64,7 @@ function forwardToServer(line: string, port: number): Promise<string | undefined
           'Content-Type': 'application/json',
           'Content-Length': data.byteLength,
           'X-Vectrail-Client': process.env.VECTRAIL_MCP_CLIENT || process.env.EDITROOM_MCP_CLIENT || 'Codex',
+          ...(token ? { 'X-Vectrail-Draft-Token': token } : {}),
         },
       },
       (res) => {
@@ -91,7 +114,9 @@ export function runStdioMcpBridge(port?: number): void {
             id,
             error: {
               code: -32000,
-              message: 'Vectrail is not running. Launch Vectrail and open a project first.',
+              message: process.env.VECTRAIL_MCP_DRAFT_CAPABILITY_FILE === undefined
+                ? 'Vectrail is not running. Launch Vectrail and open a project first.'
+                : 'The Vectrail editing session has ended or is unavailable.',
             },
           }) + '\n'
         );

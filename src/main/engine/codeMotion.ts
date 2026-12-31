@@ -14,6 +14,14 @@ import { buildThreePreloadJs, threeSceneHelperJs } from './threeRuntime';
 
 const execFileAsync = promisify(execFile);
 
+function cleanupTempDirSafe(dirPath: string): void {
+  try {
+    fs.rmSync(dirPath, { recursive: true, force: true, maxRetries: 12, retryDelay: 80 });
+  } catch {
+    // Best-effort cleanup: Windows Electron/Crashpad child handles can linger briefly after exit.
+  }
+}
+
 /**
  * Preload script for a Code Motion window.
  *
@@ -99,10 +107,13 @@ function buildElectronOffscreenLoopJs(config: CaptureConfig): string {
 const { app, BrowserWindow } = require('electron');
 const fs = require('fs');
 const path = require('path');
+app.setPath('userData', path.join(path.dirname(${JSON.stringify(config.framesDir)}), 'electron-user'));
 if (process.platform === 'win32') {
   app.commandLine.appendSwitch('no-sandbox');
   app.commandLine.appendSwitch('disable-gpu-sandbox');
   app.commandLine.appendSwitch('disable-features', 'RendererCodeIntegrity');
+} else if (process.platform === 'linux') {
+  app.disableHardwareAcceleration();
 }
 app.commandLine.appendSwitch('force-device-scale-factor', '1');
 app.whenReady().then(async () => {
@@ -342,6 +353,16 @@ function hashSceneInputs(spec: CodeMotionSpec, normalized: {
   return h.digest('hex').slice(0, 20);
 }
 
+// BrowserWindow offscreen still requires a platform backend. Linux without
+// DISPLAY/Wayland explicitly selects Chromium's native headless Ozone backend.
+// This does not disable the Linux process sandbox. Allow opt-in when CI's
+// DISPLAY variable is set but cannot be used.
+export function resolveCodeMotionWorkerArgs(runnerPath:string, platform:NodeJS.Platform=process.platform, env:NodeJS.ProcessEnv=process.env):string[] {
+  if(platform==='win32')return ['--no-sandbox','--disable-gpu-sandbox',runnerPath];
+  if(platform==='linux'&&(env.VECTRAIL_CODE_MOTION_HEADLESS==='1'||(!env.DISPLAY?.trim()&&!env.WAYLAND_DISPLAY?.trim())))return ['--ozone-platform=headless','--headless',runnerPath];
+  return [runnerPath];
+}
+
 async function runOffscreenCapture(config: CaptureConfig, timeoutMs: number): Promise<void> {
   let usedInProcess = false;
   if (process.versions.electron) {
@@ -361,7 +382,8 @@ async function runOffscreenCapture(config: CaptureConfig, timeoutMs: number): Pr
     fs.writeFileSync(runnerPath, buildElectronOffscreenLoopJs(config), 'utf8');
     const env = { ...process.env };
     delete env.ELECTRON_RUN_AS_NODE;
-    await execFileAsync(electronBin, [runnerPath], { windowsHide: true, timeout: timeoutMs, env });
+    const args = resolveCodeMotionWorkerArgs(runnerPath, process.platform, env);
+    await execFileAsync(electronBin, args, { windowsHide: true, timeout: timeoutMs, env });
   }
 }
 
@@ -487,7 +509,7 @@ export async function previewCodeMotionFrames(
       transparent,
     };
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    cleanupTempDirSafe(tmpDir);
   }
 }
 
@@ -609,6 +631,6 @@ export async function renderCodeMotionVideo(spec: CodeMotionSpec): Promise<Rende
     fs.copyFileSync(tmpOut, outPath);
     return { filePath: outPath, width, height, fps, duration, transparent, cached: false };
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    cleanupTempDirSafe(tmpDir);
   }
 }

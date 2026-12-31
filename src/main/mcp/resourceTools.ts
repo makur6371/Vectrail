@@ -134,10 +134,13 @@ function options(store:ProjectStore,args:Args,preview:boolean) {
 }
 // Render/import into a detached project without exposing a change or undo entry in the actual editor.
 // Disable auxiliary warmups in temporary projects: preview must not queue permanent media work.
-class ResourceDraft extends ProjectStore { override async warmAsset(_asset: MediaAsset):Promise<void>{} }
+class ResourceDraft extends ProjectStore {
+  constructor(){ super(true); }
+  override async warmAsset(_asset: MediaAsset):Promise<void>{}
+}
 function detached(store:ProjectStore,start:number){
   const draft=new ResourceDraft(); draft.project=cloneProject(store.project);
-  draft.playhead=start;draft.transcripts={...store.transcripts};
+  draft.playhead=start;draft.transcripts=structuredClone(store.transcripts);
   return draft;
 }
 function odSettings(p:ResourcePreset,v:ResourceValues):OpenDesignClipSettings{return {presetId:p.id,title:v.title,subtitle:v.subtitle,accentColor:v.primary,duration:v.duration,themeId:v.themeId,imageAssetId:v.assetId||undefined};}
@@ -182,15 +185,17 @@ export async function applyEditingResource(store:ProjectStore,args:Args,localeZh
   const {p,v,target,start,placement}=options(store,args,false);
   const original=store.project,identity=store.filePath,before=cloneProject(original),signature=JSON.stringify(original);
   const draft=detached(store,start);
-  const clipId=await run(draft,p,v,target?.id,localeZh);
-  const result=summarize(before,draft.project,p,v,placement,clipId);
-  if(store.project!==original||store.filePath!==identity||JSON.stringify(store.project)!==signature)fail('Project changed during resource preparation; retry');
-  if(result.project_changed){
-    store.replaceProject(draft.project,true,{role:'Motion',label:'Apply resource: '+p.titleEn,toolName:'apply_editing_resource'});
-    // Warm the actual newly inserted assets only after atomic commit; preview never queues them.
-    result.assets.forEach(a=>{const asset=store.project.assets.find(x=>x.id===a.asset_id);if(asset)void store.warmAsset(asset).catch(()=>{});});
-  }
-  return result;
+  try {
+    const clipId=await run(draft,p,v,target?.id,localeZh);
+    const result=summarize(before,draft.project,p,v,placement,clipId);
+    if(store.project!==original||store.filePath!==identity||JSON.stringify(store.project)!==signature)fail('Project changed during resource preparation; retry');
+    if(result.project_changed){
+      store.replaceProject(draft.project,true,{role:'Motion',label:'Apply resource: '+p.titleEn,toolName:'apply_editing_resource'});
+      // Warm the actual newly inserted assets only after atomic commit; preview never queues them.
+      result.assets.forEach(a=>{const asset=store.project.assets.find(x=>x.id===a.asset_id);if(asset)void store.warmAsset(asset).catch(()=>{});});
+    }
+    return result;
+  } finally { draft.dispose(); }
 }
 type Block = {type:'text';text:string}|{type:'image';data:string;mimeType:string};
 export async function previewEditingResource(store:ProjectStore,args:Args):Promise<Block[]>{
@@ -204,11 +209,13 @@ export async function previewEditingResource(store:ProjectStore,args:Args):Promi
   }
   if(p.category==='caption'&&!buildCaptionBlocks(store.project,store.transcripts).length)fail('Caption preview requires timeline captions');
   const draft=detached(store,start),before=cloneProject(draft.project);
-  const clipId=await run(draft,p,v,target?.id);
-  const result=summarize(before,draft.project,p,v,placement,clipId);
-  const clip=draft.project.clips.find(c=>c.id===clipId);
-  const time=previewTime??(p.category==='caption'?start:clip?clip.start+Math.min(clip.duration*.5,.5):start);
-  const img=await renderTimelineFrameJpeg(draft.project,time,draft.transcripts,640);
-  if(!img)fail('No rendered frame at preview_time; choose a visible timeline time');
-  return [{type:'image',data:img!.toString('base64'),mimeType:'image/jpeg'},text({ok:true,resource_id:p.id,preview_type:'actual-timeline-frame',preview_time:time,staged_clips:result.affected_clips.length,project_changed:false})];
+  try {
+    const clipId=await run(draft,p,v,target?.id);
+    const result=summarize(before,draft.project,p,v,placement,clipId);
+    const clip=draft.project.clips.find(c=>c.id===clipId);
+    const time=previewTime??(p.category==='caption'?start:clip?clip.start+Math.min(clip.duration*.5,.5):start);
+    const img=await renderTimelineFrameJpeg(draft.project,time,draft.transcripts,640);
+    if(!img)fail('No rendered frame at preview_time; choose a visible timeline time');
+    return [{type:'image',data:img!.toString('base64'),mimeType:'image/jpeg'},text({ok:true,resource_id:p.id,preview_type:'actual-timeline-frame',preview_time:time,staged_clips:result.affected_clips.length,project_changed:false})];
+  } finally { draft.dispose(); }
 }

@@ -14,6 +14,24 @@ import type {
   ReplayRequest,
   Transcript,
 } from '../shared/types';
+import type {
+  AgentApprovalDecision,
+  AgentProviderId,
+  AgentProviderStatus,
+  AgentSendTurnInput,
+  AgentSession,
+  AgentSessionEvent,
+  RecentProjectCard,
+} from '../shared/agentTypes';
+import type { AgentProviderMeta } from '../shared/agentRuntimes';
+import type { AgentModelCatalog, AgentModelTestResult } from '../main/magic/agentConnector';
+import type {
+  DependencyInstallProgress,
+  DependencyInstallResult,
+  DependencySourceId,
+  DependencySpeedResult,
+  DoctorReport,
+} from '../shared/dependencyTypes';
 import type { DjiPluginSettings, DjiPluginStateSnapshot, DjiUsbImportTask, DjiUsbVolume, PluginSummary } from '../shared/djiTypes';
 import type {
   MediaImportHealthReport,
@@ -22,7 +40,7 @@ import type {
   VideoImportMedia,
   VideoImportTask,
 } from '../shared/mediaImportTypes';
-import type { EditorSnapshot } from '../main/state';
+import type { EditorSnapshot, RecoverySnapshotInfo } from '../main/state';
 import type { WhisperStatus } from '../main/engine/analyzer';
 import type { ReplayCaptureResult } from '../main/engine/replayRecorder';
 import type { PreviewCodeMotionResult, RenderedCodeMotionResult } from '../main/engine/codeMotion';
@@ -89,10 +107,16 @@ export interface VectrailBridgeAPI {
   importPaths: (paths: string[]) => Promise<EditorSnapshot>;
   showInExplorer: (filePath: string) => Promise<void>;
   reloadAsset: (assetID: string) => Promise<EditorSnapshot>;
+  relinkAssetDialog: (assetID: string) => Promise<EditorSnapshot>;
+  relinkAsset: (assetID: string, nextPath: string) => Promise<EditorSnapshot>;
   deleteAsset: (assetID: string) => Promise<EditorSnapshot>;
+  getRecoveryInfo: () => Promise<RecoverySnapshotInfo | null>;
+  restoreRecovery: () => Promise<EditorSnapshot>;
+  discardRecovery: () => Promise<null>;
   openProjectDialog: () => Promise<EditorSnapshot>;
   openProjectPath: (filePath: string) => Promise<EditorSnapshot>;
   getRecentProjects: () => Promise<string[]>;
+  getRecentProjectCards: () => Promise<RecentProjectCard[]>;
   clearRecentProjects: () => Promise<string[]>;
   saveProjectDialog: (saveAs?: boolean) => Promise<EditorSnapshot>;
   newProject: () => Promise<EditorSnapshot>;
@@ -138,12 +162,35 @@ export interface VectrailBridgeAPI {
   onMcpActivity: (cb: (ev: ExternalMcpActivityEvent) => void) => () => void;
   getMagicAnimated: () => Promise<boolean>;
   setMagicAnimated: (enabled: boolean) => Promise<boolean>;
+  agentDiscoverProvider: (provider: AgentProviderId, forceRefresh?: boolean) => Promise<AgentProviderStatus>;
+  agentDiscoverAll: (forceRefresh?: boolean) => Promise<Record<AgentProviderId, AgentProviderStatus>>;
+  agentGetConnectorState: () => Promise<{ enabled: boolean; pluginId: string; providers: AgentProviderMeta[] }>;
+  agentGetModelCatalog: () => Promise<AgentModelCatalog>;
+  agentTestModel: (provider: AgentProviderId, model?: string, effort?: string) => Promise<AgentModelTestResult>;
+  agentListSessions: (projectOnly?: boolean) => Promise<AgentSession[]>;
+  agentGetSession: (sessionId: string) => Promise<AgentSession | undefined>;
+  agentCreateSession: (provider: AgentProviderId, model?: string, effort?: string) => Promise<AgentSession>;
+  agentDeleteSession: (sessionId: string) => Promise<boolean>;
+  agentSendTurn: (input: AgentSendTurnInput) => Promise<AgentSession>;
+  agentCancelRun: (sessionId?: string) => Promise<boolean>;
+  agentResolveApproval: (sessionId: string, requestId: string, decision: AgentApprovalDecision) => Promise<boolean>;
+  agentCommitDraft: (sessionId: string) => Promise<{ ok: boolean; message: string; snapshot: EditorSnapshot }>;
+  agentDiscardDraft: (sessionId: string) => Promise<{ ok: boolean; message: string; snapshot: EditorSnapshot }>;
+  onAgentEvent: (cb: (ev: AgentSessionEvent) => void) => () => void;
   autoEdit: () => Promise<void>;
   transcribeAsset: (assetID: string, language?: string) => Promise<Transcript>;
   getWhisperStatus: () => Promise<WhisperStatus>;
   downloadWhisperModel: (size?: 'tiny' | 'base') => Promise<string>;
   getFfmpegStatus: () => Promise<FfmpegStatus>;
   installFfmpeg: () => Promise<{ ok: boolean; message: string; status: FfmpegStatus }>;
+  depsDoctor: () => Promise<DoctorReport>;
+  depsProbeSpeed: () => Promise<DependencySpeedResult[]>;
+  depsInstall: (sourceId: DependencySourceId) => Promise<DependencyInstallResult>;
+  depsCancel: () => Promise<boolean>;
+  depsUseSystem: () => Promise<DoctorReport>;
+  depsImportOffline: (localPath?: string) => Promise<DependencyInstallResult | null>;
+  depsImportOfflineDir: () => Promise<DependencyInstallResult | null>;
+  onDepsProgress: (cb: (ev: DependencyInstallProgress) => void) => () => void;
   getShortcuts: () => Promise<Record<string, string>>;
   saveShortcuts: (map: Record<string, string>) => Promise<Record<string, string>>;
   getCloudAiConfig: () => Promise<CloudAiConfig>;
@@ -168,6 +215,10 @@ export interface VectrailBridgeAPI {
   rejectIosWifi:(sessionId:string)=>Promise<IosImportState>;
   stopIosWifi:()=>Promise<IosImportState>;
   importIosFiles:(ids:string[])=>Promise<IosImportState>;
+  startIosNekodrop: (inboxDir?: string) => Promise<IosImportState>;
+  scanIosNekodrop: () => Promise<IosImportState>;
+  stopIosNekodrop: () => Promise<IosImportState>;
+  pickIosNekodropDir: () => Promise<IosImportState>;
   getDjiState: () => Promise<DjiPluginStateSnapshot>;
   onDjiState: (cb: (snap: DjiPluginStateSnapshot) => void) => () => void;
   refreshDjiEnv: () => Promise<DjiPluginStateSnapshot>;
@@ -269,10 +320,16 @@ const api: VectrailBridgeAPI = {
   importPaths: (paths) => ipcRenderer.invoke('vectrail:import-paths', paths),
   showInExplorer: (filePath) => ipcRenderer.invoke('vectrail:show-in-explorer', filePath),
   reloadAsset: (assetID) => ipcRenderer.invoke('vectrail:reload-asset', assetID),
+  relinkAssetDialog: (assetID) => ipcRenderer.invoke('vectrail:relink-asset-dialog', assetID),
+  relinkAsset: (assetID, nextPath) => ipcRenderer.invoke('vectrail:relink-asset', assetID, nextPath),
   deleteAsset: (assetID) => ipcRenderer.invoke('vectrail:delete-asset', assetID),
+  getRecoveryInfo: () => ipcRenderer.invoke('vectrail:get-recovery-info'),
+  restoreRecovery: () => ipcRenderer.invoke('vectrail:restore-recovery'),
+  discardRecovery: () => ipcRenderer.invoke('vectrail:discard-recovery'),
   openProjectDialog: () => ipcRenderer.invoke('vectrail:open-dialog'),
   openProjectPath: (filePath) => ipcRenderer.invoke('vectrail:open-path', filePath),
   getRecentProjects: () => ipcRenderer.invoke('vectrail:get-recents'),
+  getRecentProjectCards: () => ipcRenderer.invoke('vectrail:get-recent-cards'),
   clearRecentProjects: () => ipcRenderer.invoke('vectrail:clear-recents'),
   saveProjectDialog: (saveAs = false) => ipcRenderer.invoke('vectrail:save-dialog', saveAs),
   newProject: () => ipcRenderer.invoke('vectrail:new-project'),
@@ -314,12 +371,54 @@ const api: VectrailBridgeAPI = {
   },
   getMagicAnimated: () => ipcRenderer.invoke('vectrail:get-magic-animated'),
   setMagicAnimated: (enabled) => ipcRenderer.invoke('vectrail:set-magic-animated', enabled),
+  agentDiscoverProvider: (provider, forceRefresh = false) =>
+    ipcRenderer.invoke('vectrail:agent-discover-provider', provider, forceRefresh),
+  agentDiscoverAll: (forceRefresh = false) =>
+    ipcRenderer.invoke('vectrail:agent-discover-all', forceRefresh),
+  agentGetConnectorState: () => ipcRenderer.invoke('vectrail:agent-get-connector-state'),
+  agentGetModelCatalog: () => ipcRenderer.invoke('vectrail:agent-get-model-catalog'),
+  agentTestModel: (provider, model, effort) => ipcRenderer.invoke('vectrail:agent-test-model', provider, model, effort),
+  agentListSessions: (projectOnly = false) =>
+    ipcRenderer.invoke('vectrail:agent-list-sessions', projectOnly),
+  agentGetSession: (sessionId) =>
+    ipcRenderer.invoke('vectrail:agent-get-session', sessionId),
+  agentCreateSession: (provider, model, effort) =>
+    ipcRenderer.invoke('vectrail:agent-create-session', provider, model, effort),
+  agentDeleteSession: (sessionId) =>
+    ipcRenderer.invoke('vectrail:agent-delete-session', sessionId),
+  agentSendTurn: (input) =>
+    ipcRenderer.invoke('vectrail:agent-send-turn', input),
+  agentCancelRun: (sessionId) =>
+    ipcRenderer.invoke('vectrail:agent-cancel-run', sessionId),
+  agentResolveApproval: (sessionId, requestId, decision) =>
+    ipcRenderer.invoke('vectrail:agent-resolve-approval', sessionId, requestId, decision),
+  agentCommitDraft: (sessionId) =>
+    ipcRenderer.invoke('vectrail:agent-commit-draft', sessionId),
+  agentDiscardDraft: (sessionId) =>
+    ipcRenderer.invoke('vectrail:agent-discard-draft', sessionId),
+  onAgentEvent: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, ev: AgentSessionEvent) => cb(ev);
+    ipcRenderer.on('vectrail:agent-event', listener);
+    return () => ipcRenderer.removeListener('vectrail:agent-event', listener);
+  },
   autoEdit: () => ipcRenderer.invoke('vectrail:auto-edit'),
   transcribeAsset: (assetID, language) => ipcRenderer.invoke('vectrail:transcribe-asset', assetID, language),
   getWhisperStatus: () => ipcRenderer.invoke('vectrail:whisper-status'),
   downloadWhisperModel: (size) => ipcRenderer.invoke('vectrail:download-whisper', size),
   getFfmpegStatus: () => ipcRenderer.invoke('vectrail:ffmpeg-status'),
   installFfmpeg: () => ipcRenderer.invoke('vectrail:install-ffmpeg'),
+  depsDoctor: () => ipcRenderer.invoke('vectrail:deps-doctor'),
+  depsProbeSpeed: () => ipcRenderer.invoke('vectrail:deps-probe-speed'),
+  depsInstall: (sourceId) => ipcRenderer.invoke('vectrail:deps-install', sourceId),
+  depsCancel: () => ipcRenderer.invoke('vectrail:deps-cancel'),
+  depsUseSystem: () => ipcRenderer.invoke('vectrail:deps-use-system'),
+  depsImportOffline: (localPath) => ipcRenderer.invoke('vectrail:deps-import-offline', localPath),
+  depsImportOfflineDir: () => ipcRenderer.invoke('vectrail:deps-import-offline-dir'),
+  onDepsProgress: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, ev: DependencyInstallProgress) => cb(ev);
+    ipcRenderer.on('vectrail:deps-progress', listener);
+    return () => ipcRenderer.removeListener('vectrail:deps-progress', listener);
+  },
   getShortcuts: () => ipcRenderer.invoke('vectrail:get-shortcuts'),
   saveShortcuts: (map) => ipcRenderer.invoke('vectrail:save-shortcuts', map),
   getCloudAiConfig: () => ipcRenderer.invoke('vectrail:get-cloud-ai'),
@@ -344,6 +443,10 @@ const api: VectrailBridgeAPI = {
   rejectIosWifi:(sessionId)=>ipcRenderer.invoke('vectrail:ios-reject',sessionId),
   stopIosWifi:()=>ipcRenderer.invoke('vectrail:ios-stop-wifi'),
   importIosFiles:(ids)=>ipcRenderer.invoke('vectrail:ios-import',ids),
+  startIosNekodrop: (inboxDir) => ipcRenderer.invoke('vectrail:ios-start-nekodrop', inboxDir),
+  scanIosNekodrop: () => ipcRenderer.invoke('vectrail:ios-scan-nekodrop'),
+  stopIosNekodrop: () => ipcRenderer.invoke('vectrail:ios-stop-nekodrop'),
+  pickIosNekodropDir: () => ipcRenderer.invoke('vectrail:ios-pick-nekodrop-dir'),
   getDjiState: () => ipcRenderer.invoke('vectrail:dji-get-state'),
   onDjiState: (cb) => {
     const listener = (_e: Electron.IpcRendererEvent, snap: DjiPluginStateSnapshot) => cb(snap);

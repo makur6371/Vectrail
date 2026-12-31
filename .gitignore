@@ -8,6 +8,8 @@ resources/ffmpeg/yt-dlp.exe
 coverage/
 *.tsbuildinfo
 *.log
+# Acceptance evidence logs are deliverables, not runtime logs.
+!docs/acceptance/*.log
 .env
 .env.*
 .DS_Store
@@ -16,7 +18,13 @@ __pycache__/
 *.pyc
 plugins/media-import/dtk/**/__pycache__/
 .tmp_promo_*/
+.tmp-e2e/
+.tmp-test-profile/
 
 # Local test packages and generated motion runtime
 release-local/
 resources/motion/three.iife.js
+resources/native-agent/
+
+# Local verification artifacts and evidence
+qa-cache/

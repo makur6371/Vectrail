@@ -1,0 +1,94 @@
+name: macOS v2 candidate acceptance
+on:
+  push:
+    branches: [qa/v20-macos-20261231]
+permissions:
+  contents: read
+concurrency:
+  group: macos-v20-qa
+  cancel-in-progress: true
+jobs:
+  acceptance:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            arch: x64
+            machine: x86_64
+          - runner: macos-15
+            arch: arm64
+            machine: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      VECTRAIL_CACHE_DIR: ${{ github.workspace }}/qa-cache/desktop-qa-cache2
+      VECTRAIL_CDP_PORT: '47786'
+      VECTRAIL_MCP_PORT: '47886'
+      VECTRAIL_SKIP_CLOSE_PROMPT: '1'
+      VECTRAIL_DISABLE_A11Y: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.15.0
+          architecture: ${{ matrix.arch }}
+      - name: Check native architecture
+        run: |
+          sw_vers
+          test "$(uname -m)" = '${{ matrix.machine }}'
+          test "$(node -p process.arch)" = '${{ matrix.arch }}'
+          node --version
+          mkdir -p qa-cache
+      - name: FFmpeg with drawtext
+        run: |
+          command -v ffmpeg || brew install ffmpeg
+          if ! ffmpeg -hide_banner -filters 2>/dev/null | grep -q drawtext; then
+            brew install ffmpeg-full
+            echo "$(brew --prefix ffmpeg-full)/bin" >> "$GITHUB_PATH"
+            export PATH="$(brew --prefix ffmpeg-full)/bin:$PATH"
+          fi
+          ffmpeg -version | head -3
+          ffmpeg -hide_banner -filters 2>/dev/null | grep drawtext
+          ffmpeg -v error -f lavfi -i testsrc2=size=640x360:rate=24 -f lavfi -i sine=frequency=440:sample_rate=48000 -t 3 -c:v libx264 -pix_fmt yuv420p -c:a aac qa-cache/source.mp4
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - name: Native tests (no external model)
+        run: npx vitest run --no-file-parallelism tests/cli-daemon.test.ts tests/v20-native-agent.test.ts tests/v20-draft-safety.test.ts tests/v20-mcp-draft-capability.test.ts tests/v20-plugin-gate-server.test.ts tests/v20-plugin-permissions.test.ts tests/v20-cloud-ai-merge.test.ts tests/core-safety-p0-p1.test.ts tests/v14-desktop-safety-and-deps.test.ts tests/dependency-and-nekodrop.test.ts
+      - name: Real CLI
+        if: '!cancelled()'
+        run: node scripts/qa-macos-cli.mjs
+      - name: Package native macOS app
+        if: '!cancelled()'
+        run: |
+          npx electron-builder --mac --dir --${{ matrix.arch }} --publish never --config.mac.identity=null
+          app="$(find release -name Vectrail.app -type d -print -quit)"
+          test -n "$app"
+          echo "VECTRAIL_QA_APP=$app" >> "$GITHUB_ENV"
+          file "$app/Contents/MacOS/Vectrail" "$app/Contents/Resources/native-agent/node"
+          env PATH=/nonexistent "$app/Contents/Resources/native-agent/node" --version
+          du -sh "$app"
+      - name: Real packaged Desktop and native Pi worker
+        if: '!cancelled() && env.VECTRAIL_QA_APP != null'
+        run: node scripts/qa-macos-desktop.mjs
+      - name: Restart settings and plugin persistence
+        if: '!cancelled() && env.VECTRAIL_QA_APP != null'
+        env:
+          VECTRAIL_CDP_PORT: '47789'
+          VECTRAIL_MCP_PORT: '47889'
+        run: node scripts/qa-macos-restart.mjs
+      - name: Upload synthetic visual evidence only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}-synthetic-qa
+          path: |
+            qa-cache/actual-cli/title-frame.png
+            qa-cache/desktop-qa-*/*.png
+          if-no-files-found: ignore
+          retention-days: 3

@@ -8,6 +8,10 @@ export interface PluginSummary {
   enabled: boolean;
   healthy: boolean;
   error?: string;
+  /** Recommended on first run (not forced). */
+  recommended?: boolean;
+  /** Declared capability scopes surfaced to the user. */
+  permissions?: string[];
 }
 
 export type DjiConnectionPhase =

@@ -12,6 +12,7 @@ import {
   Maximize2,
   Plus,
   Scissors,
+  SplitSquareHorizontal,
   Sparkles,
   Trash2,
   Type,
@@ -96,6 +97,7 @@ interface TimelinePanelProps {
   onFreezeFrame?: (clipID: string) => void;
   onReverseClip?: (clipID: string) => void;
   onDetachAudio?: (clipID: string) => void;
+  readOnly?: boolean;
 }
 
 const RULER_H = 26;
@@ -161,6 +163,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   onFreezeFrame,
   onReverseClip,
   onDetachAudio,
+  readOnly = false,
 }) => {
   const { L } = useI18n();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -935,6 +938,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     const time = Math.max(0, x / zoomPx);
 
     if (e.button === 2) {
+      if (readOnly) return;
       const hitCtx = hitTestClip(x, y);
       if (hitCtx) {
         if (!selectedIds.includes(hitCtx.clip.id)) {
@@ -946,7 +950,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     }
 
     if (y <= RULER_H) {
-      const hitMarker = (project.markers ?? []).find((m) => Math.abs(m.time * zoomPx - x) <= 7);
+      const hitMarker = readOnly ? undefined : (project.markers ?? []).find((m) => Math.abs(m.time * zoomPx - x) <= 7);
       if (hitMarker) {
         onSeek(hitMarker.time);
         dragRef.current = {
@@ -963,7 +967,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
         };
         return;
       }
-      if (project.playRange) {
+      if (!readOnly && project.playRange) {
         const inX = project.playRange.in * zoomPx;
         const outX = project.playRange.out * zoomPx;
         if (Math.abs(x - inX) <= 6 || Math.abs(x - outX) <= 6) {
@@ -1001,6 +1005,21 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
 
     const hit = hitTestClip(x, y);
     if (!hit) {
+      if (readOnly) {
+        onSeek(time);
+        dragRef.current = {
+          mode: 'scrub',
+          startX: x,
+          startY: y,
+          lastX: x,
+          lastY: y,
+          moved: false,
+          origStart: time,
+          origDuration: 0,
+          snapshot: project,
+        };
+        return;
+      }
       dragRef.current = {
         mode: 'marquee',
         startX: x,
@@ -1018,8 +1037,9 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     }
 
     const hitRow = allRows.find((r) => r.track.id === hit.clip.trackID);
-    if (hitRow?.track.locked) {
+    if (readOnly || hitRow?.track.locked) {
       onSelectClips([hit.clip.id]);
+      if (readOnly) onSeek(time);
       return;
     }
 
@@ -1174,7 +1194,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     <section
       aria-label={L('时间线编辑器', 'Timeline')}
       data-testid="timeline-panel"
-      className="flex flex-col shrink-0 relative"
+      className="vectrail-timeline flex flex-col shrink-0 relative"
       style={{ height, background: 'var(--panel)' }}
     >
       <input
@@ -1193,100 +1213,110 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
         onChange={(e) => onSeek(Number(e.target.value))}
       />
       <div
-        className="flex items-center justify-between px-3 h-9 shrink-0"
+        className="timeline-toolbar flex items-center justify-between px-3 h-9 shrink-0"
         style={{ borderBottom: '1px solid var(--stroke)' }}
       >
         <div className="flex items-center gap-1">
-          <button
-            onClick={() => onSetTool('select')}
-            aria-label={L('选择工具 (V)', 'Select Tool (V)')}
-            aria-pressed={tool === 'select'}
-            data-testid="tl-tool-select"
-            className="vt-hover inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] transition-colors"
-            style={{
-              background: tool === 'select' ? 'var(--raised)' : 'transparent',
-              color: tool === 'select' ? 'var(--text)' : 'var(--text-dim)',
-            }}
-            title={L('选择工具 (V)', 'Select Tool (V)')}
-          >
-            <MousePointer size={12} strokeWidth={1.5} /> {L('选择', 'Select')}
-          </button>
-          <button
-            onClick={() => onSetTool('cut')}
-            aria-label={L('剃刀分割工具 (C)', 'Blade Cut Tool (C)')}
-            aria-pressed={tool === 'cut'}
-            data-testid="tl-tool-cut"
-            className="vt-hover inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] transition-colors"
-            style={{
-              background: tool === 'cut' ? 'var(--raised)' : 'transparent',
-              color: tool === 'cut' ? 'var(--accent)' : 'var(--text-dim)',
-            }}
-            title={L('剃刀分割工具 (C)', 'Blade / Cut Tool (C)')}
-          >
-            <Scissors size={12} strokeWidth={1.5} /> {L('分割', 'Cut')}
-          </button>
-          <div className="h-3.5 w-px mx-1" style={{ background: 'var(--stroke)' }} />
-          <button
-            onClick={onSplitAtPlayhead}
-            aria-label={L('在播放头位置分割片段 (S)', 'Split Clip at Playhead (S)')}
-            data-testid="tl-btn-split"
-            className="vt-hover px-2 py-1 rounded text-[11px] transition-colors"
-            style={{ color: 'var(--text-dim)' }}
-            title={L('在播放头分割 (Ctrl+K)', 'Split at Playhead (Ctrl+K)')}
-          >
-            {L('切断', 'Split')}
-          </button>
-          <button
-            onClick={() => onDeleteSelected(false)}
-            aria-label={L('删除选中片段 (Delete)', 'Delete Selected Clips (Delete)')}
-            data-testid="tl-btn-delete"
-            className="vt-hover p-1.5 rounded transition-colors"
-            style={{ color: selectedIds.length ? 'var(--text)' : 'var(--text-faint)' }}
-            title={L('删除选中 (Del)', 'Delete (Del)')}
-          >
-            <Trash2 size={13} strokeWidth={1.5} />
-          </button>
-          <button
-            onClick={onAddText}
-            aria-label={L('添加文字片段 (Ctrl+T)', 'Add Title Clip (Ctrl+T)')}
-            data-testid="tl-btn-add-text"
-            className="vt-hover inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] transition-colors"
-            style={{ color: 'var(--text-dim)' }}
-            title={L('添加文字 (Ctrl+T)', 'Add Title (Ctrl+T)')}
-          >
-            <Type size={12} strokeWidth={1.5} /> {L('文字', 'Text')}
-          </button>
-          <button
-            onClick={onAddMarker}
-            aria-label={L('添加时间线标记 (M)', 'Add Timeline Marker (M)')}
-            data-testid="tl-btn-add-marker"
-            className="vt-hover p-1.5 rounded transition-colors"
-            style={{ color: 'var(--text-dim)' }}
-            title={L('添加标记 (M)', 'Add Marker (M)')}
-          >
-            <Bookmark size={13} strokeWidth={1.5} />
-          </button>
-          <button
-            onClick={onAutoEdit}
-            aria-label={L('智能一键剪辑', 'Auto Edit Montage')}
-            data-testid="tl-btn-auto-edit"
-            className="vt-hover inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] transition-colors"
-            style={{ color: 'var(--text-dim)' }}
-            title={L('智能一键剪辑', 'Auto Edit Montage')}
-          >
-            <Sparkles size={12} style={{ color: 'var(--accent)' }} /> {L('一键剪辑', 'Auto Edit')}
-          </button>
+          {readOnly ? (
+            <span
+              className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10.5px] font-medium"
+              style={{ background: 'var(--raised)', border: '1px solid var(--stroke)', color: 'var(--text-dim)' }}
+            >
+              {L('只读审片时间线', 'Read-only Review Timeline')}
+            </span>
+          ) : (
+            <>
+              <button
+                onClick={() => onSetTool('select')}
+                aria-label={L('选择工具 (V)', 'Select Tool (V)')}
+                aria-pressed={tool === 'select'}
+                data-testid="tl-tool-select"
+                className="vt-hover inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] transition-colors"
+                style={{
+                  background: tool === 'select' ? 'var(--raised)' : 'transparent',
+                  color: tool === 'select' ? 'var(--text)' : 'var(--text-dim)',
+                }}
+                title={L('选择工具 (V)', 'Select Tool (V)')}
+              >
+                <MousePointer size={12} strokeWidth={1.5} /> <span className="timeline-tool-label">{L('选择', 'Select')}</span>
+              </button>
+              <button
+                onClick={() => onSetTool('cut')}
+                aria-label={L('剃刀分割工具 (C)', 'Blade Cut Tool (C)')}
+                aria-pressed={tool === 'cut'}
+                data-testid="tl-tool-cut"
+                className="vt-hover inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] transition-colors"
+                style={{
+                  background: tool === 'cut' ? 'var(--raised)' : 'transparent',
+                  color: tool === 'cut' ? 'var(--accent)' : 'var(--text-dim)',
+                }}
+                title={L('剃刀分割工具 (C)', 'Blade / Cut Tool (C)')}
+              >
+                <Scissors size={12} strokeWidth={1.5} /> <span className="timeline-tool-label">{L('分割', 'Cut')}</span>
+              </button>
+              <div className="h-3.5 w-px mx-1" style={{ background: 'var(--stroke)' }} />
+              <button
+                onClick={onSplitAtPlayhead}
+                aria-label={L('在播放头位置分割片段 (S)', 'Split Clip at Playhead (S)')}
+                data-testid="tl-btn-split"
+                className="vt-hover inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] transition-colors"
+                style={{ color: 'var(--text-dim)' }}
+                title={L('在播放头分割 (Ctrl+K)', 'Split at Playhead (Ctrl+K)')}
+              >
+                <SplitSquareHorizontal size={13}/><span className="timeline-tool-label">{L('切断','Split')}</span>
+              </button>
+              <button
+                onClick={() => onDeleteSelected(false)}
+                aria-label={L('删除选中片段 (Delete)', 'Delete Selected Clips (Delete)')}
+                data-testid="tl-btn-delete"
+                className="vt-hover p-1.5 rounded transition-colors"
+                style={{ color: selectedIds.length ? 'var(--text)' : 'var(--text-faint)' }}
+                title={L('删除选中 (Del)', 'Delete (Del)')}
+              >
+                <Trash2 size={13} strokeWidth={1.5} />
+              </button>
+              <button
+                onClick={onAddText}
+                aria-label={L('添加文字片段 (Ctrl+T)', 'Add Title Clip (Ctrl+T)')}
+                data-testid="tl-btn-add-text"
+                className="vt-hover inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] transition-colors"
+                style={{ color: 'var(--text-dim)' }}
+                title={L('添加文字 (Ctrl+T)', 'Add Title (Ctrl+T)')}
+              >
+                <Type size={12} strokeWidth={1.5} /> <span className="timeline-tool-label">{L('文字', 'Text')}</span>
+              </button>
+              <button
+                onClick={onAddMarker}
+                aria-label={L('添加时间线标记 (M)', 'Add Timeline Marker (M)')}
+                data-testid="tl-btn-add-marker"
+                className="vt-hover p-1.5 rounded transition-colors"
+                style={{ color: 'var(--text-dim)' }}
+                title={L('添加标记 (M)', 'Add Marker (M)')}
+              >
+                <Bookmark size={13} strokeWidth={1.5} />
+              </button>
+              <button
+                onClick={onAutoEdit}
+                aria-label={L('智能一键剪辑', 'Auto Edit Montage')}
+                data-testid="tl-btn-auto-edit"
+                className="vt-hover inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] transition-colors"
+                style={{ color: 'var(--text-dim)' }}
+                title={L('智能一键剪辑', 'Auto Edit Montage')}
+              >
+                <Sparkles size={12} style={{ color: 'var(--accent)' }} /> <span className="timeline-tool-label">{L('一键剪辑', 'Auto Edit')}</span>
+              </button>
+            </>
+          )}
         </div>
 
         <div className="flex items-center gap-2">
           {agentCursor && (
             <div
-              className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-medium"
+              className="timeline-agent-state flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-medium"
               style={{ background: 'rgba(48, 209, 88, 0.14)', color: '#30D158' }}
             >
               <span className="w-1.5 h-1.5 rounded-full bg-[#30D158]" />
-              {agentCursor.name}
-              {agentCursor.activity ? ` · ${agentCursor.activity}` : ''}
+              <span className="truncate" title={`${agentCursor.name}${agentCursor.activity ? ` · ${agentCursor.activity}` : ''}`}>{agentCursor.name}{agentCursor.activity ? ` · ${agentCursor.activity}` : ''}</span>
             </div>
           )}
           {project.playRange && (
@@ -1334,7 +1364,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             }}
             title={L('胶片缩略图 (Shift+T)', 'Filmstrip Thumbnails (Shift+T)')}
           >
-            <Film size={12} strokeWidth={1.5} /> {L('缩略图', 'Strip')}
+            <Film size={12} strokeWidth={1.5} /> <span className="timeline-tool-label">{L('缩略图', 'Strip')}</span>
           </button>
           <button
             onClick={onToggleSnap}
@@ -1348,7 +1378,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             }}
             title={L('磁性吸附 (N)', 'Snapping (N)')}
           >
-            <Magnet size={12} strokeWidth={1.5} /> {L('吸附', 'Snap')}
+            <Magnet size={12} strokeWidth={1.5} /> <span className="timeline-tool-label">{L('吸附', 'Snap')}</span>
           </button>
           <button
             onClick={onToggleSticky}
@@ -1362,7 +1392,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             }}
             title={L('波纹跟随 (R)：裁剪边缘时自动平移后续片段', 'Sticky Edges (R): move downstream clips when trimming')}
           >
-            <Link2 size={12} strokeWidth={1.5} /> {L('波纹', 'Sticky')}
+            <Link2 size={12} strokeWidth={1.5} /> <span className="timeline-tool-label">{L('波纹', 'Sticky')}</span>
           </button>
           <button
             onClick={onToggleSkim}
@@ -1376,7 +1406,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             }}
             title={L('悬停预览 (Y)：鼠标划过时间线实时看帧', 'Skimming (Y): hover timeline to preview frames')}
           >
-            <Compass size={12} strokeWidth={1.5} /> {L('掠览', 'Skim')}
+            <Compass size={12} strokeWidth={1.5} /> <span className="timeline-tool-label">{L('掠览', 'Skim')}</span>
           </button>
           {onToggleAudioScrub && (
             <button
@@ -1391,7 +1421,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
               }}
               title={L('音频擦洗 (Shift+S)：拖动时同步听声', 'Audio Scrubbing (Shift+S): hear sound while scrubbing or skimming')}
             >
-              <Volume2 size={12} strokeWidth={1.5} /> {L('声音', 'Audio')}
+              <Volume2 size={12} strokeWidth={1.5} /> <span className="timeline-tool-label">{L('声音', 'Audio')}</span>
             </button>
           )}
           <button
@@ -1437,18 +1467,20 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             style={{ height: RULER_H, borderBottom: '1px solid var(--stroke)', color: 'var(--text-faint)' }}
           >
             <span>{L('轨道', 'TRACKS')}</span>
-            <button
-              onClick={() =>
-                onMutate((p) => {
-                  p.videoTracks.push({ id: crypto.randomUUID(), kind: 'video' });
-                })
-              }
-              aria-label={L('新增视频轨道', 'Add Video Track')}
-              data-testid="tl-add-video-track"
-              title={L('新增视频轨', 'Add Video Track')}
-            >
-              <Plus size={11} />
-            </button>
+            {!readOnly && (
+              <button
+                onClick={() =>
+                  onMutate((p) => {
+                    p.videoTracks.push({ id: crypto.randomUUID(), kind: 'video' });
+                  })
+                }
+                aria-label={L('新增视频轨道', 'Add Video Track')}
+                data-testid="tl-add-video-track"
+                title={L('新增视频轨', 'Add Video Track')}
+              >
+                <Plus size={11} />
+              </button>
+            )}
           </div>
           {allRows.map((row) => (
             <div
@@ -1461,6 +1493,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
               <span className="mono-num text-[11px] font-medium" style={{ color: 'var(--text-dim)' }}>
                 {row.label}
               </span>
+              {!readOnly && (
               <div className="flex items-center gap-1">
                 {row.track.kind === 'video' ? (
                   <button
@@ -1512,6 +1545,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                   {row.track.locked ? <Lock size={10} /> : <Unlock size={10} />}
                 </button>
               </div>
+              )}
             </div>
           ))}
         </div>

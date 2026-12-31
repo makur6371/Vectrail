@@ -2,6 +2,7 @@ import { Project } from '../../shared/types';
 import { clipEnd, clipFadeGainAt, dbToLinear } from '../../shared/project';
 import { clipSourceTimeAt, clipSpeedAt } from '../../shared/speedRamp';
 import { duckGainAt, trackAudioActivity, WaveformEnvelopeInput } from '../../shared/audioLevels';
+import { resolveMediaUrl } from './mediaUrl';
 
 interface AudioNodeChain {
   el: HTMLAudioElement;
@@ -70,7 +71,7 @@ export class AudioMixer {
     if (!chain) {
       const el = document.createElement('audio');
       el.crossOrigin = 'anonymous';
-      el.src = `vectrail-media://local?path=${encodeURIComponent(pathStr)}`;
+      el.src = resolveMediaUrl(pathStr);
       el.preload = 'auto';
       el.addEventListener('loadedmetadata', () => {
         const pending = Number(el.dataset.pendingSeek);

@@ -2,17 +2,19 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { runMagicPrompt } from '../src/main/magic/agentConnect';
 import { MCPServer } from '../src/main/mcp/server';
 import * as settings from '../src/main/settings';
+import * as nativeAgent from '../src/main/magic/nativeAgent';
+import { callMCPTool } from '../src/main/mcp/tools';
 import { ProjectStore } from '../src/main/state';
 
 const solid = { tool: 'add_solid', args: { color: '#123456', start: 0, duration: 1, track: 'V1' } };
 const unknown = { tool: 'not_a_valid_tool' };
 const addSecond = { ...solid, args: { ...solid.args, start: 1 } };
 
-async function batch(server: MCPServer, steps: unknown[], stopOnError = true) {
+async function batch(server: MCPServer, steps: unknown[], stopOnError = true, token?: string) {
   const rpc = await server.handleRpc({
     jsonrpc: '2.0', id: 1, method: 'tools/call',
     params: { name: 'run_mcp_batch', arguments: { steps, stop_on_error: stopOnError } },
-  });
+  }, 'mock', token);
   const result = rpc?.result as { isError: boolean; content: Array<{ text: string }> };
   return { isError: result.isError, report: JSON.parse(result.content[0].text) };
 }
@@ -44,11 +46,12 @@ describe('Agent MCP editing batch reporting', () => {
   });
 
   it('flags a malformed step through the Magic progress hook and continues when requested', async () => {
-    const store = new ProjectStore();
+    const store = new ProjectStore().createDraftClone();
     const server = new MCPServer(new ProjectStore());
     const listener = vi.fn();
-    server.setMagicDraft(store, listener);
-    const failed = await batch(server, [solid, {}, addSecond], false);
+    const capability = server.setMagicDraft(store, listener);
+    const failed = await batch(server, [solid, {}, addSecond], false, capability.token);
+    server.closeMagicDraft(capability.token);
     expect(failed.isError).toBe(true);
     expect(failed.report).toMatchObject({
       ok: false, completed_steps: 2, total_steps: 3,
@@ -68,26 +71,24 @@ describe('Agent MCP editing batch reporting', () => {
     expect(store.project.clips).toHaveLength(2);
   });
 
-  it('returns partial draft to review and marks the Cloud Magic step failed', async () => {
+  it('rejects an incomplete native Cloud Magic run without exposing partial edits for commit', async () => {
     vi.spyOn(settings, 'getCloudAiConfig').mockReturnValue({
-      baseUrl: 'https://example.invalid/v1', apiKey: 'test-only', model: 'mock-planner',
+      baseUrl: 'http://127.0.0.1:1/v1', apiKey: 'test-only', model: 'mock-planner',
     });
-    const plan = { summary: 'All done', steps: [
-      { tool: 'run_mcp_batch', args: { steps: [solid, unknown] } }, addSecond,
-    ] };
-    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({
-      choices: [{ message: { content: JSON.stringify(plan) } }],
-    })));
-    vi.stubGlobal('fetch', fetchMock);
+    const run = vi.spyOn(nativeAgent, 'runNativeAgent').mockImplementation(async (input) => {
+      await callMCPTool('add_solid', solid.args, input.draft, 'mock-native-agent');
+      input.onTool?.({ id: 'first', name: 'add_solid', args: solid.args, status: 'done' });
+      input.onTool?.({ id: 'second', name: 'unavailable_tool', args: {}, status: 'error', text: 'Tool unavailable' });
+      return { ok: false, summary: 'Tool unavailable. Draft discarded.' };
+    });
     const store = new ProjectStore();
     const onProgress = vi.fn();
-
     const result = await runMagicPrompt('Add two color cards', 'cloud', store, [], { onProgress });
-    expect(result).toMatchObject({ ok: false, changed: true, summary: expect.stringContaining('1/2 steps completed') });
-    expect(result.processSteps).toContainEqual(expect.objectContaining({ toolName: 'run_mcp_batch', status: 'error' }));
-    expect(result.afterProject?.clips).toHaveLength(1);
-    expect(store.project.clips).toHaveLength(0); // isolated draft, explicit review/commit unchanged
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({ ok: false, changed: false, summary: expect.stringContaining('Draft discarded') });
+    expect(result.processSteps).toContainEqual(expect.objectContaining({ toolName: 'unavailable_tool', status: 'error' }));
+    expect(result.afterProject).toBeUndefined();
+    expect(store.project.clips).toHaveLength(0);
+    expect(run).toHaveBeenCalledTimes(1);
   });
 });
 

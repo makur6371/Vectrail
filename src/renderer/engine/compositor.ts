@@ -25,6 +25,7 @@ import {
 } from '../../shared/captions';
 import { playbackSourcePath } from '../../shared/mediaSource';
 import { WebCodecsVideoProvider } from './webcodecsPlayer';
+import { readExternalTextFile, resolveMediaUrl } from './mediaUrl';
 
 function textEntranceMotion(entrance: TextStyle['entrance'], localT: number): {
   scaleX: number;
@@ -467,7 +468,7 @@ class LutLibrary {
 
   async ensureExternalCube(path?: string): Promise<void> {
     if (!path || !path.toLowerCase().endsWith('.cube') || this.cubeFileCache.has(path)) return;
-    const text = await window.vectrail.readTextFile(path);
+    const text = await readExternalTextFile(path);
     if (text) {
       const parsed = parseCubeText(text);
       if (parsed) this.cubeFileCache.set(path, parsed);
@@ -1398,7 +1399,7 @@ export class PreviewCompositor {
   }
 
   private mediaUrl(filePath: string): string {
-    return `vectrail-media://local?path=${encodeURIComponent(filePath)}`;
+    return resolveMediaUrl(filePath);
   }
 
   private getVideo(asset: MediaAsset): HTMLVideoElement {
