@@ -12,6 +12,7 @@ import { listProviderModels, cancelProviderModels } from './providerCatalog';
 import { listProviders, saveProvider, deleteProvider, selectProvider, bindNativeProvider, acquireNativeProvider, markProviderVerification, setProviderSecretStorage } from './providerProfiles';
 import { providerModelOptionId, type ProviderDraft } from '../shared/providerProfiles';
 import { ProjectWorkspaceService } from './projectWorkspace';
+import { ProjectCoverCache } from './engine/projectCoverCache';
 import { SupervisorWorkbench, extractUserSourceUrls } from './magic/supervisor/workbench';
 import { SupervisorImportCapabilityHandler, mediaImportLinkFactory, type ImportApprovalCard } from './magic/supervisor/importCapabilityHandler';
 import { registerWorkspacePluginReader } from './mcp/workspaceCapabilityTools';
@@ -109,7 +110,7 @@ if (process.argv.includes('--mcp')) {
   // Every existing renderer command is covered, including future channels by default.
   const registerDataIpc:typeof ipcMain.handle=(channel,handler)=>ipcMain.handle(channel,(event,...args)=>{
     // The one waitable status IPC still takes the same real admission lease.
-    return channel==='vectrail:ffmpeg-status'?dataWriteLease.runCloseWaitableProbe(()=>handler(event,...args)):runGuardedIpc(dataWriteLease,channel,()=>handler(event,...args));
+    return (channel==='vectrail:ffmpeg-status'||channel==='vectrail:project-cover')?dataWriteLease.runCloseWaitableProbe(()=>handler(event,...args)):runGuardedIpc(dataWriteLease,channel,()=>handler(event,...args));
   });
   const registerDataEvent=(channel:string,handler:(event:Electron.IpcMainEvent,...args:any[])=>void)=>ipcMain.on(channel,(event,...args)=>{
     try{runGuardedIpc(dataWriteLease,channel,()=>handler(event,...args));}
@@ -159,6 +160,7 @@ if (process.argv.includes('--mcp')) {
   const agentManager = new AgentSessionManager(store, mcpServer, agentConnectorPlugin);
   agentConnectorPlugin.setOnDisabled(()=>agentManager.cancelExternalRun());
   const projectWorkspaces = new ProjectWorkspaceService(path.join(app.getPath('documents'), 'Vectrail Projects'));
+  const projectCovers=new ProjectCoverCache(resolveAppDataRoot());
   const workMemory=new WorkMemoryRuntime(store,projectWorkspaces);
   agentManager.setWorkMemory(workMemory);
   store.onProjectPersisted(()=>{try{workMemory.reconcileSaved();}catch{console.warn('Saved project retained; working memory receipt could not be recorded.');}});
@@ -945,6 +947,11 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   });
   registerDataIpc('vectrail:get-recents', () => getRecentProjects());
   registerDataIpc('vectrail:get-recent-cards', () => projectWorkspaces.list(getRecentProjects()));
+  registerDataIpc('vectrail:project-cover', (event,filePath:string,revision:string)=>{
+    if(!mainWindow||mainWindow.isDestroyed()||event.sender!==mainWindow.webContents||event.senderFrame!==mainWindow.webContents.mainFrame)throw Error('Only editor may request project covers');
+    const card=projectWorkspaces.coverCard(filePath,revision);if(!card)return {status:'unavailable'};
+    return projectCovers.request(card,()=>projectWorkspaces.readCoverProject(card),()=>!!projectWorkspaces.coverCard(card.filePath,revision));
+  });
   registerDataIpc('vectrail:clear-recents', () => clearRecentProjects());
   registerDataIpc('vectrail:save-dialog', async (_e, saveAs = false) => {
     if (!mainWindow) return store.snapshot();

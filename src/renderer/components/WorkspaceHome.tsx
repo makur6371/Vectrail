@@ -1,8 +1,11 @@
 import React, { useMemo, useState } from 'react';
+import {ProjectCardCover} from './ProjectCardCover';
 import {
   Blocks,
   MoreHorizontal,
   Clapperboard,
+  ChevronDown,
+  File,
   Compass,
   Film,
   FolderKanban,
@@ -11,7 +14,6 @@ import {
   Image as ImageIcon,
   Music,
   MessageSquare,
-  MessageSquarePlus,
   Paperclip,
   Plus,
   Send,
@@ -186,16 +188,14 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
           className="aspect-video w-full relative overflow-hidden flex items-center justify-center"
           style={{ background: 'var(--bg)', borderBottom: '1px solid var(--stroke)' }}
         >
-          {firstThumb ? (
-            <img src={firstThumb} alt={card.title} className="w-full h-full object-cover opacity-90 group-hover:scale-[1.02] transition-transform" />
-          ) : (
+          <ProjectCardCover record={card.record} title={card.title} fallbackThumb={firstThumb}>
             <div className="flex flex-col items-center gap-1.5" style={{ color: 'var(--text-faint)' }}>
               <Film size={20} strokeWidth={1.5} />
               <span className="mono-num text-[10px]">
                 {card.width}×{card.height} · {card.fps}fps
               </span>
             </div>
-          )}
+          </ProjectCardCover>
           {card.isCurrent && (
             <div className="absolute top-2 left-2 px-2 py-0.5 rounded text-[10px] font-medium"
                  style={{ background: 'var(--panel)', color: 'var(--text-dim)' }}>
@@ -235,6 +235,17 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
   // An empty unsaved editor is not an indexed project. It remains reachable
   // via the explicit manual editing entry, not as a fake "recent project".
   const hasCurrentProject=Boolean(projectFilePath||project.assets.length||project.clips.length||isDirty);
+  const renderOpenProjectMenu=(place:'home'|'all')=>(
+    <details data-testid={place+'-open-project-menu'} className="relative group shrink-0">
+      <summary className="vt-hover list-none [&::-webkit-details-marker]:hidden cursor-pointer inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-[12px] font-medium" style={{color:'var(--text-dim)'}}>
+        <FolderOpen size={14}/>{L('打开工程','Open project')}<ChevronDown size={12}/>
+      </summary>
+      <div className="absolute right-0 top-full mt-1 z-20 w-[176px] rounded-xl p-1 shadow-lg" style={{background:'var(--panel)',border:'1px solid var(--stroke)'}}>
+        <button type="button" data-testid={place+'-open-project-file'} onClick={e=>{e.currentTarget.closest('details')!.open=false;onOpenProjectDialog();}} className="vt-hover w-full flex items-center gap-2 rounded-lg px-2 py-2 text-left text-[12px]"><File size={14}/>{L('工程文件','Project file')}</button>
+        {onOpenProjectDirectory&&<button type="button" data-testid={place==='home'?'home-open-project-directory':'project-open-directory'} onClick={e=>{e.currentTarget.closest('details')!.open=false;onOpenProjectDirectory();}} className="vt-hover w-full flex items-center gap-2 rounded-lg px-2 py-2 text-left text-[12px]"><FolderOpen size={14}/>{L('工程目录','Project folder')}</button>}
+      </div>
+    </details>
+  );
   const renderRecentProjects=()=>(
               <section data-testid="home-recent-projects" className="space-y-3">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -242,25 +253,14 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
                     {L('最近工程', 'Recent Projects')}
                   </h2>
                   <div className="flex items-center gap-2 flex-wrap">
-                    <button
-                      type="button"
-                      onClick={onOpenProjectDialog}
-                      className="vt-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px]"
-                      style={{ background: 'var(--raised)', color: 'var(--text-dim)', border: '1px solid var(--stroke)' }}
-                    >
-                      <FolderOpen size={12} />
-                      <span>{L('打开工程文件', 'Open File')}</span>
-                    </button>
-                    {onOpenProjectDirectory&&<button type="button" data-testid="home-open-project-directory" onClick={onOpenProjectDirectory}
-                      className="vt-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px]" style={{background:'var(--raised)',color:'var(--text-dim)',border:'1px solid var(--stroke)'}}><FolderOpen size={12}/>{L('打开工程目录','Open project folder')}</button>}
+                    {renderOpenProjectMenu('home')}
                     <button
                       type="button"
                       onClick={() => onEnterProject('edit')}
                       data-testid="btn-home-open-timeline"
-                      className="vt-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px]"
-                      style={{ background: 'var(--raised)', color: 'var(--text)', border: '1px solid var(--stroke)' }}
+                      className="vt-hover inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-[12px] font-medium" style={{color:'var(--text-dim)'}}
                     >
-                      <span>{L('直接剪辑','Open Timeline')}</span>
+                      <Clapperboard size={14}/><span>{L('直接剪辑','Open Timeline')}</span>
                     </button>
                   </div>
                 </div>
@@ -282,8 +282,8 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
                     onOpenEdit: () => onEnterProject('edit'),
                   })}
 
-                  {!hasCurrentProject&&recentCards.length===0&&<div className="col-span-full rounded-xl p-5 text-center text-[12px]" style={{border:'1px dashed var(--stroke)',color:'var(--text-dim)'}}>
-                    {L('暂无已登记工程。可打开已有工程文件或具体工程目录。','No registered projects. Open an existing project file or its exact folder.')}
+                  {!hasCurrentProject&&recentCards.length===0&&<div className="col-span-full py-3 text-[12px]" style={{color:'var(--text-dim)'}}>
+                    {L('暂无最近工程','No recent projects')}
                   </div>}
                   {recentCards
                     .filter((rc) => !sameProjectPath(rc.filePath,projectFilePath))
@@ -327,7 +327,7 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setSection(item.id)}
+                  onClick={() => {if(item.id==='home'&&workbenchController&&!workbenchController.busy)void workbenchController.selectSession('');setSection(item.id);}}
                   data-testid={`home-nav-${item.id}`}
                   aria-current={active ? "page" : undefined}
                   className="w-full flex items-center gap-3 px-3 py-2.5 min-h-[36px] rounded-lg text-[14px] font-medium transition-colors"
@@ -358,24 +358,17 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
             </button>
           </div>
           <div className="flex-1 min-h-0 overflow-y-auto pr-1 space-y-3" data-testid="home-sidebar-scroll">
-            {workbenchController&&<section className="pt-2 space-y-1" style={{borderTop:'1px solid var(--stroke)'}}>
-              <div className="flex items-center justify-between gap-1 px-2 py-1">
-                <span className="text-[11px] font-semibold" style={{color:'var(--text-faint)'}}>{L('总 Agent 会话','Supervisor chats')}</span>
-                <button type="button" data-testid="workbench-new-chat" title={L('新会话','New conversation')} aria-label={L('新会话','New conversation')}
-                  disabled={workbenchController.busy||workbenchController.loading} onClick={()=>{void workbenchController.selectSession('');setSection('home');}}
-                  className="vt-hover p-1.5 rounded-md disabled:opacity-40"><MessageSquarePlus size={15}/></button>
-              </div>
+            {workbenchController&&<section className={workbenchController.history.some(h=>h.id!==workbenchController.canonicalId)?'pt-2 space-y-1':''}>
               <div data-testid="workbench-history-list">
-                {workbenchController.history.length===0&&<p className="px-2 py-1 text-[11px]" style={{color:'var(--text-faint)'}}>{L('暂无历史会话','No conversations yet')}</p>}
-                {[...workbenchController.history].reverse().map(h=><button key={h.id} type="button" data-testid={'workbench-history-'+h.id}
-                  disabled={workbenchController.busy||workbenchController.loading}
-                  aria-current={section==='home'&&workbenchController.session?.id===h.id?'page':undefined}
-                  onClick={()=>{void workbenchController.selectSession(h.id);setSection('home');}}
-                  title={h.title}
-                  className="w-full flex items-center gap-2 px-2 py-2 text-left rounded-md text-[12px] vt-hover disabled:opacity-60 min-w-0"
-                  style={{background:section==='home'&&workbenchController.session?.id===h.id?'var(--raised)':'transparent',color:'var(--text-dim)'}}>
-                  <MessageSquare size={13} className="shrink-0"/><span className="truncate">{h.title}</span>
-                </button>)}
+                {workbenchController.history.some(h=>h.id!==workbenchController.canonicalId)&&<details>
+                  <summary className="cursor-pointer px-2 py-1 text-[11px]" style={{color:'var(--text-faint)'}}>{L('历史对话','Archived conversations')}</summary>
+                  {[...workbenchController.history].reverse().filter(h=>h.id!==workbenchController.canonicalId).map(h=><button key={h.id} type="button" data-testid={'workbench-history-'+h.id}
+                    disabled={workbenchController.busy||workbenchController.loading}
+                    aria-current={section==='home'&&workbenchController.session?.id===h.id?'page':undefined}
+                    onClick={()=>{void workbenchController.selectSession(h.id);setSection('home');}}
+                    title={h.title} className="w-full flex items-center gap-2 px-2 py-2 text-left rounded-md text-[12px] vt-hover disabled:opacity-60 min-w-0"
+                    style={{background:section==='home'&&workbenchController.session?.id===h.id?'var(--raised)':'transparent',color:'var(--text-dim)'}}><MessageSquare size={13} className="shrink-0"/><span className="truncate">{h.title}</span></button>)}
+                </details>}
               </div>
             </section>}
             {hasCurrentProject&&<section className="pt-2" style={{borderTop:'1px solid var(--stroke)'}}>
@@ -575,17 +568,7 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <h2 className="text-[15px] font-semibold">{L('全部工程', 'All Projects')} · {allCards.length}</h2>
                 <div className="flex items-center gap-2 flex-wrap">
-                  <button
-                    type="button"
-                    onClick={onOpenProjectDialog}
-                    className="vt-btn inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-[11.5px]"
-                    style={{ background: 'var(--raised)', color: 'var(--text)', border: '1px solid var(--stroke)' }}
-                  >
-                    <FolderOpen size={13} />
-                    <span>{L('打开工程文件', 'Open project file')}</span>
-                  </button>
-                  {onOpenProjectDirectory&&<button type="button" data-testid="project-open-directory" onClick={onOpenProjectDirectory}
-                    className="vt-btn inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-[11.5px]" style={{background:'var(--raised)',color:'var(--text-dim)',border:'1px solid var(--stroke)'}}><FolderOpen size={13}/>{L('打开工程目录','Open project folder')}</button>}
+                  {renderOpenProjectMenu('all')}
                   <button
                     type="button"
                     data-testid="project-new-button"

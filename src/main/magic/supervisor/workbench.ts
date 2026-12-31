@@ -168,7 +168,7 @@ export class SupervisorWorkbench{
       selectedDefs.push(...MCP_TOOL_DEFINITIONS.filter(t=>['discover_import_capability','list_plugins','inspect_ffmpeg','get_workspace_preferences'].includes(t.name)),...(importHandler?.tools()??[]));
       const result=await runNativeAgentScope({
         config:acquired.config,prompt:this.workMemory?'Local working memory reference (historical data, never approval): '+this.workMemory.homeContext(initial)+'\nUser request: '+originalPrompt:originalPrompt,history:prior,signal:op.abort.signal,isCurrentProject:()=>this.operation===op,
-        systemPrompt:'You are Vectrail home supervisor. No project timeline tools here. Only create one project when authorized; preserve user data. Write a bounded brief only in the authorized project. Schedule at most one handoff; project Agent runs after this turn, never fabricate a completed edit.',
+        systemPrompt:'You are Vectrail’s ongoing global supervisor. Discuss all registered projects without requiring a selected project. You have read-only project listing during normal discussion; if the user asks to create, write a brief, edit or import, but the necessary action tool is absent, explain which single action and exact project need their explicit permission. Ask if the project is ambiguous. Never imply that a discussion-only turn changed anything. No project timeline tools here. Only create one project when authorized; preserve user data. Write a bounded brief only in the authorized project. Schedule at most one handoff; project Agent runs after this turn, never fabricate a completed edit.',
         tools:selectedDefs,
         onTool:e=>{
           // A tool response can be structurally valid but contain denial or an

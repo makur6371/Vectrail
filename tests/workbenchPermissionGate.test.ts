@@ -56,6 +56,14 @@ describe('Explicit main Workbench authorization with real bounded Pi loopback',(
    expect((await gate.submit(request('create'))).state).toBe('cancelled');expect(requests).toBe(before);expire=false;
    const created=await gate.submit(request('create'));expect(created.state).toBe('complete');expect(workspace.list()).toHaveLength(2);expect(projectCalls).toBe(0);targetId=created.workspaceId!;
    expect(workspace.listProjectArtifacts(targetId).files.filter(f=>f.kind==='scripts')).toHaveLength(0);
+   // Explicitly declining an operation for a selected project must not run
+   // a model, append the declined turn, or write either of two projects.
+   mode='brief';approve=false;before=requests;const countBefore=wb.getHomeSession(home.id)!.messages.length;
+   expect((await gate.submit(request('brief',targetId))).state).toBe('cancelled');
+   expect(requests).toBe(before);expect(wb.getHomeSession(home.id)!.messages).toHaveLength(countBefore);
+   expect(workspace.listProjectArtifacts(targetId).files.filter(f=>f.kind==='scripts')).toHaveLength(0);
+   expect(workspace.listProjectArtifacts(prior.workspaceId).files.filter(f=>f.kind==='scripts')).toHaveLength(0);
+   approve=true;
    mode='brief';changeRevision=true;before=requests;await expect(gate.submit(request('brief',targetId))).rejects.toThrow(/changed/);expect(requests).toBe(before);changeRevision=false;
    badTarget=true;const refused=await gate.submit(request('brief',targetId));expect(refused.state).toBe('failed');expect(workspace.listProjectArtifacts(prior.workspaceId).files.filter(f=>f.kind==='scripts')).toHaveLength(0);expect(workspace.listProjectArtifacts(targetId).files.filter(f=>f.kind==='scripts')).toHaveLength(0);badTarget=false;
    const brief=await gate.submit(request('brief',targetId));expect(brief.state).toBe('complete');expect(projectCalls).toBe(0);expect(workspace.listProjectArtifacts(targetId).files.some(f=>f.kind==='scripts')).toBe(true);

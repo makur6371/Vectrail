@@ -113,6 +113,16 @@ export class ProjectWorkspaceService {
       }
     });
   }
+  /** Only indexed saved projects can request a local cover. Cached metadata
+   * avoids rereading full JSON for each card refresh. */
+  coverCard(filePath:string,expectedRevision:string):RecentProjectCard|undefined {
+    if(typeof filePath!=='string'||!path.isAbsolute(filePath)||!getWorkspaceProjectPaths().some(p=>samePath(p,filePath)))return;
+    const card=this.list([filePath])[0];if(card?.exists&&card.revision===expectedRevision)return card;
+  }
+  readCoverProject(card:RecentProjectCard):Project|undefined {
+    if(!card.revision||!this.coverCard(card.filePath,card.revision))return;
+    try {const saved=readProject(card.filePath);if(saved.revision===card.revision&&getMeta(saved.project,saved.full).id===card.workspaceId)return saved.project;}catch{/* missing or changed */}
+  }
   resolveProject(knownPathOrId:string):ProjectWorkspaceRef {
     if(typeof knownPathOrId!=='string'||!knownPathOrId)throw Error('Project identity is required.');
     const known=getWorkspaceProjectPaths();

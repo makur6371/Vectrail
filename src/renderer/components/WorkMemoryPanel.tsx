@@ -20,6 +20,8 @@ export interface WorkMemoryView {
 type TaskAction=(taskId:string,expectedVersion:number)=>void|Promise<void>;
 export interface WorkMemoryPanelProps {
   snapshot?:WorkMemoryView;
+  /** Home only: quiet compact entry when no work requires attention. */
+  compactHome?:boolean;
   loading?:boolean;error?:string;busy?:boolean;currentRevision?:string|null;
   onRefresh?:()=>void|Promise<void>;
   onRemember?:(goal:string,expectedVersion:number)=>void|Promise<void>;
@@ -49,7 +51,7 @@ function Badge({task}:{task:WorkMemoryTaskView}){
 }
 /** Compact above-scroll summary; the expanded body is independently bounded so
  * right-side project chat, preview, timeline and fixed composer remain usable. */
-export function WorkMemoryPanel({snapshot,loading,error,busy,currentRevision,onRefresh,onRemember,onContinue,onPause,onOpenHandoff}:WorkMemoryPanelProps){
+export function WorkMemoryPanel({snapshot,compactHome,loading,error,busy,currentRevision,onRefresh,onRemember,onContinue,onPause,onOpenHandoff}:WorkMemoryPanelProps){
   const {L}=useI18n();
   const [open,setOpen]=useState(false),[pending,setPending]=useState<string>(),[actionError,setActionError]=useState('');
   const [confirm,setConfirm]=useState<{id:string;version:number;brief:string}>();
@@ -72,7 +74,16 @@ export function WorkMemoryPanel({snapshot,loading,error,busy,currentRevision,onR
     const epoch=generation.current;inFlight.current=true;setPending(id);setActionError('');setConfirm(undefined);
     try{await fn();}catch(e){if(generation.current===epoch)setActionError(safeError(e));}finally{if(generation.current===epoch){inFlight.current=false;setPending(undefined);}}
   };
-  return <section data-testid="work-memory-panel" className="shrink-0 min-w-0 px-3 pt-2 pb-1" style={{borderBottom:open?'1px solid var(--stroke)':undefined}}>
+  // Running/review/interrupted/error and planned work remain prominent.
+  // Completed records and a saved goal remain reachable from the quiet entry.
+  const requiresAttention=active.length>0||attention.length>0||waiting.length>0||!!busy||!!loading||!!error||!!actionError;
+  if(compactHome&&!open&&!requiresAttention)return <section data-testid="work-memory-panel" data-variant="compact" className="flex items-center justify-end min-w-0">
+    <button type="button" data-testid="work-memory-toggle" aria-expanded={false} onClick={()=>setOpen(true)} title={goal||L('设定长期目标、查看工作记录','Set a long-term goal or view saved stages')}
+      className="vt-hover rounded-md px-2.5 py-1.5 inline-flex gap-1.5 items-center text-[11px] min-w-0" style={{color:'var(--text-dim)'}}>
+      <ListChecks size={14}/>{L('目标与进度','Goals & progress')}{all.length>0&&<span>· {completed.length}/{all.length}</span>}<ChevronDown size={12}/>
+    </button>
+  </section>;
+  return <section data-testid="work-memory-panel" data-variant={requiresAttention?'attention':'expanded'} className={compactHome?'shrink-0 min-w-0':'shrink-0 min-w-0 px-3 pt-2 pb-1'} style={{borderBottom:open?'1px solid var(--stroke)':undefined}}>
     <div className="rounded-xl min-w-0 overflow-hidden" style={{background:'var(--raised)',border:'1px solid var(--stroke)'}}>
       <button type="button" data-testid="work-memory-toggle" aria-expanded={open} onClick={()=>setOpen(v=>!v)} title={L('查看当前目标、工作阶段与记忆','View goal, stages and memory')}
         className="w-full flex items-center gap-2 text-left px-2.5 py-2 min-w-0 vt-hover">

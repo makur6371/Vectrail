@@ -20,3 +20,5 @@ export const WORKSPACE_FOLDERS = { input:'Input', assets:'Assets', output:'Outpu
 
 export interface WorkspaceArtifact { path:string; kind:'input'|'assets'|'output'|'scripts'|'cache'|'temp'; source:'workspace-local'; size:number; updatedAt:number; regenerable:boolean }
 export interface WorkspaceArtifactIndex { files:WorkspaceArtifact[]; truncated:boolean }
+/** Local regenerable preview of a saved revision (not full timeline render). */
+export type ProjectCoverResult={status:'ready';imageUrl:string}|{status:'unavailable'|'deferred'};

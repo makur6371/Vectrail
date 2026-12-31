@@ -7,7 +7,7 @@ import type { UiPreferenceSnapshot,UiPreferenceValues } from '../shared/uiPrefer
 import type { SpecialistRequest,GroupRecord,GroupEvent } from '../main/magic/specialists/workbench';
 import type { HomeSession, WorkbenchInput, WorkbenchResult, WorkbenchEvent } from '../main/magic/supervisor/workbench';
 import type { AgentTask } from '../main/magic/supervisor/kernel';
-import type { ProjectCreateRequest, ProjectRenameRequest, ProjectLifecycleContext, ProjectWorkspaceRef, WorkspaceArtifactIndex } from '../shared/projectWorkspace';
+import type { ProjectCreateRequest, ProjectRenameRequest, ProjectLifecycleContext, ProjectWorkspaceRef, WorkspaceArtifactIndex, ProjectCoverResult } from '../shared/projectWorkspace';
 import type { ProviderDirectory, ProviderDraft, ProviderProfile, ProviderModelCatalogResult } from '../shared/providerProfiles';
 import type { IosImportState } from '../shared/iosImportTypes';
 import { contextBridge, ipcRenderer } from 'electron';
@@ -167,6 +167,7 @@ export interface VectrailBridgeAPI {
   revealProjectWorkspace: (key:string) => Promise<void>;
   getRecentProjects: () => Promise<string[]>;
   getRecentProjectCards: () => Promise<RecentProjectCard[]>;
+  getProjectCover: (filePath:string,revision:string)=>Promise<ProjectCoverResult>;
   clearRecentProjects: () => Promise<string[]>;
   saveProjectDialog: (saveAs?: boolean) => Promise<EditorSnapshot>;
   newProject: () => Promise<EditorSnapshot>;
@@ -454,6 +455,7 @@ const api: VectrailBridgeAPI = {
   revealProjectWorkspace: key => ipcRenderer.invoke('vectrail:project-workspace-reveal',key),
   getRecentProjects: () => ipcRenderer.invoke('vectrail:get-recents'),
   getRecentProjectCards: () => ipcRenderer.invoke('vectrail:get-recent-cards'),
+  getProjectCover:(filePath,revision)=>ipcRenderer.invoke('vectrail:project-cover',filePath,revision),
   clearRecentProjects: () => ipcRenderer.invoke('vectrail:clear-recents'),
   saveProjectDialog: (saveAs = false) => ipcRenderer.invoke('vectrail:save-dialog', saveAs),
   newProject: () => ipcRenderer.invoke('vectrail:new-project'),

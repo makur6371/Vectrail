@@ -8,7 +8,7 @@ import {promisify} from 'node:util';
 import assert from 'node:assert/strict';
 const exec=promisify(execFile),[phase,exeArg,profileArg,qaArg]=process.argv.slice(2);
 const phases=['legacy-seed','verify-upgraded','seed-v20-dpapi','verify-default-uninstall-preservation','verify-reinstalled'];
-assert(process.platform==='win32'&&process.env.GITHUB_ACTIONS==='true'&&process.env.RUNNER_ENVIRONMENT==='github-hosted'&&process.env.RUNNER_OS==='Windows'&&process.env.GITHUB_REF==='refs/heads/qa/v20-final-native-20261231'&&process.env.VECTRAIL_NSIS_QA==='1','Hosted, dedicated NSIS QA only');
+assert(process.platform==='win32'&&process.env.GITHUB_ACTIONS==='true'&&process.env.RUNNER_ENVIRONMENT==='github-hosted'&&process.env.RUNNER_OS==='Windows'&&process.env.GITHUB_REF==='refs/heads/qa/v20-new-home-review-20261231'&&process.env.VECTRAIL_NSIS_QA==='1','Hosted, dedicated NSIS QA only');
 assert(phases.includes(phase));assert(!process.env.VECTRAIL_CACHE_DIR&&!process.env.EDITROOM_CACHE_DIR,'No cache override for native preservation');
 const qa=path.resolve(qaArg),profile=path.resolve(profileArg),exe=path.resolve(exeArg),receipt=path.join(qa,'synthetic-fixture.json');
 const samePath=(a,b)=>path.resolve(a).toLowerCase()===path.resolve(b).toLowerCase();
@@ -172,6 +172,14 @@ async function run(){
    const output=path.join(path.dirname(state.project),'NSIS-reinstalled-render.mp4');assert(fs.existsSync(output),'Actual export missing');const probe=JSON.parse((await exec('ffprobe',['-v','error','-show_format','-show_streams','-of','json',output],{timeout:20000})).stdout);
    assert(probe.streams.some(s=>s.codec_type==='video'&&s.codec_name==='h264')&&probe.streams.some(s=>s.codec_type==='audio')&&Number(probe.format.duration)>=2.9,'Actual reinstalled export invalid');
    await rpc('save_project');console.log('PASS actual reinstalled model session, preview, edit, undo, redo, verified video/audio export and save')
+   const {evaluate}=c;
+   if(!await evaluate('!!document.querySelector("[data-testid=workspace-home]")')){
+     await until(async()=>evaluate('(()=>{const b=document.querySelector("[data-testid=btn-mode-home]");if(!b)return false;b.click();return true})()'),15000,'Installed return to supervisor unavailable');
+   }
+   await until(async()=>evaluate('!!document.querySelector("[data-testid=workspace-home]")&&!!document.querySelector("[data-testid=home-task-input]")&&!!document.querySelector("[data-testid=home-nav-home]")'),30000,'Installed new supervisor homepage unavailable');
+   assert(await evaluate('!document.querySelector("[data-testid=workbench-new-chat]")&&!document.querySelector("[data-testid=workbench-project]")'),'New compact supervisor controls not loaded');
+   console.log('PASS actual installed new supervisor homepage and compact composer on native default profile');
+
   }));
   sameFile(state.media,state.mediaHash,'Original media');console.log('PASS Windows default AppData actual 1.3.2→2.0→uninstall→reinstall including DPAPI and real project');
  }

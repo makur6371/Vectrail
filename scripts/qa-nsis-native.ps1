@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$Setup,[Parameter(Mandatory)][string]$Sha256,[ValidateSet('Diagnostic','Upgrade')][string]$Mode='Diagnostic',[string]$LegacySetup,[string]$LegacySha256,[string]$FixtureScript)
 $ErrorActionPreference='Stop'
-if($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:GITHUB_REF -ne 'refs/heads/qa/v20-final-native-20261231'){throw 'Requires dedicated disposable GitHub-hosted Windows QA branch.'}
+if($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:GITHUB_REF -ne 'refs/heads/qa/v20-new-home-review-20261231'){throw 'Requires dedicated disposable GitHub-hosted Windows QA branch.'}
 if($env:VECTRAIL_NSIS_QA -ne '1'){throw 'Dedicated NSIS QA job only'}
 if($env:VECTRAIL_CACHE_DIR -or $env:EDITROOM_CACHE_DIR){throw 'Native acceptance must use default AppData'}
 $qa=Join-Path ([IO.Path]::GetFullPath($env:RUNNER_TEMP)) ('VectrailNsisQA-'+[guid]::NewGuid().ToString('N'));New-Item -ItemType Directory -Path $qa | Out-Null;$dest=Join-Path $qa 'install';$roaming=[Environment]::GetFolderPath('ApplicationData');$profile=Join-Path $roaming 'Vectrail'

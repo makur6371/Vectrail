@@ -19,7 +19,7 @@ export function WorkMemoryHostPanel({scope,filePath,dirty,busy,onProjectSession,
  // Receipt source is a runtime-validated verified-host invariant. Do not
  // present unverified persisted records as completed results.
  const view:WorkMemoryView|undefined=snapshot&&same(snapshot.scope,scope)?{...snapshot,tasks:snapshot.tasks.map(t=>({...t,receipt:t.receipt?.source.kind==='verified-host'?{...t.receipt,source:{kind:'verified-host',eventId:t.receipt.source.eventId}}:undefined}))}:undefined;
- return <WorkMemoryPanel snapshot={view} currentRevision={dirty?undefined:revision} busy={busy} loading={loading} error={error}
+ return <WorkMemoryPanel compactHome={scope.kind==='home'} snapshot={view} currentRevision={dirty?undefined:revision} busy={busy} loading={loading} error={error}
   onRefresh={refresh} onRemember={async(goal,version)=>{setSnapshot(await window.vectrail.workMemoryRemember(scope,version,goal));}}
   onPause={scope.kind==='project'?async(id,version)=>{await window.vectrail.workMemoryPause(scope,id,version);await refresh();}:undefined}
   onContinue={scope.kind==='project'?async(id,version)=>{const s=await window.vectrail.workMemoryContinue(scope,id,version);if(s)onProjectSession?.(s);await refresh();}:undefined}

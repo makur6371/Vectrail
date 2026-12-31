@@ -1,6 +1,5 @@
-import { durableLocalStorage as localStorage } from '../uiPreferences';
 import {useEffect,useLayoutEffect,useRef,useState,type ReactNode} from 'react';
-import {ArrowUpRight, CheckCircle2, CircleAlert, FolderOpen, Loader2, Send, Square, Workflow} from 'lucide-react';
+import {ArrowUpRight, CheckCircle2, CircleAlert, FolderOpen, Loader2, Plus, Send, Square, Workflow} from 'lucide-react';
 import type {HomeSession,WorkbenchEvent,WorkbenchResult} from '../../main/magic/supervisor/workbench';
 import type {AgentTask} from '../../main/magic/supervisor/kernel';
 import type {AgentProviderStatus,RecentProjectCard} from '../../shared/agentTypes';
@@ -9,7 +8,6 @@ import {AgentMessageMarkdown} from './AgentMessageMarkdown';
 import {ModelBrandIcon} from './AgentBrandIcon';
 import {useI18n} from '../i18n';
 
-const HISTORY_KEY='vectrail.workbench.session.v1';
 type WorkbenchMode='discuss'|'create'|'brief'|'handoff'|'reference-import';
 type ComposerDraft={prompt:string;model:string;mode:WorkbenchMode};
 const emptyComposer:ComposerDraft={prompt:'',model:'',mode:'discuss'};
@@ -17,12 +15,13 @@ const NEW_DRAFT='@new';
 
 type HistoryEntry={id:string;title:string;binding:HomeSession['binding']};
 const errorText=(error:unknown)=>(error instanceof Error?error.message:String(error)).replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i,'');
-function remembered(){try{return localStorage.getItem(HISTORY_KEY)||'';}catch{return '';}}
-function remember(id:string){try{if(id)localStorage.setItem(HISTORY_KEY,id);else localStorage.removeItem(HISTORY_KEY);}catch{/* backend remains authoritative */}}
 
 export function useHomeWorkbench(){
   const [session,setSession]=useState<HomeSession>();
   const [history,setHistory]=useState<HistoryEntry[]>([]);
+  // Main is the first persisted home session. The backend preserves insertion order.
+  const [canonicalId,setCanonicalId]=useState('');
+  const canonicalRef=useRef('');
   const [active,setActive]=useState<WorkbenchEvent>();
   const [task,setTask]=useState<AgentTask>();
   const [result,setResult]=useState<WorkbenchResult>();
@@ -45,18 +44,20 @@ export function useHomeWorkbench(){
   const composerKey=session?.id||sessionRef.current||NEW_DRAFT;
   const composer=drafts[composerKey]??emptyComposer;
   const updateComposer=(patch:Partial<ComposerDraft>)=>setDrafts(prev=>({...prev,[composerKey]:{...(prev[composerKey]??emptyComposer),...patch}}));
-  const refreshHistory=async()=>{const list=await window.vectrail.workbenchListSessions();if(mounted.current)setHistory(list);return list;};
-  const refreshSession=async(id:string,select=false)=>{
+  const refreshHistory=async()=>{const list=await window.vectrail.workbenchListSessions();if(mounted.current){setHistory(list);const main=list[0]?.id||'';canonicalRef.current=main;setCanonicalId(main);}return list;};
+  const refreshSession=async(id:string)=>{
     const next=await window.vectrail.workbenchGetSession(id);
     if(!mounted.current||!next||sessionRef.current!==id)return next;
     setSession(next);
-    if(select)setWorkspaceId(Object.keys(next.workspaceSessions).at(-1)||'');
     return next;
   };
   const selectSession=async(id:string)=>{
     if(pendingRef.current||activeRef.current)return;
-    sessionRef.current=id;remember(id);setSession(undefined);setPendingMessage(undefined);setResult(undefined);setTask(undefined);setEvents([]);setError('');setWorkspaceId('');setLoading(!!id);
-    if(id)try{await refreshSession(id,true);}catch(e){if(sessionRef.current===id)setError(errorText(e));}finally{if(sessionRef.current===id)setLoading(false);}
+    const target=id||canonicalRef.current;
+    if(target&&target===sessionRef.current&&session)return;
+    id=target;
+    sessionRef.current=id;setSession(undefined);setPendingMessage(undefined);setResult(undefined);setTask(undefined);setEvents([]);setError('');setWorkspaceId('');setLoading(!!id);
+    if(id)try{await refreshSession(id);}catch(e){if(sessionRef.current===id)setError(errorText(e));}finally{if(sessionRef.current===id)setLoading(false);}
   };
   useEffect(()=>{
     mounted.current=true;
@@ -66,14 +67,14 @@ export function useHomeWorkbench(){
       eventGeneration.current++;
       // A different renderer/reload can be observing an existing operation.
       if(sessionRef.current!==event.homeSessionId){
-        sessionRef.current=event.homeSessionId;remember(event.homeSessionId);setEvents([]);setResult(undefined);setTask(undefined);setError('');
-        void refreshSession(event.homeSessionId,true).catch(e=>setError(errorText(e)));
+        sessionRef.current=event.homeSessionId;setWorkspaceId('');setEvents([]);setResult(undefined);setTask(undefined);setError('');
+        void refreshSession(event.homeSessionId).catch(e=>setError(errorText(e)));
       }
       const next=event.phase==='finished'?undefined:event;
       activeRef.current=next;setActive(next);
       setEvents(prev=>[...prev.slice(-79),event]);
       if(event.taskId)void window.vectrail.workbenchGetTask(event.taskId).then(t=>{
-        if(live&&sessionRef.current===event.homeSessionId&&t){setTask(t);setWorkspaceId(t.workspace.workspaceId);}
+        if(live&&sessionRef.current===event.homeSessionId&&t){setTask(t);}
       }).catch(e=>setError(errorText(e)));
       if(['planning','handoff','review','finished'].includes(event.phase)||event.phase.startsWith('tool-completed:'))
         void refreshSession(event.homeSessionId).catch(e=>setError(errorText(e)));
@@ -86,34 +87,41 @@ export function useHomeWorkbench(){
       void Promise.all([refreshHistory(),window.vectrail.workbenchGetActive()]).then(async([list,liveEvent])=>{
         if(!live||eventGeneration.current!==initialVersion)return;
         if(liveEvent){applyEvent(liveEvent);return;}
-        const saved=remembered();
-        if(saved&&list.some(x=>x.id===saved)){sessionRef.current=saved;await refreshSession(saved,true);}
+        const main=list[0]?.id;
+        if(main){sessionRef.current=main;await refreshSession(main);}
       }).catch(e=>{if(live)setError(errorText(e));}).finally(()=>{if(live)setLoading(false);});
     }catch(e){setError(errorText(e));setLoading(false);}
     return()=>{live=false;mounted.current=false;unsubscribe();};
   },[]);
   async function send(prompt:string,model:string,mode:WorkbenchMode,workspace?:RecentProjectCard){
     const text=prompt.trim();
-    if(!text||text.length>8000||pendingRef.current||activeRef.current||!model)return false;
+    if(!text||text.length>8000||pendingRef.current||activeRef.current||!model||loading)return false;
+    if(canonicalRef.current&&sessionRef.current!==canonicalRef.current){setError('Archived conversations are read-only. Return to the main supervisor.');return false;}
     pendingRef.current=true;setPending(true);setError('');setResult(undefined);setTask(undefined);setEvents([]);
     try{
       let home=session;
       if(!home){
+        // Re-read before creating; a persisted conversation always wins.
+        const list=await refreshHistory();
+        if(list.length){
+          sessionRef.current=list[0].id;await refreshSession(list[0].id);
+          throw Error('Main conversation restored. Please send again.');
+        }
         home=await window.vectrail.workbenchCreateSession(model);
         const id=home.id;
         setDrafts(prev=>{const next={...prev,[id]:{...(prev[NEW_DRAFT]??emptyComposer),prompt:text,model,mode:'discuss' as const}};delete next[NEW_DRAFT];return next;});
-        sessionRef.current=home.id;remember(home.id);setSession(home);
+        sessionRef.current=home.id;canonicalRef.current=home.id;setCanonicalId(home.id);setSession(home);
       }else if(providerModelOptionId(home.binding.providerId,home.binding.model)!==model){
-        throw Error('This conversation is bound to another model. Start a new conversation to change it.');
+        throw Error('The main conversation is bound to its original model. Restore this provider/model in Settings.');
       }
       const id=home.id, previousCount=home.messages.length;
       setPendingMessage({id,text,previousCount});
       // Every write intent is explicit, once per turn. Reset to discussion
       // after the user's click, so a later greeting cannot inherit it.
-      setDrafts(prev=>({...prev,[id]:{...(prev[id]??emptyComposer),mode:'discuss'}}));
+      setDrafts(prev=>({...prev,[id]:{...(prev[id]??emptyComposer),mode:'discuss'}}));setWorkspaceId('');
       const turn=await window.vectrail.workbenchSend({sessionId:id,prompt:text,mode,modelSelection:model,
-        ...(mode!=='create'&&workspace?.workspaceId&&workspace.revision?{selectedWorkspaceId:workspace.workspaceId,expectedRevision:workspace.revision}:{})});
-      setResult(turn);if(turn.workspaceId)setWorkspaceId(turn.workspaceId);
+        ...((mode==='brief'||mode==='handoff'||mode==='reference-import')&&workspace?.workspaceId&&workspace.revision?{selectedWorkspaceId:workspace.workspaceId,expectedRevision:workspace.revision}:{})});
+      setResult(turn);
       if(turn.taskId)setTask(await window.vectrail.workbenchGetTask(turn.taskId));
       const updated=await refreshSession(home.id);await refreshHistory();
       // If the approval was declined, the backend did not append the user's
@@ -149,7 +157,7 @@ export function useHomeWorkbench(){
       pendingRef.current=false;setPending(false);
     }
   }
-  return {session,history,active,task,result,events,pending,loading,error,workspaceId,setWorkspaceId,selectSession,send,stop,review,composer,composerKey,updateComposer,pendingMessage,
+  return {session,history,canonicalId,isArchive:!!session?.id&&!!canonicalId&&session.id!==canonicalId,active,task,result,events,pending,loading,error,workspaceId,setWorkspaceId,selectSession,send,stop,review,composer,composerKey,updateComposer,pendingMessage,
     scrollPositions:scrollPositions.current,busy:pending||!!active,hasConversation:!!session?.messages.length||!!active||pending||(loading&&!!sessionRef.current)};
 }
 export type HomeWorkbenchController=ReturnType<typeof useHomeWorkbench>;
@@ -178,9 +186,12 @@ const modes:Array<{id:WorkbenchMode;zh:string;en:string;description:[string,stri
 
 export function HomeWorkbench({controller:wb,status,cards,onSettings,onOpenProject,isDirty,welcomeProjects,workMemoryPanel}:{controller:HomeWorkbenchController;status?:AgentProviderStatus;cards:RecentProjectCard[];onSettings:()=>void;onOpenProject:OpenProject;isDirty:boolean;welcomeProjects?:ReactNode;workMemoryPanel?:ReactNode}){
   const {L}=useI18n();
-  const {prompt,model,mode}=wb.composer;
+  const {prompt,model,mode:storedMode}=wb.composer;
   const [navigationError,setNavigationError]=useState('');
   const [details,setDetails]=useState(false);
+  const [actionsOpen,setActionsOpen]=useState(false);
+  // Hidden controls cannot carry an earlier write scope across navigation.
+  const mode=actionsOpen?storedMode:'discuss';
   const messages=useRef<HTMLDivElement>(null);
   const nearBottom=useRef(true);
   const models=status?.models??[];
@@ -191,14 +202,15 @@ export function HomeWorkbench({controller:wb,status,cards,onSettings,onOpenProje
   const target=known.find(c=>c.workspaceId===wb.workspaceId);
   const writable=!!target?.workspaceId&&!!target.revision;
   const validScope=mode==='discuss'||mode==='create'||(writable&&(mode!=='reference-import'||Boolean(target?.managed&&/https:\/\//.test(prompt))));
-  const canSend=!wb.loading&&!wb.busy&&ready&&!!prompt.trim()&&validScope&&(mode==='discuss'||!isDirty);
+  const canSend=!wb.isArchive&&!wb.loading&&!wb.busy&&ready&&!!prompt.trim()&&validScope&&(mode==='discuss'||!isDirty);
   const reviewing=wb.active?.phase==='review'&&!!wb.active.taskId&&!!wb.task&&wb.task.id===wb.active.taskId;
   const finalWorkspace=wb.task?.workspace.workspaceId||wb.result?.workspaceId;
   const finalSession=wb.task?.sessionId||wb.result?.projectSessionId;
   const label=wb.active?phaseLabel(wb.active.phase,L):wb.pending?L('正在处理这条消息','Processing your message'):null;
-  const activeConversation=wb.hasConversation;
-  const sessionTitle=wb.history.find(h=>h.id===wb.session?.id)?.title||wb.session?.messages.find(m=>m.role==='user')?.content||L('新对话','New conversation');
+  const activeConversation=wb.hasConversation||wb.isArchive;
+  const sessionTitle=wb.isArchive?(wb.history.find(h=>h.id===wb.session?.id)?.title||L('历史对话','Archived conversation')):L('总 Agent','Supervisor');
   const scope=modes.find(m=>m.id===mode)!;
+  useEffect(()=>{setActionsOpen(false);},[wb.composerKey]);
   const pendingVisible=wb.pendingMessage&&wb.session&&wb.pendingMessage.id===wb.session.id&&wb.session.messages.length<=wb.pendingMessage.previousCount;
   useLayoutEffect(()=>{
     const el=messages.current;if(!el)return;
@@ -207,17 +219,17 @@ export function HomeWorkbench({controller:wb,status,cards,onSettings,onOpenProje
   },[wb.composerKey,activeConversation]);
   useEffect(()=>{const el=messages.current;if(el&&nearBottom.current)el.scrollTop=el.scrollHeight;},[wb.session?.messages.length,wb.active?.phase,wb.events.length,wb.result,wb.pendingMessage,activeConversation]);
   const run=()=>{
-    if(!canSend)return;nearBottom.current=true;setNavigationError('');
-    void wb.send(prompt,selected,mode,mode==='create'?undefined:target);
+    if(!canSend)return;nearBottom.current=true;setNavigationError('');setActionsOpen(false);
+    void wb.send(prompt,selected,mode,mode==='discuss'||mode==='create'?undefined:target);
   };
   const open=async(workspaceId:string,sessionId?:string,reviewTaskId?:string)=>{
     setNavigationError('');try{await onOpenProject(workspaceId,sessionId,reviewTaskId,wb.session?.id);}catch(e){setNavigationError(errorText(e));}
   };
-  const composer=<div data-testid="home-task-composer" className="rounded-2xl p-3 xl:p-4 space-y-2.5 shadow-sm" style={{background:'var(--raised)',border:'1px solid var(--stroke)'}}>
-      <textarea aria-label={L('描述创作意图','Describe your creative intent')} data-testid="home-task-input" value={prompt} rows={activeConversation?2:3} maxLength={8000} onChange={e=>wb.updateComposer({prompt:e.target.value})}
+  const composer=<div data-testid="home-task-composer" className="home-task-composer px-3.5 py-3 space-y-2">
+      <textarea aria-label={L('描述创作意图','Describe your creative intent')} data-testid="home-task-input" value={prompt} rows={3} maxLength={8000} onChange={e=>wb.updateComposer({prompt:e.target.value})}
         placeholder={activeConversation?L('继续告诉总 Agent 你的想法…','Continue the conversation…'):L('例如：我想制作一条科技口播视频，应该怎么开始？','e.g. I want to create a technology video. Where should I start?')}
-        className={'w-full bg-transparent text-[15px] leading-relaxed outline-none resize-none max-h-[120px] '+(activeConversation?'min-h-[60px]':'min-h-[94px]')} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.nativeEvent.isComposing){e.preventDefault();run();}}}/>
-      <div className="flex items-center gap-2 flex-wrap pt-2.5" style={{borderTop:'1px solid var(--stroke)'}}>
+        className='block w-full bg-transparent text-[14px] leading-relaxed outline-none resize-y min-h-[64px] max-h-[min(26vh,180px)]' onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.nativeEvent.isComposing){e.preventDefault();run();}}}/>
+      <div className="flex items-center gap-2 flex-wrap pt-2" style={{borderTop:'1px solid var(--stroke)'}}>
         <div className="flex items-center gap-2 min-w-0">
           {option&&<ModelBrandIcon modelId={option.id} displayName={option.displayName} group={option.group} size={18}/>}
           <select data-testid="workbench-model" aria-label={L('总 Agent 模型','Supervisor model')} disabled={!!wb.session||wb.busy} value={selected}
@@ -227,24 +239,27 @@ export function HomeWorkbench({controller:wb,status,cards,onSettings,onOpenProje
             {models.map(m=><option key={m.id} value={m.id}>{m.displayName}</option>)}
           </select>
         </div>
-        <select data-testid="workbench-mode" aria-label={L('本次请求类型','Request scope')} disabled={wb.busy} value={mode}
-          onChange={e=>wb.updateComposer({mode:e.target.value as WorkbenchMode})}
-          className="min-w-0 max-w-[150px] px-2 py-1.5 rounded text-[12px]" style={{background:'var(--field)',color:'var(--text)',border:'1px solid var(--stroke)'}}>
-          {modes.map(m=><option key={m.id} value={m.id}>{L(m.zh,m.en)}</option>)}
-        </select>
-        <select data-testid="workbench-project" aria-label={L('关联项目，可选','Related project, optional')} value={mode==='create'?'':wb.workspaceId} disabled={wb.busy||mode==='create'} onChange={e=>wb.setWorkspaceId(e.target.value)}
-          className="min-w-0 max-w-[180px] px-2 py-1.5 rounded text-[12px]" style={{background:'var(--field)',color:'var(--text)',border:'1px solid var(--stroke)'}}>
-          <option value="">{L(mode==='create'?'新工程 · 默认目录':'未指定工程',mode==='create'?'New project · default folder':'No project selected')}</option>
-          {mode!=='create'&&wb.workspaceId&&!target&&<option value={wb.workspaceId}>{L('关联项目暂不可用','Related project unavailable')}</option>}
-          {known.map(c=><option key={c.workspaceId} value={c.workspaceId}>{c.title}</option>)}
-        </select>
+        <button type="button" data-testid="workbench-actions" aria-label={L('安排操作','Actions')} title={L('安排操作（创建、脚本、剪辑、参考链接）','Actions (create, brief, edit, reference)')} aria-expanded={actionsOpen} disabled={wb.busy} onClick={()=>{wb.updateComposer({mode:'discuss'});wb.setWorkspaceId('');setActionsOpen(!actionsOpen);}} className="vt-hover rounded-md inline-flex items-center justify-center w-8 h-8 shrink-0" style={{color:actionsOpen?'var(--accent)':'var(--text-dim)',background:actionsOpen?'var(--field)':'transparent'}}><Plus size={17} className={actionsOpen?'rotate-45':''}/></button>
         <button type="button" disabled={!canSend} data-testid="btn-home-start-agent" onClick={run} className="ml-auto inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-[13px] font-semibold disabled:opacity-40" style={{background:'var(--accent)',color:'#fff'}}><Send size={14}/>{L('发送','Send')}</button>
       </div>
-      <div className="text-[11px] leading-relaxed" style={{color:'var(--text-dim)'}} data-testid="workbench-scope-summary">
-        <strong>{L(scope.zh,scope.en)}</strong> · {L(...scope.description)} {mode==='discuss'?L('发送使用所选模型的一轮请求，不后台运行。','Sending uses one turn with the selected model; no background run.'):L('发送后由本机确认此次操作范围；不会将授权延续到下一条。','Confirm this action on the device; permission does not carry over to later messages.')}
-      </div>
+      {actionsOpen&&<div data-testid="workbench-action-scope" className="rounded-lg p-2.5 space-y-1.5" style={{background:'var(--panel)',border:'1px solid var(--stroke)'}}>
+        <div className="flex gap-2 items-center flex-wrap">
+        {actionsOpen&&<select data-testid="workbench-mode" aria-label={L('本次请求类型','Request scope')} disabled={wb.busy} value={mode}
+          onChange={e=>{wb.setWorkspaceId('');wb.updateComposer({mode:e.target.value as WorkbenchMode});}}
+          className="min-w-0 max-w-[150px] px-2 py-1.5 rounded text-[12px]" style={{background:'var(--field)',color:'var(--text)',border:'1px solid var(--stroke)'}}>
+          {modes.map(m=><option key={m.id} value={m.id}>{L(m.zh,m.en)}</option>)}
+        </select>}
+        {actionsOpen&&mode!=='discuss'&&mode!=='create'&&<select data-testid="workbench-project" aria-label={L('确认本次操作的项目','Confirm project for this action')} value={wb.workspaceId} disabled={wb.busy} onChange={e=>wb.setWorkspaceId(e.target.value)}
+          className="min-w-0 max-w-[180px] px-2 py-1.5 rounded text-[12px]" style={{background:'var(--field)',color:'var(--text)',border:'1px solid var(--stroke)'}}>
+          <option value="">{L('请选择本次项目','Choose project for this action')}</option>
+          {wb.workspaceId&&!target&&<option value={wb.workspaceId}>{L('关联项目暂不可用','Related project unavailable')}</option>}
+          {known.map(c=><option key={c.workspaceId} value={c.workspaceId}>{c.title}</option>)}
+        </select>}
+        </div>
+        {mode!=='discuss'&&<div className="text-[11px] leading-relaxed" style={{color:'var(--text-dim)'}} data-testid="workbench-scope-summary">{L(...scope.description)} {L('仅授权本次。','This action only.')}</div>}
+      </div>}
       {!ready&&<div className="flex items-center gap-2 text-[12px]" role="status" style={{color:'var(--text-dim)'}}>{status?.turnSupported===false?L('内置 Agent 运行时缺失或不兼容，请检查安装。','The built-in Agent runtime is missing or incompatible; check installation.'):L('请选择已配置的内置模型；未配置时不会发起请求。','Choose a configured built-in model; no request runs otherwise.')}<button type="button" onClick={onSettings} className="vt-hover underline">{L('模型设置','Model settings')}</button></div>}
-      {!validScope&&<p role="status" className="text-[12px]" style={{color:'var(--accent)'}}>{mode==='reference-import'?L('请选择已登记的托管工程，并在消息中提供 HTTPS 链接。','Choose a registered managed project and enter an HTTPS link.'):L('请选择已登记且可访问的工程。','Choose a registered and accessible project.')}</p>}
+      {actionsOpen&&!validScope&&<p role="status" className="text-[12px]" style={{color:'var(--accent)'}}>{mode==='reference-import'?L('请选择已登记的托管工程，并在消息中提供 HTTPS 链接。','Choose a registered managed project and enter an HTTPS link.'):L('请选择已登记且可访问的工程。','Choose a registered and accessible project.')}</p>}
       {isDirty&&mode!=='discuss'&&<p role="status" className="text-[12px]" style={{color:'var(--accent)'}}>{L('当前工程有未保存修改，执行创作动作前请先保存或处理；普通讨论仍可用。','Resolve unsaved project changes before editing; discussion remains available.')}</p>}
       {(wb.error||navigationError)&&<p role="alert" className="text-[12px] whitespace-pre-wrap max-h-24 overflow-y-auto" style={{color:'var(--accent)'}}>{wb.error||navigationError}</p>}
     </div>;
@@ -270,28 +285,29 @@ export function HomeWorkbench({controller:wb,status,cards,onSettings,onOpenProje
     </section>;
   const linkedProjects=Object.entries(wb.session?.workspaceSessions??{});
   if(!activeConversation)return <section data-testid="home-workbench" data-state="welcome" className="flex-1 min-h-0 min-w-0 overflow-y-auto px-5 xl:px-8 py-7">
-    <div className="max-w-[820px] mx-auto space-y-6 pt-[clamp(12px,6vh,72px)]">
+    <div className="max-w-[760px] mx-auto space-y-4 pt-[clamp(24px,8vh,82px)]">
       <header data-testid="home-workbench-welcome" className="text-center space-y-2">
-        <h1 className="text-[29px] xl:text-[31px] font-semibold tracking-tight">{L('今天想创作什么视频？','What would you like to create today?')}</h1>
-        <p className="text-[13px] xl:text-[14px]" style={{color:'var(--text-dim)'}}>{L('总 Agent 帮你规划、组织工程，与项目导演协作。','Plan and organize projects with the supervisor, then work with a project director.')}</p>
+        <h1 className="text-[28px] xl:text-[30px] font-semibold tracking-tight">{L('今天想创作什么视频？','What would you like to create today?')}</h1>
+        <p className="text-[13px] xl:text-[14px]" style={{color:'var(--text-dim)'}}>{L('把想法告诉总 Agent。','Tell your supervisor what you have in mind.')}</p>
       </header>
-      {workMemoryPanel}
       {composer}
-      {welcomeProjects}
+      {workMemoryPanel}
+      <div className="pt-6 xl:pt-8">{welcomeProjects}</div>
     </div>
   </section>;
   return <section data-testid="home-workbench" data-state="conversation" className="flex-1 min-h-0 min-w-0 flex flex-col overflow-hidden">
     <header data-testid="workbench-conversation-header" className="shrink-0 flex items-center justify-between gap-3 px-5 xl:px-8 min-h-[55px]" style={{borderBottom:'1px solid var(--stroke)',background:'var(--bg)'}}>
       <div className="min-w-0">
-        <div className="text-[10px]" style={{color:'var(--text-dim)'}}>{L('总 Agent · 会话','Supervisor · Conversation')}</div>
+        {wb.isArchive&&<div className="text-[10px]" style={{color:'var(--text-dim)'}}>{L('历史会话 · 只读','Archived · Read only')}</div>}
         <div className="font-semibold text-[14px] truncate" title={sessionTitle}>{sessionTitle}</div>
+        {wb.isArchive&&<button type="button" data-testid="workbench-return-main" disabled={wb.busy} onClick={()=>void wb.selectSession('')} className="vt-hover underline text-[11px]">{L('返回总 Agent','Return to Supervisor')}</button>}
       </div>
       {option&&<div className="flex items-center gap-2 text-[11px] max-w-[40%]" style={{color:'var(--text-dim)'}} title={option.displayName}><ModelBrandIcon modelId={option.id} displayName={option.displayName} group={option.group} size={17}/><span className="truncate">{option.displayName}</span></div>}
     </header>
-    {workMemoryPanel&&<div className="shrink-0 min-w-0 mx-2 xl:mx-5">{workMemoryPanel}</div>}
+    {!wb.isArchive&&workMemoryPanel&&<div className="shrink-0 min-w-0 px-5 xl:px-8 pt-1"><div className="max-w-[760px] mx-auto">{workMemoryPanel}</div></div>}
     <div data-testid="workbench-conversation-scroll" ref={messages} onScroll={e=>{const el=e.currentTarget;nearBottom.current=el.scrollHeight-el.scrollTop-el.clientHeight<72;wb.scrollPositions.set(wb.composerKey,el.scrollTop);}}
       className="flex-1 min-h-0 min-w-0 overflow-y-auto overscroll-contain px-5 xl:px-8 py-5">
-      <div data-testid="workbench-conversation" className="max-w-[820px] mx-auto space-y-5">
+      <div data-testid="workbench-conversation" className="max-w-[760px] mx-auto space-y-5">
         {wb.session?.messages.map((m,i)=><div key={i} className={m.role==='user'?'flex justify-end':'flex justify-start'}>
           <div className={'max-w-[92%] text-[13px] leading-relaxed '+(m.role==='user'?'rounded-2xl px-4 py-2.5 whitespace-pre-wrap break-words':'px-1 py-1 w-full')} style={{background:m.role==='user'?'var(--raised)':'transparent',color:'var(--text)'}}>
             {m.role==='user'?m.content:<><div className="text-[10px] mb-1.5" style={{color:'var(--text-dim)'}}>{L('总 Agent','Supervisor')}</div><AgentMessageMarkdown text={m.content}/></>}
@@ -308,7 +324,7 @@ export function HomeWorkbench({controller:wb,status,cards,onSettings,onOpenProje
       </div>
     </div>
     <footer data-testid="workbench-fixed-composer" className="shrink-0 px-5 xl:px-8 pb-4 pt-2" style={{background:'var(--bg)'}}>
-      <div className="max-w-[820px] mx-auto">{composer}</div>
+      <div className="max-w-[760px] mx-auto">{wb.isArchive?<p data-testid="workbench-archive-readonly" className="text-[12px] text-center" style={{color:'var(--text-dim)'}}>{L('历史记录已保留。返回总 Agent 继续新的任务。','History is preserved. Return to the supervisor to continue new work.')}</p>:composer}</div>
     </footer>
   </section>;
 }
