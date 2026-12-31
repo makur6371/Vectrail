@@ -53,7 +53,7 @@ jobs:
         run: node --test --test-concurrency=1 scripts/test-native-agent-license-hook.cjs
       - name: Actual copied bridge capability and profile isolation regression
         shell: bash
-        run: npx vitest run --no-file-parallelism tests/v20-mcp-copied-bridge.test.ts tests/v20-mcp-draft-capability.test.ts tests/v20-backup-admission.test.ts
+        run: npx vitest run --no-file-parallelism tests/v20-mcp-copied-bridge.test.ts tests/v20-mcp-draft-capability.test.ts tests/v20-backup-admission.test.ts tests/v20-close-readiness.test.ts
       - name: Build actual 2.0 NSIS (no publish)
         shell: pwsh
         run: |

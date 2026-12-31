@@ -113,6 +113,26 @@ jobs:
       - name: Independent CLI distribution and real installed bin
         if: success()
         run: npm run pack:cli && npm run qa:cli-package
+      - name: Stage independently verified Mac CLI (candidate only)
+        if: ${{ success() && runner.os == 'macOS' }}
+        shell: bash
+        run: |
+          stage="$PWD/qa-cache/mac-cli-review"
+          mkdir "$stage"
+          cp qa-cache/cli-release/makur-vectrail-cli-2.0.0.tgz "$stage/"
+          cd "$stage"
+          shasum -a 256 *.tgz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Temporary validated independent Mac CLI only (not Release)
+        if: ${{ success() && runner.os == 'macOS' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: vectrail-macos-${{ matrix.arch }}-cli-only-reviewed
+          path: |
+            qa-cache/mac-cli-review/*.tgz
+            qa-cache/mac-cli-review/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 1
       - name: Select synthetic project created by installed CLI
         if: success()
         shell: bash

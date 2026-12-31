@@ -5,6 +5,9 @@ const exec=promisify(execFile),root=process.cwd(),rundir=fs.mkdtempSync(path.joi
 const orig=path.resolve(process.env.VECTRAIL_QA_PROJECT),project=path.join(rundir,'Desktop-QA.vectrail');fs.copyFileSync(orig,project);
 const cache=process.env.VECTRAIL_CACHE_DIR;assertQaProfileReady(cache,[orig,project]);
 const bin=path.resolve(process.env.VECTRAIL_QA_EXE), log=fs.createWriteStream(path.join(rundir,'electron.log'));const child=spawn(bin,[...(process.platform==="linux"&&process.env.VECTRAIL_QA_HEADLESS==="1"?["--ozone-platform=headless","--headless"]:[]),project],{stdio:['ignore','pipe','pipe']});child.stdout.pipe(log);child.stderr.pipe(log);
+// Only fixed close-stage diagnostics from the synthetic application; never raw provider logs.
+const closeStages=['[Close] waiting for startup or FFmpeg checks','[Close] readiness: ready','[Close] readiness: cancelled','[Close] readiness: blocked','[Close] readiness: timeout','[Close] writer released; exiting','[Close] waiting dialog did not settle; close cancelled','[Close] blocked:','Data writer shutdown blocked:'];
+for(const stream of [child.stdout,child.stderr]){let tail='';stream.on('data',chunk=>{const lines=(tail+String(chunk)).split(/\r?\n/);tail=lines.pop()??'';for(const line of lines)for(const marker of closeStages)if(line.startsWith(marker))console.log('Native desktop close stage:',marker);});}
 const wait=ms=>new Promise(r=>setTimeout(r,ms));let ws, mock;
 try{
  let targets;for(let i=0;i<300;i++){try{targets=await (await fetch('http://127.0.0.1:47786/json/list',{signal:AbortSignal.timeout(1000)})).json();if(targets.some(t=>t.type==='page'))break}catch{}await wait(200)};assert(targets?.length,'CDP not available');

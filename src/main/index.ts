@@ -5,7 +5,7 @@ import { WorkMemoryRuntime } from './magic/workMemoryRuntime';
 import type {WorkMemoryScope} from '../shared/workMemory';
 import {WorkbenchPermissionGate,type WorkbenchRequest} from './magic/supervisor/permissionGate';
 import {openProfileWriter,runGuardedIpc} from './storage/profileWriterAdmission';
-import { classifyCloseReadiness, waitForCloseReadiness } from './storage/closeReadiness';
+import { classifyCloseReadiness, waitForCloseReadiness, finishCleanDesktopQuit } from './storage/closeReadiness';
 import { readUiPreferences,patchUiPreferences } from './storage/uiPreferencesStore';
 import { SpecialistWorkbench,type SpecialistRequest } from './magic/specialists/workbench';
 import { listProviderModels, cancelProviderModels } from './providerCatalog';
@@ -750,7 +750,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
       mcpServer.stop();store.dispose();await store.waitForIdle();await pluginManager.disposeAll();
       // A detached worker that cannot prove settlement retains the writer marker.
       if(store.hasPendingStorageWrites()||hasPendingMcpDataWrites()||mediaImportPlugin.hasPendingWrites()||djiPlugin.hasPendingWrites()||iosImport.hasPendingWrites()||agentManager.hasWorkspaceLock()||hasActiveMagicRun()||workbench?.isBusy()||specialistWorkbench?.isBusy()||workbenchPermissions?.isPending()||replayRecorder.isActive())throw Error('A background writer has not settled.');
-      dataWriteLease.close();shutdownComplete=true;console.info('[Close] writer released; exiting');app.quit();
+      finishCleanDesktopQuit(process.platform,dataWriteLease,app,()=>{shutdownComplete=true;console.info('[Close] writer released; exiting');});
     })().catch(e=>{shuttingDown=false;unseal?.();console.error('Data writer shutdown blocked:',e);});
   });
 
