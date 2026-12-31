@@ -66,16 +66,21 @@ test('actual destination permissions failure leaves no backup',async t=>{
   // Windows chmod/W_OK cannot model NTFS ACLs. Preview while writable, then
   // revoke creation only inside this unique synthetic fixture. No system ACLs.
   const {execFileSync}=await import('node:child_process');
-  const sid=execFileSync('whoami.exe',['/user','/fo','csv','/nh'],{encoding:'utf8',windowsHide:true}).match(/S-1-(?:\d+-)+\d+/)?.[0];assert(sid,'current Windows SID unavailable');
+  // Git Bash places GNU whoami ahead of Windows System32 in PATH.
+  // Select actual native tools by absolute executable path, without a shell.
+  const nativeDir=path.win32.join(process.env.SystemRoot??'', 'System32');assert(path.win32.isAbsolute(nativeDir),'Windows SystemRoot missing');
+  const whoami=path.win32.join(nativeDir,'whoami.exe'),icacls=path.win32.join(nativeDir,'icacls.exe');
+  await fs.access(whoami);await fs.access(icacls);
+  const sid=execFileSync(whoami,['/user','/fo','csv','/nh'],{encoding:'utf8',windowsHide:true}).match(/S-1-(?:\d+-)+\d+/)?.[0];assert(sid,'current Windows SID unavailable');
   assert.equal(path.dirname(f.dest),f.root);assert(path.basename(f.root).startsWith('vt-data-proof-'));assert.equal(path.basename(f.dest),'destination');
   const plan=await f.service.planBackup(f.args);const probe=path.join(f.dest,'acl-probe-');
   const denied=e=>['EACCES','EPERM'].includes(e?.code)||/EACCES|EPERM|permission|access is denied/i.test(String(e));
   try{
-   execFileSync('icacls.exe',[f.dest,'/deny',`*${sid}:(WD,AD)`],{windowsHide:true,stdio:'pipe'});
+   execFileSync(icacls,[f.dest,'/deny',`*${sid}:(WD,AD)`],{windowsHide:true,stdio:'pipe'});
    // Without this actual filesystem rejection, do NOT claim ACL coverage.
    await assert.rejects(fs.mkdtemp(probe),denied);
    await assert.rejects(f.service.runBackup(plan.planId),denied);
-  }finally{execFileSync('icacls.exe',[f.dest,'/remove:d',`*${sid}`],{windowsHide:true,stdio:'pipe'})}
+  }finally{execFileSync(icacls,[f.dest,'/remove:d',`*${sid}`],{windowsHide:true,stdio:'pipe'})}
  }else{
   await fs.chmod(f.dest,0o500);try{await assert.rejects(f.service.planBackup(f.args),/EACCES|permission/i)}finally{await fs.chmod(f.dest,0o700)}
  }
