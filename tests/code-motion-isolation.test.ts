@@ -9,7 +9,7 @@ import {previewCodeMotionFrames,renderCodeMotionVideo} from '../src/main/engine/
 import {FFMPEG_BIN,FFPROBE_BIN} from '../src/main/engine/ffmpeg';
 
 it('scoped scene accepts actual local files only, rejects traversal, symlink, URL credentials and sensitive schemes',()=>{
- const root=fs.mkdtempSync(path.join(os.tmpdir(),'vt-isolate-policy-'));
+ const root=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'vt-isolate-policy-'));
  try{
   const scene=path.join(root,'scene');fs.mkdirSync(scene);fs.writeFileSync(path.join(scene,'entry.html'),'<html>fixture</html>');fs.writeFileSync(path.join(root,'outside.js'),'fixture');fs.symlinkSync(path.join(root,'outside.js'),path.join(scene,'alias.js'));
   expect(resolveSceneResource(scene,'vectrail-motion://scene/entry.html')?.file).toBe(path.join(scene,'entry.html'));
@@ -20,7 +20,7 @@ it('scoped scene accepts actual local files only, rejects traversal, symlink, UR
 });
 
 it('actual offscreen browser renders local multi-file scene with no Node/preload bridge or external network, real MP4 and 3D preview',async()=>{
- const root=fs.mkdtempSync(path.join(os.tmpdir(),'vt-isolate-render-')),old=process.env.VECTRAIL_CACHE_DIR;process.env.VECTRAIL_CACHE_DIR=path.join(root,'cache');
+ const root=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'vt-isolate-render-')),old=process.env.VECTRAIL_CACHE_DIR;process.env.VECTRAIL_CACHE_DIR=path.join(root,'cache');
  const scene=path.join(root,'scene');fs.mkdirSync(scene);
  let external=0;const srv=http.createServer((_req,res)=>{external++;res.end('synthetic only');});
  await new Promise<void>(r=>srv.listen(0,'127.0.0.1',r));const endpoint='http://127.0.0.1:'+(srv.address() as any).port+'/fixture';
@@ -39,7 +39,7 @@ it('actual offscreen browser renders local multi-file scene with no Node/preload
 import {assertDraftToolSafe} from '../src/main/mcp/draftSafety';
 import type {ProjectStore} from '../src/main/state';
 it('Agent draft accepts only current managed project scene and actual approved image asset, not arbitrary path',()=>{
- const root=fs.mkdtempSync(path.join(os.tmpdir(),'vt-motion-draft-scope-'));
+ const root=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'vt-motion-draft-scope-'));
  try{
   const project=path.join(root,'project');fs.mkdirSync(project);const allowed=path.join(project,'scene.html'),outside=path.join(root,'outside.html'),image=path.join(project,'image.png'),other=path.join(root,'other.png');
   for(const p of [allowed,outside,image,other])fs.writeFileSync(p,'synthetic fixture');

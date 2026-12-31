@@ -1,0 +1,148 @@
+name: Vectrail R7 clean installed Windows candidate (not release)
+on:
+  push:
+    branches: ['qa/v20-new-home-review-20261231']
+permissions:
+  contents: read
+concurrency:
+  group: vectrail-v20-r7-clean-windows-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  nsis-native:
+    if: github.repository == 'makur6371/Vectrail' && github.ref == 'refs/heads/qa/v20-new-home-review-20261231' && github.event_name == 'push' && contains(github.event.head_commit.message, '[v20-r7-clean-windows]')
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      VECTRAIL_NSIS_QA: '1'
+      VECTRAIL_FINAL_MATRIX: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.15.0
+          architecture: x64
+      - name: Verify native host / frozen package version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          node -e 'if(process.platform!=="win32"||process.arch!=="x64"||process.version!=="v24.15.0"||require("./package.json").version!=="2.0.0")process.exit(1);console.log(process.platform,process.arch,process.version)'
+          if ($LASTEXITCODE -ne 0) { throw 'Unexpected native toolchain/version' }
+          git rev-parse HEAD
+          New-Item -ItemType Directory -Path 'qa-cache' -Force | Out-Null
+      - name: Pinned actual FFmpeg for installed project and CLI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $dir=Join-Path $PWD 'qa-cache/ffmpeg-win'; New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          $zip=Join-Path $dir 'ffmpeg.zip'
+          curl.exe -fL --max-time 240 https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip -o $zip
+          if ($LASTEXITCODE -ne 0) { throw 'FFmpeg download failed' }
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd') { throw 'Unverified FFmpeg archive' }
+          Expand-Archive $zip -DestinationPath $dir
+          $bin=(Get-ChildItem $dir -Recurse -Filter ffmpeg.exe | Select-Object -First 1).Directory.FullName
+          if (-not (Test-Path "$bin/ffprobe.exe")) { throw 'FFprobe missing' }
+          if (-not (& "$bin/ffmpeg.exe" -hide_banner -filters 2>&1 | Select-String 'drawtext')) { throw 'drawtext missing' }
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Pristine default profile before native package build (no cleanup)
+        shell: pwsh
+        run: ./scripts/qa-win-pristine-profile.ps1 -Stage before-dependencies
+      - run: npm ci
+      - name: Pristine profile after dependencies
+        shell: pwsh
+        run: ./scripts/qa-win-pristine-profile.ps1 -Stage after-dependencies
+      - run: npm run typecheck
+      - id: build
+        run: npm run build
+      - name: Pristine profile after compile and before packaging
+        shell: pwsh
+        run: ./scripts/qa-win-pristine-profile.ps1 -Stage after-compile
+      - name: Prior source validation is separate, not reclassified
+        run: echo "Same product prior R7 source tests passed; source Electron startup diagnostic timed out and remains NOT VERIFIED. This clean runner intentionally performs no preliminary offscreen or source GUI. Final approval still needs all independent gates."
+      - name: Pinned official NSIS bounded-copy backport
+        shell: bash
+        run: node scripts/backport-nsis-known-folder.cjs --apply
+      - name: Build actual 2.0 NSIS (no publish)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          npx electron-builder --win nsis --x64 --publish never
+          if ($LASTEXITCODE -ne 0) {throw 'Windows NSIS build failed'}
+          & (Join-Path $PWD 'release/win-unpacked/resources/native-agent/node.exe') --version
+          if ($LASTEXITCODE -ne 0) {throw 'Bundled native runtime failed'}
+      - name: Pristine profile after built actual installer
+        shell: pwsh
+        run: ./scripts/qa-win-pristine-profile.ps1 -Stage after-packaging
+      - name: Download independently verified official 1.3.2 installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $legacy=Join-Path $PWD 'qa-cache/Vectrail-Setup-1.3.2.exe'
+          curl.exe -fL --max-time 240 https://github.com/makur6371/Vectrail/releases/download/v1.3.2/Vectrail-Setup-1.3.2.exe -o $legacy
+          if ($LASTEXITCODE -ne 0) {throw 'Official old installer download failed'}
+          if ((Get-Item -LiteralPath $legacy).Length -ne 111992252 -or (Get-FileHash -LiteralPath $legacy -Algorithm SHA256).Hash.ToLowerInvariant() -ne '92c0cccabf4b62e8c6f4cf4eb0e1aacc82e4437c855d7d224ea4f625d2c6f120') {throw 'Official v1.3.2 asset mismatch'}
+      - name: Native per-user 1.3.2 upgrade / default uninstall / reinstall (+DPAPI)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          # Intentionally no VECTRAIL_CACHE_DIR, APPDATA override or --user-data-dir.
+          $setup=Join-Path $PWD 'release/Vectrail-Setup-2.0.0.exe'
+          $old=Join-Path $PWD 'qa-cache/Vectrail-Setup-1.3.2.exe'
+          $sha=(Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+          & ./scripts/qa-nsis-native.ps1 -Mode Upgrade -Setup $setup -Sha256 $sha -LegacySetup $old -LegacySha256 '92c0cccabf4b62e8c6f4cf4eb0e1aacc82e4437c855d7d224ea4f625d2c6f120' -FixtureScript './scripts/qa-nsis-upgrade-fixture.mjs'
+      - name: Independent Windows CLI package consumer
+        shell: bash
+        run: npm run pack:cli && npm run qa:cli-package
+      - name: Prepare passed minimal NSIS and independent CLI artifacts (experience only; Full SDK gate separate)
+        if: success()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $dest=Join-Path $PWD 'qa-cache/nsis-review-artifact';New-Item -ItemType Directory -Path $dest -Force | Out-Null
+          $files=@((Join-Path $PWD 'release/Vectrail-Setup-2.0.0.exe'),(Join-Path $PWD 'qa-cache/cli-release/makur-vectrail-cli-2.0.0.tgz'))
+          foreach($f in $files){if(-not(Test-Path -LiteralPath $f)){throw 'Expected verified package missing'};Copy-Item -LiteralPath $f -Destination (Join-Path $dest ([IO.Path]::GetFileName($f)))}
+          $sums=@();foreach($f in @(Get-ChildItem -LiteralPath $dest -File | Sort-Object Name)){$sha=(Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant();$sums += "$sha  $($f.Name)";Write-Host "Verified package $($f.Name) bytes=$($f.Length) sha256=$sha"}
+          $sums | Set-Content -LiteralPath (Join-Path $dest 'SHA256SUMS.txt') -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: vectrail-windows-x64-r7-clean-installed-minimal-only
+          path: |
+            qa-cache/nsis-review-artifact/Vectrail-Setup-2.0.0.exe
+            qa-cache/nsis-review-artifact/makur-vectrail-cli-2.0.0.tgz
+            qa-cache/nsis-review-artifact/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Native actual installed Node candidate plan and official Full Pi host tests (unapproved)
+        if: env.VECTRAIL_FINAL_MATRIX == '1'
+        timeout-minutes: 45
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $actual=$env:VECTRAIL_VERIFIED_PACKAGED_NODE
+          if(-not $actual -or -not(Test-Path -LiteralPath $actual)){throw 'Actual installed verified Node path required'}
+          $ffmpeg=(Get-Command ffmpeg.exe -ErrorAction Stop).Source
+          $targetPlan=Join-Path $env:RUNNER_TEMP ('VectrailPiCandidate-'+[Guid]::NewGuid().ToString('N'))
+          node scripts/generate-full-pi-candidate-plan.mjs "$PWD/resources/full-pi-plan" $actual 'win32/x64' $targetPlan $env:GITHUB_SHA
+          if($LASTEXITCODE -ne 0){throw 'Candidate metadata generation failed'}
+          Copy-Item -LiteralPath (Join-Path $targetPlan 'candidate-evidence.json') -Destination 'qa-cache/full-pi-candidate-evidence.json'
+          Copy-Item -LiteralPath (Join-Path $targetPlan 'plan/plan.json') -Destination 'qa-cache/full-pi-candidate-plan.json'
+          node --experimental-strip-types scripts/qa-full-pi-local-runtime.mjs --isolated-qa --source "$PWD" --bundled-node $actual --official-download --deep --host-integrations --ffmpeg-bin (Split-Path -Parent $ffmpeg) --report "$PWD/qa-cache/full-pi-platform-report.json"
+          if($LASTEXITCODE -ne 0){throw 'Actual official Full Pi host integrations failed'}
+          $p=Get-Content -Raw -LiteralPath (Join-Path $targetPlan 'candidate-evidence.json')|ConvertFrom-Json
+          $r=Get-Content -Raw -LiteralPath 'qa-cache/full-pi-platform-report.json'|ConvertFrom-Json
+          if(-not $r.ok -or -not $r.hostIntegrations -or -not $r.deep -or $r.actualPlatform -ne 'win32' -or $r.arch -ne 'x64' -or $r.productionPolicy -ne 'candidate-unapproved' -or $r.planHash -ne $p.planSha256 -or $p.allowOfficialLocal -or $p.allowBundledDistribution -or $r.stdout -notmatch 'ACTUAL_FULL_AND_MINIMAL_HOST_INTEGRATIONS_PASS'){throw 'Exact deep/host/policy/target evidence mismatch'}
+      - name: Upload exact target candidate runtime proof only (not distribution approval)
+        if: always() && env.VECTRAIL_FINAL_MATRIX == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: vectrail-r7-clean-windows-x64-full-pi-candidate-proof
+          path: |
+            qa-cache/full-pi-*-report.json
+            qa-cache/full-pi-candidate-evidence.json
+            qa-cache/full-pi-candidate-plan.json
+          retention-days: 1
+          if-no-files-found: warn
