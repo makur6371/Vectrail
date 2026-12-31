@@ -46,12 +46,35 @@ jobs:
           mkdir -p qa-cache
       - name: FFmpeg with drawtext
         run: |
-          command -v ffmpeg || brew install ffmpeg
-          if ! ffmpeg -hide_banner -filters 2>/dev/null | grep -q drawtext; then
-            brew install ffmpeg-full
-            echo "$(brew --prefix ffmpeg-full)/bin" >> "$GITHUB_PATH"
-            export PATH="$(brew --prefix ffmpeg-full)/bin:$PATH"
+          if [ "$(uname -m)" = x86_64 ]; then
+            # FFmpeg's download page links the Evermeet Intel distribution.
+            # Pin release 9.1 and verify both signed archives against the published key.
+            dir="$PWD/qa-cache/ffmpeg-intel"
+            mkdir -p "$dir/gnupg"
+            chmod 700 "$dir/gnupg"
+            export GNUPGHOME="$dir/gnupg"
+            curl -fL --retry 2 --max-time 150 https://evermeet.cx/ffmpeg/0x1A660874.asc -o "$dir/key.asc"
+            gpg --batch --import "$dir/key.asc"
+            gpg --batch --with-colons --fingerprint | grep -q '20F6EA3E0CFD6B4C53447A73476C4B611A660874'
+            for bin in ffmpeg ffprobe; do
+              curl -fL --retry 2 --max-time 180 "https://evermeet.cx/ffmpeg/$bin-9.1.zip" -o "$dir/$bin.zip"
+              curl -fL --retry 2 --max-time 60 "https://evermeet.cx/ffmpeg/$bin-9.1.zip.sig" -o "$dir/$bin.zip.sig"
+              gpg --batch --status-fd 1 --verify "$dir/$bin.zip.sig" "$dir/$bin.zip" | grep 'VALIDSIG.*20F6EA3E0CFD6B4C53447A73476C4B611A660874'
+              shasum -a 256 "$dir/$bin.zip"
+              unzip -q "$dir/$bin.zip" -d "$dir"
+              chmod +x "$dir/$bin"
+            done
+            echo "$dir" >> "$GITHUB_PATH"
+            export PATH="$dir:$PATH"
+          else
+            command -v ffmpeg || brew install ffmpeg
+            if ! ffmpeg -hide_banner -filters 2>/dev/null | grep -q drawtext; then
+              brew install ffmpeg-full
+              echo "$(brew --prefix ffmpeg-full)/bin" >> "$GITHUB_PATH"
+              export PATH="$(brew --prefix ffmpeg-full)/bin:$PATH"
+            fi
           fi
+          ffprobe -version | head -1
           ffmpeg -version | head -3
           ffmpeg -hide_banner -filters 2>/dev/null | grep drawtext
           ffmpeg -v error -f lavfi -i testsrc2=size=640x360:rate=24 -f lavfi -i sine=frequency=440:sample_rate=48000 -t 3 -c:v libx264 -pix_fmt yuv420p -c:a aac qa-cache/source.mp4
