@@ -61,6 +61,12 @@ async function app(isLegacy,fn){
    const page=await evaluate('({bridge:!!window.vectrail,requireType:typeof require,processType:typeof process})');
    assert.deepEqual(page,{bridge:true,requireType:'undefined',processType:'undefined'},'Actual installed renderer must not expose Node integration');
    console.log('PASS actual installed isolated renderer page (preload bridge only); source sandbox proof independent');
+   if(process.env.VECTRAIL_FINAL_MATRIX==='1'){
+    const root=path.dirname(exe);
+    const listed=await exec('pwsh.exe',['-NoProfile','-NonInteractive','-File',path.resolve('scripts/qa-win-owned-renderer-sandbox.ps1'),'-MainPid',String(child.pid),'-ExpectedExe',exe],{windowsHide:true,timeout:30000,maxBuffer:65536});
+    const tokenProof=JSON.parse(listed.stdout.trim());assert.equal(tokenProof.mainPid,child.pid);assert.equal(tokenProof.unsafeFlags,false);assert(tokenProof.renderers.length>0&&tokenProof.renderers.every(r=>r.integrityRid<8192&&(r.restricted||r.appContainer)));
+    console.log('PASS actual installed native renderer Windows token isolation',JSON.stringify(tokenProof));
+   }
   }
   const call=(name,...args)=>evaluate('window.vectrail['+JSON.stringify(name)+'](...'+JSON.stringify(args)+')');
   let rpcId=0;

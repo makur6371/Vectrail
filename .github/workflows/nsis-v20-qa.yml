@@ -9,13 +9,13 @@ concurrency:
   cancel-in-progress: false
 jobs:
   nsis-native:
-    if: github.ref == 'refs/heads/qa/v20-new-home-review-20261231' && github.event_name == 'push' && (contains(github.event.head_commit.message, '[v20-new-home-review]') || ((contains(github.event.head_commit.message, '[v20-final-unified]') || contains(github.event.head_commit.message, '[v20-r7-native]')) || contains(github.event.head_commit.message, '[v20-final-win-linux-retest]')))
+    if: github.ref == 'refs/heads/qa/v20-new-home-review-20261231' && github.event_name == 'push' && (contains(github.event.head_commit.message, '[v20-new-home-review]') || ((contains(github.event.head_commit.message, '[v20-final-unified]') || (contains(github.event.head_commit.message, '[v20-r7-native]') || contains(github.event.head_commit.message, '[v20-r7-windows-package]'))) || contains(github.event.head_commit.message, '[v20-final-win-linux-retest]')))
     runs-on: windows-2025
     timeout-minutes: 90
     env:
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
       VECTRAIL_NSIS_QA: '1'
-      VECTRAIL_FINAL_MATRIX: ${{ ((contains(github.event.head_commit.message, '[v20-final-unified]') || contains(github.event.head_commit.message, '[v20-r7-native]')) || contains(github.event.head_commit.message, '[v20-final-win-linux-retest]')) && '1' || '0' }}
+      VECTRAIL_FINAL_MATRIX: ${{ ((contains(github.event.head_commit.message, '[v20-final-unified]') || (contains(github.event.head_commit.message, '[v20-r7-native]') || contains(github.event.head_commit.message, '[v20-r7-windows-package]'))) || contains(github.event.head_commit.message, '[v20-final-win-linux-retest]')) && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -48,7 +48,8 @@ jobs:
           $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - run: npm ci
       - run: npm run typecheck
-      - run: npm run build
+      - id: build
+        run: npm run build
       - name: Native runtime license gate
         shell: bash
         run: node --test --test-concurrency=1 scripts/test-native-agent-license-hook.cjs
@@ -88,12 +89,6 @@ jobs:
         run: |
           npx vitest run --no-file-parallelism tests/v20-terminal-director-retry.test.ts tests/editor-security.test.ts tests/code-motion-isolation.test.ts tests/project-media-access.test.ts tests/v20-voice-warmup-race.test.ts tests/speech-nle-highlights.test.ts tests/three-runtime-packaging.test.ts
           node --experimental-strip-types --test --test-concurrency=1 tests/full-pi-npm-process.test.mjs
-      - name: Real source editor renderer security proof (isolated synthetic profile)
-        if: env.VECTRAIL_FINAL_MATRIX == '1'
-        env:
-          VECTRAIL_NATIVE_QA_ALLOWED: '1'
-        shell: pwsh
-        run: node scripts/qa-editor-sandbox-proof-source.mjs
       - name: Pinned official NSIS bounded-copy backport
         shell: bash
         run: node scripts/backport-nsis-known-folder.cjs --apply
@@ -165,6 +160,12 @@ jobs:
           $p=Get-Content -Raw -LiteralPath (Join-Path $targetPlan 'candidate-evidence.json')|ConvertFrom-Json
           $r=Get-Content -Raw -LiteralPath 'qa-cache/full-pi-platform-report.json'|ConvertFrom-Json
           if(-not $r.ok -or -not $r.hostIntegrations -or -not $r.deep -or $r.actualPlatform -ne 'win32' -or $r.arch -ne 'x64' -or $r.productionPolicy -ne 'candidate-unapproved' -or $r.planHash -ne $p.planSha256 -or $p.allowOfficialLocal -or $p.allowBundledDistribution -or $r.stdout -notmatch 'ACTUAL_FULL_AND_MINIMAL_HOST_INTEGRATIONS_PASS'){throw 'Exact deep/host/policy/target evidence mismatch'}
+      - name: Independent post-package source security diagnostic (all assertions retained)
+        if: always() && env.VECTRAIL_FINAL_MATRIX == '1' && steps.build.outcome == 'success'
+        env:
+          VECTRAIL_NATIVE_QA_ALLOWED: '1'
+        shell: pwsh
+        run: node scripts/qa-editor-sandbox-proof-source.mjs
       - name: Upload exact target candidate runtime proof only (not distribution approval)
         if: always() && env.VECTRAIL_FINAL_MATRIX == '1'
         uses: actions/upload-artifact@v4
@@ -174,5 +175,7 @@ jobs:
             qa-cache/full-pi-*-report.json
             qa-cache/full-pi-candidate-evidence.json
             qa-cache/full-pi-candidate-plan.json
+            qa-cache/sandbox-proof-*/stages.ndjson
+            qa-cache/sandbox-proof-*/proof.json
           retention-days: 1
           if-no-files-found: warn
