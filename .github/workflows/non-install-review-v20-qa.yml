@@ -56,7 +56,10 @@ jobs:
         run: npx vitest run --no-file-parallelism tests/v20-mcp-copied-bridge.test.ts tests/v20-mcp-draft-capability.test.ts tests/v20-backup-admission.test.ts tests/v20-close-readiness.test.ts
       - name: New home, project cover and Workbench regression
         shell: bash
-        run: npx vitest run --no-file-parallelism tests/workMemoryCompactHome.test.ts tests/v20-project-cover-cache.test.ts tests/workbenchPermissionGate.test.ts tests/v20-home-model-picker-label.test.ts tests/v20-supervisor-model-rebind.test.ts tests/workbenchAutoProposal.test.ts tests/supervisorWorkbench.test.ts tests/v20-direct-project-create.test.ts tests/v20-dual-theme.test.ts tests/v20-home-notifications.test.ts tests/v20-mascot-pose.test.ts tests/v20-persistence-p1.test.ts tests/v20-director-specialist-consultation.test.ts
+        run: npx vitest run --no-file-parallelism tests/workMemoryCompactHome.test.ts tests/v20-project-cover-cache.test.ts tests/workbenchPermissionGate.test.ts tests/v20-home-model-picker-label.test.ts tests/v20-supervisor-model-rebind.test.ts tests/workbenchAutoProposal.test.ts tests/supervisorWorkbench.test.ts tests/v20-direct-project-create.test.ts tests/v20-dual-theme.test.ts tests/v20-home-notifications.test.ts tests/v20-mascot-pose.test.ts tests/v20-persistence-p1.test.ts
+      - name: Explicit runtime scope (Full SDK gate not run in minimal review)
+        shell: bash
+        run: echo 'NOT RUN tests/v20-director-specialist-consultation.test.ts (requires separately validated complete Full SDK runtime; minimal bundle only, not a pass). Formal Full SDK remains pending.'
       - name: Real backup and notification-archive safety regression
         shell: bash
         run: node --test --test-concurrency=1 src/main/backup/userDataBackup.test.mjs
