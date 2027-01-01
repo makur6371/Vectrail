@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$Setup,[Parameter(Mandatory)][string]$Sha256,[ValidateSet('Diagnostic','Upgrade')][string]$Mode='Diagnostic',[string]$LegacySetup,[string]$LegacySha256,[string]$FixtureScript)
+param([Parameter(Mandatory)][string]$Setup,[Parameter(Mandatory)][string]$Sha256,[ValidateSet('Diagnostic','Upgrade','Fresh')][string]$Mode='Diagnostic',[string]$LegacySetup,[string]$LegacySha256,[string]$FixtureScript,[string]$ResourceManifest)
 $ErrorActionPreference='Stop'
 if($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:GITHUB_REF -ne 'refs/heads/qa/v20-new-home-review-20261231'){throw 'Requires dedicated disposable GitHub-hosted Windows QA branch.'}
 if($env:VECTRAIL_NSIS_QA -ne '1'){throw 'Dedicated NSIS QA job only'}
@@ -95,4 +95,50 @@ $setupPath=Test-Exe $Setup $Sha256
 if($Mode -eq 'Diagnostic'){Install $setupPath 'candidate clean install' '2.0.0';Write-Host 'NSIS clean install PASS; NOT upgrade/uninstall acceptance';return}
 if(-not $FixtureScript -or -not(Test-Path -LiteralPath $FixtureScript)){throw 'Actual audited GUI fixture driver required. No file-only shortcut.'};$fixture=(Resolve-Path -LiteralPath $FixtureScript).Path
 function Fixture([string]$Phase){& node $fixture $Phase (Join-Path $dest 'Vectrail.exe') $profile $qa;if($LASTEXITCODE -ne 0){throw "Fixture phase $Phase failed"}}
-if($Mode -eq 'Upgrade'){if($LegacySha256.ToLowerInvariant() -ne '92c0cccabf4b62e8c6f4cf4eb0e1aacc82e4437c855d7d224ea4f625d2c6f120'){throw 'Expected official v1.3.2 release digest'};$old=Test-Exe $LegacySetup $LegacySha256;Install $old 'legacy clean install' '1.3.2';Fixture 'legacy-seed';Install $setupPath 'real upgrade' '2.0.0';Fixture 'verify-upgraded';Fixture 'seed-v20-dpapi';Uninstall;Fixture 'verify-default-uninstall-preservation';Install $setupPath 'reinstall' '2.0.0';Fixture 'verify-reinstalled';Write-Host 'Upgrade and default uninstall/reinstall preservation PASS';if($env:VECTRAIL_FINAL_MATRIX -eq '1'){ $native=Join-Path $dest 'resources/native-agent';$original=Join-Path $PWD 'release/win-unpacked/resources';foreach($rel in @('native-agent/node.exe','native-agent/runtime.json','native-agent/worker.mjs','native-agent/THIRD_PARTY_NOTICES.txt','native-agent/NODE-LICENSE','app.asar')){ $actual=Join-Path (Join-Path $dest 'resources') $rel;$expected=Join-Path $original $rel;if((Get-FileHash -LiteralPath $actual -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $expected -Algorithm SHA256).Hash){throw 'Installed resource differs from built package'} };$node=Join-Path $native 'node.exe';& $node -e 'if(process.platform!=="win32"||process.arch!=="x64"||process.versions.node!=="24.15.0")process.exit(1)';if($LASTEXITCODE -ne 0){throw 'Installed native Node identity mismatch'};"VECTRAIL_VERIFIED_PACKAGED_NODE=$node" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append;Write-Host 'PASS actual reinstalled native Node, worker, license and app.asar bytes equal packaged resources'}}
+function Verify-ActualResources {
+ if($env:VECTRAIL_FINAL_MATRIX -ne '1'){return}
+ $native=Join-Path $dest 'resources/native-agent';$original=Join-Path $PWD 'release/win-unpacked/resources'
+ $expected=@('native-agent/node.exe','native-agent/runtime.json','native-agent/worker.mjs','native-agent/THIRD_PARTY_NOTICES.txt','native-agent/NODE-LICENSE','app.asar')
+ $manifest=$null
+ if($ResourceManifest){
+  $manifest=Get-Content -Raw -LiteralPath $ResourceManifest | ConvertFrom-Json -AsHashtable
+  if($manifest.schema -ne 1 -or $manifest.files.Count -ne $expected.Count){throw 'Unexpected exact quarantined resource manifest'}
+  foreach($rel in $expected){if($manifest.files[$rel] -notmatch '^[0-9a-f]{64}$'){throw 'Missing exact staged resource SHA256'}}
+ }
+ foreach($rel in $expected){
+  $actual=Join-Path (Join-Path $dest 'resources') $rel
+  if(-not (Test-Path -LiteralPath $actual -PathType Leaf)){throw 'Actual installed resource missing'}
+  $want=if($manifest){$manifest.files[$rel]}else{(Get-FileHash -LiteralPath (Join-Path $original $rel) -Algorithm SHA256).Hash.ToLowerInvariant()}
+  if((Get-FileHash -LiteralPath $actual -Algorithm SHA256).Hash.ToLowerInvariant() -ne $want){throw 'Installed resource differs from exact staged/built package'}
+ }
+ $node=Join-Path $native 'node.exe';& $node -e 'if(process.platform!=="win32"||process.arch!=="x64"||process.versions.node!=="24.15.0")process.exit(1)'
+ if($LASTEXITCODE -ne 0){throw 'Installed native Node identity mismatch'}
+ "VECTRAIL_VERIFIED_PACKAGED_NODE=$node" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+ Write-Host 'PASS actual reinstalled native Node, worker, license and app.asar bytes equal package resources'
+}
+if($Mode -eq 'Fresh'){
+ Install $setupPath 'verified fresh candidate clean install' '2.0.0'
+ Fixture 'seed-v20-clean'
+ Fixture 'seed-v20-dpapi'
+ Uninstall
+ Fixture 'verify-default-uninstall-preservation'
+ Install $setupPath 'verified same candidate reinstall' '2.0.0'
+ Fixture 'verify-reinstalled'
+ Verify-ActualResources
+ Write-Host 'Fresh 2.0 real install and default uninstall/reinstall preservation PASS; legacy upgrade not covered'
+}
+if($Mode -eq 'Upgrade'){
+ if($LegacySha256.ToLowerInvariant() -ne '92c0cccabf4b62e8c6f4cf4eb0e1aacc82e4437c855d7d224ea4f625d2c6f120'){throw 'Expected official v1.3.2 release digest'}
+ $old=Test-Exe $LegacySetup $LegacySha256
+ Install $old 'legacy clean install' '1.3.2'
+ Fixture 'legacy-seed'
+ Install $setupPath 'real upgrade' '2.0.0'
+ Fixture 'verify-upgraded'
+ Fixture 'seed-v20-dpapi'
+ Uninstall
+ Fixture 'verify-default-uninstall-preservation'
+ Install $setupPath 'reinstall' '2.0.0'
+ Fixture 'verify-reinstalled'
+ Verify-ActualResources
+ Write-Host 'Upgrade and default uninstall/reinstall preservation PASS'
+}

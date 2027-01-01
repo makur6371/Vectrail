@@ -7,7 +7,7 @@ import {spawn,spawnSync,execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import assert from 'node:assert/strict';
 const exec=promisify(execFile),[phase,exeArg,profileArg,qaArg]=process.argv.slice(2);
-const phases=['legacy-seed','verify-upgraded','seed-v20-dpapi','verify-default-uninstall-preservation','verify-reinstalled'];
+const phases=['legacy-seed','seed-v20-clean','verify-upgraded','seed-v20-dpapi','verify-default-uninstall-preservation','verify-reinstalled'];
 assert(process.platform==='win32'&&process.env.GITHUB_ACTIONS==='true'&&process.env.RUNNER_ENVIRONMENT==='github-hosted'&&process.env.RUNNER_OS==='Windows'&&process.env.GITHUB_REF==='refs/heads/qa/v20-new-home-review-20261231'&&process.env.VECTRAIL_NSIS_QA==='1','Hosted, dedicated NSIS QA only');
 assert(phases.includes(phase));assert(!process.env.VECTRAIL_CACHE_DIR&&!process.env.EDITROOM_CACHE_DIR,'No cache override for native preservation');
 const qa=path.resolve(qaArg),profile=path.resolve(profileArg),exe=path.resolve(exeArg),receipt=path.join(qa,'synthetic-fixture.json');
@@ -20,7 +20,7 @@ const admission=path.join(profile,'.vectrail-writer-admission-v1'),legacyPrompt=
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
 const hash=file=>crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const read=file=>JSON.parse(fs.readFileSync(file,'utf8'));
-const state=phase==='legacy-seed'?{legacyKey:'FAKE-LEGACY-'+crypto.randomUUID(),legacyAsrKey:'FAKE-ASR-'+crypto.randomUUID(),key:'FAKE-DPAPI-'+crypto.randomUUID(),mockPort:49173,project:path.join(qa,'project','legacy.vectrail'),media:path.join(qa,'project','source.mp4')}:read(receipt);
+const state=phase==='legacy-seed'||phase==='seed-v20-clean'?{fresh:phase==='seed-v20-clean',legacyKey:'FAKE-LEGACY-'+crypto.randomUUID(),legacyAsrKey:'FAKE-ASR-'+crypto.randomUUID(),key:'FAKE-DPAPI-'+crypto.randomUUID(),mockPort:49173,project:path.join(qa,'project',phase==='seed-v20-clean'?'fresh.vectrail':'legacy.vectrail'),media:path.join(qa,'project','source.mp4')}:read(receipt);
 const settingsPath=path.join(profile,'Config/settings.json'),templatePath=path.join(profile,'Templates/user-templates.json'),shortcutsPath=path.join(profile,'Config/shortcuts.json');
 function saveState(){fs.writeFileSync(receipt,JSON.stringify(state),{mode:0o600})}
 function sameFile(file,expected,label){assert(fs.existsSync(file),label+' missing');assert(hash(file)===expected,label+' bytes changed')}
@@ -122,11 +122,14 @@ async function withMock(fn){
  try{await fn(()=>calls);assert(calls>0&&authorized===calls&&!unexpected,'Real loopback model authentication was not verified');console.log('PASS synthetic loopback model Authorization matched (value not logged)')}
  finally{server.closeAllConnections();await new Promise(r=>server.close(r))}
 }
-function oldFacts(s){assert(s.project.assets.some(a=>samePath(a.path,state.media)),'Imported original reference lost');assert(s.project.clips.some(c=>c.kind==='text'&&(c.text?.string===legacyTitle||c.text===legacyTitle)),'Legacy title lost');assert(s.project.magicHistory?.some(x=>x.text===legacyPrompt),'Old persisted Magic history lost')}
+function oldFacts(s){assert(s.project.assets.some(a=>samePath(a.path,state.media)),'Imported original reference lost');assert(s.project.clips.some(c=>c.kind==='text'&&(c.text?.string===(state.fresh?'FRESH INSTALL QA':legacyTitle)||c.text===(state.fresh?'FRESH INSTALL QA':legacyTitle))),'Actual original title lost');if(!state.fresh)assert(s.project.magicHistory?.some(x=>x.text===legacyPrompt),'Old persisted Magic history lost')}
 async function checkLegacy(c){
  const {call,evaluate,snapshot}=c;await call('openProjectPath',state.project);const s=await snapshot();oldFacts(s);
- assert(await evaluate('window.vectrail.getCloudAiConfig().then(c=>c.model==="legacy-local-fixture"&&c.asrModel==="legacy-asr-model"&&c.apiKey===""&&c.apiKeyConfigured===true&&c.asrApiKeyConfigured===true)'),'Legacy settings or secret masking changed');
- const d=await call('listProviders');const legacy=d.profiles.find(p=>p.id==='legacy-default');assert(legacy?.models.includes(legacyModel),'Legacy account metadata migration missing');
+ const d=await call('listProviders');const legacy=d.profiles.find(p=>p.id==='legacy-default');
+ if(!state.fresh){
+  assert(await evaluate('window.vectrail.getCloudAiConfig().then(c=>c.model==="legacy-local-fixture"&&c.asrModel==="legacy-asr-model"&&c.apiKey===""&&c.apiKeyConfigured===true&&c.asrApiKeyConfigured===true)'),'Legacy settings or secret masking changed');
+  assert(legacy?.models.includes(legacyModel),'Legacy account metadata migration missing');
+ }else assert(!legacy?.models.includes(legacyModel),'Clean 2.0 test must not pretend that a legacy migration occurred');
  assert((await call('listUserTemplates')).some(t=>t.id===legacyTemplate),'Legacy template missing');
  assert((await call('listPlugins')).find(p=>p.id==='rembg-matting')?.enabled===false,'Legacy plugin state lost');
  assert(await call('getAutoSave')===false);assert(await call('getMagicAnimated')===false);
@@ -134,7 +137,22 @@ async function checkLegacy(c){
  assert((await call('getRecentProjects')).some(x=>samePath(x,state.project)),'Legacy project index missing');
 }
 async function run(){
- if(phase==='legacy-seed'){
+ if(phase==='seed-v20-clean'){
+  assert(state.fresh&&!fs.existsSync(settingsPath)&&!fs.existsSync(templatePath)&&!fs.existsSync(state.project),'Fresh profile fixture must not be preseeded');
+  fs.mkdirSync(path.dirname(state.project),{recursive:true});
+  await exec('ffmpeg',['-hide_banner','-loglevel','error','-f','lavfi','-i','testsrc2=size=320x180:rate=30:duration=3','-f','lavfi','-i','sine=frequency=440:duration=3','-c:v','libx264','-pix_fmt','yuv420p','-c:a','aac','-shortest',state.media],{timeout:30000});
+  await app(false,async c=>{
+   const {call,rpc,snapshot,preview}=c;await call('setAutoSave',false);await call('setMagicAnimated',false);
+   const imported=await call('importPaths',[state.media]);const asset=imported.project.assets.find(a=>samePath(a.path,state.media));assert(asset?.id,'Clean installation failed actual media import');
+   await rpc('add_clip',{asset_id:asset.id,start:0,track:'V1',duration:3});await rpc('add_title',{text:'FRESH INSTALL QA',start:.1,duration:2.5,track:'V2',size:48});
+   await rpc('save_project',{path:state.project});oldFacts(await snapshot());await preview();
+   assert((await call('saveUserTemplate',{id:legacyTemplate,name:'Fresh fixture',prompt:'Synthetic 2.0 editing preference',aspect:'16:9'})).some(t=>t.id===legacyTemplate));
+   assert((await call('setPluginEnabled','rembg-matting',false)).find(p=>p.id==='rembg-matting')?.enabled===false);
+   await call('saveShortcuts',{playPause:'Ctrl+Shift+9'});
+  });
+  state.legacyProjectHash=hash(state.project);state.mediaHash=hash(state.media);state.legacyTemplateHash=hash(templatePath);state.legacyShortcutsHash=hash(shortcutsPath);
+  saveState();console.log('PASS actual fresh 2.0 import/edit/save/frame/template/plugin/shortcut persistence (not a 1.3.2 upgrade)');
+ }else if(phase==='legacy-seed'){
   assert(!fs.existsSync(settingsPath)&&!fs.existsSync(templatePath)&&!fs.existsSync(state.project),'Legacy profile fixture must not be preseeded');
   fs.mkdirSync(path.dirname(state.project),{recursive:true});
   await exec('ffmpeg',['-hide_banner','-loglevel','error','-f','lavfi','-i','testsrc2=size=320x180:rate=30:duration=3','-f','lavfi','-i','sine=frequency=440:duration=3','-c:v','libx264','-pix_fmt','yuv420p','-c:a','aac','-shortest',state.media],{timeout:30000});
@@ -271,7 +289,7 @@ async function run(){
    console.log('PASS actual installed Home role art, Auto read-only localhost reply and received notice, local direct create and duplicate safeguards with zero model calls, real dual themes');
 
   }));
-  sameFile(state.media,state.mediaHash,'Original media');console.log('PASS Windows default AppData actual 1.3.2→2.0→uninstall→reinstall including DPAPI and real project');
+  sameFile(state.media,state.mediaHash,'Original media');console.log(state.fresh?'PASS Windows default AppData actual fresh 2.0→uninstall→reinstall including DPAPI and real project (legacy upgrade not tested)':'PASS Windows default AppData actual 1.3.2→2.0→uninstall→reinstall including DPAPI and real project');
  }
 }
 try{await run()}catch(error){console.error('NSIS fixture failed:',error instanceof Error?error.message.replaceAll(state.key,'[fixture]').replaceAll(state.legacyKey,'[fixture]').replaceAll(state.legacyAsrKey,'[fixture]'):'Unknown fixture failure');process.exitCode=1}

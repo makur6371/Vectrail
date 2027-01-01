@@ -8,10 +8,18 @@ concurrency:
   group: vectrail-v20-r7-clean-windows-${{ github.sha }}
   cancel-in-progress: false
 jobs:
-  nsis-native:
-    if: github.repository == 'makur6371/Vectrail' && github.ref == 'refs/heads/qa/v20-new-home-review-20261231' && github.event_name == 'push' && (contains(github.event.head_commit.message, '[v20-r7-clean-windows]') || contains(github.event.head_commit.message, '[v20-r8-native]') || contains(github.event.head_commit.message, '[v20-r9-native]'))
+  nsis-package:
+    if: github.repository == 'makur6371/Vectrail' && github.ref == 'refs/heads/qa/v20-new-home-review-20261231' && github.event_name == 'push' && (contains(github.event.head_commit.message, '[v20-r7-clean-windows]') || contains(github.event.head_commit.message, '[v20-r8-native]') || contains(github.event.head_commit.message, '[v20-r9-native]') || contains(github.event.head_commit.message, '[v20-r9-win-fresh-mac-chooser]') || contains(github.event.head_commit.message, '[v20-r9-win-fresh]'))
     runs-on: windows-2025
-    timeout-minutes: 90
+    timeout-minutes: 55
+    outputs:
+      artifact_id: ${{ steps.package-upload.outputs.artifact-id }}
+      manifest_sha: ${{ steps.stage-package.outputs.manifest_sha }}
+      setup_sha: ${{ steps.stage-package.outputs.setup_sha }}
+      setup_bytes: ${{ steps.stage-package.outputs.setup_bytes }}
+      cli_sha: ${{ steps.stage-package.outputs.cli_sha }}
+      source_tree: ${{ steps.stage-package.outputs.source_tree }}
+      source_digest: ${{ steps.stage-package.outputs.source_digest }}
     env:
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
       VECTRAIL_NSIS_QA: '1'
@@ -30,6 +38,7 @@ jobs:
           $ErrorActionPreference='Stop'
           node -e 'if(process.platform!=="win32"||process.arch!=="x64"||process.version!=="v24.15.0"||require("./package.json").version!=="2.0.0")process.exit(1);console.log(process.platform,process.arch,process.version)'
           if ($LASTEXITCODE -ne 0) { throw 'Unexpected native toolchain/version' }
+          if((git rev-parse HEAD) -ne $env:GITHUB_SHA){throw 'Exact checkout mismatch'}
           git rev-parse HEAD
           New-Item -ItemType Directory -Path 'qa-cache' -Force | Out-Null
       - name: Pinned actual FFmpeg for installed project and CLI
@@ -77,7 +86,129 @@ jobs:
       - name: Pristine profile after built actual installer
         shell: pwsh
         run: ./scripts/qa-win-pristine-profile.ps1 -Stage after-packaging
+
+      - name: Independent Windows CLI package consumer (same frozen source)
+        shell: bash
+        run: npm run pack:cli && npm run qa:cli-package
+      - name: Quarantine exact single-build installer and CLI, not experience-qualified
+        id: stage-package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $stage=Join-Path $PWD 'qa-cache/nsis-stage-unverified';New-Item -ItemType Directory -Path $stage | Out-Null
+          $files=@('release/Vectrail-Setup-2.0.0.exe','qa-cache/cli-release/makur-vectrail-cli-2.0.0.tgz','qa-cache/cli-release/package-evidence.json','dist-electron/shared/fullPiReleaseApproval.js','dist-electron/shared/fullPiLocalReleaseApprovals.json')
+          foreach($f in $files){if(-not(Test-Path -LiteralPath $f -PathType Leaf)){throw 'Staging input missing'};Copy-Item -LiteralPath $f -Destination (Join-Path $stage ([IO.Path]::GetFileName($f)))}
+          $resourceFiles=@('native-agent/node.exe','native-agent/runtime.json','native-agent/worker.mjs','native-agent/THIRD_PARTY_NOTICES.txt','native-agent/NODE-LICENSE','app.asar')
+          $res=@{};foreach($rel in $resourceFiles){$res[$rel]=(Get-FileHash -LiteralPath (Join-Path "$PWD/release/win-unpacked/resources" $rel) -Algorithm SHA256).Hash.ToLowerInvariant()}
+          @{schema=1;files=$res} | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $stage 'RESOURCE_SHA256.json') -Encoding ascii
+          node scripts/verify-full-pi-final-artifact.cjs "$PWD/release/win-unpacked/resources" | Set-Content -LiteralPath (Join-Path $stage 'FINAL_GUARD.json') -Encoding ascii
+          if($LASTEXITCODE -ne 0){throw 'Rebuilt CLI compiler changed actual installed-plan verifier; stop'}
+          $tree=(git rev-parse 'HEAD^{tree}').Trim();$digest=(node scripts/verify-full-pi-final-artifact.cjs --source-digest).Trim()
+          @((git rev-parse HEAD).Trim(),$tree) | Set-Content -LiteralPath (Join-Path $stage 'EXACT_SOURCE.txt') -Encoding ascii
+          $digest | Set-Content -LiteralPath (Join-Path $stage 'SOURCE_DIGEST.txt') -Encoding ascii
+          $sums=@();foreach($f in @(Get-ChildItem -LiteralPath $stage -File | Sort-Object Name)){$sha=(Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant();$sums += "$sha  $($f.Name)";Write-Host "QUARANTINED not experience qualified $($f.Name) bytes=$($f.Length) sha256=$sha"}
+          $sums | Set-Content -LiteralPath (Join-Path $stage 'SHA256SUMS.txt') -Encoding ascii
+          $set=Get-Item -LiteralPath (Join-Path $stage 'Vectrail-Setup-2.0.0.exe');$cli=Join-Path $stage 'makur-vectrail-cli-2.0.0.tgz'
+          "manifest_sha=$((Get-FileHash -LiteralPath (Join-Path $stage 'SHA256SUMS.txt') -Algorithm SHA256).Hash.ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "setup_sha=$((Get-FileHash -LiteralPath $set.FullName -Algorithm SHA256).Hash.ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "setup_bytes=$($set.Length)" >> $env:GITHUB_OUTPUT
+          "cli_sha=$((Get-FileHash -LiteralPath $cli -Algorithm SHA256).Hash.ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "source_tree=$tree" >> $env:GITHUB_OUTPUT
+          "source_digest=$digest" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@v4
+        id: package-upload
+        with:
+          name: vectrail-windows-x64-candidate-unverified-${{ github.sha }}
+          path: qa-cache/nsis-stage-unverified/*
+          if-no-files-found: error
+          retention-days: 1
+
+  nsis-actual-install:
+    needs: nsis-package
+    if: success() && github.repository == 'makur6371/Vectrail' && github.ref == 'refs/heads/qa/v20-new-home-review-20261231'
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: ['Fresh', 'Upgrade']
+    runs-on: windows-2025
+    timeout-minutes: 85
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      VECTRAIL_NSIS_QA: '1'
+      VECTRAIL_FINAL_MATRIX: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.15.0
+          architecture: x64
+      - name: Verify native host / frozen package version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          node -e 'if(process.platform!=="win32"||process.arch!=="x64"||process.version!=="v24.15.0"||require("./package.json").version!=="2.0.0")process.exit(1);console.log(process.platform,process.arch,process.version)'
+          if ($LASTEXITCODE -ne 0) { throw 'Unexpected native toolchain/version' }
+          if((git rev-parse HEAD) -ne $env:GITHUB_SHA){throw 'Exact checkout mismatch'}
+          git rev-parse HEAD
+          New-Item -ItemType Directory -Path 'qa-cache' -Force | Out-Null
+      - name: Pinned actual FFmpeg for installed project and CLI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $dir=Join-Path $PWD 'qa-cache/ffmpeg-win'; New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          $zip=Join-Path $dir 'ffmpeg.zip'
+          curl.exe -fL --max-time 240 https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip -o $zip
+          if ($LASTEXITCODE -ne 0) { throw 'FFmpeg download failed' }
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd') { throw 'Unverified FFmpeg archive' }
+          Expand-Archive $zip -DestinationPath $dir
+          $bin=(Get-ChildItem $dir -Recurse -Filter ffmpeg.exe | Select-Object -First 1).Directory.FullName
+          if (-not (Test-Path "$bin/ffprobe.exe")) { throw 'FFprobe missing' }
+          if (-not (& "$bin/ffmpeg.exe" -hide_banner -filters 2>&1 | Select-String 'drawtext')) { throw 'drawtext missing' }
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Pristine default profile before native package build (no cleanup)
+        shell: pwsh
+        run: ./scripts/qa-win-pristine-profile.ps1 -Stage before-dependencies
+      - run: npm ci
+      - name: Pristine profile after dependencies
+        shell: pwsh
+        run: ./scripts/qa-win-pristine-profile.ps1 -Stage after-dependencies
+
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.nsis-package.outputs.artifact_id }}
+          path: qa-cache/nsis-stage-unverified
+          merge-multiple: true
+      - name: Verify exact stage outputs, source, every file and independent pristine profile
+        shell: pwsh
+        env:
+          STAGE_MANIFEST_SHA: ${{ needs.nsis-package.outputs.manifest_sha }}
+          STAGE_SETUP_SHA: ${{ needs.nsis-package.outputs.setup_sha }}
+          STAGE_SETUP_BYTES: ${{ needs.nsis-package.outputs.setup_bytes }}
+          STAGE_CLI_SHA: ${{ needs.nsis-package.outputs.cli_sha }}
+          STAGE_SOURCE_TREE: ${{ needs.nsis-package.outputs.source_tree }}
+          STAGE_SOURCE_DIGEST: ${{ needs.nsis-package.outputs.source_digest }}
+        run: |
+          $ErrorActionPreference='Stop'
+          & ./scripts/qa-win-pristine-profile.ps1 -Stage after-packaging
+          $d=Join-Path $PWD 'qa-cache/nsis-stage-unverified'
+          $expected=@('Vectrail-Setup-2.0.0.exe','makur-vectrail-cli-2.0.0.tgz','package-evidence.json','fullPiReleaseApproval.js','fullPiLocalReleaseApprovals.json','RESOURCE_SHA256.json','FINAL_GUARD.json','EXACT_SOURCE.txt','SOURCE_DIGEST.txt')
+          $manifest=Join-Path $d 'SHA256SUMS.txt'
+          if($env:STAGE_MANIFEST_SHA -notmatch '^[0-9a-f]{64}$' -or (Get-FileHash -LiteralPath $manifest -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:STAGE_MANIFEST_SHA){throw 'Artifact manifest differs from staging job output'}
+          $seen=@{};foreach($line in Get-Content -LiteralPath $manifest){if($line -notmatch '^([0-9a-f]{64})  ([A-Za-z0-9_.-]+)$'){throw 'Unsafe staged checksum record'};$sha=$matches[1];$name=$matches[2];if($name -notin $expected -or $seen.ContainsKey($name)){throw 'Unexpected or duplicate staged record'};$file=Get-Item -LiteralPath (Join-Path $d $name);if($file.PSIsContainer -or $file.Attributes -band [IO.FileAttributes]::ReparsePoint -or (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sha){throw 'Staged file mismatch'};$seen[$name]=$sha}
+          if($seen.Count -ne $expected.Count -or @(Get-ChildItem -LiteralPath $d -Force).Count -ne ($expected.Count+1)){throw 'Staged artifacts incomplete or extra'}
+          if($seen['Vectrail-Setup-2.0.0.exe'] -ne $env:STAGE_SETUP_SHA -or (Get-Item -LiteralPath (Join-Path $d 'Vectrail-Setup-2.0.0.exe')).Length.ToString() -ne $env:STAGE_SETUP_BYTES -or $seen['makur-vectrail-cli-2.0.0.tgz'] -ne $env:STAGE_CLI_SHA){throw 'Installer/CLI bytes differ from staging output'}
+          $src=Get-Content -LiteralPath (Join-Path $d 'EXACT_SOURCE.txt')
+          if($src.Count -ne 2 -or $src[0] -ne $env:GITHUB_SHA -or $src[1] -ne $env:STAGE_SOURCE_TREE -or (git rev-parse 'HEAD^{tree}').Trim() -ne $src[1]){throw 'Staged source identity mismatch'}
+          $digest=(node scripts/verify-full-pi-final-artifact.cjs --source-digest).Trim()
+          if($digest -ne $env:STAGE_SOURCE_DIGEST -or (Get-Content -Raw -LiteralPath (Join-Path $d 'SOURCE_DIGEST.txt')).Trim() -ne $digest){throw 'Staged source digest mismatch'}
+          New-Item -ItemType Directory -Path 'dist-electron/shared' -Force | Out-Null
+          foreach($n in @('fullPiReleaseApproval.js','fullPiLocalReleaseApprovals.json')){Copy-Item -LiteralPath (Join-Path $d $n) -Destination (Join-Path "$PWD/dist-electron/shared" $n)}
+          Write-Host "Exact quarantined package verified in fresh runner, mode=${{ matrix.mode }} sha=$env:STAGE_SETUP_SHA bytes=$env:STAGE_SETUP_BYTES"
       - name: Download independently verified official 1.3.2 installer
+        if: matrix.mode == 'Upgrade'
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
@@ -85,53 +216,77 @@ jobs:
           curl.exe -fL --max-time 240 https://github.com/makur6371/Vectrail/releases/download/v1.3.2/Vectrail-Setup-1.3.2.exe -o $legacy
           if ($LASTEXITCODE -ne 0) {throw 'Official old installer download failed'}
           if ((Get-Item -LiteralPath $legacy).Length -ne 111992252 -or (Get-FileHash -LiteralPath $legacy -Algorithm SHA256).Hash.ToLowerInvariant() -ne '92c0cccabf4b62e8c6f4cf4eb0e1aacc82e4437c855d7d224ea4f625d2c6f120') {throw 'Official v1.3.2 asset mismatch'}
-      - name: Native per-user 1.3.2 upgrade / default uninstall / reinstall (+DPAPI)
+
+      - name: Real independent Fresh or official 1.3.2 Upgrade, native GUI + DPAPI + preservation
         shell: pwsh
+        env:
+          STAGE_SETUP_SHA: ${{ needs.nsis-package.outputs.setup_sha }}
         run: |
           $ErrorActionPreference='Stop'
-          # Intentionally no VECTRAIL_CACHE_DIR, APPDATA override or --user-data-dir.
-          $setup=Join-Path $PWD 'release/Vectrail-Setup-2.0.0.exe'
-          $old=Join-Path $PWD 'qa-cache/Vectrail-Setup-1.3.2.exe'
-          $sha=(Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
-          & ./scripts/qa-nsis-native.ps1 -Mode Upgrade -Setup $setup -Sha256 $sha -LegacySetup $old -LegacySha256 '92c0cccabf4b62e8c6f4cf4eb0e1aacc82e4437c855d7d224ea4f625d2c6f120' -FixtureScript './scripts/qa-nsis-upgrade-fixture.mjs'
-      - name: Verify actual installed final optional runtime approval resource
+          $d=Join-Path $PWD 'qa-cache/nsis-stage-unverified'
+          $setup=Join-Path $d 'Vectrail-Setup-2.0.0.exe'
+          $manifest=Join-Path $d 'RESOURCE_SHA256.json'
+          if('${{ matrix.mode }}' -eq 'Fresh'){
+            & ./scripts/qa-nsis-native.ps1 -Mode Fresh -Setup $setup -Sha256 $env:STAGE_SETUP_SHA -ResourceManifest $manifest -FixtureScript './scripts/qa-nsis-upgrade-fixture.mjs'
+          }else{
+            $old=Join-Path $PWD 'qa-cache/Vectrail-Setup-1.3.2.exe'
+            & ./scripts/qa-nsis-native.ps1 -Mode Upgrade -Setup $setup -Sha256 $env:STAGE_SETUP_SHA -ResourceManifest $manifest -LegacySetup $old -LegacySha256 '92c0cccabf4b62e8c6f4cf4eb0e1aacc82e4437c855d7d224ea4f625d2c6f120' -FixtureScript './scripts/qa-nsis-upgrade-fixture.mjs'
+          }
+      - name: Verify actual reinstalled final optional runtime approval against exact staged build
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
           $actual=$env:VECTRAIL_VERIFIED_PACKAGED_NODE
-          if(-not $actual -or -not (Test-Path -LiteralPath $actual)){throw 'Actual installed verified Node path required'}
-          node scripts/verify-full-pi-final-artifact.cjs (Split-Path -Parent (Split-Path -Parent $actual))
+          if(-not $actual -or -not(Test-Path -LiteralPath $actual)){throw 'Actual installed verified Node path required'}
+          $raw=node scripts/verify-full-pi-final-artifact.cjs (Split-Path -Parent (Split-Path -Parent $actual))
           if($LASTEXITCODE -ne 0){throw 'Actual final installed optional plan mismatch'}
-      - name: Independent Windows CLI package consumer
-        shell: bash
-        run: npm run pack:cli && npm run qa:cli-package
-      - name: Prepare passed minimal NSIS and independent CLI artifacts (experience only; Full SDK gate separate)
-        if: success()
+          $result=($raw -join [Environment]::NewLine) | ConvertFrom-Json
+          $staged=Get-Content -Raw -LiteralPath 'qa-cache/nsis-stage-unverified/FINAL_GUARD.json' | ConvertFrom-Json
+          foreach($n in @('target','sourceContentSha256','planSha256','nodeSha256','inventorySha256','lockSha256','bytes','files','embeddedFullSdk','allowOfficialLocal','allowBundledDistribution')){if($result.$n -ne $staged.$n){throw "Installed final guard differs from staged: $n"}}
+          if($result.allowOfficialLocal -or $result.allowBundledDistribution -or $result.embeddedFullSdk){throw 'Unapproved optional runtime must remain disabled'}
+          $raw | Set-Content -LiteralPath 'qa-cache/installed-final-guard.json' -Encoding ascii
+      - name: Fresh independent CLI consumer of exact staged package (not a rebuild)
+        if: matrix.mode == 'Fresh'
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
-          $dest=Join-Path $PWD 'qa-cache/nsis-review-artifact';New-Item -ItemType Directory -Path $dest -Force | Out-Null
-          $files=@((Join-Path $PWD 'release/Vectrail-Setup-2.0.0.exe'),(Join-Path $PWD 'qa-cache/cli-release/makur-vectrail-cli-2.0.0.tgz'))
-          foreach($f in $files){if(-not(Test-Path -LiteralPath $f)){throw 'Expected verified package missing'};Copy-Item -LiteralPath $f -Destination (Join-Path $dest ([IO.Path]::GetFileName($f)))}
-          $sums=@();foreach($f in @(Get-ChildItem -LiteralPath $dest -File | Sort-Object Name)){$sha=(Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant();$sums += "$sha  $($f.Name)";Write-Host "Verified package $($f.Name) bytes=$($f.Length) sha256=$sha"}
-          $sums | Set-Content -LiteralPath (Join-Path $dest 'SHA256SUMS.txt') -Encoding ascii
-          git rev-parse HEAD HEAD^{tree} | Set-Content -LiteralPath (Join-Path $dest 'EXACT_SOURCE.txt') -Encoding ascii
-          node scripts/verify-full-pi-final-artifact.cjs --source-digest | Set-Content -LiteralPath (Join-Path $dest 'SOURCE_DIGEST.txt') -Encoding ascii
+          New-Item -ItemType Directory -Path 'qa-cache/cli-release' -Force | Out-Null
+          Copy-Item -LiteralPath 'qa-cache/nsis-stage-unverified/package-evidence.json' -Destination 'qa-cache/cli-release/package-evidence.json'
+          $cli=(Resolve-Path -LiteralPath 'qa-cache/nsis-stage-unverified/makur-vectrail-cli-2.0.0.tgz').Path
+          npm run qa:cli-package -- $cli
+          if($LASTEXITCODE -ne 0){throw 'Exact staged CLI consumer failed'}
+      - name: Qualify this exact staged installer for fresh minimal experience only
+        if: success() && matrix.mode == 'Fresh'
+        shell: pwsh
+        env:
+          STAGE_SETUP_SHA: ${{ needs.nsis-package.outputs.setup_sha }}
+          STAGE_CLI_SHA: ${{ needs.nsis-package.outputs.cli_sha }}
+          STAGE_ARTIFACT_ID: ${{ needs.nsis-package.outputs.artifact_id }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $d=Join-Path $PWD 'qa-cache/nsis-stage-unverified';$dest=Join-Path $PWD 'qa-cache/nsis-review-artifact';New-Item -ItemType Directory -Path $dest | Out-Null
+          foreach($n in @('Vectrail-Setup-2.0.0.exe','makur-vectrail-cli-2.0.0.tgz','EXACT_SOURCE.txt','SOURCE_DIGEST.txt')){Copy-Item -LiteralPath (Join-Path $d $n) -Destination (Join-Path $dest $n)}
+          $set=Join-Path $dest 'Vectrail-Setup-2.0.0.exe';$cli=Join-Path $dest 'makur-vectrail-cli-2.0.0.tgz'
+          if((Get-FileHash -LiteralPath $set -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:STAGE_SETUP_SHA -or (Get-FileHash -LiteralPath $cli -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:STAGE_CLI_SHA){throw 'Cannot qualify different package bytes'}
+          @("$env:STAGE_SETUP_SHA  Vectrail-Setup-2.0.0.exe","$env:STAGE_CLI_SHA  makur-vectrail-cli-2.0.0.tgz") | Set-Content -LiteralPath (Join-Path $dest 'SHA256SUMS.txt') -Encoding ascii
+          @{schema=1;qualification='native-fresh-minimal-experience-only';productCommit=$env:GITHUB_SHA;stageArtifactId=$env:STAGE_ARTIFACT_ID;setupSha256=$env:STAGE_SETUP_SHA;cliSha256=$env:STAGE_CLI_SHA;legacyUpgrade='separate-not-certified-by-this-artifact';fullRuntime='candidate-unapproved'} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $dest 'QUALIFICATION.json') -Encoding ascii
+          Copy-Item -LiteralPath 'qa-cache/installed-final-guard.json' -Destination (Join-Path $dest 'INSTALLED_FINAL_GUARD.json')
       - uses: actions/upload-artifact@v4
-        if: success()
+        if: success() && matrix.mode == 'Fresh'
         with:
           name: vectrail-windows-x64-clean-installed-minimal-only-${{ github.sha }}
-          path: |
-            qa-cache/nsis-review-artifact/Vectrail-Setup-2.0.0.exe
-            qa-cache/nsis-review-artifact/makur-vectrail-cli-2.0.0.tgz
-            qa-cache/nsis-review-artifact/SHA256SUMS.txt
-            qa-cache/nsis-review-artifact/EXACT_SOURCE.txt
-            qa-cache/nsis-review-artifact/SOURCE_DIGEST.txt
+          path: qa-cache/nsis-review-artifact/*
           if-no-files-found: error
           retention-days: 1
-
+      - uses: actions/upload-artifact@v4
+        if: success() && matrix.mode == 'Upgrade'
+        with:
+          name: vectrail-windows-x64-legacy-upgrade-proof-${{ github.sha }}
+          path: qa-cache/installed-final-guard.json
+          if-no-files-found: error
+          retention-days: 1
       - name: Native actual installed Node candidate plan and official Full Pi host tests (unapproved)
-        if: env.VECTRAIL_FINAL_MATRIX == '1'
+        if: success() && matrix.mode == 'Fresh' && env.VECTRAIL_FINAL_MATRIX == '1'
         timeout-minutes: 45
         shell: pwsh
         run: |
@@ -150,10 +305,10 @@ jobs:
           $r=Get-Content -Raw -LiteralPath 'qa-cache/full-pi-platform-report.json'|ConvertFrom-Json
           if(-not $r.ok -or -not $r.hostIntegrations -or -not $r.deep -or $r.actualPlatform -ne 'win32' -or $r.arch -ne 'x64' -or $r.productionPolicy -ne 'candidate-unapproved' -or $r.planHash -ne $p.planSha256 -or $p.allowOfficialLocal -or $p.allowBundledDistribution -or $r.stdout -notmatch 'ACTUAL_FULL_AND_MINIMAL_HOST_INTEGRATIONS_PASS'){throw 'Exact deep/host/policy/target evidence mismatch'}
       - name: Upload exact target candidate runtime proof only (not distribution approval)
-        if: always() && env.VECTRAIL_FINAL_MATRIX == '1'
+        if: always() && matrix.mode == 'Fresh' && env.VECTRAIL_FINAL_MATRIX == '1'
         uses: actions/upload-artifact@v4
         with:
-          name: vectrail-clean-windows-x64-full-pi-candidate-proof
+          name: vectrail-clean-windows-x64-full-pi-candidate-proof-${{ github.sha }}
           path: |
             qa-cache/full-pi-*-report.json
             qa-cache/full-pi-candidate-evidence.json
@@ -161,7 +316,7 @@ jobs:
           retention-days: 1
           if-no-files-found: warn
   r8-source-regression:
-    if: github.repository == 'makur6371/Vectrail' && github.ref == 'refs/heads/qa/v20-new-home-review-20261231' && github.event_name == 'push' && (contains(github.event.head_commit.message, '[v20-r8-native]') || contains(github.event.head_commit.message, '[v20-r9-native]'))
+    if: github.repository == 'makur6371/Vectrail' && github.ref == 'refs/heads/qa/v20-new-home-review-20261231' && github.event_name == 'push' && (contains(github.event.head_commit.message, '[v20-r8-native]') || contains(github.event.head_commit.message, '[v20-r9-native]') || contains(github.event.head_commit.message, '[v20-r9-win-fresh-mac-chooser]') || contains(github.event.head_commit.message, '[v20-r9-win-fresh]'))
     runs-on: windows-2025
     timeout-minutes: 25
     env:
@@ -170,6 +325,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          ref: ${{ github.sha }}
       - uses: actions/setup-node@v4
         with:
           node-version: 24.15.0
@@ -180,6 +336,7 @@ jobs:
           $ErrorActionPreference='Stop'
           node -e 'if(process.platform!=="win32"||process.arch!=="x64"||process.version!=="v24.15.0"||require("./package.json").version!=="2.0.0")process.exit(1);console.log(process.platform,process.arch,process.version)'
           if ($LASTEXITCODE -ne 0) { throw 'Unexpected native toolchain/version' }
+          if((git rev-parse HEAD) -ne $env:GITHUB_SHA){throw 'Exact source checkout mismatch'}
           git rev-parse HEAD
           New-Item -ItemType Directory -Path 'qa-cache' -Force | Out-Null
       - name: Pinned actual FFmpeg for installed project and CLI
@@ -198,7 +355,8 @@ jobs:
           $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - run: npm ci
       - run: npm run typecheck
-      - run: npm run build
+      - id: source-build
+        run: npm run build
       - name: Actual native R8 no-execution-evidence, partial draft and durable vault regression
         shell: bash
         run: |
@@ -209,6 +367,7 @@ jobs:
           node --test --test-concurrency=1 tests/public-web.test.mjs
 
       - name: Actual source 25-turn durable Agent and project coordination
+        if: always() && steps.source-build.outcome == 'success'
         timeout-minutes: 12
         shell: bash
         run: node scripts/qa-native-longline-source.mjs

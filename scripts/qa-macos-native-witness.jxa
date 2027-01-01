@@ -27,7 +27,7 @@ function run(argv) {
    for(const k of kids){if(out.length>=180)break;collect(k,depth+1,out);}
  };
  const candidates=dialogs.map(d=>{const rows=[];collect(d,0,rows);const text=rows.map(x=>[x.title,x.name,x.description,x.value].filter(Boolean).join(' ')).join('\n');return {rows,text};});
- const selected=candidates.filter(c=>c.text.includes(expectedText));
+ const selected=candidates.filter(c=>c.text.toLowerCase().includes(expectedText.toLowerCase()));
  if(selected.length!==1)return JSON.stringify({pid,matched:false,nativeModalCount:dialogs.length,observed:candidates.map(c=>({text:c.text.slice(0,4096),buttons:c.rows.filter(r=>r.role==='AXButton').map(r=>r.title||r.name)}))});
  const d=selected[0],buttons=d.rows.filter(r=>r.role==='AXButton'),found=buttons.filter(b=>(b.title||b.name)===buttonName);
  const answer={pid,matched:true,nativeModalCount:dialogs.length,text:d.text.slice(0,8192),buttons:buttons.map(b=>b.title||b.name),clicked:null};

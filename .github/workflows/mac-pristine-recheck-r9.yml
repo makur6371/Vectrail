@@ -1,0 +1,104 @@
+name: Vectrail R9 exact prior DMG independent native chooser recheck (not release)
+on:
+  push:
+    branches: ['qa/v20-new-home-review-20261231']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: vectrail-r9-pristine-recheck-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  actual-prior-dmg-chooser:
+    if: github.repository == 'makur6371/Vectrail' && github.ref == 'refs/heads/qa/v20-new-home-review-20261231' && contains(github.event.head_commit.message, '[v20-r9-win-fresh-mac-chooser]')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+            machine: arm64
+          - runner: macos-15-intel
+            arch: x64
+            machine: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      PRODUCT_SHA: '85591010b6fced67316bf1abeec674c928f0d601'
+      PRODUCT_TREE: '47bd5203b9a9d60682a27113bf06e690fe073697'
+      PRODUCT_RUN: '53133126249'
+    steps:
+      - name: Refuse prior profile on dedicated fresh native host
+        run: test ! -e "$HOME/Library/Application Support/Vectrail"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: '85591010b6fced67316bf1abeec674c928f0d601'
+          path: product
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+          path: qa-revision
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.15.0
+          architecture: ${{ matrix.arch }}
+      - name: Exact distinct product and QA revisions, pristine native host
+        run: |
+          set -euo pipefail
+          test ! -e "$HOME/Library/Application Support/Vectrail"
+          test "$(git -C product rev-parse HEAD)" = "$PRODUCT_SHA"
+          test "$(git -C product rev-parse 'HEAD^{tree}')" = "$PRODUCT_TREE"
+          test "$(git -C qa-revision rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(uname -m)" = '${{ matrix.machine }}'
+          test "$(node -p process.arch)" = '${{ matrix.arch }}'
+      - uses: actions/download-artifact@v4
+        with:
+          name: vectrail-macos-${{ matrix.arch }}-package-candidate-85591010b6fced67316bf1abeec674c928f0d601
+          path: product/qa-cache/pristine-mac-package
+          repository: makur6371/Vectrail
+          run-id: 53133126249
+          github-token: ${{ github.token }}
+      - name: Verify actual same prior product and exactly one QA witness change; never modify mounted app
+        shell: bash
+        run: |
+          set -euo pipefail
+          test ! -e "$HOME/Library/Application Support/Vectrail"
+          cd "$GITHUB_WORKSPACE/product"
+          stage="$PWD/qa-cache/pristine-mac-package"
+          diff -u "$stage/EXACT_SOURCE.txt" <(git rev-parse HEAD HEAD^{tree})
+          diff -u "$stage/SOURCE_DIGEST.txt" <(node scripts/verify-full-pi-final-artifact.cjs --source-digest)
+          (cd "$stage"; shasum -a 256 -c SHA256SUMS.txt)
+          witness="scripts/qa-macos-native-witness.jxa"
+          python3 - "$witness" "$GITHUB_WORKSPACE/qa-revision/$witness" <<'PY'
+          from pathlib import Path
+          import sys
+          before,after=map(Path,sys.argv[1:])
+          a,b=before.read_bytes(),after.read_bytes()
+          x=b'c.text.includes(expectedText)'
+          y=b'c.text.toLowerCase().includes(expectedText.toLowerCase())'
+          assert a.count(x)==1 and a.replace(x,y)==b,'QA-only witness delta was not exact'
+          PY
+          {
+            printf 'product=%s\nproduct_tree=%s\nprior_run=%s\nqa_revision=%s\n' "$PRODUCT_SHA" "$PRODUCT_TREE" "$PRODUCT_RUN" "$GITHUB_SHA"
+            shasum -a 256 "$witness" "$GITHUB_WORKSPACE/qa-revision/$witness"
+          } | tee qa-cache/qa-witness-identity.txt
+          cp "$GITHUB_WORKSPACE/qa-revision/$witness" "$witness"
+          test "$(git diff --name-only)" = "$witness"
+          dmg="$stage/Vectrail-macOS-2.0.0-${{ matrix.arch }}.dmg"
+          sha="$(awk -v n="$(basename "$dmg")" '$2==n {print $1}' "$stage/SHA256SUMS.txt")"
+          test "$sha" = "$(shasum -a 256 "$dmg" | awk '{print $1}')"
+          printf 'exact_prior_dmg_sha=%s\n' "$sha" | tee -a qa-cache/qa-witness-identity.txt
+          env -u VECTRAIL_CACHE_DIR -u EDITROOM_CACHE_DIR -u VECTRAIL_CDP_PORT -u VECTRAIL_MCP_PORT -u VECTRAIL_DISABLE_A11Y -u VECTRAIL_SKIP_CLOSE_PROMPT VECTRAIL_NATIVE_QA_ALLOWED=1 node scripts/qa-macos-dmg-native-preflight.mjs "$dmg" "$sha" '${{ matrix.arch }}'
+      - name: Upload constrained exact witness evidence only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mac-r9-prior-dmg-native-chooser-${{ matrix.arch }}-${{ github.sha }}
+          path: |
+            product/qa-cache/qa-witness-identity.txt
+            product/qa-cache/mac-real-native-*/evidence.ndjson
+            product/qa-cache/mac-real-native-*/cancelled-chooser.png
+          if-no-files-found: warn
+          retention-days: 1
