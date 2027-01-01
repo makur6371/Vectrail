@@ -9,7 +9,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   mac-candidate:
-    if: github.repository == 'makur6371/Vectrail' && github.ref == 'refs/heads/qa/v20-new-home-review-20261231' && (contains(github.event.head_commit.message, '[v20-final-unified]') || contains(github.event.head_commit.message, '[v20-r7-native]') || contains(github.event.head_commit.message, '[v20-r8-native]') || contains(github.event.head_commit.message, '[v20-r8-mac-paths]'))
+    if: github.repository == 'makur6371/Vectrail' && github.ref == 'refs/heads/qa/v20-new-home-review-20261231' && (contains(github.event.head_commit.message, '[v20-final-unified]') || contains(github.event.head_commit.message, '[v20-r7-native]') || contains(github.event.head_commit.message, '[v20-r8-native]') || contains(github.event.head_commit.message, '[v20-r8-mac-paths]') || contains(github.event.head_commit.message, '[v20-r9-native]'))
     strategy:
       fail-fast: false
       matrix:
@@ -111,12 +111,12 @@ jobs:
           node tests/media-archive-recovery.node.mjs
           node --experimental-strip-types --test --test-concurrency=1 tests/local-runtime-install.test.mjs
           node --test --test-concurrency=1 scripts/test-native-agent-license-hook.cjs src/main/backup/userDataBackup.test.mjs tests/backupWriteLease.node.mjs tests/profile-integrity.test.mjs tests/public-web.test.mjs
-          # Three test-only full-worker files are run through the real manager's verified
+          # Test-only full-worker files are run through the real manager's verified
           # isolated worker driver below (not counted as this minimal suite).
           minimal_tests=()
           for f in tests/v20-*.test.ts; do
             case "$f" in
-              tests/v20-director-specialist-consultation.test.ts|tests/v20-full-sdk-workbench-host.test.ts|tests/v20-full-sdk-host-image-compaction.test.ts) ;;
+              tests/v20-director-specialist-consultation.test.ts|tests/v20-full-sdk-workbench-host.test.ts|tests/v20-full-sdk-host-image-compaction.test.ts|tests/v20-full-sdk-stop-proof.test.ts) ;;
               *) minimal_tests+=("$f") ;;
             esac
           done
@@ -180,6 +180,7 @@ jobs:
             cmp "$original/$rel" "$contents/$rel"
             shasum -a 256 "$contents/$rel"
           done
+          node scripts/verify-full-pi-final-artifact.cjs "$contents/Resources"
           export VECTRAIL_QA_EXE="$contents/MacOS/Vectrail"
           node scripts/qa-review-native-desktop.mjs
           VECTRAIL_CDP_PORT=47789 VECTRAIL_MCP_PORT=47889 node scripts/qa-review-native-restart.mjs
@@ -199,6 +200,8 @@ jobs:
           stage="$PWD/qa-cache/mac-review"
           mkdir "$stage"
           cp "$dmg" "$cli" "$stage/"
+          git rev-parse HEAD HEAD^{tree} > "$stage/EXACT_SOURCE.txt"
+          node scripts/verify-full-pi-final-artifact.cjs --source-digest > "$stage/SOURCE_DIGEST.txt"
           cd "$stage"
           shasum -a 256 *.dmg *.tgz > SHA256SUMS.txt
           cat SHA256SUMS.txt
@@ -211,17 +214,11 @@ jobs:
             qa-cache/mac-review/*.dmg
             qa-cache/mac-review/*.tgz
             qa-cache/mac-review/SHA256SUMS.txt
+            qa-cache/mac-review/EXACT_SOURCE.txt
+            qa-cache/mac-review/SOURCE_DIGEST.txt
           if-no-files-found: error
           retention-days: 1
 
-      - name: Actual default-profile DMG LaunchServices and native chooser capability
-        timeout-minutes: 6
-        shell: bash
-        run: |
-          set -euo pipefail
-          dmg="$PWD/release/Vectrail-macOS-2.0.0-${{ matrix.arch }}.dmg"
-          sha="$(shasum -a 256 "$dmg" | awk '{print $1}')"
-          env -u VECTRAIL_CACHE_DIR -u EDITROOM_CACHE_DIR -u VECTRAIL_CDP_PORT -u VECTRAIL_MCP_PORT -u VECTRAIL_DISABLE_A11Y -u VECTRAIL_SKIP_CLOSE_PROMPT VECTRAIL_NATIVE_QA_ALLOWED=1 node scripts/qa-macos-dmg-native-preflight.mjs "$dmg" "$sha" '${{ matrix.arch }}'
       - name: Real target official Full SDK and host integrations (unapproved test-only)
         if: always() && steps.mac-package.outcome == 'success'
         timeout-minutes: 20
@@ -239,7 +236,7 @@ jobs:
           cp "$targetPlan/candidate-evidence.json" qa-cache/full-pi-candidate-evidence.json
           cp "$targetPlan/plan/plan.json" qa-cache/full-pi-candidate-plan.json
           node --experimental-strip-types scripts/qa-full-pi-local-runtime.mjs --isolated-qa --source "$PWD" --bundled-node "$contents/Resources/native-agent/node" --official-download --deep --host-integrations --ffmpeg-bin "$(dirname "$(command -v ffmpeg)")" --report "$PWD/qa-cache/full-pi-platform-report.json"
-          node -e 'const a=require("./qa-cache/full-pi-platform-report.json"); if(!a.ok||!a.deep||!a.hostIntegrations||a.actualPlatform!=="darwin"||a.arch!==process.arch||a.productionPolicy!=="candidate-unapproved"||a.planHash!==require("./qa-cache/full-pi-candidate-evidence.json").planSha256||!a.stdout.includes("ACTUAL_FULL_AND_MINIMAL_HOST_INTEGRATIONS_PASS")) throw Error("Actual deep and host-integrations proof absent")'
+          node -e 'const a=require("./qa-cache/full-pi-platform-report.json"); if(!a.ok||!a.deep||!a.hostIntegrations||a.actualPlatform!=="darwin"||a.arch!==process.arch||a.productionPolicy!=="candidate-unapproved"||a.planHash!==require("./qa-cache/full-pi-candidate-evidence.json").planSha256||require("./qa-cache/full-pi-candidate-evidence.json").allowOfficialLocal||require("./qa-cache/full-pi-candidate-evidence.json").allowBundledDistribution||!a.stdout.includes("ACTUAL_FULL_AND_MINIMAL_HOST_INTEGRATIONS_PASS")) throw Error("Actual deep and host-integrations proof absent")'
           hdiutil detach "$mount"
           trap - EXIT
       - name: Segmented actual source renderer diagnostic (not business gate)
@@ -275,5 +272,68 @@ jobs:
             qa-cache/probe-*/child-events.ndjson
             qa-cache/probe-*/owned-main-sample.txt
             qa-cache/probe-*/owned-main-status.txt
+          if-no-files-found: warn
+          retention-days: 1
+
+  mac-pristine-native-chooser:
+    needs: mac-candidate
+    if: ${{ always() && needs.mac-candidate.result != 'skipped' && needs.mac-candidate.result != 'cancelled' && github.repository == 'makur6371/Vectrail' && github.ref == 'refs/heads/qa/v20-new-home-review-20261231' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+            machine: arm64
+          - runner: macos-15-intel
+            arch: x64
+            machine: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 18
+    steps:
+      - name: Refuse prior default profile (fresh Mac dedicated login)
+        run: test ! -e "$HOME/Library/Application Support/Vectrail"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.15.0
+          architecture: ${{ matrix.arch }}
+      - name: Verify unchanged pristine profile after checkout and setup
+        run: |
+          test ! -e "$HOME/Library/Application Support/Vectrail"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(uname -m)" = '${{ matrix.machine }}'
+          test "$(node -p process.arch)" = '${{ matrix.arch }}'
+      - uses: actions/download-artifact@v4
+        with:
+          name: vectrail-macos-${{ matrix.arch }}-package-candidate-${{ github.sha }}
+          path: qa-cache/pristine-mac-package
+      - name: Actual default-profile DMG LaunchServices and native chooser capability
+        timeout-minutes: 8
+        shell: bash
+        run: |
+          set -euo pipefail
+          test ! -e "$HOME/Library/Application Support/Vectrail"
+          stage="$PWD/qa-cache/pristine-mac-package"
+          diff -u "$stage/EXACT_SOURCE.txt" <(git rev-parse HEAD HEAD^{tree})
+          diff -u "$stage/SOURCE_DIGEST.txt" <(node scripts/verify-full-pi-final-artifact.cjs --source-digest)
+          cd "$stage"
+          shasum -a 256 -c SHA256SUMS.txt
+          dmg="$stage/Vectrail-macOS-2.0.0-${{ matrix.arch }}.dmg"
+          sha="$(awk -v n="$(basename "$dmg")" '$2==n {print $1}' SHA256SUMS.txt)"
+          cd "$GITHUB_WORKSPACE"
+          test "$sha" = "$(shasum -a 256 "$dmg" | awk '{print $1}')"
+          env -u VECTRAIL_CACHE_DIR -u EDITROOM_CACHE_DIR -u VECTRAIL_CDP_PORT -u VECTRAIL_MCP_PORT -u VECTRAIL_DISABLE_A11Y -u VECTRAIL_SKIP_CLOSE_PROMPT VECTRAIL_NATIVE_QA_ALLOWED=1 node scripts/qa-macos-dmg-native-preflight.mjs "$dmg" "$sha" '${{ matrix.arch }}'
+      - name: Upload constrained real native chooser evidence without profile
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mac-pristine-native-chooser-${{ matrix.arch }}-${{ github.sha }}
+          path: |
+            qa-cache/mac-real-native-*/evidence.ndjson
+            qa-cache/mac-real-native-*/cancelled-chooser.png
           if-no-files-found: warn
           retention-days: 1

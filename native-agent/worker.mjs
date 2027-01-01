@@ -43,7 +43,31 @@ async function run(input) {
   // The SDK requires a non-empty internal value. It is never transmitted.
   // Our scoped fetch owns the one authorized header, verifies route+origin and denies all redirects or retry attempts.
   const internalSdkValue='vectrail-internal-auth-placeholder';
+  // Observe only the actual, successful OpenAI Chat SSE wire. Forward every
+  // byte unchanged to Pi; never parse a provider error or model prose as a
+  // recovery grant. A bounded malformed/ambiguous frame disables recovery.
+  let lastWire;
+  const observeChatWire=(response,wire)=>{
+    if(protocol!=='openai-chat'||!response.ok||!response.body||!/^text\/event-stream(?:;|$)/i.test(response.headers.get('content-type')??''))return response;
+    wire.valid=true;let buffered='';const decoder=new TextDecoder('utf-8',{fatal:true});
+    const line=value=>{
+      if(wire.invalid||!value||value.startsWith(':'))return;
+      if(!value.startsWith('data:')){wire.invalid=true;return;}
+      const text=value.slice(5).trim();if(text==='[DONE]'){wire.doneSentinel=true;return;}
+      if(wire.doneSentinel){wire.invalid=true;return;}
+      try{const packet=JSON.parse(text);if(!packet||packet.error||!Array.isArray(packet.choices)||packet.choices.length>1){wire.invalid=true;return;}
+        for(const c of packet.choices){if(c?.index!==0||!c.delta||typeof c.delta!=='object'){wire.invalid=true;return;}wire.sawChoice=true;
+          if(c.delta.tool_calls!==undefined||c.delta.function_call!==undefined)wire.toolDelta=true;
+          if(c.finish_reason!==null&&c.finish_reason!==undefined){if(typeof c.finish_reason!=='string'||(wire.finish&&wire.finish!==c.finish_reason)){wire.invalid=true;return;}wire.finish=c.finish_reason;}
+        }
+      }catch{wire.invalid=true;}
+    };
+    const inspect=text=>{if(wire.invalid)return;buffered+=text;let n;while((n=buffered.indexOf('\n'))>=0){const v=buffered.slice(0,n).replace(/\r$/,'');buffered=buffered.slice(n+1);if(v.length>256*1024){wire.invalid=true;break;}line(v);}if(buffered.length>256*1024){wire.invalid=true;buffered='';}};
+    const body=response.body.pipeThrough(new TransformStream({transform(chunk,controller){try{inspect(decoder.decode(chunk,{stream:true}));}catch{wire.invalid=true;}controller.enqueue(chunk);},flush(){try{inspect(decoder.decode());if(buffered.trim())wire.invalid=true;}catch{wire.invalid=true;}wire.eof=true;}}));
+    return new Response(body,{status:response.status,statusText:response.statusText,headers:response.headers});
+  };
   const makeScopedFetch=()=>{
+    const wire={valid:false,invalid:false,sawChoice:false,toolDelta:false,finish:undefined,eof:false,doneSentinel:false};lastWire=wire;
     let issued=false;
     return async(input,init)=>{
       if(issued)throw Error('Automatic model request retries are disabled.');
@@ -65,7 +89,7 @@ async function run(input) {
       issued=true;
       // Preserve SDK body, method and abort signal, but not embedded auth or redirects.
       const secured=new Request(url,{method:req.method,headers,body:req.body,duplex:'half',signal:req.signal,redirect:'error',credentials:'omit'});
-      return fetch(secured);
+      return observeChatWire(await fetch(secured),wire);
     };
   };
   const model = {
@@ -77,6 +101,7 @@ async function run(input) {
   };
   let rounds = 0;
   let calls = 0;
+  let completedTools=0;
   let failure;
   let summary = '';
   const agent = new Agent({
@@ -117,6 +142,7 @@ async function run(input) {
       failure ??= redact(ev.result?.content?.[0]?.text || `Unavailable or invalid tool: ${ev.toolName}`);
       send({ type: 'tool_error', id: ev.toolCallId, name: ev.toolName, text: failure });
     }
+    if(ev.type==='tool_execution_end'&&!ev.isError)completedTools++;
     if (ev.type === 'message_update' && ev.assistantMessageEvent?.type === 'text_delta') {
       const delta = ev.assistantMessageEvent.delta;
       summary += delta;
@@ -134,7 +160,16 @@ async function run(input) {
   if (shuttingDown || agent.signal?.aborted || last?.stopReason === 'aborted') {
     send({ type: 'done', ok: false, cancelled: true, summary: 'Stopped.' });
   } else if (failure || agent.state.errorMessage || !last || last.stopReason === 'error' || last.stopReason === 'length') {
-    send({ type: 'done', ok: false, summary: redact(failure || agent.state.errorMessage || last?.errorMessage || 'Incomplete model response.') });
+    const wire=lastWire,cleanTools=!failure&&pending.size===0&&calls>0&&completedTools===calls&&!last?.content?.some(b=>b.type==='toolCall');
+    // No guessing by error-message text. Explicit provider output limit is a
+    // separate typed interruption; EOF must be the last valid SSE stream with
+    // no semantic finish_reason and no incomplete tool delta. Other protocols,
+    // arbitrary errors/content filters/malformed packets remain failures.
+    const interruption=cleanTools&&wire?.valid&&!wire.invalid&&wire.sawChoice&&!wire.toolDelta
+      ? last?.stopReason==='length'&&last.rawStopReason==='length'&&wire.finish==='length'?'model-output-limit'
+        :last?.stopReason==='error'&&wire.eof&&!wire.finish?'model-stream-incomplete':undefined
+      :undefined;
+    send({ type: 'done', ok: false, summary: redact(failure || agent.state.errorMessage || last?.errorMessage || 'Incomplete model response.'), ...(interruption?{interruption,completedTools}: {}) });
   } else {
     send({ type: 'done', ok: true, summary: summary || 'Agent completed its requested tools.' });
   }

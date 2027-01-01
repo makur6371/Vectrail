@@ -9,7 +9,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   nsis-native:
-    if: github.repository == 'makur6371/Vectrail' && github.ref == 'refs/heads/qa/v20-new-home-review-20261231' && github.event_name == 'push' && (contains(github.event.head_commit.message, '[v20-r7-clean-windows]') || contains(github.event.head_commit.message, '[v20-r8-native]'))
+    if: github.repository == 'makur6371/Vectrail' && github.ref == 'refs/heads/qa/v20-new-home-review-20261231' && github.event_name == 'push' && (contains(github.event.head_commit.message, '[v20-r7-clean-windows]') || contains(github.event.head_commit.message, '[v20-r8-native]') || contains(github.event.head_commit.message, '[v20-r9-native]'))
     runs-on: windows-2025
     timeout-minutes: 90
     env:
@@ -72,6 +72,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) {throw 'Windows NSIS build failed'}
           & (Join-Path $PWD 'release/win-unpacked/resources/native-agent/node.exe') --version
           if ($LASTEXITCODE -ne 0) {throw 'Bundled native runtime failed'}
+          node scripts/verify-full-pi-final-artifact.cjs (Join-Path $PWD 'release/win-unpacked/resources')
+          if ($LASTEXITCODE -ne 0) {throw 'Actual final packaged approval resource mismatch'}
       - name: Pristine profile after built actual installer
         shell: pwsh
         run: ./scripts/qa-win-pristine-profile.ps1 -Stage after-packaging
@@ -92,6 +94,14 @@ jobs:
           $old=Join-Path $PWD 'qa-cache/Vectrail-Setup-1.3.2.exe'
           $sha=(Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
           & ./scripts/qa-nsis-native.ps1 -Mode Upgrade -Setup $setup -Sha256 $sha -LegacySetup $old -LegacySha256 '92c0cccabf4b62e8c6f4cf4eb0e1aacc82e4437c855d7d224ea4f625d2c6f120' -FixtureScript './scripts/qa-nsis-upgrade-fixture.mjs'
+      - name: Verify actual installed final optional runtime approval resource
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $actual=$env:VECTRAIL_VERIFIED_PACKAGED_NODE
+          if(-not $actual -or -not (Test-Path -LiteralPath $actual)){throw 'Actual installed verified Node path required'}
+          node scripts/verify-full-pi-final-artifact.cjs (Split-Path -Parent (Split-Path -Parent $actual))
+          if($LASTEXITCODE -ne 0){throw 'Actual final installed optional plan mismatch'}
       - name: Independent Windows CLI package consumer
         shell: bash
         run: npm run pack:cli && npm run qa:cli-package
@@ -105,14 +115,18 @@ jobs:
           foreach($f in $files){if(-not(Test-Path -LiteralPath $f)){throw 'Expected verified package missing'};Copy-Item -LiteralPath $f -Destination (Join-Path $dest ([IO.Path]::GetFileName($f)))}
           $sums=@();foreach($f in @(Get-ChildItem -LiteralPath $dest -File | Sort-Object Name)){$sha=(Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant();$sums += "$sha  $($f.Name)";Write-Host "Verified package $($f.Name) bytes=$($f.Length) sha256=$sha"}
           $sums | Set-Content -LiteralPath (Join-Path $dest 'SHA256SUMS.txt') -Encoding ascii
+          git rev-parse HEAD HEAD^{tree} | Set-Content -LiteralPath (Join-Path $dest 'EXACT_SOURCE.txt') -Encoding ascii
+          node scripts/verify-full-pi-final-artifact.cjs --source-digest | Set-Content -LiteralPath (Join-Path $dest 'SOURCE_DIGEST.txt') -Encoding ascii
       - uses: actions/upload-artifact@v4
         if: success()
         with:
-          name: vectrail-windows-x64-clean-installed-minimal-only
+          name: vectrail-windows-x64-clean-installed-minimal-only-${{ github.sha }}
           path: |
             qa-cache/nsis-review-artifact/Vectrail-Setup-2.0.0.exe
             qa-cache/nsis-review-artifact/makur-vectrail-cli-2.0.0.tgz
             qa-cache/nsis-review-artifact/SHA256SUMS.txt
+            qa-cache/nsis-review-artifact/EXACT_SOURCE.txt
+            qa-cache/nsis-review-artifact/SOURCE_DIGEST.txt
           if-no-files-found: error
           retention-days: 1
 
@@ -147,7 +161,7 @@ jobs:
           retention-days: 1
           if-no-files-found: warn
   r8-source-regression:
-    if: github.repository == 'makur6371/Vectrail' && github.ref == 'refs/heads/qa/v20-new-home-review-20261231' && github.event_name == 'push' && contains(github.event.head_commit.message, '[v20-r8-native]')
+    if: github.repository == 'makur6371/Vectrail' && github.ref == 'refs/heads/qa/v20-new-home-review-20261231' && github.event_name == 'push' && (contains(github.event.head_commit.message, '[v20-r8-native]') || contains(github.event.head_commit.message, '[v20-r9-native]'))
     runs-on: windows-2025
     timeout-minutes: 25
     env:
@@ -188,5 +202,10 @@ jobs:
       - name: Actual native R8 no-execution-evidence, partial draft and durable vault regression
         shell: bash
         run: |
-          npx vitest run --no-file-parallelism tests/v20-terminal-director-retry.test.ts tests/supervisorDispatch.test.ts tests/v20-native-provider-directory.test.ts tests/v20-durable-user-data.test.ts tests/v20-director-partial-timeout.test.ts tests/workbenchPermissionGate.test.ts tests/specialistCollaboration.test.ts tests/supervisorWorkbench.test.ts tests/publicSearchSettings.test.ts tests/v20-close-readiness.test.ts
+          npx vitest run --no-file-parallelism tests/v20-director-partial-stream.test.ts tests/v20-terminal-director-retry.test.ts tests/supervisorDispatch.test.ts tests/v20-native-provider-directory.test.ts tests/v20-durable-user-data.test.ts tests/v20-director-partial-timeout.test.ts tests/workbenchPermissionGate.test.ts tests/specialistCollaboration.test.ts tests/supervisorWorkbench.test.ts tests/publicSearchSettings.test.ts tests/v20-close-readiness.test.ts
           node --test --test-concurrency=1 tests/public-web.test.mjs
+
+      - name: Actual source 25-turn durable Agent and project coordination
+        timeout-minutes: 12
+        shell: bash
+        run: node scripts/qa-native-longline-source.mjs

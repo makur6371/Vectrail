@@ -115,6 +115,7 @@ export interface AgentDraftSummary {
   status: 'none' | 'previewing' | 'committed' | 'discarded';
   runId?: string;
   partial?:boolean;
+  partialReason?:'time-budget'|'model-stream-incomplete'|'model-output-limit';
   /** Host-produced, local-only recoverable candidate. No paid request or commit authority. */
   partialRecovery?:{version:1;liveHash:string;draftHash:string;assetHashes:Record<string,string>;project:Project;prompt:string};
   summary: string;

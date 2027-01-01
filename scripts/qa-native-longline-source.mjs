@@ -27,7 +27,7 @@ const server=http.createServer(async(req,res)=>{
  try{
   let raw='';for await(const b of req)raw+=String(b);
   if(req.method!=='POST'||req.url!=='/v1/chat/completions'){res.writeHead(404).end();return;}
-  const data=JSON.parse(raw),names=(data.tools??[]).map(t=>t.function.name),isHome=names.includes('workspace_list');
+  const data=JSON.parse(raw);assert.equal(data.model,'mock-model','actual model request must use explicitly chosen model');const names=(data.tools??[]).map(t=>t.function.name),isHome=names.includes('workspace_list');
   if(phase===10&&(names.includes('read_material_facts')||names.includes('read_audio_facts'))){
    specialistRequests++;res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-cache'});
    const material=names.includes('read_material_facts'),count=data.messages.filter(m=>m.role==='tool').length;
@@ -109,6 +109,22 @@ async function startApp(label,project){
 }
 async function click(id){await until(()=>ev('!!document.querySelector('+JSON.stringify(q(id))+')'),id);await ev('document.querySelector('+JSON.stringify(q(id))+').click();true');await wait(180);}
 async function input(id,val){await ev(`(()=>{const e=document.querySelector(${JSON.stringify(q(id))});Object.getOwnPropertyDescriptor(e.tagName==='SELECT'?HTMLSelectElement.prototype:HTMLTextAreaElement.prototype,'value').set.call(e,${JSON.stringify(val)});e.dispatchEvent(new Event(e.tagName==='SELECT'?'change':'input',{bubbles:true}));return true})()`);await wait(150);}
+async function chooseModel(model){
+ await until(()=>ev('document.querySelector("[data-testid=workbench-model]")?.tagName==="BUTTON"&&!document.querySelector("[data-testid=workbench-model]").disabled'),'actual model picker enabled');
+ await click('workbench-model');
+ const optionExpr='Array.from(document.querySelectorAll("[data-testid=workbench-model-menu] [role=option][data-model-option]")).find(o=>o.dataset.modelOption==='+JSON.stringify(model)+')';
+ await until(()=>ev('!!('+optionExpr+')'),'exact namespaced model visible');
+ await ev('('+optionExpr+').click();true');
+ await until(()=>ev('!document.querySelector("[data-testid=workbench-model-menu]")&&document.querySelector("[data-testid=workbench-model]").textContent.includes("mock-model")'),'actual selected compact model');
+ await click('workbench-model');await until(()=>ev('('+optionExpr+')?.getAttribute("aria-selected")==="true"'),'exact option marked selected');await click('workbench-model');
+}
+async function manualScope(mode,target){
+ if(!await ev('!!document.querySelector("[data-testid=workbench-mode]")'))await click('workbench-actions');
+ await input('workbench-mode',mode);
+ if(target){await until(()=>ev(`Array.from(document.querySelector('[data-testid=workbench-project]')?.options??[]).some(o=>o.value===${JSON.stringify(target)})`),'exact project registered in action scope');
+ await input('workbench-project',target);assert.equal(await ev('document.querySelector("[data-testid=workbench-project]").value'),target);}
+}
+async function ensureActivity(){if(!await ev('!document.querySelector("[data-testid=home-activity-side]").hidden'))await click('home-activity-toggle');}
 const snap=()=>ev('window.vectrail.getSnapshot()');
 const shot=async name=>{let s=await send('Page.captureScreenshot',{format:'png',captureBeyondViewport:false});fs.writeFileSync(path.join(run,name+'.png'),Buffer.from(s.data,'base64'))};
 async function key(key,code,vk,modifiers=0){await send('Input.dispatchKeyEvent',{type:'keyDown',key,code,windowsVirtualKeyCode:vk,modifiers});await send('Input.dispatchKeyEvent',{type:'keyUp',key,code,windowsVirtualKeyCode:vk,modifiers});await wait(400);}
@@ -121,8 +137,7 @@ try{
  const profile=await ev(`window.vectrail.saveProvider({name:'QA loopback',baseUrl:${JSON.stringify(modelUrl)},protocol:'openai-chat',models:['mock-model'],authKind:'none-loopback',source:'manual',enabled:true})`);
  const status=await ev("window.vectrail.agentDiscoverProvider('cloud',true)");
  const model=status.models.find(m=>m.id.includes(profile.id)).id;
- await until(()=>ev(`Array.from(document.querySelector('[data-testid=workbench-model]').options).some(o=>o.value===${JSON.stringify(model)})`),'model visible');
- await input('workbench-model',model);assert(!(await snap()).filePath);
+ assert(model);await chooseModel(model);assert(!(await snap()).filePath);
  phase=0;
  assert.equal(await ev("document.querySelector('[data-testid=home-workbench]').dataset.state"),'welcome');
  assert(!await ev("!!document.querySelector('[data-testid=home-project-card-current]')"),'no fake recent');
@@ -157,17 +172,16 @@ try{
  let g=await geom();assert(g.scroll>g.client&&g.bottom<=g.h&&g.doc<=g.h+2);await shot('02-long-conversation');
  await send('Emulation.setDeviceMetricsOverride',{width:910,height:680,deviceScaleFactor:1,mobile:false});await wait(250);g=await geom();assert(g.scroll>g.client&&g.bottom<=g.h&&g.doc<=g.h+2);await shot('03-narrow-fixed-composer');
  await send('Emulation.setDeviceMetricsOverride',{width:1440,height:900,deviceScaleFactor:1,mobile:false});await wait(250);
- phase=1;await input('workbench-mode','create');await submit('创建科技口播工程');
+ phase=1;await manualScope('create');await submit('创建科技口播工程');
  await until(()=>fs.existsSync(path.join(projectRoot,'Workbench Tech','project.vectrail')),'real creation');
  await until(async()=>!(await active()),'create finished');await wait(500);
  firstWorkspace=workspace('Workbench Tech');
  await click('home-nav-projects');await click('project-open-directory');await until(async()=>!!(await snap()).filePath,'exact folder open');assert.equal((await snap()).project.workspace.id,firstWorkspace);
  await click('btn-mode-home');
  await until(()=>ev('!!document.querySelector("[data-testid=workbench-history-list]")'),'back home');
- await until(()=>ev(`Array.from(document.querySelector('[data-testid=workbench-project]').options).some(o=>o.value===${JSON.stringify(firstWorkspace)})`),'target registered');
- await input('workbench-project',firstWorkspace);phase=4;await input('workbench-mode','brief');await submit('写口播稿');
+ phase=4;await manualScope('brief',firstWorkspace);await submit('写口播稿');
  await until(()=>fs.readdirSync(path.join(projectRoot,'Workbench Tech','Scripts')).some(f=>f.endsWith('.md')),'brief on disk');await until(async()=>!(await active()),'brief finished');await wait(500);
- phase=5;await input('workbench-mode','handoff');await submit('添加第一段真实标题');
+ phase=5;await manualScope('handoff',firstWorkspace);await submit('添加第一段真实标题');
 
  await until(async()=>{const a=await active();return a?.phase==='review'&&a.taskId},'real review',50000);
  await until(()=>ev('!!document.querySelector("[data-testid=workbench-preview-draft]")'),'review UI');
@@ -191,10 +205,19 @@ try{
  const projectPath=(await snap()).filePath;
  await click('btn-mode-home');const homes=await ev('window.vectrail.workbenchListSessions()');assert.equal(homes.length,1);
  const homeId=homes[0].id;const beforeRestartCalls=homeRequests+projectRequests;await stopApp();await startApp('electron-restart',projectPath);await until(async()=>{const m=await getMemory(homeScope);return m?.goal?.value===GOAL},'goal durable restart');assert.equal(homeRequests+projectRequests,beforeRestartCalls,'restart cannot send a model call');
- await until(()=>ev(`!!document.querySelector('[data-testid=workbench-history-'+${JSON.stringify(homeId)}+']')&&document.querySelector('[data-testid=home-workbench]').dataset.state==='conversation'`),'same history after restart');
- await until(()=>ev(`document.querySelector('[data-testid=workbench-project]').value===${JSON.stringify(firstWorkspace)}`),'same workspace after restart');
- assert(await ev('document.querySelector("[data-testid=workbench-model]").disabled'),'bound model locked');
- await click('workbench-linked-project-'+firstWorkspace);await until(()=>ev('!!document.querySelector("[data-testid=agent-workspace]")'),'linked project reopen');await click('btn-mode-home');await wait(500);phase=2;await input('workbench-mode','handoff');await submit('继续同一项目，添加第二个标题');
+ await until(()=>ev('document.querySelector("[data-testid=home-workbench]").dataset.state==="conversation"&&document.querySelector("[data-testid=workbench-conversation]").textContent.includes('+JSON.stringify(EARLY)+')'),'same canonical history rendered after actual restart');
+ const restarted=await ev('window.vectrail.workbenchListSessions()');assert.equal(restarted.length,1);assert.equal(restarted[0].id,homeId);assert.equal(homeId,longHome);
+ const restoredHistory=await ev('window.vectrail.workbenchGetSession('+JSON.stringify(homeId)+')');assert.equal(restoredHistory.binding.providerId,profile.id);assert.equal(restoredHistory.binding.model,'mock-model');assert(restoredHistory.messages.length>=50);
+ assert(!await ev('!!document.querySelector("[data-testid=workbench-new-chat]")'),'canonical supervisor must not start duplicate sessions');
+ assert(!await ev('!!document.querySelector("[data-testid=workbench-project]")'),'no permanent project selection in default mode');
+ await ensureActivity();await until(()=>ev('!!document.querySelector('+JSON.stringify(q('workbench-linked-project-'+firstWorkspace))+')'),'actual linked workspace restored after restart');
+ const altProfile=await ev('window.vectrail.saveProvider('+JSON.stringify({name:'QA second local',baseUrl:modelUrl,protocol:'openai-chat',models:['mock-model'],authKind:'none-loopback',source:'manual',enabled:true})+')');
+ const altStatus=await ev("window.vectrail.agentDiscoverProvider('cloud',true)"),altModel=altStatus.models.find(m=>m.id.includes(altProfile.id))?.id;assert(altModel&&altModel!==model);
+ const beforeRebind=homeRequests+projectRequests;await chooseModel(altModel);
+ await until(async()=>{const x=await ev('window.vectrail.workbenchGetSession('+JSON.stringify(homeId)+')');return x.binding.providerId===altProfile.id},'real idle canonical rebind');
+ await chooseModel(model);const rebound=await until(async()=>{const x=await ev('window.vectrail.workbenchGetSession('+JSON.stringify(homeId)+')');return x.binding.providerId===profile.id?x:false},'same model binding restored');assert.equal(rebound.binding.providerId,profile.id);assert.deepEqual(rebound.messages,restoredHistory.messages);assert.equal(homeRequests+projectRequests,beforeRebind,'idle model selection never invokes model');
+ assert.equal((await ev('window.vectrail.workbenchListSessions()')).length,1);
+ await click('workbench-linked-project-'+firstWorkspace);await until(()=>ev('!!document.querySelector("[data-testid=agent-workspace]")'),'linked project reopen');await click('btn-mode-home');await wait(500);phase=2;await manualScope('handoff',firstWorkspace);await submit('继续同一项目，添加第二个标题');
  await until(async()=>{const a=await active();return a?.phase==='review'&&a.taskId},'second review',50000);
  const two=await active(),secondTask=await ev(`window.vectrail.workbenchGetTask(${JSON.stringify(two.taskId)})`);assert.equal(secondTask.sessionId,firstSession);
  await until(()=>ev('!!document.querySelector("[data-testid=workbench-discard-draft]")'),'discard control');
@@ -245,15 +268,16 @@ try{
  await click('btn-mode-home');
  const beforeDenied=homeRequests+projectRequests;
  fs.writeFileSync(path.join(run,'confirmations.log.deny'),'deny once');
- await input('workbench-mode','handoff');await submit('明确拒绝本轮交接');
+ await manualScope('handoff',firstWorkspace);await submit('明确拒绝本轮交接');
  await wait(650);await until(async()=>!(await active()),'denied operation ended');await wait(200);assert.equal(homeRequests+projectRequests,beforeDenied,'denied scope cannot invoke a model');
  fs.rmSync(path.join(run,'confirmations.log.deny'),{force:true});
  phase=7;const beforeFailure=homeRequests;
  await submit('本轮模型故意失败，请勿自动重试');
  await until(()=>homeRequests>beforeFailure,'provider failure occurred');await until(async()=>!(await active()),'failed operation ended');await wait(400);assert.equal(homeRequests,beforeFailure+1,'no automatic retry on failed request');
- await click('workbench-new-chat');await input('workbench-model',model);const globalAgain=await getMemory(homeScope);assert.equal(globalAgain.goal.value,GOAL);
+ const canonicalAgain=await ev('window.vectrail.workbenchListSessions()');assert.equal(canonicalAgain.length,1);assert.equal(canonicalAgain[0].id,longHome);
+ await chooseModel(model);const globalAgain=await getMemory(homeScope);assert.equal(globalAgain.goal.value,GOAL);
  phase=3;const before=projectRequests;await submit('新建一个测试工程然后暂停');
- await until(()=>held,'mock stream waiting');await until(()=>ev('!!document.querySelector("[data-testid=workbench-stop]")'),'stop button');
+ await until(()=>held,'mock stream waiting');assert(await ev('document.querySelector("[data-testid=workbench-model]").disabled'),'active turn blocks model change');await until(()=>ev('!!document.querySelector("[data-testid=workbench-stop]")'),'stop button');
  await click('workbench-stop');await until(async()=>!(await active()),'stop real operation');
  assert.equal(projectRequests,before);assert(!fs.existsSync(path.join(projectRoot,'Stop Test','project.vectrail')));
  await until(()=>ev("document.querySelector('[data-testid=workbench-status]')?.innerText.includes('已停止')"),'cancelled UI');

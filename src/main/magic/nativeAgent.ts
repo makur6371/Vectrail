@@ -53,7 +53,7 @@ export interface NativeAgentTurn {
   onDelta?: (text: string) => void;
   onTool?: (event: { id: string; name: string; args: Record<string, unknown>; text?: string; status: 'running' | 'done' | 'error' }) => void;
 }
-export interface NativeAgentOutcome { ok: boolean; summary: string; cancelled?: boolean; timedOut?:boolean; partialEligible?:boolean }
+export interface NativeAgentOutcome { ok: boolean; summary: string; cancelled?: boolean; timedOut?:boolean; partialEligible?:boolean; interruption?:'model-stream-incomplete'|'model-output-limit' }
 
 /** Only completed, validated host tools can extend the budget, never tokens/heartbeat.
  * The maximum is absolute and the next request is never retried. */
@@ -143,10 +143,17 @@ export async function runNativeAgentScope(input: NativeAgentScope): Promise<Nati
     const child = spawn(runtime.node, [runtime.worker], { cwd: path.dirname(runtime.worker), windowsHide: true, env, stdio: ['pipe', 'pipe', 'pipe'] });
     const lines = readline.createInterface({ input: child.stdout });
     let finished = false;
+    let deferredTerminal:NativeAgentOutcome|undefined;
     let expiry:NativeAgentOutcome|undefined;
     let processing = false;
     let previousFailure: string | undefined;
     let resultChars = 0;
+    // Narrow recovery: only known bounded project tools and settled specialist
+    // consultation; any media generation, external web, duplicate/unknown tool
+    // or unresolved effect disqualifies incomplete-response rescue.
+    const partialTools=new Set(['get_project','list_media','list_looks','get_transcript','search_media','list_skills','get_skill','list_editing_resources','get_editing_resource','list_templates','get_template','consult_specialists','add_track','place_pip','add_clip','set_transform','check_overlay_layout','audit_cuts']);
+    let partialSafe=true,startedTools=0,finishedTools=0;const seenToolIds=new Set<string>();
+    let pendingPartialOutcome:NativeAgentOutcome|undefined,cleanupTimer:NodeJS.Timeout|undefined;
     // A server can deliberately echo a secret across multiple streaming chunks.
     // Hold only a suffix that could be the beginning of the real credential.
     let pendingDelta='';
@@ -162,9 +169,13 @@ export async function runNativeAgentScope(input: NativeAgentScope): Promise<Nati
     let budget:ReturnType<typeof createNativeBudget>;
     const finish = (out: NativeAgentOutcome) => {
       if (finished) return;
+      // A cancelled/failed worker does not prove a trusted host tool has
+      // returned. Keep the project/runtime lease until its actual promise settles.
+      if(processing){deferredTerminal??=out;budget.close();child.stdin.end();child.kill();return;}
+      out=deferredTerminal??out;
       finished = true;
       if(pendingDelta){input.onDelta?.(redact(pendingDelta));pendingDelta='';}
-      budget.close();
+      budget.close();if(cleanupTimer)clearTimeout(cleanupTimer);
       input.signal.removeEventListener('abort', abort);
       lines.close();
       child.stdin.end();
@@ -184,10 +195,11 @@ export async function runNativeAgentScope(input: NativeAgentScope): Promise<Nati
     child.on('error', () => finish({ ok: false, summary: 'Embedded Node could not start.' }));
     child.stdin.on('error', () => {if(!expiry||!processing)finish(expiry??{ ok: false, summary: 'Native Agent worker connection failed.' });});
     child.stderr.resume(); // Never surface raw dependency/provider logs containing credentials.
-    child.on('close', () => {if(!expiry||!processing)finish(expiry??{ ok: false, summary: 'Native Agent exited before completing the request.' });});
+    child.on('close', (code,signal) => {if(pendingPartialOutcome){finish(code===0&&signal===null&&!processing&&!input.signal.aborted&&input.isCurrentProject()?pendingPartialOutcome:{ok:false,summary:'模型响应中断，运行清理或项目版本未确认；草稿未保留。'});return;}if(!expiry||!processing)finish(expiry??{ ok: false, summary: 'Native Agent exited before completing the request.' });});
     lines.on('line', (line) => {
-      if (finished||expiry) return;
-      let message: { type?: string; id?: string; name?: string; args?: Record<string, unknown>; text?: string; ok?: boolean; summary?: string; cancelled?: boolean };
+      if (finished||expiry||deferredTerminal) return;
+      if(pendingPartialOutcome){finish({ok:false,summary:'Unexpected worker output after terminal interruption; no draft retained.'});return;}
+      let message: { type?: string; id?: string; name?: string; args?: Record<string, unknown>; text?: string; ok?: boolean; summary?: string; cancelled?: boolean; interruption?:unknown;completedTools?:number };
       try { message = JSON.parse(line); } catch { finish({ ok: false, summary: 'Invalid response from embedded Agent.' }); return; }
       if (message.type === 'delta' && typeof message.text === 'string') consumeDelta(message.text);
       else if (message.type === 'tool_error') {
@@ -196,13 +208,16 @@ export async function runNativeAgentScope(input: NativeAgentScope): Promise<Nati
         input.onTool?.({ id: redact(message.id), name: redact(message.name), args: {}, status: 'error', text: previousFailure });
       } else if (message.type === 'done') {
         if (processing || !input.isCurrentProject()) finish({ ok: false, summary: 'Project changed during Agent turn. Nothing committed.' });
-        else finish({ ok: message.ok === true && !previousFailure, summary: previousFailure ?? redact(message.summary), cancelled: message.cancelled });
+        else if(message.ok===false&&!message.cancelled&&!previousFailure&&!input.signal.aborted&&partialSafe&&startedTools>0&&finishedTools===startedTools&&message.completedTools===finishedTools&&(message.interruption==='model-stream-incomplete'||message.interruption==='model-output-limit')){
+          pendingPartialOutcome={ok:false,partialEligible:true,interruption:message.interruption,summary:message.interruption==='model-output-limit'?'模型达到输出长度限制。':'模型响应中断。'};budget.close();child.stdin.end();cleanupTimer=setTimeout(()=>finish({ok:false,summary:'模型响应中断，但运行清理未确认；草稿未保留。'}),3000);
+        }else finish({ ok: message.ok === true && !previousFailure, summary: previousFailure ?? redact(message.summary), cancelled: message.cancelled });
       } else if (message.type === 'tool') {
         const name = String(message.name ?? ''), id = String(message.id ?? ''), args = message.args ?? {};
         if(key&&(id.includes(key)||name.includes(key)||JSON.stringify(args).includes(key))){
           finish({ok:false,summary:'Provider returned credential material in a tool request. No edit committed.'});return;
         }
         if (processing) { finish({ ok: false, summary: 'Embedded Agent attempted concurrent project mutation.' }); return; }
+        if(!partialTools.has(name)||!id||seenToolIds.has(id))partialSafe=false;seenToolIds.add(id);startedTools++;
         processing = true;
         void (async () => {
           let result = '', ok = false;
@@ -226,12 +241,14 @@ export async function runNativeAgentScope(input: NativeAgentScope): Promise<Nati
           } finally {
             processing = false;
           }
+          if(deferredTerminal){input.onTool?.({id,name,args,status:'error',text:'工具已停止或结果未被采纳；正式时间线未修改。'});finish(deferredTerminal);return;}
           if(expiry){finish(expiry);return;}
           if (finished) return;
           const bounded = redact(result);
           input.onTool?.({ id, name, args, text: bounded, status: ok ? 'done' : 'error' });
           if(ok&&input.completeAfterTool?.(name)){finish({ok:true,summary:'Validated structured result accepted by host.'});return;}
-          if(ok)budget.progress();
+          if(ok){finishedTools++;budget.progress();}
+          else partialSafe=false;
           write({ type: 'result', id, ok, text: bounded });
         })();
       }
@@ -266,6 +283,21 @@ async function runFullPiScope(input:NativeAgentScope,scope:FullPiSessionScope):P
   const child=spawn(runtime.node,[runtime.worker],{cwd:path.dirname(runtime.worker),windowsHide:true,env,stdio:['pipe','pipe','pipe']});
   const lines=readline.createInterface({input:child.stdout});
   let done:NativeAgentOutcome|undefined,forced:NativeAgentOutcome|undefined,finished=false,processing=false,childClosed=false,previousFailure:string|undefined,resultChars=0,toolImageBytes=0,pendingDelta='';
+  let uncertainToolAtStop=false,exitCode:number|null=null,exitSignal:NodeJS.Signals|null=null;
+  type StopReceipt={scopeId:string;nonce:string;sessionId:string;file:string;archiveSha256:string;terminal:'aborted'};
+  let stopReceipt:StopReceipt|undefined;
+  const parseStopReceipt=(r:unknown):StopReceipt|undefined=>{if(!r||typeof r!=='object')return;const x=r as StopReceipt;if(x.scopeId!==scope.id||!/^[-a-f0-9]{36}$/.test(x.nonce)||!/^[-a-zA-Z0-9_]{1,150}$/.test(x.sessionId)||!/^[-a-zA-Z0-9_.:]+\.jsonl$/.test(x.file)||path.basename(x.file)!==x.file||!/^([a-f0-9]{64})$/.test(x.archiveSha256)||x.terminal!=='aborted')return;return {scopeId:x.scopeId,nonce:x.nonce,sessionId:x.sessionId,file:x.file,archiveSha256:x.archiveSha256,terminal:'aborted'};};
+  const clearVerifiedStop=()=>{
+   // This runs only after the owned child actually exits, while the caller's
+   // session/workspace lease still protects finalization. Never release an
+   // interrupted intent after a kill, timeout, incomplete host tool or bad proof.
+   if(!stopReceipt||exitCode!==0||exitSignal!==null||uncertainToolAtStop||processing||previousFailure||!forced||forced.timedOut||(!forced.cancelled&&!forced.ok))return false;
+   try{const dir=path.join(scope.root,scope.id),sessions=path.join(dir,'sessions');if(fs.realpathSync(dir)!==dir||fs.realpathSync(sessions)!==sessions)return false;const regular=(f:string,max:number)=>{const st=fs.lstatSync(f);if(!st.isFile()||st.isSymbolicLink()||st.size>max)throw Error('Unverified stop receipt');return fs.readFileSync(f);};
+    const intent=path.join(dir,'run-intent.json'),mark=JSON.parse(regular(intent,65536).toString('utf8')),record=parseStopReceipt(JSON.parse(regular(path.join(dir,'last-stop-receipt.json'),65536).toString('utf8'))),binding=JSON.parse(regular(path.join(dir,'session-binding.json'),65536).toString('utf8'));
+    if(mark.scopeId!==scope.id||mark.nonce!==stopReceipt.nonce||!Number.isFinite(mark.openedAt)||!record||JSON.stringify(record)!==JSON.stringify(stopReceipt)||binding.scopeId!==scope.id||binding.sessionId!==record.sessionId||binding.file!==record.file||createHash('sha256').update(regular(path.join(sessions,record.file),64*1024*1024)).digest('hex')!==record.archiveSha256)return false;
+    fs.unlinkSync(intent);return true;
+   }catch{return false;}
+  };
   let budget:ReturnType<typeof createNativeBudget>,stopTimer:NodeJS.Timeout|undefined;
   const consumeDelta=(chunk:string)=>{
    if(!key){input.onDelta?.(redact(chunk));return;}
@@ -276,20 +308,22 @@ async function runFullPiScope(input:NativeAgentScope,scope:FullPiSessionScope):P
   const write=(v:unknown)=>{if(!finished&&!child.stdin.destroyed&&!child.stdin.writableEnded)child.stdin.write(JSON.stringify(v)+'\n');};
   const settle=(out:NativeAgentOutcome)=>{if(finished)return;finished=true;if(pendingDelta){input.onDelta?.(redact(pendingDelta));pendingDelta='';}budget.close();if(stopTimer)clearTimeout(stopTimer);input.signal.removeEventListener('abort',abort);lines.close();resolve(out);};
   const requestStop=(out:NativeAgentOutcome)=>{
-   if(forced||finished)return;forced=out;write({type:'cancel'});stopTimer=setTimeout(()=>{if(!finished)child.kill();},6000);
+   if(forced||finished)return;forced=out;uncertainToolAtStop=processing;write({type:'cancel'});if(stopTimer)clearTimeout(stopTimer);stopTimer=setTimeout(()=>{if(!finished&&!childClosed)child.kill();},6000);
   };
   const abort=()=>requestStop({ok:false,cancelled:true,summary:'Stopped. No unverified edit committed.'});
   budget=createNativeBudget(input,()=>{requestStop({ok:false,timedOut:true,partialEligible:!processing&&!previousFailure,summary:'本轮完整引擎达到时间预算，未经核验的草稿不会应用。'});if(processing)input.onDeadline?.();});
   input.signal.addEventListener('abort',abort,{once:true});
   child.stderr.resume();
-  child.on('error',()=>settle({ok:false,summary:'Full SDK process could not start.'}));
+  child.on('error',()=>{const failed={ok:false,summary:'Full SDK process could not start or communicate.'};if(!child.pid)settle(failed);else requestStop(failed);});
   child.stdin.on('error',()=>requestStop({ok:false,summary:'Full SDK worker connection failed.'}));
-  child.on('close',(code)=>{childClosed=true;if(!forced?.timedOut||!processing)settle(forced??(code===0&&done?done:{ok:false,summary:'Full SDK process exited before clean session persistence. Review the interrupted task; no automatic replay.'}));});
+  const settleClosed=()=>{if(!childClosed||processing)return;if(forced){const clear=clearVerifiedStop();if(forced.cancelled&&!clear){settle({...forced,summary:'Stopped. SDK interruption remains unverified; review the local session before authorizing recovery. No automatic replay.'});return;}settle(forced);return;}settle(exitCode===0&&exitSignal===null&&done?done:{ok:false,summary:'Full SDK process exited before clean session persistence. Review the interrupted task; no automatic replay.'});};
+  child.on('close',(code,signal)=>{childClosed=true;exitCode=code;exitSignal=signal;settleClosed();});
   lines.on('line',line=>{
-   if(finished||forced)return;
+   if(finished)return;
    if(line.length>28*1024*1024){requestStop({ok:false,summary:'Full SDK response exceeds bounds.'});return;}
-   let msg:{type?:string;id?:string;name?:string;args?:Record<string,unknown>;text?:string;ok?:boolean;summary?:string;cancelled?:boolean};
+   let msg:{type?:string;id?:string;name?:string;args?:Record<string,unknown>;text?:string;ok?:boolean;summary?:string;cancelled?:boolean;receipt?:unknown};
    try{msg=JSON.parse(line);}catch{requestStop({ok:false,summary:'Invalid full SDK worker response.'});return;}
+   if(forced){if(msg.type==='done'&&msg.cancelled===true&&msg.ok===false)child.stdin.end();else if(msg.type==='stop_settled'){stopReceipt=parseStopReceipt(msg.receipt);if(stopReceipt&&!child.stdin.writableEnded)child.stdin.end();}return;}
    if(msg.type==='delta'&&typeof msg.text==='string')consumeDelta(msg.text);
    else if(msg.type==='tool_error'){previousFailure??=redact(msg.text||'Full SDK tool failed');input.onTool?.({id:redact(msg.id),name:redact(msg.name),args:{},status:'error',text:previousFailure});}
    else if(msg.type==='done'){
@@ -320,7 +354,7 @@ async function runFullPiScope(input:NativeAgentScope,scope:FullPiSessionScope):P
       blocks=[{type:'text',text:redact(text)},...imgs];ok=true;
      }catch(e){text=redact(e instanceof Error?e.message:e);previousFailure??=text;}
      finally{processing=false;}
-     const stopped=forced as NativeAgentOutcome|undefined;if(childClosed&&stopped?.timedOut){settle(stopped);return;}
+     if(childClosed){settleClosed();return;}
      if(!finished&&!forced){input.onTool?.({id,name,args,text:redact(text),status:ok?'done':'error'});if(ok&&input.completeAfterTool?.(name)){requestStop({ok:true,summary:'Validated structured result accepted by host.'});return;}if(ok)budget.progress();write({type:'result',id,ok,text:redact(text),...(ok?{blocks}: {})});}
     })();
    }

@@ -1,4 +1,4 @@
-const {verifyPackagedFullPiPlan}=require('./check-full-pi-plan.cjs');
+const {preparePackagedFullPiPlan}=require('./check-full-pi-plan.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
@@ -52,6 +52,6 @@ module.exports = async (ctx) => {
   const noticeHash = createHash('sha256').update(notice).digest('hex');
   if (noticeHash !== meta.noticeHash) throw new Error('Packaged native Agent license manifest hash mismatch.');
   validateLicenseManifest(meta, notice);
-  verifyPackagedFullPiPlan(res);
+  console.log('Optional full Pi target plan:', JSON.stringify(preparePackagedFullPiPlan(res)));
 };
 module.exports.validateLicenseManifest = validateLicenseManifest;

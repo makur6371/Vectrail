@@ -857,14 +857,16 @@ export class AgentSessionManager {
           this.emit({ type: 'draft_preview', draftProject: undefined });
           this.persist(session!); emitUpdate(); return structuredClone(session);
         }
-        if(outcome.timedOut&&outcome.partialEligible&&(!requireDraft||verifiedExecutionEdit())&&isCurrentProject()&&verifiedPartialDraft(liveProject,baseStore.project)&&Buffer.byteLength(JSON.stringify(baseStore.project))<=1024*1024&&partialAssetHashes(liveProject,baseStore.project)){
+        const partialReason:AgentDraftSummary['partialReason']=outcome.timedOut?'time-budget':outcome.interruption;
+        if(partialReason&&outcome.partialEligible&&(!requireDraft||verifiedExecutionEdit())&&isCurrentProject()&&verifiedPartialDraft(liveProject,baseStore.project)&&Buffer.byteLength(JSON.stringify(baseStore.project))<=1024*1024&&partialAssetHashes(liveProject,baseStore.project)){
           session.reviewBeforeCommit=true;
-          appendAssistantDelta('\n本轮达到时间预算。已核验的追加素材草稿可供审阅或继续编辑；正式时间线和文件均未修改，任务尚未完整交付。');
+          const reason=partialReason==='time-budget'?'本轮达到时间预算':partialReason==='model-output-limit'?'模型达到输出长度限制':'模型响应中断';
+          appendAssistantDelta('\n'+reason+'，已有可核验修改。已核验的追加素材草稿可供审阅或继续编辑；正式时间线和文件均未修改，任务尚未完整交付。');
           const partialAssistant=session.items.find(x=>x.id===assistantItemId);
-          if(partialAssistant?.kind==='assistant'){partialAssistant.streaming=false;partialAssistant.text='部分完成：已经核验的追加素材草稿可审阅，正式时间线和文件未修改，任务尚未完整交付。';}
+          if(partialAssistant?.kind==='assistant'){partialAssistant.streaming=false;partialAssistant.text=reason+'，已有可核验修改。部分完成：已经核验的追加素材草稿可审阅，正式时间线和文件未修改，任务尚未完整交付。';}
           updateProgress('editing','部分完成 · 待审阅（未应用、未保存）',true);
           if(requireDraft)session.lastExecutionReceipt=executionReceipt('partial-draft',true);
-          return this.finalizeTurnEdits(session,runId,effectivePrompt,input.provider,beforeProject,baseStore.project,true);
+          return this.finalizeTurnEdits(session,runId,effectivePrompt,input.provider,beforeProject,baseStore.project,true,partialReason);
         }
         if (!outcome.ok || !isCurrentProject()) throw new Error(outcome.ok ? 'Project changed during Agent turn. Nothing committed.' : outcome.summary);
         if(protectedBaseline&&!inspectPreservedBaseline(protectedBaseline.project,baseStore.project,protectedBaseline.scope).ok)throw Error('未满足保留原片要求：原有片段、素材、文字、范围或轨道已变化。草稿未应用或保存；请安全追加到空闲上层轨道。');
@@ -1086,7 +1088,8 @@ export class AgentSessionManager {
     provider: AgentProviderId,
     beforeProject: Project,
     afterProject: Project,
-    partial=false
+    partial=false,
+    partialReason?:AgentDraftSummary['partialReason']
   ): AgentSession {
     const preservation=requestedPreservation(prompt);
     if(preservation!=='none'&&!inspectPreservedBaseline(this.store.project,afterProject,preservation).ok)throw Error('未满足保留原片要求：原有片段、素材、文字、范围或轨道已变化。草稿未应用或保存。');
@@ -1118,6 +1121,7 @@ export class AgentSessionManager {
       session.draft = {
         status: 'previewing',
         partial,
+        ...(partialReason?{partialReason}:{}),
         ...(partial?{partialRecovery:{version:1 as const,liveHash:projectHash(this.store.project),draftHash:projectHash(afterProject),assetHashes:partialAssetHashes(this.store.project,afterProject)!,project:cloneProject(afterProject),prompt}}:{}),
         runId,
         summary,

@@ -23,6 +23,7 @@ const rl=readline.createInterface({input:process.stdin});
 const send=v=>process.stdout.write(JSON.stringify(v)+'\n');
 let started=false,stopped=false,secret='',session,modelRuntime,failure,rounds=0,calls=0,intentFile,intentNonce,settledSafe=false,expectedToolImages=0;
 const pending=new Map();
+const transportAbort=new AbortController();let abortPromise,abortFailed=false,stopArchive;
 const redact=v=>{let s=String(v??'');if(secret)s=s.split(secret).join('[REDACTED]');return s.slice(0,16000)};
 const bounded=(v,n)=>typeof v==='string'&&v.trim().length>0&&v.length<=n;
 const id=v=>typeof v==='string'&&/^[a-zA-Z0-9_-]{1,150}$/.test(v);
@@ -47,7 +48,7 @@ function acquireIntent(dir,scopeId){
  finally{if(fd!==undefined)fs.closeSync(fd);}
 }
 function releaseOwnIntent(){
- if(!intentFile||!intentNonce||(!settledSafe&&rounds>0))return;
+ if(stopped||!intentFile||!intentNonce||(!settledSafe&&rounds>0))return;
  try{const st=fs.lstatSync(intentFile);if(st.isFile()&&!st.isSymbolicLink()&&JSON.parse(fs.readFileSync(intentFile,'utf8')).nonce===intentNonce)fs.unlinkSync(intentFile);}catch{/* preserve invalid or uncertain marker */}
 }
 function sameBinding(a,b){return !!a&&!!b&&a.providerKey===b.providerKey&&a.model===b.model&&a.revision===b.revision&&a.bindingVersion===b.bindingVersion&&a.protocol===b.protocol&&a.endpointHash===b.endpointHash;}
@@ -93,7 +94,7 @@ function makeScopedFetch(c,route){
   const h=new Headers(req.headers);
   for(const name of ['authorization','x-api-key','x-goog-api-key','api-key','proxy-authorization','cookie','cf-aig-authorization'])h.delete(name);
   if(c.authKind!=='none-loopback'){if(c.protocol==='anthropic-messages')h.set('x-api-key',secret);else if(c.protocol==='gemini-native')h.set('x-goog-api-key',secret);else h.set('authorization','Bearer '+secret);}
-  issued=true;return authorizedTransport(new Request(url,{method:req.method,headers:h,body:req.body,duplex:'half',signal:req.signal,redirect:'error',credentials:'omit'}));
+  issued=true;return authorizedTransport(new Request(url,{method:req.method,headers:h,body:req.body,duplex:'half',signal:AbortSignal.any([req.signal,transportAbort.signal]),redirect:'error',credentials:'omit'}));
  };
 }
 function guardedModelStream(original,model){
@@ -117,8 +118,8 @@ function guardedModelStream(original,model){
  return out;
 }
 function cancel(){
- stopped=true;for(const p of pending.values())p.reject(Error('Cancelled'));pending.clear();
- void session?.abort().catch(()=>{});
+ if(stopped)return;stopped=true;transportAbort.abort();for(const p of pending.values())p.reject(Error('Cancelled'));pending.clear();
+ if(session)abortPromise=session.abort().catch(()=>{abortFailed=true;});
 }
 async function run(input){
  const c=input.config,scope=input.scope;
@@ -201,8 +202,8 @@ async function run(input){
  if(session.model?.id!==c.model||session.model?.provider!==c.providerKey){await session.setModel(model,{persist:false});}
  if(session.model?.id!==c.model||session.model?.provider!==c.providerKey||session.getActiveToolNames().sort().join('|')!==[...toolNames].sort().join('|')||session.getAllTools().map(t=>t.name).sort().join('|')!==[...toolNames].sort().join('|'))throw Error('Unexpected full SDK scope.');
  send({type:'ready',startupMs:initializedMs,rss:process.memoryUsage().rss,sessionId:session.sessionId});
- const events=new Set();const unsub=session.subscribe(e=>{
-  events.add(e.type);
+ const events=new Set();let observedAbort=false;const unsub=session.subscribe(e=>{
+  events.add(e.type);if(e.type==='agent_settled'&&e.aborted===true)observedAbort=true;
   if(e.type==='tool_execution_end'&&e.isError){failure??='Host tool failed or was unavailable.';send({type:'tool_error',name:typeof e.toolName==='string'?e.toolName:'unknown',text:failure});}
   if(['agent_start','agent_end','turn_start','turn_end','auto_compaction_start','auto_compaction_end'].includes(e.type))send({type:'event',event:e.type});
   if(e.type==='message_update'&&e.assistantMessageEvent?.type==='text_delta')send({type:'delta',text:redact(e.assistantMessageEvent.delta)});
@@ -210,10 +211,11 @@ async function run(input){
  try{
   let compacted;
   if(stopped)throw Error('Cancelled');
-  if(input.action==='compact'){
+  try{if(input.action==='compact'){
    if(input.compactionGrant!==true)throw Error('Explicit compaction approval required.');
    compacted=await session.compact('Retain user goal and verified host receipts. No new permissions or tasks; summarize historical context only.');
-  }else await session.prompt(input.prompt,{images,expandPromptTemplates:false});
+  }else await session.prompt(input.prompt,{images,expandPromptTemplates:false});}catch(e){if(!stopped)throw e;}
+  if(stopped&&abortPromise)await abortPromise;
   const last=session.agent.state.messages.findLast(m=>m.role==='assistant');
   const ok=!stopped&&!failure&&(input.action==='compact'?!!compacted:!!last&&last.stopReason!=='error'&&last.stopReason!=='aborted'&&last.stopReason!=='length');
   // SDK raw model output is never an authoritative project receipt.
@@ -221,8 +223,17 @@ async function run(input){
   if(session.sessionFile&&fs.existsSync(session.sessionFile)){
    const safeFile=path.basename(session.sessionFile);if(path.dirname(session.sessionFile)!==sessions)throw Error('SDK archive escaped host session root.');
    writeAtomic(manifestFile,{scopeId:scope.id,sessionId:session.sessionId,file:safeFile,binding});
+   // Only an actual SDK aborted settlement with idle state and persisted archive
+   // is eligible for the trusted host's post-exit intent cleanup. A signal alone
+   // or an unexpected error is never proof; the interruption marker stays.
+   if(stopped&&observedAbort&&!abortFailed&&session.isIdle&&pending.size===0&&input.action!=='compact'){
+    const st=fs.lstatSync(session.sessionFile);if(st.isFile()&&!st.isSymbolicLink()&&st.size<=64*1024*1024){
+     const fd=fs.openSync(session.sessionFile,'r+');try{fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
+     stopArchive={scopeId:scope.id,nonce:intentNonce,sessionId:session.sessionId,file:safeFile,archiveSha256:hash(fs.readFileSync(session.sessionFile)),terminal:'aborted'};
+    }
+   }
   }else if(ok)throw Error('SDK did not persist session.');
-  settledSafe=true;
+  settledSafe=!stopped;
   const summary=ok?(input.action==='compact'?'Historical session compacted.':(last.content??[]).filter(b=>b.type==='text').map(b=>redact(b.text)).join('\n')):stopped?'Stopped.':failure??'Provider did not complete.';
   send({type:'done',ok,cancelled:stopped,summary,sessionId:session.sessionId,rounds,calls,events:[...events],entries:sm.getEntries().length,compaction:compacted?{tokensBefore:compacted.tokensBefore,estimatedTokensAfter:compacted.estimatedTokensAfter}:undefined,startupMs:initializedMs,rss:process.memoryUsage().rss,maxRssKiB:process.resourceUsage().maxRSS});
  }finally{unsub();}
@@ -231,7 +242,9 @@ rl.on('line',line=>{
  try{
   if(line.length>28*1024*1024)throw Error('Host message too large');
   const x=JSON.parse(line);
-  if(x.type==='run'&&!started){started=true;void run(x).catch(e=>send({type:'done',ok:false,cancelled:stopped,summary:redact(e.message),rounds,calls})).finally(async()=>{try{session?.dispose()}catch{}try{await modelRuntime?.dispose()}catch{}releaseOwnIntent();secret='';rl.close();process.stdin.pause()});}
+  if(x.type==='run'&&!started){started=true;void run(x).catch(e=>send({type:'done',ok:false,cancelled:stopped,summary:redact(e.message),rounds,calls})).finally(async()=>{let cleanupOk=true;try{await session?.dispose()}catch{cleanupOk=false;}try{await modelRuntime?.dispose()}catch{cleanupOk=false;}
+   if(stopped&&stopArchive&&cleanupOk){try{writeAtomic(path.join(path.dirname(intentFile),'last-stop-receipt.json'),stopArchive);send({type:'stop_settled',receipt:stopArchive});}catch{/* no cleanup proof, retain intent */}}
+   releaseOwnIntent();secret='';rl.close();process.stdin.pause()});}
   else if(x.type==='cancel')cancel();
   else if(x.type==='result'){
    const p=pending.get(x.id);if(!p)return;pending.delete(x.id);

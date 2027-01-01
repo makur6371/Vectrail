@@ -9,7 +9,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   linux-x64:
-    if: github.repository == 'makur6371/Vectrail' && github.ref == 'refs/heads/qa/v20-new-home-review-20261231' && (contains(github.event.head_commit.message, '[v20-final-unified]') || contains(github.event.head_commit.message, '[v20-final-win-linux-retest]'))
+    if: github.repository == 'makur6371/Vectrail' && github.ref == 'refs/heads/qa/v20-new-home-review-20261231' && (contains(github.event.head_commit.message, '[v20-final-unified]') || contains(github.event.head_commit.message, '[v20-final-win-linux-retest]') || contains(github.event.head_commit.message, '[v20-r9-native]'))
     runs-on: ubuntu-22.04
     timeout-minutes: 65
     env:
@@ -91,12 +91,12 @@ jobs:
           node tests/media-archive-recovery.node.mjs
           node --experimental-strip-types --test --test-concurrency=1 tests/local-runtime-install.test.mjs
           node --test --test-concurrency=1 scripts/test-native-agent-license-hook.cjs src/main/backup/userDataBackup.test.mjs tests/backupWriteLease.node.mjs tests/profile-integrity.test.mjs tests/public-web.test.mjs
-          # Three test-only full-worker files are run through the real manager's verified
+          # Test-only full-worker files are run through the real manager's verified
           # isolated worker driver below (not counted as this minimal suite).
           minimal_tests=()
           for f in tests/v20-*.test.ts; do
             case "$f" in
-              tests/v20-director-specialist-consultation.test.ts|tests/v20-full-sdk-workbench-host.test.ts|tests/v20-full-sdk-host-image-compaction.test.ts) ;;
+              tests/v20-director-specialist-consultation.test.ts|tests/v20-full-sdk-workbench-host.test.ts|tests/v20-full-sdk-host-image-compaction.test.ts|tests/v20-full-sdk-stop-proof.test.ts) ;;
               *) minimal_tests+=("$f") ;;
             esac
           done
@@ -129,6 +129,7 @@ jobs:
             cmp "release/linux-unpacked/$rel" "$app/$rel"
             sha256sum "$app/$rel"
           done
+          node scripts/verify-full-pi-final-artifact.cjs "$app/resources"
           export VECTRAIL_QA_EXE="$app/AppRun"
           # Native xvfb, non-root, no --no-sandbox, no system protection changes.
           xvfb-run -a node scripts/qa-review-native-desktop.mjs
@@ -136,12 +137,6 @@ jobs:
           VECTRAIL_UI_QA_CONFIRM=1 xvfb-run -a node scripts/qa-review-native-provider-ui.mjs
           VECTRAIL_NATIVE_QA_ALLOWED=1 xvfb-run -a node scripts/qa-v20-package-home-ui.mjs
           echo 'PASS actual extracted AppRun UI/preview/edit/restart; FUSE-mounted entry not claimed.'
-          targetPlan="$RUNNER_TEMP/vectrail-full-pi-candidate-linux-x64"
-          node scripts/generate-full-pi-candidate-plan.mjs "$PWD/resources/full-pi-plan" "$app/resources/native-agent/node" linux/x64 "$targetPlan" "$GITHUB_SHA"
-          cp "$targetPlan/candidate-evidence.json" qa-cache/full-pi-candidate-evidence.json
-          cp "$targetPlan/plan/plan.json" qa-cache/full-pi-candidate-plan.json
-          node --experimental-strip-types scripts/qa-full-pi-local-runtime.mjs --isolated-qa --source "$PWD" --bundled-node "$app/resources/native-agent/node" --official-download --deep --host-integrations --ffmpeg-bin "$(dirname "$(command -v ffmpeg)")" --report "$PWD/qa-cache/full-pi-platform-report.json"
-          node -e 'const a=require("./qa-cache/full-pi-platform-report.json"),p=require("./qa-cache/full-pi-candidate-evidence.json");if(!a.ok||!a.deep||!a.hostIntegrations||a.actualPlatform!=="linux"||a.arch!=="x64"||a.productionPolicy!=="candidate-unapproved"||a.planHash!==p.planSha256||p.allowOfficialLocal||p.allowBundledDistribution||!a.stdout.includes("ACTUAL_FULL_AND_MINIMAL_HOST_INTEGRATIONS_PASS"))throw Error("Exact deep/host/target proof missing")'
       - name: Stage actual Linux desktop and independent CLI candidate
         shell: bash
         run: |
@@ -149,6 +144,8 @@ jobs:
           stage="$PWD/qa-cache/linux-candidate"
           mkdir "$stage"
           cp release/Vectrail-Linux-2.0.0-x64.AppImage qa-cache/cli-release/makur-vectrail-cli-2.0.0.tgz "$stage/"
+          git rev-parse HEAD HEAD^{tree} > "$stage/EXACT_SOURCE.txt"
+          node scripts/verify-full-pi-final-artifact.cjs --source-digest > "$stage/SOURCE_DIGEST.txt"
           (cd "$stage"; sha256sum *.AppImage *.tgz > SHA256SUMS.txt; cat SHA256SUMS.txt)
       - name: Temporary Linux package validated candidate (not Release)
         uses: actions/upload-artifact@v4
@@ -158,8 +155,23 @@ jobs:
             qa-cache/linux-candidate/*.AppImage
             qa-cache/linux-candidate/*.tgz
             qa-cache/linux-candidate/SHA256SUMS.txt
+            qa-cache/linux-candidate/EXACT_SOURCE.txt
+            qa-cache/linux-candidate/SOURCE_DIGEST.txt
           retention-days: 1
           if-no-files-found: error
+      - name: Real target official Full SDK and host integrations (test-only; no approval)
+        if: success()
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="$PWD/qa-cache/appimage-extracted/squashfs-root"
+          targetPlan="$RUNNER_TEMP/vectrail-full-pi-candidate-linux-x64"
+          node scripts/generate-full-pi-candidate-plan.mjs "$PWD/resources/full-pi-plan" "$app/resources/native-agent/node" linux/x64 "$targetPlan" "$GITHUB_SHA"
+          cp "$targetPlan/candidate-evidence.json" qa-cache/full-pi-candidate-evidence.json
+          cp "$targetPlan/plan/plan.json" qa-cache/full-pi-candidate-plan.json
+          node --experimental-strip-types scripts/qa-full-pi-local-runtime.mjs --isolated-qa --source "$PWD" --bundled-node "$app/resources/native-agent/node" --official-download --deep --host-integrations --ffmpeg-bin "$(dirname "$(command -v ffmpeg)")" --report "$PWD/qa-cache/full-pi-platform-report.json"
+          node -e 'const a=require("./qa-cache/full-pi-platform-report.json"),p=require("./qa-cache/full-pi-candidate-evidence.json");if(!a.ok||!a.deep||!a.hostIntegrations||a.actualPlatform!=="linux"||a.arch!=="x64"||a.productionPolicy!=="candidate-unapproved"||a.planHash!==p.planSha256||p.allowOfficialLocal||p.allowBundledDistribution||!a.stdout.includes("ACTUAL_FULL_AND_MINIMAL_HOST_INTEGRATIONS_PASS"))throw Error("Exact deep/host/target proof missing")'
       - name: Real source data restore fixture (separate from package native consent)
         timeout-minutes: 6
         shell: bash
