@@ -285,24 +285,46 @@ jobs:
           path: qa-cache/installed-final-guard.json
           if-no-files-found: error
           retention-days: 1
-      - name: Native actual installed Node candidate plan and official Full Pi host tests (unapproved)
+      - name: Stage exact official Full Pi dependencies on this runner (no SDK artifact upload)
         if: success() && matrix.mode == 'Fresh' && env.VECTRAIL_FINAL_MATRIX == '1'
-        timeout-minutes: 45
+        timeout-minutes: 15
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
           $actual=$env:VECTRAIL_VERIFIED_PACKAGED_NODE
           if(-not $actual -or -not(Test-Path -LiteralPath $actual)){throw 'Actual installed verified Node path required'}
-          $ffmpeg=(Get-Command ffmpeg.exe -ErrorAction Stop).Source
           $targetPlan=Join-Path $env:RUNNER_TEMP ('VectrailPiCandidate-'+[Guid]::NewGuid().ToString('N'))
           node scripts/generate-full-pi-candidate-plan.mjs "$PWD/resources/full-pi-plan" $actual 'win32/x64' $targetPlan $env:GITHUB_SHA
           if($LASTEXITCODE -ne 0){throw 'Candidate metadata generation failed'}
           Copy-Item -LiteralPath (Join-Path $targetPlan 'candidate-evidence.json') -Destination 'qa-cache/full-pi-candidate-evidence.json'
           Copy-Item -LiteralPath (Join-Path $targetPlan 'plan/plan.json') -Destination 'qa-cache/full-pi-candidate-plan.json'
           $source=(Resolve-Path -LiteralPath '.').Path
+          $stage=Join-Path $env:RUNNER_TEMP ('VectrailPiOffline-'+[Guid]::NewGuid().ToString('N'))
+          $progress=Join-Path (Resolve-Path -LiteralPath 'qa-cache').Path 'full-pi-stage-progress.jsonl'
+          & $actual --experimental-strip-types --test tests/full-pi-native-qa-driver.test.mjs
+          if($LASTEXITCODE -ne 0){throw 'Isolated QA driver boundary tests failed'}
+          & $actual --experimental-strip-types scripts/qa-full-pi-native-driver.mjs --isolated-qa --action stage --source $source --stage $stage --progress $progress
+          $stageExit=$LASTEXITCODE
+          if($stageExit -ne 0){throw "Official staging failed (exit=$stageExit); no retry; exact checkpoints retained"}
+          if(-not(Test-Path -LiteralPath (Join-Path $stage 'tarballs') -PathType Container)){throw 'No verified local tarball stage'}
+          "VECTRAIL_QA_OFFLINE_STAGE=$stage" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "VECTRAIL_QA_TARGET_PLAN=$targetPlan" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Native actual installed Node offline official Full Pi host tests (unapproved)
+        if: success() && matrix.mode == 'Fresh' && env.VECTRAIL_FINAL_MATRIX == '1'
+        timeout-minutes: 45
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $actual=$env:VECTRAIL_VERIFIED_PACKAGED_NODE
+          $stage=$env:VECTRAIL_QA_OFFLINE_STAGE
+          $targetPlan=$env:VECTRAIL_QA_TARGET_PLAN
+          if(-not $actual -or -not(Test-Path -LiteralPath $actual -PathType Leaf) -or -not $stage -or -not $targetPlan){throw 'Exact installed Node and same-job verified offline stage required'}
+          $ffmpeg=(Get-Command ffmpeg.exe -ErrorAction Stop).Source
+          $source=(Resolve-Path -LiteralPath '.').Path
           $report=Join-Path (Resolve-Path -LiteralPath 'qa-cache').Path 'full-pi-platform-report.json'
+          $progress=Join-Path (Resolve-Path -LiteralPath 'qa-cache').Path 'full-pi-platform-progress.jsonl'
           if(Test-Path -LiteralPath $report){throw 'Unexpected existing Full Pi QA report; no overwrite'}
-          node --experimental-strip-types scripts/qa-full-pi-local-runtime.mjs --isolated-qa --source $source --bundled-node $actual --official-download --deep --host-integrations --ffmpeg-bin (Split-Path -Parent $ffmpeg) --report $report
+          & $actual --experimental-strip-types scripts/qa-full-pi-native-driver.mjs --isolated-qa --action run-offline --source $source --stage $stage --progress $progress --report $report --ffmpeg-bin (Split-Path -Parent $ffmpeg)
           $qaExit=$LASTEXITCODE
           if(-not(Test-Path -LiteralPath $report -PathType Leaf)){throw "Actual Full Pi QA report missing (exit=$qaExit); check explicit driver diagnostic"}
           Write-Host ('Full Pi QA report SHA256='+(Get-FileHash -LiteralPath $report -Algorithm SHA256).Hash.ToLowerInvariant())
@@ -310,6 +332,12 @@ jobs:
           $r=Get-Content -Raw -LiteralPath $report|ConvertFrom-Json
           if($qaExit -ne 0){Write-Host ('Full Pi QA failedAt: '+($r.failedAt|ConvertTo-Json -Compress -Depth 5));throw 'Actual official Full Pi host integrations failed; retained detailed report'}
           if(-not $r.ok -or -not $r.hostIntegrations -or -not $r.deep -or $r.actualPlatform -ne 'win32' -or $r.arch -ne 'x64' -or $r.productionPolicy -ne 'candidate-unapproved' -or $r.planHash -ne $p.planSha256 -or $p.allowOfficialLocal -or $p.allowBundledDistribution -or $r.stdout -notmatch 'ACTUAL_FULL_AND_MINIMAL_HOST_INTEGRATIONS_PASS'){throw 'Exact deep/host/policy/target evidence mismatch'}
+      - name: Record scoped Full Pi native driver failure diagnostics (no private data or dumps)
+        if: always() && matrix.mode == 'Fresh' && env.VECTRAIL_FINAL_MATRIX == '1'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          & ./scripts/qa-full-pi-native-diagnostics.ps1
       - name: Upload exact target candidate runtime proof only (not distribution approval)
         if: always() && matrix.mode == 'Fresh' && env.VECTRAIL_FINAL_MATRIX == '1'
         uses: actions/upload-artifact@v4
@@ -318,6 +346,8 @@ jobs:
           path: |
             qa-cache/full-pi-platform-report.json
             qa-cache/full-pi-*-report.json
+            qa-cache/full-pi-stage-progress.jsonl
+            qa-cache/full-pi-platform-progress.jsonl
             qa-cache/full-pi-candidate-evidence.json
             qa-cache/full-pi-candidate-plan.json
           retention-days: 1

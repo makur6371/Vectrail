@@ -157,7 +157,14 @@ async function startApp(label,project){
    console.log('PASS native fresh empty director mounted, actual return to Little V, zero model calls');
  }
  await send('Emulation.setDeviceMetricsOverride',{width:1440,height:900,deviceScaleFactor:1,mobile:false});
- await ev("window.vectrail.patchUiPreferences({'vectrail.locale.v1':'zh','vectrail.workspaceMode.v1':'home'})");await send('Page.reload');await until(()=>ev('!!document.querySelector("[data-testid=home-workbench]")'),'home');
+ await ev("window.vectrail.patchUiPreferences({'vectrail.locale.v1':'zh','vectrail.workspaceMode.v1':'home'})");
+ // Page.reload resolves before the new document mounts. Never mistake the
+ // pre-reload Home DOM for the new Home composer. The witness is QA-only.
+ const oldDocumentWitness='__vectrailQaBeforeReload';
+ await ev('Object.defineProperty(window,'+JSON.stringify(oldDocumentWitness)+',{value:true,configurable:true});true');
+ await send('Page.reload');
+ await until(()=>ev('window['+JSON.stringify(oldDocumentWitness)+']===undefined&&document.readyState==="complete"&&!!window.vectrail&&!!document.querySelector("[data-testid=vectrail-app]")&&!!document.querySelector("[data-testid=home-workbench]")&&!!document.querySelector("[data-testid=home-task-input]")&&!!document.querySelector("[data-testid=btn-home-start-agent]")'),'new document actual Home composer mounted');
+
 }
 async function click(id){await until(()=>ev('!!document.querySelector('+JSON.stringify(q(id))+')'),id);await ev('document.querySelector('+JSON.stringify(q(id))+').click();true');await wait(180);}
 async function input(id,val){await ev(`(()=>{const e=document.querySelector(${JSON.stringify(q(id))});Object.getOwnPropertyDescriptor(e.tagName==='SELECT'?HTMLSelectElement.prototype:HTMLTextAreaElement.prototype,'value').set.call(e,${JSON.stringify(val)});e.dispatchEvent(new Event(e.tagName==='SELECT'?'change':'input',{bubbles:true}));return true})()`);await wait(150);}
@@ -184,7 +191,8 @@ const active=()=>ev('window.vectrail.workbenchGetActive()');
 async function submit(text){await input('home-task-input',text);await until(()=>ev('!document.querySelector("[data-testid=btn-home-start-agent]").disabled'),'send enabled');await click('btn-home-start-agent');}
 try{
  await startApp('electron-first');await ev('window.vectrail.setAutoSave(false)');
- assert(await ev('document.querySelector("[data-testid=btn-home-start-agent]").disabled'),'model not configured should block');
+ assert.equal(await ev('document.querySelector("[data-testid=btn-home-start-agent]")?.disabled'),true,'Mounted unconfigured real composer must block send');
+ assert.equal(homeRequests+projectRequests,0,'No model calls during pristine startup/reload');
  await shot('01-unconfigured');
  const profile=await ev(`window.vectrail.saveProvider({name:'QA loopback',baseUrl:${JSON.stringify(modelUrl)},protocol:'openai-chat',models:['mock-model'],authKind:'none-loopback',source:'manual',enabled:true})`);
  const status=await ev("window.vectrail.agentDiscoverProvider('cloud',true)");
