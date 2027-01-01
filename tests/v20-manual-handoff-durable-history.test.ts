@@ -1,3 +1,4 @@
+import {enableFullPiNativeQa,clearFullPiNativeQa} from './fullPiNativeQaFixture';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,14 +9,13 @@ import {SupervisorWorkbench} from '../src/main/magic/supervisor/workbench';
 import {ProjectWorkspaceService} from '../src/main/projectWorkspace';
 import {ProjectStore} from '../src/main/state';
 import {AgentSessionManager} from '../src/main/magic/agentSessionManager';
-import {nativeAgentRuntime} from '../src/main/magic/nativeAgent';
 import {saveProvider,bindNativeProvider} from '../src/main/providerProfiles';
 import {providerModelOptionId} from '../src/shared/providerProfiles';
 import type {ProjectWorkspaceRef} from '../src/shared/projectWorkspace';
 
 it('manual Home approval passes exact first user prompt to durable director, restores same session and sends earlier instruction before second actual outgoing turn',async()=>{
- expect(nativeAgentRuntime()).toBeTruthy();
- const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'vectrail-manual-history-'));const old=process.env.VECTRAIL_CACHE_DIR;process.env.VECTRAIL_CACHE_DIR=path.join(tmp,'cache');
+
+ const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'vectrail-manual-history-'));const old=process.env.VECTRAIL_CACHE_DIR;process.env.VECTRAIL_CACHE_DIR=path.join(tmp,'cache');enableFullPiNativeQa();
  const wp=new ProjectWorkspaceService(path.join(tmp,'projects')),durable=path.join(tmp,'home');
  const firstPrompt='添加第一段真实标题',secondPrompt='继续同一项目，添加第二个标题';
  const workspace=wp.createProject({name:'Manual exact history'});let store=new ProjectStore();store.openFromFile(workspace.canonicalProjectPath);let manager=new AgentSessionManager(store),locked=false,phase=1,homeCalls=0,projectCalls=0,seq=0;
@@ -30,7 +30,7 @@ it('manual Home approval passes exact first user prompt to durable director, res
   projectCalls++;
   if(body.messages.at(-1)?.role==='tool'){packet({role:'assistant',content:'Verified draft ready'});packet({},'stop');return res.end('data: [DONE]\n\n');}
   const current=content(body.messages.at(-1));if(phase===1)firstWire||=current.includes('User request: '+firstPrompt);
-  else{secondWire||=current.includes('User request: '+secondPrompt);priorWire||=body.messages.slice(0,-1).some((m:any)=>m.role==='user'&&content(m)===firstPrompt);}
+  else{secondWire||=current.includes('User request: '+secondPrompt);priorWire||=body.messages.slice(0,-1).some((m:any)=>m.role==='user'&&(content(m)===firstPrompt||content(m).endsWith('\nUser request: '+firstPrompt)));}
   packet({role:'assistant',tool_calls:[{index:0,id:'fixture-'+(++seq),type:'function',function:{name:'add_title',arguments:JSON.stringify({text:'Episode 0'+phase,start:phase===1?0:4,duration:2,track:'V1'})}}]});packet({},'tool_calls');res.end('data: [DONE]\n\n');
  });await new Promise<void>(r=>server.listen(0,'127.0.0.1',r));
  try{
@@ -46,5 +46,5 @@ it('manual Home approval passes exact first user prompt to durable director, res
   phase=2;const two=await run(secondPrompt);expect(two.state,JSON.stringify(two)).toBe('review');expect(two.projectSessionId).toBe(director);expect(secondWire).toBe(true);expect(priorWire).toBe(true);expect(homeCalls).toBe(0);expect(projectCalls).toBe(4);expect(approvals).toEqual([firstPrompt,secondPrompt]);
   expect(manager.getSession(director)?.items.filter(x=>x.kind==='user').map(x=>x.text)).toEqual([firstPrompt,secondPrompt]);wb.review(two.taskId!,'discard');expect(store.project.clips).toHaveLength(1);
   console.log('REAL_MANUAL_DURABLE_HISTORY',JSON.stringify({sameDirector:true,firstWire,secondWire,priorWire,actualProjectRequests:projectCalls,homeRequests:homeCalls,approvals:approvals.length,discardedSecond:true}));
- }finally{store.dispose();server.closeAllConnections();await new Promise<void>(r=>server.close(()=>r()));if(old===undefined)delete process.env.VECTRAIL_CACHE_DIR;else process.env.VECTRAIL_CACHE_DIR=old;fs.rmSync(tmp,{recursive:true,force:true});}
+ }finally{store.dispose();server.closeAllConnections();await new Promise<void>(r=>server.close(()=>r()));clearFullPiNativeQa();if(old===undefined)delete process.env.VECTRAIL_CACHE_DIR;else process.env.VECTRAIL_CACHE_DIR=old;fs.rmSync(tmp,{recursive:true,force:true});}
 },60000);

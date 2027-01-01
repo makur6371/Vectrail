@@ -1,6 +1,7 @@
-import {hasOfficialLocalPiRuntimeManager,resolveOfficialLocalPiWorker} from './fullPiRuntimeManager';
+import {officialLocalPiRuntimeStatus,resolveOfficialLocalPiRuntime} from './fullPiRuntimeManager';
+import {randomUUID} from 'node:crypto';
 /** Main-owned optional full SDK scope. Never directly exposed as an IPC
- * argument or a model tool. Product default remains the verified small worker.
+ * argument or a model tool. Only explicitly activated, verified Full may execute internal turns.
  * Packaging of the complete SDK (WASM and license inventory) is separately
  * gated; only a validated, app-owned runtime can enable this path. */
 import fs from 'node:fs';
@@ -23,7 +24,7 @@ export type FullPiWorker={node:string;worker:string};
 let testingWorker:FullPiWorker|undefined;
 /** Test runner only; no production UI, IPC or environment path override. */
 export function setFullPiWorkerForTest(value?:FullPiWorker){if(process.env.VITEST!=='true')throw Error('Test-only runtime injection');testingWorker=value;}
-export function configuredFullPiScope(role:'home'|'director'|'specialist',owner:string,binding:NativeProviderBinding,bindingVersion=0):FullPiSessionScope|undefined{
+export function configuredFullPiScope(role:'home'|'director'|'specialist'|'diagnostic',owner:string,binding:NativeProviderBinding,bindingVersion=0):FullPiSessionScope|undefined{
  if(!getFullPiSdkEnabled())return;
  if(!owner||!binding?.providerId||!binding.model||!Number.isSafeInteger(binding.revision)||binding.revision<1||!Number.isSafeInteger(bindingVersion)||bindingVersion<0)throw Error('Invalid trusted full SDK session scope');
  const root=getDurableDataDir('FullPiSessions');
@@ -53,13 +54,24 @@ export function readFullPiBuiltinSkill(name:string,args:Record<string,unknown>){
 }
 /** Validation runs only when an opted-in full SDK turn is requested. No
  * startup/background scanning. A missing or modified runtime never falls back. */
-export function resolveFullPiWorker(node:string):FullPiWorker|undefined{
+export const FULL_PI_REQUIRED='内置 Agent 尚未就绪。请在设置安装并启用已验证的完整版，或明确选择本机外部 Agent。项目和设置仍可访问，不会自动切换引擎。';
+/** Advisory discovery for UI and early admission. The actual turn calls
+ * resolveFullPiWorker which revalidates the approved Node and SDK inventory. */
+export function fullPiRuntimeReady():boolean{
+ if(!getFullPiSdkEnabled())return false;
+ if(testingWorker)return true; // explicit main-owned fixture injection, not an env fallback
+ try{const status=officialLocalPiRuntimeStatus();return !!status&&status.selected==='full-sdk'&&status.platformVerified&&status.activationAllowed&&!!status.activeVersion&&!status.runtimeIntegrityFailed&&!status.busy;}catch{return false;}
+}
+export function requireFullPiRuntime():void{if(!fullPiRuntimeReady())throw Error(FULL_PI_REQUIRED);}
+export function configuredFullPiDiagnosticScope(binding:NativeProviderBinding):FullPiSessionScope|undefined{
+ if(!fullPiRuntimeReady())return;
+ const scope=configuredFullPiScope('diagnostic',randomUUID(),binding);return scope?{...scope,skills:[]}:undefined;
+}
+export function resolveFullPiWorker():FullPiWorker|undefined{
+ if(!getFullPiSdkEnabled())return;
  if(testingWorker)return testingWorker;
- if(hasOfficialLocalPiRuntimeManager()){try{const worker=resolveOfficialLocalPiWorker();return worker?{node,worker}:undefined;}catch{return;}}
- const packaged=(process as NodeJS.Process&{resourcesPath?:string}).resourcesPath;
- const dir=packaged?path.join(packaged,'native-agent-full'):path.resolve(__dirname,'../../../resources/native-agent-full');
- const worker=validateFullPiRuntimeDirectory(dir);
- return worker?{node,worker}:undefined;
+ // The packaged SDK directory and PATH are never alternate fallbacks.
+ try{return resolveOfficialLocalPiRuntime();}catch{return;}
 }
 /** Explicit validation with no cache, shared by packaging checks and tests. */
 export function validateFullPiRuntimeDirectory(dir:string):string|undefined{

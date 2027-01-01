@@ -4,8 +4,9 @@ import {authorizeProjectFile,RemotePreviewGrant} from './projectMediaAccess';
 import {editorDocumentUrl,assertTrustedEditorSender,matchesEditorDocument} from './editorSecurity';
 import { FullPiRuntimeManager,fullPiRuntimeReleasePolicy,setOfficialLocalPiRuntimeManager } from './magic/fullPiRuntimeManager';
 import { registerFullPiRuntimeIpc } from './ipc/fullPiRuntimeIpc';
-import { nativeAgentRuntime } from './magic/nativeAgent';
-import { getFullPiSdkEnabled,setFullPiSdkEnabled } from './settings';
+import { locateNodeBootstrap } from './magic/nodeBootstrap';
+import {FULL_PI_REQUIRED,fullPiRuntimeReady,requireFullPiRuntime} from './magic/fullPiSession';
+import { getFullPiRuntimeSelection,setFullPiSdkEnabled } from './settings';
 import {MediaCapabilitySettings,type MediaCapabilityDraft} from './media/capabilitySettings';
 import {createDraftMediaHost} from './media/draftMediaHost';
 import {DurableMediaLedger} from './media/ledger';
@@ -88,7 +89,10 @@ import {
 import { downloadWhisperModel, getWhisperStatus, WhisperStatus } from './engine/analyzer';
 import { detectSpeechCutsCloudFirst } from './engine/cloudSpeech';
 import { FfmpegStatus, probeMediaAsset, getFfmpegStatus, installFfmpegWithWinget, getCacheDir,getDurableDataDir,FFMPEG_BIN,FFPROBE_BIN,activeDataProfile,resolveVectrailAppDataRoot,resolveAppDataRoot } from './engine/ffmpeg';
-import { DependencyManager } from './engine/dependencyManager';
+import { DependencyManager,listSourceCandidates } from './engine/dependencyManager';
+import {HomeEnvironmentAction} from './magic/supervisor/homeEnvironmentAction';
+import type {HomeEnvironmentMessage} from '../shared/homeEnvironmentActions';
+import {findOnPath} from './magic/agentConnect';
 import { buildFcpxml, exportJianyingDraft } from './engine/nleExport';
 import { buildAssCaptionsDocument, buildCaptionBlocks, buildSrtCaptionsDocument } from '../shared/captions';
 import { MCP_DEFAULT_PORT, MCPServer } from './mcp/server';
@@ -808,13 +812,14 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   const runtimeAgentIdle=()=>!attachmentPending&&!workbenchLease&&!workbench?.isBusy()&&!specialistWorkbench?.isBusy()&&!workbenchPermissions?.isPending()&&!agentManager.hasWorkspaceLock()&&!hasActiveMagicRun()&&!mcpServer.hasPendingDataWrites();
   const runtimeManager=new FullPiRuntimeManager({
     runtimeRoot:()=>path.join(runtimeProfileRoot,'Runtime','FullPiLocal'),planDirectory:()=>app.isPackaged?path.join(process.resourcesPath,'full-pi-plan'):path.resolve(__dirname,'../../resources/full-pi-plan'),
-    bundledNode:()=>nativeAgentRuntime()?.node,getSelected:()=>getFullPiSdkEnabled()?'full-sdk':'minimal',setSelected:v=>{setFullPiSdkEnabled(v==='full-sdk');},
+    bundledNode:()=>locateNodeBootstrap(),getSelected:()=>getFullPiRuntimeSelection(),setSelected:v=>{setFullPiSdkEnabled(v==='full-sdk');},
     isAgentIdle:runtimeAgentIdle,isProfileCurrent:()=>resolveAppDataRoot()===runtimeProfileRoot,
+    onAvailabilityChange:()=>{void agentManager.discoverProvider('cloud',true).catch(()=>{});},
     beginInstall:()=>dataWriteLease.enter(),acquireExclusive:async()=>dataWriteLease.acquireExclusive(proveDataWritesIdle),
     policy:fullPiRuntimeReleasePolicy,
-    approveInstall:async d=>{const result=await dialog.showMessageBox(trustedDataWindow(),{type:'question',title:'可选完整版 Agent',message:d.offline?'从官方离线文件安装完整版？':'从官方 npm 下载并安装完整版？',detail:`${d.offline?'离线安装，不访问网络。':`仅官方 ${d.registry}，约 ${(d.downloadBytes/1e6).toFixed(1)} MB。`} 预留至少 ${Math.ceil(d.minimumFreeBytes/1e6)} MB 磁盘。首次安装需数分钟（Windows 可能更长）。这是用户自行从原官方 npm 获取的独立运行时，不在软件安装包内；软件保留原许可通知。校验后若空闲则启用；失败保留旧引擎和会话，不扣模型额度。`,buttons:['下载/安装','取消'],defaultId:1,cancelId:1});return result.response===0;},
+    approveInstall:async d=>{const result=await dialog.showMessageBox(trustedDataWindow(),{type:'question',title:'安装完整内置 Agent',message:d.offline?'从官方离线文件安装完整版？':'从官方 npm 下载并安装完整版？',detail:`${d.offline?'离线安装，不访问网络。':`仅官方 ${d.registry}，约 ${(d.downloadBytes/1e6).toFixed(1)} MB。`} 预留至少 ${Math.ceil(d.minimumFreeBytes/1e6)} MB 磁盘。首次安装需数分钟（Windows 可能更长）。这是用户自行从原官方 npm 获取的独立运行时，不在软件安装包内；软件保留原许可通知。校验后若空闲则启用；失败保留原设置和会话，不自动切换其他引擎，不扣模型额度。`,buttons:['下载/安装','取消'],defaultId:1,cancelId:1});return result.response===0;},
     selectOfflineDirectory:async()=>{const result=await dialog.showOpenDialog(trustedDataWindow(),{title:'选择官方固定离线 tarball 文件目录',properties:['openDirectory']});return result.canceled?undefined:result.filePaths[0];},
-    approveAction:async action=>{const label=action==='activate'?'启用已核验完整版':action==='rollback'?'回退至上一个已验证完整版':action==='minimal'?'切换为轻量引擎':'移除未启用的完整版候选';const result=await dialog.showMessageBox(trustedDataWindow(),{type:'question',title:'内置 Agent 引擎',message:label+'？',detail:'保留项目、用户配置及会话；不会启动其它本机 Agent。',buttons:['确认','取消'],defaultId:1,cancelId:1});return result.response===0;},
+    approveAction:async action=>{const label=action==='activate'?'启用已核验完整版':action==='rollback'?'回退至上一个已验证完整版':action==='minimal'?'停用内置 Agent':'移除未启用的完整版候选';const result=await dialog.showMessageBox(trustedDataWindow(),{type:'question',title:'内置 Agent 引擎',message:label+'？',detail:'保留项目、用户配置及会话；不会启动其它本机 Agent。',buttons:['确认','取消'],defaultId:1,cancelId:1});return result.response===0;},
   });setOfficialLocalPiRuntimeManager(runtimeManager);
   registerFullPiRuntimeIpc({manager:runtimeManager,handle:(channel,handler)=>ipcMain.handle(channel,(event,...args)=>handler(event,...args)),assertTrustedSender:trustDataSender});
   registerDataManagementHost({dataRoot:resolveAppDataRoot(),window:()=>mainWindow,defaultProjectRoot:projectWorkspaces.defaultParent,electronPreferencesRoot:()=>app.getPath('userData'),
@@ -1414,11 +1419,11 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     const bytes=composerInbox.claimForTurn(selection.scopeKey,selection.ids);return composerTextContext(bytes);
   };
   registerDataIpc('vectrail:agent-send-turn', async (event,input: AgentSendTurnInput) => {
-    trustDataSender(event);assertNoWorkbench();
+    trustDataSender(event);assertNoWorkbench();if(input.provider==='cloud')requireFullPiRuntime();
     if(!input.composerAttachments?.ids.length)return agentManager.sendTurn(input,false,undefined,false,input.prompt);
     if(input.provider!=='cloud'||!input.sessionId)throw Error('Choose an existing native director conversation to send text attachments.');
     const s=agentManager.getSession(input.sessionId),binding=s?.nativeBinding,projectPath=store.filePath;if(!binding||s?.provider!=='cloud'||s.projectKey!==projectPath)throw Error('Choose the current native director conversation.');
-    const current=()=>store.filePath===projectPath&&!store.isDirty&&!agentManager.hasWorkspaceLock()&&agentManager.getSession(s.id)?.nativeBinding?.revision===binding.revision&&!workbench?.isBusy()&&!workbenchPermissions?.isPending();
+    const current=()=>fullPiRuntimeReady()&&store.filePath===projectPath&&!store.isDirty&&!agentManager.hasWorkspaceLock()&&agentManager.getSession(s.id)?.nativeBinding?.revision===binding.revision&&!workbench?.isBusy()&&!workbenchPermissions?.isPending();
     attachmentPending=true;let context:string;try{context=await prepareTextAttachments('project',binding,input.composerAttachments,current);}finally{attachmentPending=false;}
     assertNoWorkbench();if(!current())throw Error('Attachment scope expired');return agentManager.sendTurn(input,false,context,false,input.prompt);
   });
@@ -1442,7 +1447,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     return agentManager.cancelActiveRun(sid);
   });
   registerWorkbench('memory-continue',async(scope:WorkMemoryScope,id:string,expectedVersion:number)=>{
-    assertNoWorkbench();if(agentManager.hasWorkspaceLock()||store.isDirty)throw Error('Save the current project and finish other work first.');
+    requireFullPiRuntime();assertNoWorkbench();if(agentManager.hasWorkspaceLock()||store.isDirty)throw Error('Save the current project and finish other work first.');
     const task=workMemory.getTask(scope,id,expectedVersion);
     if(scope.kind!=='project'||!task.handoff?.sessionId||!['paused','interrupted','failed'].includes(task.status)||task.attempt>=3)throw Error('Task cannot resume.');
     const session=agentManager.getSession(task.handoff.sessionId);
@@ -1481,7 +1486,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   registerWorkbench('get-linked-project-session',(homeId:string,workspaceId:string)=>getWorkbench().getLinkedProjectSession(homeId,workspaceId));
   const getWorkbenchPermissions=()=>workbenchPermissions??=new WorkbenchPermissionGate({
     getHome:id=>getWorkbench().getHomeSession(id),
-    assertBinding:binding=>{bindNativeProvider(undefined,binding);},
+    assertBinding:binding=>{requireFullPiRuntime();bindNativeProvider(undefined,binding);},
     resolveWorkspace:id=>projectWorkspaces.resolveProject(id),
     reportAuthorization:(id,pending)=>getWorkbench().reportAuthorization(id,pending),
     isIdle:()=>workbenchHostIdle()&&!getWorkbench().isBusy()&&!specialistWorkbench?.isBusy(),
@@ -1513,6 +1518,29 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     statusReply:(id,prompt)=>getWorkbench().answerTaskStatus(id,prompt)??answerSavedWorkspaceQuery(projectWorkspaces,id,prompt),
     notify:(id,requestId,kind,anchor)=>getWorkbench().publishNotice(id,requestId,kind,anchor),
     run:input=>getWorkbench().run(input)
+  });
+  // Local environment requests work even before a model is configured. This
+  // trusted UI route owns exclusive profile admission, not a normal nested
+  // registerDataIpc writer, and never invokes the model or accepts tool grants.
+  const homeEnvironment=new HomeEnvironmentAction({
+    currentHomeId:()=>getWorkbench().listHomeSessions()[0]?.id,
+    current:()=>!!mainWindow&&!mainWindow.isDestroyed()&&mainWindow.isVisible()&&!closeWaiting,
+    acquire:()=>dataWriteLease.acquireExclusive(proveDataWritesIdle),
+    doctor:()=>dependencyManager.runDoctor(),
+    systemPresent:()=>!!findOnPath('ffmpeg')&&!!findOnPath('ffprobe'),
+    sources:()=>listSourceCandidates(),
+    approve:async card=>{
+      if(!mainWindow||mainWindow.isDestroyed()||!mainWindow.isVisible())return false;
+      const system=card.kind==='system';
+      const result=await dialog.showMessageBox(mainWindow,{type:'question',title:'确认剪辑环境配置',message:system?'切换至本机 PATH 中已安装的 FFmpeg？':'安装 Gyan FFmpeg '+card.version+'？',detail:system?'应用将更改 Vectrail 的 FFmpeg 指向，不安装或覆盖系统软件。执行后复测 FFmpeg、FFprobe 和 drawtext；不会调用模型。':'平台：'+card.platform+'。来源：官方 Gyan（固定版本、SHA-256 校验），下载约 '+Math.ceil(card.bytes/(1024*1024))+' MB，到 Vectrail 应用内管理目录。仅安装 FFmpeg/FFprobe，不安装其他依赖，不调用模型；不会自动重试或改用其他来源。',buttons:['取消','确认本次配置'],cancelId:0,defaultId:0});
+      return result.response===1;
+    },
+    install:source=>dependencyManager.installFromSource(source,ev=>{if(mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('vectrail:deps-progress',ev);if(mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('vectrail:workbench-environment-progress',{stage:ev.stage,percent:ev.percent});}),
+    record:(id,prompt,summary)=>getWorkbench().recordLocalEnvironmentMessage(id,prompt,summary)
+  });
+  ipcMain.handle('vectrail:workbench-environment-message',(event,input:HomeEnvironmentMessage)=>{
+    assertEditor(event);if(!mainWindow||event.sender!==mainWindow.webContents||event.senderFrame!==mainWindow.webContents.mainFrame)throw Error('Only editor may control Workbench');
+    return homeEnvironment.send(input);
   });
   registerWorkbench('send',(input:WorkbenchRequest)=>{
     if(input?.mode==='reference-import'&&(typeof input.prompt!=='string'||!extractUserSourceUrls(input.prompt).length))throw Error('请输入本轮明确授权的 HTTPS 链接');
@@ -1689,13 +1717,14 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   registerDataIpc('vectrail:provider-delete', (_e, id: string) => deleteProvider(id));
   registerDataIpc('vectrail:provider-select', (_e, id: string, model: string) => selectProvider(id, model));
   registerDataIpc('vectrail:provider-test', async (_e, id: string, model: string) => {
+    if(!fullPiRuntimeReady())return {ok:false,message:FULL_PI_REQUIRED};
     const binding = bindNativeProvider(providerModelOptionId(id, model));
     const lease = acquireNativeProvider(binding);
     try {
-      const result = await testCloudAiConnection(lease.config);
-      markProviderVerification(binding, result.ok);
+      const result = await testCloudAiConnection(lease.config,binding);
+      if(!result.notStarted)markProviderVerification(binding, result.ok);
       // Model/server-controlled errors can contain private request material.
-      return { ok: result.ok, message: result.ok ? 'Native function calling verified.' : 'Connection or function-calling test failed.' };
+      return { ok: result.ok, message: result.ok ? 'Native function calling verified.' : result.notStarted ? result.message : 'Connection or function-calling test failed.' };
     } finally { lease.release(); }
   });
   registerDataIpc('vectrail:save-cloud-ai', (_e, cfg: Partial<CloudAiConfig>) => redactCloud(saveCloudAiConfig({ asrProvider: cfg.asrProvider, asrModel: cfg.asrModel, asrBaseUrl: cfg.asrBaseUrl, asrApiKey: cfg.asrApiKey })));

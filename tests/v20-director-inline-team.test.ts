@@ -1,3 +1,4 @@
+import {enableFullPiNativeQa,clearFullPiNativeQa} from './fullPiNativeQaFixture';
 import fs from 'node:fs';import os from 'node:os';import path from 'node:path';import http from 'node:http';
 import {it,expect} from 'vitest';
 import {ProjectStore} from '../src/main/state';
@@ -5,11 +6,11 @@ import {ProjectWorkspaceService} from '../src/main/projectWorkspace';
 import {AgentSessionManager} from '../src/main/magic/agentSessionManager';
 import {SpecialistWorkbench} from '../src/main/magic/specialists/workbench';
 import type {SpecialistRole} from '../src/main/magic/specialists/roles';
-import {saveCloudAiConfig,setFullPiSdkEnabled} from '../src/main/settings';
+import {saveCloudAiConfig} from '../src/main/settings';
 import {providerModelOptionId} from '../src/shared/providerProfiles';
 const png='iVBORw0KGgoAAAANSUhEUgAAACAAAAAYCAIAAAAUMWhjAAAAJklEQVR4nGP8KqnLQEvARFPTRy0YtWDUglELRi0YtWDUglELqAYAEuYBa4e863oAAAAASUVORK5CYII=';
 const wait=async(f:()=>boolean)=>{const end=Date.now()+15000;while(!f()){if(Date.now()>end)throw Error('Expected inline approval did not arrive');await new Promise(r=>setTimeout(r,20));}};
-it('ordinary minimal director chat invokes actual scoped specialist after one-time inline approval, never on decline/stop/hidden/stale grant',async()=>{
+it('ordinary complete Pi SDK director chat invokes actual scoped specialist after one-time inline approval, never on decline/stop/hidden/stale grant',async()=>{
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'vt-inline-team-')),old=process.env.VECTRAIL_CACHE_DIR;process.env.VECTRAIL_CACHE_DIR=path.join(root,'cache');
  const workspaces=new ProjectWorkspaceService(path.join(root,'projects')),ref=workspaces.createProject({name:'Local team fixture'}),store=new ProjectStore();store.openFromFile(ref.canonicalProjectPath);
  const actualPng=path.join(path.dirname(ref.canonicalProjectPath),'Input','fixture.png');fs.writeFileSync(actualPng,Buffer.from(png,'base64'));
@@ -34,7 +35,7 @@ it('ordinary minimal director chat invokes actual scoped specialist after one-ti
  });
  await new Promise<void>(r=>srv.listen(0,'127.0.0.1',r));
  try{
-  saveCloudAiConfig({baseUrl:'http://127.0.0.1:'+(srv.address() as any).port+'/v1',model:'mock-model',apiKey:'fake-local-team'});setFullPiSdkEnabled(false);
+  saveCloudAiConfig({baseUrl:'http://127.0.0.1:'+(srv.address() as any).port+'/v1',model:'mock-model',apiKey:'fake-local-team'});enableFullPiNativeQa();
   const send=(sid:string)=>manager.sendTurn({sessionId:sid,provider:'cloud',prompt:'帮我优化画面，可派素材专项',selectedClipIds:['existing-title'],reviewBeforeCommit:true});
   const approval=(sid:string)=>manager.getSession(sid)?.items.find(x=>x.kind==='approval'&&x.approval.status==='pending');
   for(const mode of ['decline','stop','hidden','approve'] as const){
@@ -53,5 +54,5 @@ it('ordinary minimal director chat invokes actual scoped specialist after one-ti
     expect(fs.readFileSync(ref.canonicalProjectPath)).toEqual(original);
   }
   expect(directorCalls).toBeGreaterThan(4);
- }finally{store.dispose();srv.closeAllConnections();await new Promise<void>(r=>srv.close(()=>r()));if(old===undefined)delete process.env.VECTRAIL_CACHE_DIR;else process.env.VECTRAIL_CACHE_DIR=old;fs.rmSync(root,{recursive:true,force:true});}
+ }finally{store.dispose();srv.closeAllConnections();await new Promise<void>(r=>srv.close(()=>r()));clearFullPiNativeQa();if(old===undefined)delete process.env.VECTRAIL_CACHE_DIR;else process.env.VECTRAIL_CACHE_DIR=old;fs.rmSync(root,{recursive:true,force:true});}
 },90000);

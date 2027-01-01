@@ -1,3 +1,4 @@
+import {enableFullPiNativeQa,clearFullPiNativeQa} from './fullPiNativeQaFixture';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -24,7 +25,7 @@ beforeEach(() => {
 afterEach(async () => {
   for (const s of servers.splice(0)){s.closeAllConnections(); await new Promise<void>(r=>s.close(()=>r()));}
   clearTemporaryProviderKeys();setProviderSecretStorage(undefined);
-  if(oldCache===undefined)delete process.env.VECTRAIL_CACHE_DIR;else process.env.VECTRAIL_CACHE_DIR=oldCache;
+  clearFullPiNativeQa();if(oldCache===undefined)delete process.env.VECTRAIL_CACHE_DIR;else process.env.VECTRAIL_CACHE_DIR=oldCache;
   fs.rmSync(cache,{recursive:true,force:true});
 });
 function encryptedStore() {
@@ -127,7 +128,8 @@ describe('Native provider directory and session binding',()=>{
     expect(()=>saveProvider({...draft('No Key'),apiKey:undefined})).toThrow(/authorized API key/);
     expect(()=>saveProvider({...draft('Unsupported'),protocol:'unsupported' as never})).toThrow(/Unsupported API protocol/);
   });
-  it('routes each real embedded Pi turn to selected mock provider, preserves resumed account after selection, never falls back on failure', async()=>{
+  it('routes each real complete Pi SDK turn to selected mock provider, preserves resumed account after selection, never falls back on failure', async()=>{
+    enableFullPiNativeQa();
     encryptedStore();
     const [sa,sb,sc]=await Promise.all([mockServer('a-key'),mockServer('b-key'),mockServer('c-key',true)]);
     const a=saveProvider(draft('A',sa.url,'a-key')),b=saveProvider(draft('B',sb.url,'b-key')),c=saveProvider(draft('C',sc.url,'c-key'));

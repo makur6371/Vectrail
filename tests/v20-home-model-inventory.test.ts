@@ -1,3 +1,4 @@
+import {enableFullPiNativeQa,clearFullPiNativeQa} from './fullPiNativeQaFixture';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,10 +9,9 @@ import {WorkbenchPermissionGate} from '../src/main/magic/supervisor/permissionGa
 import {ProjectWorkspaceService} from '../src/main/projectWorkspace';
 import {ProjectStore} from '../src/main/state';
 import {AgentSessionManager} from '../src/main/magic/agentSessionManager';
-import {saveCloudAiConfig,setFullPiSdkEnabled} from '../src/main/settings';
+import {saveCloudAiConfig} from '../src/main/settings';
 import {providerModelOptionId,LEGACY_PROFILE_ID} from '../src/shared/providerProfiles';
 import {bindNativeProvider,inspectModelInventory,saveProvider,markProviderVerification,setProviderSecretStorage,clearTemporaryProviderKeys,listProviders} from '../src/main/providerProfiles';
-import {nativeAgentRuntime} from '../src/main/magic/nativeAgent';
 import {getDurableDataDir} from '../src/main/engine/ffmpeg';
 
 describe('Home provider/model metadata inventory',()=>{
@@ -28,10 +28,10 @@ describe('Home provider/model metadata inventory',()=>{
      expect(inspectModelInventory({})).toMatchObject({ok:false,status:'inventory_unavailable'});
      expect(inspectModelInventory({})).not.toHaveProperty('totals');
      expect(fs.readFileSync(file,'utf8')).toBe('{broken settings');
-   }finally{if(old===undefined)delete process.env.VECTRAIL_CACHE_DIR;else process.env.VECTRAIL_CACHE_DIR=old;fs.rmSync(tmp,{recursive:true,force:true});}
+   }finally{clearFullPiNativeQa();if(old===undefined)delete process.env.VECTRAIL_CACHE_DIR;else process.env.VECTRAIL_CACHE_DIR=old;fs.rmSync(tmp,{recursive:true,force:true});}
  });
  it('same saved directory counts, redacted paginated model metadata, actual Home gate/wire count request without unrelated status',async()=>{
-   expect(nativeAgentRuntime()).toBeTruthy();
+
    const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'vectrail-home-model-inventory-')),old=process.env.VECTRAIL_CACHE_DIR;
    process.env.VECTRAIL_CACHE_DIR=tmp;
    setProviderSecretStorage(undefined);clearTemporaryProviderKeys();
@@ -68,7 +68,7 @@ describe('Home provider/model metadata inventory',()=>{
    });
    await new Promise<void>(r=>server.listen(0,'127.0.0.1',r));
    try{
-     setFullPiSdkEnabled(false);
+     enableFullPiNativeQa();
      saveCloudAiConfig({baseUrl:'http://127.0.0.1:'+(server.address() as {port:number}).port+'/v1',apiKey:'loopback-test-key',model:'mock-model'});
      setProviderSecretStorage({available:()=>true,encrypt:s=>Buffer.from(s).toString('base64'),decrypt:s=>Buffer.from(s,'base64').toString()});
      const a=saveProvider({name:'Provider A',baseUrl:'https://example.invalid/private-api-path/v1',apiKey:'private-fixture-key-a',protocol:'openai-chat',authKind:'api-key',source:'manual',enabled:true,models:['same/model','test-model','https://bad-label.invalid/private?token=hidden']});
@@ -109,7 +109,7 @@ describe('Home provider/model metadata inventory',()=>{
      expect(providerCalls.every(x=>x==='/v1/chat/completions')).toBe(true);
    }finally{
      setProviderSecretStorage(undefined);clearTemporaryProviderKeys();store.dispose();server.closeAllConnections();await new Promise<void>(r=>server.close(()=>r()));
-     if(old===undefined)delete process.env.VECTRAIL_CACHE_DIR;else process.env.VECTRAIL_CACHE_DIR=old;fs.rmSync(tmp,{recursive:true,force:true});
+     clearFullPiNativeQa();if(old===undefined)delete process.env.VECTRAIL_CACHE_DIR;else process.env.VECTRAIL_CACHE_DIR=old;fs.rmSync(tmp,{recursive:true,force:true});
    }
  },60000);
 });

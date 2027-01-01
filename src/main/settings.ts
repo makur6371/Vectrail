@@ -195,7 +195,13 @@ export function resolveCloudAsrConfig(cfg = getCloudAiConfig()): {
 
 // Experimental full SDK requires explicit host opt-in; no silent migration
 // of user profiles, and missing runtime reports unavailable rather than fallback.
-export function getFullPiSdkEnabled(): boolean{return readSettingsFile().nativeAgentRuntime==='full-sdk'&&!settingsReadFailed;}
+/** Read legacy storage without downgrading a damaged or unknown Full choice. */
+export function getFullPiRuntimeSelection():'minimal'|'full-sdk' {
+ const stored=readSettingsFile().nativeAgentRuntime;
+ if(settingsReadFailed||stored!==undefined&&stored!=='minimal'&&stored!=='full-sdk')throw Error('Internal Agent selection cannot be confirmed');
+ return stored==='full-sdk'?'full-sdk':'minimal';
+}
+export function getFullPiSdkEnabled():boolean{try{return getFullPiRuntimeSelection()==='full-sdk';}catch{return false;}}
 export function setFullPiSdkEnabled(enabled:boolean):boolean{
  if(typeof enabled!=='boolean')throw Error('Invalid runtime selection.');
  return withSettingsLock(()=>{const current=readSettingsFile(true);writeSettingsFile({...current,nativeAgentRuntime:enabled?'full-sdk':'minimal'});return enabled;});

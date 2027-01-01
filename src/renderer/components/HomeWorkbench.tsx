@@ -1,3 +1,5 @@
+import {HomeWelcomeSuggestions} from './HomeWelcomeSuggestions';
+import {homeEnvironmentIntent,type HomeEnvironmentResult,type HomeEnvironmentProgress} from '../../shared/homeEnvironmentActions';
 import {DetachedSavedProjectPreview} from './DetachedSavedProjectPreview';
 import {ComposerAttachmentButton,ComposerAttachmentTray,useComposerAttachments} from './ComposerAttachments';
 import type {ComposerTurnAttachments} from '../../shared/composerAttachments';
@@ -234,6 +236,15 @@ export function useHomeWorkbench(){
       setPendingMessage(undefined);pendingRef.current=false;setPending(false);
     }
   }
+  async function sendEnvironment(prompt:string):Promise<HomeEnvironmentResult|undefined>{
+    const text=prompt.trim();if(!homeEnvironmentIntent(text)||pendingRef.current||activeRef.current||switchingRef.current||loading||canonicalRef.current&&sessionRef.current!==canonicalRef.current)return;
+    pendingRef.current=true;setPending(true);setError('');
+    try{const id=sessionRef.current||undefined;const receipt=await window.vectrail.workbenchEnvironmentMessage({prompt:text,...(id?{homeId:id}:{})});
+      if(receipt.persisted&&id&&receipt.homeId===id)try{await refreshSession(id);await refreshHistory();}catch{/* keep actual local receipt visible */return {...receipt,persisted:false};}
+      return receipt;
+    }catch(e){setError(errorText(e));return;}
+    finally{pendingRef.current=false;setPending(false);}
+  }
   async function stop(){
     const id=activeRef.current?.homeSessionId;
     if(!id)return;
@@ -258,7 +269,7 @@ export function useHomeWorkbench(){
       pendingRef.current=false;setPending(false);
     }
   }
-  return {session,history,canonicalId,isArchive:!!session?.id&&!!canonicalId&&session.id!==canonicalId,active,task,result,events,pending,loading,error,workspaceId,setWorkspaceId,selectSession,send,stop,review,switchModel,switchingModel,composer,composerKey,updateComposer,pendingMessage,
+  return {session,history,canonicalId,isArchive:!!session?.id&&!!canonicalId&&session.id!==canonicalId,active,task,result,events,pending,loading,error,workspaceId,setWorkspaceId,selectSession,send,sendEnvironment,stop,review,switchModel,switchingModel,composer,composerKey,updateComposer,pendingMessage,
     scrollPositions:scrollPositions.current,busy:pending||!!active||switchingModel,hasConversation:!!session?.messages.length||!!active||pending||(loading&&!!sessionRef.current)};
 }
 export type HomeWorkbenchController=ReturnType<typeof useHomeWorkbench>;
@@ -353,7 +364,20 @@ export function HomeWorkbench({controller:wb,status,cards,onSettings,onOpenProje
   // The canonical supervisor owns staged attachments locally; opening an archive
   // does not attach prior items or grant sends.
   const composerFiles=useComposerAttachments('home',wb.isArchive?wb.composerKey:'home:supervisor',selected,wb.isArchive||wb.busy||wb.loading,mode==='auto');
-  const canSend=!wb.isArchive&&!wb.loading&&!wb.busy&&ready&&!!prompt.trim()&&composerFiles.ready&&validScope&&(readOrAuto||!isDirty)&&(!composerFiles.localCreative||!isDirty);
+  const [environmentReceipts,setEnvironmentReceipts]=useState<HomeEnvironmentResult[]>([]);
+  const [environmentPending,setEnvironmentPending]=useState('');
+  const environmentLock=useRef(false);
+  const [environmentProgress,setEnvironmentProgress]=useState<HomeEnvironmentProgress>();
+  const environmentStageLabels:Record<HomeEnvironmentProgress['stage'],[string,string]>={downloading:['下载中','Downloading'],verifying:['校验中','Verifying'],extracting:['解压中','Extracting'],activating:['正在接入','Activating'],done:['安装工具返回，等待环境复核','Installer returned; awaiting verification'],error:['安装工具返回错误','Installer returned error'],cancelled:['安装已取消','Cancelled']};
+  useEffect(()=>window.vectrail.onWorkbenchEnvironmentProgress?.(event=>{if(environmentLock.current&&['downloading','verifying','extracting','activating','done','error','cancelled'].includes(event.stage)&&Number.isFinite(event.percent))setEnvironmentProgress({stage:event.stage,percent:Math.max(0,Math.min(100,Math.round(event.percent)))});}),[]);
+  const localEnvironmentEnabled=!wb.isArchive&&!wb.loading&&!wb.busy&&!composerFiles.busy&&!composerFiles.items.length&&!environmentPending;
+  const sendEnvironmentMessage=async(text:string)=>{
+    if(!localEnvironmentEnabled||environmentLock.current||!homeEnvironmentIntent(text))return;
+    environmentLock.current=true;setEnvironmentProgress(undefined);setEnvironmentPending(text);nearBottom.current=true;
+    try{const receipt=await wb.sendEnvironment(text);if(receipt){if(!receipt.persisted)setEnvironmentReceipts(prev=>[...prev.slice(-19),receipt]);if(promptRef.current.trim()===text)wb.updateComposer({prompt:''});}}
+    finally{environmentLock.current=false;setEnvironmentPending('');setEnvironmentProgress(undefined);}
+  };
+  const canSend=!(readOrAuto&&homeEnvironmentIntent(prompt)&&!localEnvironmentEnabled)&&!wb.isArchive&&!wb.loading&&!wb.busy&&ready&&!!prompt.trim()&&composerFiles.ready&&validScope&&(readOrAuto||!isDirty)&&(!composerFiles.localCreative||!isDirty);
   const canReadDuringWork=wb.busy&&!wb.isArchive&&!wb.loading&&!!wb.session&&!!savedWorkspaceQuery(prompt)&&!readingSaved;
   const readDuringWork=async()=>{const home=wb.session,text=prompt.trim();if(!home||readingRef.current||!savedWorkspaceQuery(text))return;readingRef.current=true;setReadingSaved(true);const version=++savedReadVersion.current;
     try{const result=await window.vectrail.workbenchSend({sessionId:home.id,mode:'discuss',modelSelection:providerModelOptionId(home.binding.providerId,home.binding.model),prompt:text});if(savedReadVersion.current!==version)return;if(!result.statusOnly||result.homeSessionId!==home.id)throw Error('Read-only query not confirmed');setSavedRead({homeId:home.id,prompt:text,summary:result.summary});if(promptRef.current.trim()===text)wb.updateComposer({prompt:''});}
@@ -381,6 +405,7 @@ export function HomeWorkbench({controller:wb,status,cards,onSettings,onOpenProje
   },[wb.composerKey,activeConversation]);
   useEffect(()=>{const el=messages.current;if(el&&nearBottom.current)el.scrollTop=el.scrollHeight;},[wb.session?.messages.length,wb.session?.notices?.length,wb.active?.phase,wb.events.length,wb.result,wb.pendingMessage,activeConversation]);
   const run=()=>{
+    if(homeEnvironmentIntent(prompt)&&readOrAuto){if(localEnvironmentEnabled)void sendEnvironmentMessage(prompt.trim());return;}
     if(canReadDuringWork){nearBottom.current=true;void readDuringWork();return;}if(!canSend)return;nearBottom.current=true;setNavigationError('');setActionsOpen(false);
     void wb.send(prompt,selected,mode,readOrAuto||mode==='create'?undefined:target,composerFiles.turn()).then(accepted=>{if(accepted)composerFiles.clear();});
   };
@@ -396,7 +421,7 @@ export function HomeWorkbench({controller:wb,status,cards,onSettings,onOpenProje
         <ComposerAttachmentButton control={composerFiles} testId="home-attachment"/>
         <HomeModelPicker models={models} selected={selected} fallback={wb.session?.binding.model} disabled={wb.busy||wb.loading||wb.isArchive} choose={option=>void wb.switchModel(option)} label={L('选择模型','Choose model')} unavailableLabel={L('不可用，请检查设置','Unavailable; check Settings')}/>
         <button type="button" data-testid="workbench-actions" aria-label={L('安排操作','Actions')} title={L('安排操作（创建、脚本、剪辑、参考链接）','Actions (create, brief, edit, reference)')} aria-expanded={actionsOpen} disabled={wb.busy} onClick={()=>{wb.updateComposer({mode:'auto'});wb.setWorkspaceId('');setActionsOpen(!actionsOpen);}} className="vt-hover rounded-md inline-flex items-center justify-center w-8 h-8 shrink-0" style={{color:actionsOpen?'var(--accent)':'var(--text-dim)',background:actionsOpen?'var(--field)':'transparent'}}><Workflow size={15}/></button>
-        <button type="button" disabled={!canSend&&!canReadDuringWork} data-testid="btn-home-start-agent" onClick={run} className="ml-auto inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-[13px] font-semibold disabled:opacity-40" style={{background:'var(--accent)',color:'#fff'}}><Send size={14}/>{canReadDuringWork?L('查询','Check'):L('发送','Send')}</button>
+        <button type="button" disabled={!canSend&&!canReadDuringWork&&!(readOrAuto&&localEnvironmentEnabled&&homeEnvironmentIntent(prompt))} data-testid="btn-home-start-agent" onClick={run} className="ml-auto inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-[13px] font-semibold disabled:opacity-40" style={{background:'var(--accent)',color:'#fff'}}><Send size={14}/>{canReadDuringWork?L('查询','Check'):L('发送','Send')}</button>
       </div>
       {wb.busy&&<div className="text-[11px]" style={{color:'var(--text-dim)'}}>{L('导演工作时，可查询已保存项目，例如「有哪些项目」「查看项目「项目名」的素材」。不会发送附件或打断当前任务。','While the director is working, you can check saved projects without sending attachments or interrupting the current task.')}</div>}
       {actionsOpen&&<div data-testid="workbench-action-scope" className="rounded-lg p-2.5 space-y-1.5" style={{background:'var(--panel)',border:'1px solid var(--stroke)'}}>
@@ -415,7 +440,7 @@ export function HomeWorkbench({controller:wb,status,cards,onSettings,onOpenProje
         </div>
         {mode!=='discuss'&&<div className="text-[11px] leading-relaxed" style={{color:'var(--text-dim)'}} data-testid="workbench-scope-summary">{L(...scope.description)} {L('仅授权本次。','This action only.')}</div>}
       </div>}
-      {!ready&&<div className="flex items-center gap-2 text-[12px]" role="status" style={{color:'var(--text-dim)'}}>{status?.turnSupported===false?L('内置 Agent 运行时缺失或不兼容，请检查安装。','The built-in Agent runtime is missing or incompatible; check installation.'):wb.session&&option&&option.providerRevision!==wb.session.binding.revision?L('模型配置已变更，请重新选择后再发送。','Model configuration changed; select the model again before sending.'):L('请选择已配置的内置模型；未配置时不会发起请求。','Choose a configured built-in model; no request runs otherwise.')}<button type="button" onClick={onSettings} className="vt-hover underline">{L('模型设置','Model settings')}</button></div>}
+      {!ready&&<div className="flex items-center gap-2 text-[12px]" role="status" style={{color:'var(--text-dim)'}}>{status?.turnSupported===false?L('小 V 需要已启用并验证的完整内置 Agent。本机外部 Agent 目前仅用于项目导演；你仍可操作项目、设置和本机环境。','Little V needs an enabled, verified full built-in Agent. Installed external Agents currently serve project directors; projects, settings and local environment actions remain available.'):wb.session&&option&&option.providerRevision!==wb.session.binding.revision?L('模型配置已变更，请重新选择后再发送。','Model configuration changed; select the model again before sending.'):L('请选择已配置的内置模型；未配置时不会发起请求。','Choose a configured built-in model; no request runs otherwise.')}<button type="button" onClick={onSettings} className="vt-hover underline">{L('模型设置','Model settings')}</button></div>}
       {actionsOpen&&!validScope&&<p role="status" className="text-[12px]" style={{color:'var(--accent)'}}>{mode==='reference-import'?L('请选择已登记的托管工程，并在消息中提供 HTTPS 链接。','Choose a registered managed project and enter an HTTPS link.'):L('请选择已登记且可访问的工程。','Choose a registered and accessible project.')}</p>}
       {isDirty&&!readOrAuto&&<p role="status" className="text-[12px]" style={{color:'var(--accent)'}}>{L('当前工程有未保存修改，执行创作动作前请先保存或处理；普通讨论仍可用。','Resolve unsaved project changes before editing; discussion remains available.')}</p>}
       {(wb.error||navigationError)&&<p role="alert" className="text-[12px] whitespace-pre-wrap max-h-24 overflow-y-auto" style={{color:'var(--accent)'}}>{homeErrorLabel(wb.error||navigationError,L)}</p>}
@@ -483,8 +508,8 @@ export function HomeWorkbench({controller:wb,status,cards,onSettings,onOpenProje
         {!activeConversation&&<div className="space-y-4 pt-[clamp(24px,6vh,64px)]">
           <header data-testid="home-workbench-welcome" className="text-center space-y-2">
             <h1 className="text-[28px] xl:text-[30px] font-semibold tracking-tight">{L('今天想创作什么视频？','What would you like to create today?')}</h1>
-            <p className="text-[13px] xl:text-[14px]" style={{color:'var(--text-dim)'}}>{L('把想法告诉小 V。','Tell Little V what you have in mind.')}</p>
-          </header>{welcomeProjects}
+            <p className="text-[13px] xl:text-[14px]" style={{color:'var(--text-dim)'}}>{L('你好，我是小微。可以先帮你检查剪辑环境，也可以从一个视频创意开始。','Hi, I’m Xiaowei. We can check your editing environment or start with a video idea.')}</p>
+          </header><HomeWelcomeSuggestions L={L} localEnabled={localEnvironmentEnabled} modelEnabled={ready&&!wb.busy&&!wb.loading&&!composerFiles.busy&&!composerFiles.items.length} onSend={message=>{if(homeEnvironmentIntent(message)){void sendEnvironmentMessage(message);return;}if(ready&&!wb.busy&&!wb.loading&&!composerFiles.items.length){nearBottom.current=true;void wb.send(message,selected,'auto');}}}/>{welcomeProjects}
         </div>}
         {(groupedNotices.get(0)??[]).map(n=><NoticeBubble key={n.id} notice={n}/>)}
         {wb.session?.messages.map((m,i)=><Fragment key={i}><div className={m.role==='user'?'flex justify-end':'flex justify-start'}>
@@ -492,6 +517,8 @@ export function HomeWorkbench({controller:wb,status,cards,onSettings,onOpenProje
             {m.role==='user'?m.content:<><div className="home-chat-byline">{L('小 V','Little V')}</div><AgentMessageMarkdown text={m.content} tables/></>}
           </article>
         </div>{(groupedNotices.get(i+1)??[]).map(n=><NoticeBubble key={n.id} notice={n}/>)}</Fragment>)}
+        {!wb.isArchive&&environmentReceipts.filter(r=>!r.homeId||r.homeId===wb.session?.id).map(r=><div data-testid="home-environment-receipt" key={r.receiptId} className="space-y-1"><div className="flex justify-end"><div className="home-chat-bubble home-chat-user">{r.prompt}</div></div><div className="home-chat-bubble home-chat-assistant" role="status"><span className="text-[11px] opacity-70">{L('本机环境回执 · 未调用模型','Local environment receipt · no model call')}</span><AgentMessageMarkdown text={r.summary} tables/></div></div>)}
+        {environmentPending&&<div role="status" className="space-y-1"><div className="flex justify-end"><div className="home-chat-bubble home-chat-user">{environmentPending}</div></div><div className="home-chat-bubble home-chat-assistant">{L('正在执行本机环境请求；若需安装，将先等待你的确认。','Processing local environment request; installation will require confirmation.')}{environmentProgress&&<div className="text-[11px] pt-1" data-testid="home-environment-progress">{L(...environmentStageLabels[environmentProgress.stage])} · {environmentProgress.percent}%</div>}</div></div>}
         {savedRead&&savedRead.homeId===wb.session?.id&&<div data-testid="home-saved-project-read-receipt" className="space-y-1"><div className="flex justify-end"><div className="home-chat-bubble home-chat-user">{savedRead.prompt}</div></div><div className="home-chat-bubble home-chat-assistant" role="status"><span className="text-[11px] opacity-70">{L('已保存项目 · 本机查询','Saved project · local read')}</span><AgentMessageMarkdown text={savedRead.summary} tables/></div></div>}
         {pendingVisible&&<div className="flex justify-end"><div className="home-chat-bubble home-chat-user whitespace-pre-wrap break-words">{wb.pendingMessage!.text}<span className="block text-[10px] opacity-80">{L('正在提交请求','Submitting request')}</span></div></div>}
         {noticeViews.conversation.filter(n=>n.afterMessages>(wb.session?.messages.length??0)).map(n=><NoticeBubble key={n.id} notice={n}/>)}

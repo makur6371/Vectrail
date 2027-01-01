@@ -1,8 +1,9 @@
+import {enableFullPiNativeQa,clearFullPiNativeQa} from './fullPiNativeQaFixture';
 import fs from 'node:fs';import os from 'node:os';import path from 'node:path';import http from 'node:http';import {Readable} from 'node:stream';
 import {it,expect} from 'vitest';import {createPublicWebCapability,createCurrentMessagePublicWebApprover,type WebReadScope} from '../src/main/magic/publicWeb';
 import {ProjectStore} from '../src/main/state';import {ProjectWorkspaceService} from '../src/main/projectWorkspace';import {AgentSessionManager} from '../src/main/magic/agentSessionManager';import {SupervisorWorkbench} from '../src/main/magic/supervisor/workbench';import {saveCloudAiConfig} from '../src/main/settings';
 it('actual native model invokes public Web through main-owned scope, user bare-domain grants exact HTTPS read without a separate modal, synthetic body and source returned; model-selected second URL denied',async()=>{
- const root=fs.mkdtempSync(path.join(os.tmpdir(),'vt-web-workbench-')),old=process.env.VECTRAIL_CACHE_DIR;process.env.VECTRAIL_CACHE_DIR=path.join(root,'cache');
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'vt-web-workbench-')),old=process.env.VECTRAIL_CACHE_DIR;process.env.VECTRAIL_CACHE_DIR=path.join(root,'cache');enableFullPiNativeQa();
  const store=new ProjectStore(),workspace=new ProjectWorkspaceService(path.join(root,'projects')),manager=new AgentSessionManager(store);
  let calls=0,webCalls=0,knownReceipt=false;const approved:string[]=[];
  const server=http.createServer(async(req,res)=>{let raw='';for await(const b of req)raw+=b;const body=JSON.parse(raw);calls++;const joined=JSON.stringify(body.messages);expect(body.tools.some((t:any)=>t.function.name==='web_fetch_public')).toBe(true);
@@ -22,11 +23,11 @@ it('actual native model invokes public Web through main-owned scope, user bare-d
   expect(r.state).toBe('failed');expect(r.summary).toContain('User declined public web access');expect(knownReceipt).toBe(true);expect(calls).toBe(2);expect(webCalls).toBe(1);expect(approved).toEqual(['https://example.net/other']);expect(workspace.list()).toHaveLength(0);
   const later=await wb.run({sessionId:home.id,prompt:'继续刚刚历史里的网页',allowCreate:false,allowBrief:false,allowHandoff:false});
   expect(later.state).toBe('failed');expect(later.summary).toContain('User declined public web access');expect(webCalls).toBe(1);expect(approved).toEqual(['https://example.net/other','https://makur.top/']);
- }finally{store.dispose();server.closeAllConnections();await new Promise<void>(r=>server.close(()=>r()));if(old===undefined)delete process.env.VECTRAIL_CACHE_DIR;else process.env.VECTRAIL_CACHE_DIR=old;fs.rmSync(root,{recursive:true,force:true});}
+ }finally{store.dispose();server.closeAllConnections();await new Promise<void>(r=>server.close(()=>r()));clearFullPiNativeQa();if(old===undefined)delete process.env.VECTRAIL_CACHE_DIR;else process.env.VECTRAIL_CACHE_DIR=old;fs.rmSync(root,{recursive:true,force:true});}
 },30000);
 
 it('Director raw user send may grant one exact public read; model handoff and historical resume are not raw user authorization',async()=>{
- const root=fs.mkdtempSync(path.join(os.tmpdir(),'vt-web-director-origin-')),old=process.env.VECTRAIL_CACHE_DIR;process.env.VECTRAIL_CACHE_DIR=path.join(root,'cache');
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'vt-web-director-origin-')),old=process.env.VECTRAIL_CACHE_DIR;process.env.VECTRAIL_CACHE_DIR=path.join(root,'cache');enableFullPiNativeQa();
  const workspace=new ProjectWorkspaceService(path.join(root,'projects')),ref=workspace.createProject({name:'Web fixture'});
  const seenPrompts:string[]=[],approvals:string[]=[],network:string[]=[];let n=0,problem:unknown;
  const server=http.createServer(async(req,res)=>{
@@ -62,5 +63,5 @@ it('Director raw user send may grant one exact public read; model handoff and hi
   const delegated=await manager.sendTurn(modelHandoff,false,undefined,true,modelHandoff.prompt);
   expect(delegated.status).toBe('error');
   expect(problem).toBeUndefined();expect(seenPrompts).toEqual(['makur.top','','']);expect(network).toHaveLength(1);expect(approvals).toEqual(['https://makur.top/','https://makur.top/']);
- }finally{store.dispose();server.closeAllConnections();await new Promise<void>(r=>server.close(()=>r()));if(old===undefined)delete process.env.VECTRAIL_CACHE_DIR;else process.env.VECTRAIL_CACHE_DIR=old;fs.rmSync(root,{recursive:true,force:true});}
+ }finally{store.dispose();server.closeAllConnections();await new Promise<void>(r=>server.close(()=>r()));clearFullPiNativeQa();if(old===undefined)delete process.env.VECTRAIL_CACHE_DIR;else process.env.VECTRAIL_CACHE_DIR=old;fs.rmSync(root,{recursive:true,force:true});}
 },30000);

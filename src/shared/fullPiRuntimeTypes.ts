@@ -6,6 +6,8 @@ export type FullPiInstallPhase='idle'|'awaiting-approval'|'downloading-npm'|'boo
 export interface FullPiRuntimeStatus{
   selected:'minimal'|'full-sdk'|'unknown';platform:string;arch:string;sdkVersion:string;phase:FullPiInstallPhase;busy:boolean;
   platformVerified:boolean;downloadAllowed:boolean;activationAllowed:boolean;reason:string;message:string;
+  /** Most recent actual turn integrity verification failed; repair remains available. */
+  runtimeIntegrityFailed?:boolean;
   downloadBytes:number;installedBytes:number;minimumFreeBytes:number;done:number;total:number;
   npmDiagnostic?:FullPiNpmDiagnostic;candidateAvailable:boolean;activeVersion?:string;previousVersion?:string;
   canDownload:boolean;canInstallOffline:boolean;canActivate:boolean;canRollback:boolean;canDeactivate:boolean;canCancel:boolean;canRemoveCandidate:boolean;

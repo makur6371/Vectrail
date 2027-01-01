@@ -1,6 +1,6 @@
 /** Actual sequential/parallel scoped Pi worker orchestration. No project writes. */
 import {randomUUID,createHash} from 'node:crypto';
-import {configuredFullPiScope} from '../fullPiSession';
+import {configuredFullPiScope,requireFullPiRuntime} from '../fullPiSession';
 import { runNativeAgentScope } from '../nativeAgent';
 import { acquireNativeProvider,bindNativeProvider } from '../../providerProfiles';
 import type {NativeProviderBinding} from '../../../shared/providerProfiles';
@@ -52,6 +52,7 @@ export class SpecialistCoordinator {
  }
  stop(){if(!this.executing)return false;this.stopped=true;this.abort?.abort();return true;}
  async run(roles:readonly SpecialistRole[],grant:UserGroupGrant){
+  requireFullPiRuntime();
   if(this.executing||this.attempts.size)throw Error('Specialist group already started');
   this.approve(grant,roles);
   for(const role of roles)this.attempts.set(role,{role,sessionId:opaque(this.snapshot.workspaceId,role),attemptId:randomUUID(),status:'queued'});
@@ -61,6 +62,7 @@ export class SpecialistCoordinator {
  /** Retry only a failed/cancelled role with a fresh explicit user approval.
   * Stable specialist session identity; new attempt, same immutable snapshot. */
  async retry(role:SpecialistRole,grant:UserGroupGrant){
+  requireFullPiRuntime();
   if(this.executing)throw Error('Group still running');
   const prior=this.attempts.get(role);
   if(!prior||!['failed','cancelled'].includes(prior.status))throw Error('Only an incomplete specialist can be retried');

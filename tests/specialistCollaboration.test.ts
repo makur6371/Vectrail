@@ -1,3 +1,4 @@
+import {enableFullPiNativeQa,clearFullPiNativeQa} from './fullPiNativeQaFixture';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,7 +8,6 @@ import {ProjectWorkspaceService} from '../src/main/projectWorkspace';
 import {ProjectStore} from '../src/main/state';
 import {saveCloudAiConfig} from '../src/main/settings';
 import {bindNativeProvider} from '../src/main/providerProfiles';
-import {nativeAgentRuntime} from '../src/main/magic/nativeAgent';
 import {captureSpecialistSnapshot,projectSignature,roleContext,type SpecialistRole} from '../src/main/magic/specialists/roles';
 import {SpecialistCoordinator,type UserGroupGrant} from '../src/main/magic/specialists/coordinator';
 import {SpecialistDirector} from '../src/main/magic/specialists/director';
@@ -17,7 +17,7 @@ import {WorkMemoryRuntime} from '../src/main/magic/workMemoryRuntime';
 import {validateArtifact,findConflicts} from '../src/main/magic/specialists/plans';
 
 function scene(){
- const root=fs.mkdtempSync(path.join(os.tmpdir(),'v-specialists-')),old=process.env.VECTRAIL_CACHE_DIR;process.env.VECTRAIL_CACHE_DIR=path.join(root,'cache');
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'v-specialists-')),old=process.env.VECTRAIL_CACHE_DIR;process.env.VECTRAIL_CACHE_DIR=path.join(root,'cache');enableFullPiNativeQa();
  const workspaces=new ProjectWorkspaceService(path.join(root,'projects')),ref=workspaces.createProject({name:'Team fixture'});
  const store=new ProjectStore();store.openFromFile(ref.canonicalProjectPath);
  store.mutate(p=>{
@@ -35,7 +35,7 @@ function scene(){
  const revision=()=>workspaces.resolveProject(ref.workspaceId).revision;
  const snapshot=captureSpecialistSnapshot(store,{workspaceId:ref.workspaceId,revision:revision(),clipIds:['v1','a1'],assetIds:['video-1','audio-1'],visualBrief:'Dark grid tech style'});
  const current=()=>revision()===snapshot.revision&&projectSignature(store)===snapshot.projectSignature;
- function close(){store.dispose();if(old===undefined)delete process.env.VECTRAIL_CACHE_DIR;else process.env.VECTRAIL_CACHE_DIR=old;fs.rmSync(root,{recursive:true,force:true,maxRetries:4});}
+ function close(){store.dispose();clearFullPiNativeQa();if(old===undefined)delete process.env.VECTRAIL_CACHE_DIR;else process.env.VECTRAIL_CACHE_DIR=old;fs.rmSync(root,{recursive:true,force:true,maxRetries:4});}
  return {store,snapshot,current,revision,close,root,workspaces,ref};
 }
 function chunk(res:http.ServerResponse,delta:unknown,finish:string|null=null){
@@ -55,7 +55,7 @@ async function serverFor(handler:(body:any,res:http.ServerResponse)=>void){
 }
 const approval=(binding:UserGroupGrant['binding'],roles:SpecialistRole[],id='user-click-1',maxParallel=2):UserGroupGrant=>({binding,roles,maxParallel,maxTasks:roles.length,approvalId:id});
 
-describe('Role-scoped specialist collaboration with actual bundled Pi worker and synthetic local SSE',()=>{
+describe('Role-scoped specialist collaboration with actual complete official Pi SDK worker and synthetic local SSE',()=>{
  it('separate role contexts, two real worker requests overlap, actual director draft only commits after review',async()=>{
   const f=scene(),held:Array<()=>void>=[];
   let openRequests=0,peak=0,seenContexts=0,leak=false,skillsCorrect=true;
@@ -76,7 +76,7 @@ describe('Role-scoped specialist collaboration with actual bundled Pi worker and
    }else answer(res);
   });
   try{
-   expect(nativeAgentRuntime()).toBeTruthy();
+
    const engine=new SpecialistCoordinator(f.snapshot,f.current);const events:unknown[]=[];engine.onEvent(e=>events.push(e));
    const result=await engine.run(['subtitle','audio'],approval(local.binding,['subtitle','audio']));
    expect(peak).toBe(2);expect(seenContexts).toBe(2);expect(leak).toBe(false);expect(skillsCorrect).toBe(true);

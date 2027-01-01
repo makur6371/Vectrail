@@ -32,7 +32,7 @@ function snapshotDurable(){
  const prefs=path.join(profile,'Config','ui-preferences.json');if(fs.existsSync(prefs))add('Config/ui-preferences.json');
  const root=path.join(profile,'AgentSessions','durable-v1');assert(fs.existsSync(root),'Native session archive absent');
  add('AgentSessions/durable-v1/migration-complete.json');add('AgentSessions/durable-v1/index.json');
- const pages=fs.readdirSync(path.join(root,'pages')).filter(x=>/^session-page-[0-9a-f]{64}\.json$/.test(x));assert(pages.length>0,'No durable native session page');
+ const pages=fs.readdirSync(path.join(root,'pages')).filter(x=>/^session-page-[0-9a-f]{64}\.json$/.test(x));assert(pages.length>0,'No durable explicitly created empty native session page');
  for(const n of pages)add('AgentSessions/durable-v1/pages/'+n);
  return result;
 }
@@ -119,7 +119,7 @@ async function withMock(fn){
    emit({role:'assistant',content:'Synthetic NSIS local session ready.'});emit({},'stop');res.end('data: [DONE]\n\n')
   }catch{unexpected=true;res.writeHead(400).end()}});
  await new Promise((r,j)=>{server.once('error',j);server.listen(state.mockPort,'127.0.0.1',r)});
- try{await fn(()=>calls);assert(calls>0&&authorized===calls&&!unexpected,'Real loopback model authentication was not verified');console.log('PASS synthetic loopback model Authorization matched (value not logged)')}
+ try{await fn(()=>calls);assert.equal(calls,0,'Unapproved public package must never contact synthetic loopback provider');assert.equal(authorized,0);assert(!unexpected);console.log('PASS unapproved public package: zero inference; actual authenticated Full wire proof separate')}
  finally{server.closeAllConnections();await new Promise(r=>server.close(r))}
 }
 function oldFacts(s){assert(s.project.assets.some(a=>samePath(a.path,state.media)),'Imported original reference lost');assert(s.project.clips.some(c=>c.kind==='text'&&(c.text?.string===(state.fresh?'FRESH INSTALL QA':legacyTitle)||c.text===(state.fresh?'FRESH INSTALL QA':legacyTitle))),'Actual original title lost');if(!state.fresh)assert(s.project.magicHistory?.some(x=>x.text===legacyPrompt),'Old persisted Magic history lost')}
@@ -179,28 +179,31 @@ async function run(){
    await checkLegacy(c);const {call}=c,draft={name:'QA Native DPAPI',baseUrl:'http://127.0.0.1:'+state.mockPort+'/v1',apiKey:state.key,protocol:'openai-chat',models:[modernModel],authKind:'api-key',source:'manual',enabled:true};
    const p=await call('saveProvider',draft);assert(p.id&&p.credentialStatus==='configured'&&!JSON.stringify(p).includes(state.key),'Real Windows secure storage required; session-only not acceptance');
    state.providerId=p.id;const directory=await call('selectProvider',p.id,modernModel);assert(directory.secureStorageAvailable===true&&directory.selected?.providerId===p.id&&!JSON.stringify(directory).includes(state.key),'Provider key exposed or secure storage missing');
-   const prompt='Synthetic actual native DPAPI history marker';const session=await call('agentSendTurn',{provider:'cloud',model:'vp:'+encodeURIComponent(p.id)+':'+encodeURIComponent(modernModel),prompt,selectedClipIds:[],reviewBeforeCommit:true});
-   assert(session.status==='idle'&&session.items.some(i=>i.kind==='user'&&i.text===prompt)&&session.items.some(i=>i.kind==='assistant'&&i.text.includes('Synthetic NSIS local session ready.')),'Actual native session absent');
+   const model='vp:'+encodeURIComponent(p.id)+':'+encodeURIComponent(modernModel),runtime=await call('getFullPiRuntimeStatus');assert.equal(runtime.selected,'minimal');assert(!runtime.platformVerified&&!runtime.activationAllowed&&!runtime.downloadAllowed&&!runtime.activeVersion);
+   const providerStatus=await call('agentDiscoverProvider','cloud',true);assert.equal(providerStatus.turnSupported,false);
+   // Explicitly create only actual conversation metadata for data preservation.
+   const session=await call('agentCreateSession','cloud',model);assert.equal(session.status,'idle');assert.deepEqual(session.items,[]);assert.equal(session.nativeBinding.providerId,p.id);
+   await assert.rejects(call('agentSendTurn',{provider:'cloud',sessionId:session.id,model,prompt:'Unapproved public package must reject before inference',selectedClipIds:[],reviewBeforeCommit:true}));
+   assert.deepEqual((await call('agentGetSession',session.id)).items,[],'Rejected turn must not fabricate model history');
    state.sessionId=session.id;assert((await call('saveUserTemplate',{id:modernTemplate,name:'2.0 fixture',prompt:'Synthetic 2.0 style'})).some(t=>t.id===modernTemplate));await call('setPluginEnabled','rembg-matting',false);
   }));
   const raw=fs.readFileSync(settingsPath,'utf8'),p=JSON.parse(raw).providerDirectory.profiles.find(x=>x.id===state.providerId);assert(p?.encrypted&&typeof p.encrypted==='string'&&!raw.includes(state.key),'New DPAPI credential not encrypted in persisted settings');
-  state.durable=snapshotDurable();projectPreserved();saveState();console.log('PASS actual Windows DPAPI ciphertext, full native session page and durable files recorded (no raw key output)');
+  state.durable=snapshotDurable();projectPreserved();saveState();console.log('PASS actual Windows DPAPI ciphertext, explicit empty native session page and durable files recorded; Full admission refused before inference');
  }else if(phase==='verify-default-uninstall-preservation'){
   assert(!fs.existsSync(exe),'Actual installed executable still present');projectPreserved();checkDurable();assertAdmissionEmpty();console.log('PASS actual default uninstall leaves project, media and durable profile byte-for-byte intact')
  }else if(phase==='verify-reinstalled'){
   projectPreserved();checkDurable();await withMock(async modelCount=>app(false,async c=>{
    await checkLegacy(c);const {call,rpc,snapshot,preview}=c;
    const metadata=await call('listProviders');assert(metadata.profiles.find(x=>x.id===state.providerId)?.credentialStatus==='locked'&&metadata.secureStorageStatus==='unknown','Restart must not read DPAPI eagerly');const directory=await call('unlockProvider',state.providerId),p=directory.profiles.find(x=>x.id===state.providerId);assert(p?.credentialStatus==='configured'&&directory.secureStorageAvailable===true&&directory.selected?.providerId===state.providerId&&!JSON.stringify(directory).includes(state.key),'Reinstalled DPAPI account missing or exposed');
-   const old=await call('agentGetSession',state.sessionId);assert(old?.items.some(i=>i.kind==='user'&&i.text==='Synthetic actual native DPAPI history marker'),'Reinstalled native conversation missing');
-   const replay=await call('agentSendTurn',{provider:'cloud',sessionId:state.sessionId,model:'vp:'+encodeURIComponent(state.providerId)+':'+encodeURIComponent(modernModel),prompt:'Read-only reinstall credential proof',selectedClipIds:[],reviewBeforeCommit:true});
-   assert(replay.status==='idle'&&replay.items.some(i=>i.kind==='user'&&i.text==='Read-only reinstall credential proof')&&replay.id===state.sessionId,'Reinstalled native session continuation failed');
+   const old=await call('agentGetSession',state.sessionId);assert(old?.id===state.sessionId&&old.nativeBinding?.providerId===state.providerId,'Reinstalled explicit native session metadata missing');assert.deepEqual(old.items,[]);
+   await assert.rejects(call('agentSendTurn',{provider:'cloud',sessionId:state.sessionId,model:'vp:'+encodeURIComponent(state.providerId)+':'+encodeURIComponent(modernModel),prompt:'Unapproved reinstall must reject before inference',selectedClipIds:[],reviewBeforeCommit:true}));assert.deepEqual((await call('agentGetSession',state.sessionId)).items,[]);assert.equal(modelCount(),0);
    assert((await call('listUserTemplates')).some(t=>t.id===modernTemplate),'2.0 template lost');await preview();
    const before=(await snapshot()).project.clips.length;await rpc('add_title',{text:'REINSTALLED QA',start:.2,duration:1,track:'V3',size:40});assert.equal((await snapshot()).project.clips.length,before+1);
    await call('undo');assert.equal((await snapshot()).project.clips.length,before);await call('redo');assert.equal((await snapshot()).project.clips.length,before+1);
    await rpc('export',{name:'NSIS-reinstalled-render',wait:true,format:'video',height:180,codec:'h264',quality:'web',include_audio:true});
    const output=path.join(path.dirname(state.project),'NSIS-reinstalled-render.mp4');assert(fs.existsSync(output),'Actual export missing');const probe=JSON.parse((await exec('ffprobe',['-v','error','-show_format','-show_streams','-of','json',output],{timeout:20000})).stdout);
    assert(probe.streams.some(s=>s.codec_type==='video'&&s.codec_name==='h264')&&probe.streams.some(s=>s.codec_type==='audio')&&Number(probe.format.duration)>=2.9,'Actual reinstalled export invalid');
-   await rpc('save_project');console.log('PASS actual reinstalled model session, preview, edit, undo, redo, verified video/audio export and save')
+   await rpc('save_project');console.log('PASS actual reinstalled native empty session metadata, denied inference, preview, edit, undo, redo, verified video/audio export and save')
    const {evaluate}=c;
    if(!await evaluate('!!document.querySelector("[data-testid=workspace-home]")')){
      await until(async()=>evaluate('(()=>{const b=document.querySelector("[data-testid=btn-mode-home]");if(!b)return false;b.click();return true})()'),15000,'Installed return to supervisor unavailable');
@@ -218,43 +221,14 @@ async function run(){
    await evaluate('document.querySelector("[data-testid=workbench-actions]").click();true');
    console.log('PASS actual installed new supervisor homepage, Auto default, configured provider picker and compact composer on native default profile');
    const uiClick=async id=>{await until(async()=>evaluate('(()=>{const b=document.querySelector('+JSON.stringify('[data-testid='+id+']')+');if(!b||b.disabled)return false;b.click();return true})()'),15000,'Native UI click '+id);await wait(200);};
-   const sendText=async text=>{
-      assert(await evaluate('(()=>{const e=document.querySelector("[data-testid=home-task-input]");if(!e)return false;Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,"value").set.call(e,'+JSON.stringify(text)+');e.dispatchEvent(new Event("input",{bubbles:true}));return true})()'));
-      await uiClick('btn-home-start-agent');
-   };
-   await until(()=>evaluate('!!document.querySelector("[data-testid=home-role-avatar] [data-testid=mascot-status] img")?.naturalWidth'),15000,'Actual decoded installed supervisor role avatar');
-   const countBefore=modelCount(),projectsBefore=await call('listProjectWorkspaces'),savedBeforeAuto=hash(state.project);
-   const noticeIds=()=>evaluate('Array.from(document.querySelectorAll("[data-testid=home-host-notice]")).map(x=>x.dataset.noticeId)');
-   const beforeNotices=await noticeIds();
-   await sendText('Describe a safe read-only planning approach. Do not create or change anything.');
-   await until(()=>evaluate('document.querySelector("[data-testid=workbench-conversation]")?.textContent.includes("Synthetic NSIS local session ready.")&&!document.querySelector("[data-testid=home-reply-pending]")'),60000,'Actual installed Home Auto read-only reply');
-   assert.equal(modelCount(),countBefore+1,'Home Auto ordinary turn should make exactly one local inference');
-   assert.deepEqual((await call('listProjectWorkspaces')).map(r=>[r.workspaceId,r.filePath,r.title]).sort(),projectsBefore.map(r=>[r.workspaceId,r.filePath,r.title]).sort(),'Read-only Home conversation modified workspace identity');assert.equal(hash(state.project),savedBeforeAuto,'Read-only Home changed saved project bytes');
-   await until(async()=>{const rows=await noticeIds();return rows.length>beforeNotices.length&&new Set(rows).size===rows.length},15000,'Actual independent host notification');
-   assert(await evaluate('!!document.querySelector("[data-testid=home-process-notices] [data-testid=home-host-notice][data-kind=received]")&&!document.querySelector("[data-testid=workbench-conversation] [data-kind=received]")&&!document.querySelector("[data-testid=home-reply-pending]")'),'True received host receipt remains in Activity without a stale chat bubble');
-   const directCount=modelCount(),name='Native Review Empty '+crypto.randomUUID().slice(0,8);
-   const context=await call('getProjectWorkspaceContext'),relative=path.relative(process.env.USERPROFILE,context.defaultParent);
-   assert(relative&&!relative.startsWith('..'+path.sep)&&relative!=='..'&&!path.isAbsolute(relative),'Refusing fixture create outside hosted runner profile');
-   await sendText('Create a new empty project named '+name);
-   let direct;await until(async()=>{const refs=await call('listProjectWorkspaces');direct=refs.find(x=>x.title===name);return !!direct?.filePath},30000,'Real installed direct project creation');
-   const loc=path.relative(context.defaultParent,direct.filePath);assert(loc&&!loc.startsWith('..'+path.sep)&&loc!=='..'&&!path.isAbsolute(loc));
-   const bytes=fs.readFileSync(direct.filePath),empty=JSON.parse(bytes.toString());assert.deepEqual(empty.clips,[]);assert.deepEqual(empty.assets,[]);
-   await until(()=>evaluate('document.querySelector("[data-testid=workbench-conversation]")?.textContent.includes("No model was called.")&&!document.querySelector("[data-testid=home-reply-pending]")'),15000,'Real saved direct creation receipt');
-   assert.equal(modelCount(),directCount);assert.equal((await call('listProjectWorkspaces')).length,projectsBefore.length+1);
-   await sendText('Create a new empty project named '+name);
-   await until(()=>evaluate('document.querySelector("[data-testid=workbench-conversation]")?.textContent.includes("Could not confirm creation of the empty project:")&&!document.querySelector("[data-testid=home-reply-pending]")'),15000,'Real installed duplicate refuses');
-   assert.equal(modelCount(),directCount);assert.equal((await call('listProjectWorkspaces')).length,projectsBefore.length+1);assert.deepEqual(fs.readFileSync(direct.filePath),bytes);
    const setField=async(id,value)=>assert(await evaluate('(()=>{const e=document.querySelector('+JSON.stringify('[data-testid='+id+']')+');if(!e||e.disabled)return false;Object.getOwnPropertyDescriptor(Object.getPrototypeOf(e),"value").set.call(e,'+JSON.stringify(value)+');e.dispatchEvent(new Event(e.tagName==="SELECT"?"change":"input",{bubbles:true}));return true})()'));
-   const beforeDraft=modelCount();
-   await uiClick('workbench-actions');await setField('workbench-mode','handoff');
-   await until(()=>evaluate('!!document.querySelector("[data-testid=workbench-project]")'),15000,'Installed real manual handoff scope');
-   await setField('workbench-project',direct.workspaceId);await setField('home-task-input','Synthetic explicit manual project edit preparation');
-   await until(()=>evaluate('!document.querySelector("[data-testid=btn-home-start-agent]").disabled'),15000,'Actual selected manual project ready');
-   assert.equal(modelCount(),beforeDraft,'Manual scope selection alone must not request a model');
-   await uiClick('workbench-actions');await setField('home-task-input','');
-   await until(()=>evaluate('!document.querySelector("[data-testid=workbench-project]")'),15000,'Manual scope closes');
+   await until(()=>evaluate('!!document.querySelector("[data-testid=home-role-avatar] [data-testid=mascot-status] img")?.naturalWidth'),15000,'Actual decoded installed supervisor role avatar');
+   const beforeDraft=modelCount(),projectsBefore=(await call('listProjectWorkspaces')).map(r=>[r.workspaceId,r.filePath,r.title]).sort(),savedBefore=hash(state.project);
+   let canonical=(await call('workbenchListSessions'))[0];if(!canonical)canonical=await call('workbenchCreateSession',expectedModel);assert(canonical?.id);
+   const beforeHistory=await call('workbenchGetSession',canonical.id);await setField('home-task-input','Describe read-only planning; do not create or change anything.');assert(await evaluate('document.querySelector("[data-testid=btn-home-start-agent]")?.disabled===true'));
+   await assert.rejects(call('workbenchSend',{sessionId:canonical.id,mode:'discuss',modelSelection:expectedModel,prompt:'Never invoke a provider in this unapproved public package'}));assert.deepEqual((await call('workbenchGetSession',canonical.id)).messages,beforeHistory.messages);assert.equal(modelCount(),beforeDraft);
    const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP47yUDAAOxAWaGCzHaAAAAAElFTkSuQmCC','base64');
-   const attachmentContext=await call('composerAttachmentContext','home',expectedModel);assert.equal(attachmentContext.imageSendReady,false,'No verified vision capability in minimal synthetic profile');
+   const attachmentContext=await call('composerAttachmentContext','home',expectedModel);assert.equal(attachmentContext.imageSendReady,false,'No verified vision capability in unapproved public profile');
    await until(()=>evaluate('!document.querySelector("[data-testid=home-attachment]").disabled'),15000,'Actual installed attachment composer');
    const paste=async(name,mime,bytes)=>assert(await evaluate('(()=>{const e=document.querySelector("[data-testid=home-task-input]");if(!e)return false;const b=Uint8Array.from(atob('+JSON.stringify(bytes.toString('base64'))+'),c=>c.charCodeAt(0));const dt=new DataTransfer();dt.items.add(new File([b],'+JSON.stringify(name)+',{type:'+JSON.stringify(mime)+'}));e.dispatchEvent(new ClipboardEvent("paste",{clipboardData:dt,bubbles:true,cancelable:true}));return true})()'));
    await paste('fixture-pixel.png','image/png',png);
@@ -263,28 +237,19 @@ async function run(){
    assert.equal(attachmentContext.creativeIntakeReady,true,'Auto local project intake must not be confused with vision capability');
    assert.match(attachmentContext.scopeKey,/^[a-f0-9]{64}$/);const inboxScope=path.join(profile,'ComposerInbox',attachmentContext.scopeKey);const items=fs.readdirSync(inboxScope);assert.equal(items.length,1);
    const staged=()=>{assert.deepEqual(fs.readFileSync(path.join(inboxScope,items[0],'data.bin')),png);assert(!fs.existsSync(path.join(inboxScope,items[0],'claimed')));};
-   staged();const beforeImageWorkspaces=(await call('listProjectWorkspaces')).map(r=>[r.workspaceId,r.filePath,r.title]).sort(),beforeImageProject=hash(state.project);
+   staged();const beforeImageWorkspaces=projectsBefore,beforeImageProject=savedBefore;
    // Explicit discussion is direct model delivery: text-only runtime must block the image.
    await uiClick('workbench-actions');await setField('workbench-mode','discuss');
-   await until(()=>evaluate('document.querySelector("[data-testid=btn-home-start-agent]").disabled'),15000,'Minimal unverified model must block direct image discussion');
-   const canonical=(await call('workbenchListSessions'))[0];assert(canonical?.id);
+   await until(()=>evaluate('document.querySelector("[data-testid=btn-home-start-agent]").disabled'),15000,'Unapproved public Full must block direct image discussion');
    await assert.rejects(call('workbenchSend',{sessionId:canonical.id,mode:'discuss',modelSelection:expectedModel,prompt:'Never submit this synthetic image',composerAttachments:{scopeKey:attachmentContext.scopeKey,ids:[items[0]]}}),'Trusted main handler must also refuse non-text direct model delivery');
    assert.equal(modelCount(),beforeDraft,'Direct image send refusal must make zero requests');staged();
-   // Auto is deliberately different: it may accept local project inputs, but
-   // an ambiguous/negative user prompt must clarify, keep raw bytes and make
-   // zero requests/changes rather than upload or silently create a project.
-   await uiClick('workbench-actions');
-   await until(()=>evaluate('!document.querySelector("[data-testid=btn-home-start-agent]").disabled&&/not automatically uploaded|不自动上传/.test(document.querySelector("[data-testid=home-attachment-status]")?.textContent||"")'),15000,'Auto local-only intake affordance');
-   await uiClick('btn-home-start-agent');
-   await until(()=>evaluate('document.querySelector("[data-testid=home-turn-notification]")?.textContent.includes("附件已留在本机")&&!document.querySelector("[data-testid=home-reply-pending]")'),15000,'Auto ambiguous input clarified without upload');
-   assert(await evaluate('document.querySelector("[data-testid=home-task-input]")?.value==="Never submit this synthetic image"&&document.querySelectorAll("[data-testid=home-attachment-item]").length===1'),'Clarification must retain prompt and attachment');
-   staged();assert.equal(modelCount(),beforeDraft,'Auto clarification must make zero model requests');
-   assert.deepEqual((await call('listProjectWorkspaces')).map(r=>[r.workspaceId,r.filePath,r.title]).sort(),beforeImageWorkspaces,'Ambiguous intake cannot create/rename a workspace');assert.equal(hash(state.project),beforeImageProject,'Ambiguous intake cannot change saved project');
-   await uiClick('home-attachment-remove');await until(()=>evaluate('!document.querySelector("[data-testid=home-attachment-item]")'),15000,'Local image removed');
-   await setField('home-task-input','');assert.equal(modelCount(),beforeDraft,'Attachment staging/removal must make zero requests');
+   await uiClick('workbench-actions');assert(await evaluate('document.querySelector("[data-testid=btn-home-start-agent]")?.disabled===true'),'Auto ordinary input must stay blocked until Full qualification');assert.equal(modelCount(),beforeDraft);staged();
+   await uiClick('home-attachment-remove');await until(()=>evaluate('!document.querySelector("[data-testid=home-attachment-item]")'),15000,'Local image removed');await setField('home-task-input','');
+   assert.deepEqual((await call('listProjectWorkspaces')).map(r=>[r.workspaceId,r.filePath,r.title]).sort(),beforeImageWorkspaces);assert.equal(hash(state.project),beforeImageProject);assert.equal(modelCount(),beforeDraft);
+   console.log('PASS unapproved installed Home and trusted backend refuse inference; actual local thumbnail and bytes retained/removed; no model, project or fabricated reply');
    await uiClick('home-nav-settings');await uiClick('settings-nav-providers');await until(()=>evaluate('!!document.querySelector("[data-testid=public-web-settings]")'),15000,'Real public search settings installed');
    const search=await call('getPublicSearchConfig');assert.equal(search.enabled,false);assert.equal(search.configured,false);assert(await evaluate('document.querySelector("[data-testid=public-search-key]")?.value===""'));assert.equal(modelCount(),beforeDraft);
-   console.log('PASS actual manual project scope selection without a model call, genuine local image bytes/thumbnail/direct vision send refused/Auto clarification retained bytes/no egress/removal, public search disabled and empty key setting; no external HTTP');
+   console.log('PASS public search disabled and empty key; no model or external HTTP');
    await until(()=>evaluate('!!document.querySelector("[data-testid=media-capability-settings]")'),15000,'Real installed media capability settings');
    assert.deepEqual(await call('listMediaCapabilities'),[],'No unrequested media capabilities');
    await uiClick('media-capability-add');
@@ -298,12 +263,13 @@ async function run(){
    console.log('PASS actual installed media capability picker, explicit configuration and removal, no inference or paid media request');
    await until(()=>evaluate('!!document.querySelector("[data-testid=full-pi-runtime-settings]")'),15000,'Actual installed optional full runtime settings');
    const fullRuntime=await call('getFullPiRuntimeStatus');assert.equal(fullRuntime.selected,'minimal');assert.equal(fullRuntime.downloadAllowed,false);assert.equal(fullRuntime.activationAllowed,false);assert.equal(fullRuntime.canDownload,false);assert.equal(fullRuntime.canActivate,false);assert.equal(modelCount(),beforeDraft);
-   console.log('PASS actual installed optional full runtime remains unapproved; lightweight default, no automatic installation');
+   await assert.rejects(call('downloadFullPiRuntime'));await assert.rejects(call('installFullPiRuntimeOffline'));assert.equal(modelCount(),beforeDraft);assert.equal((await call('getFullPiRuntimeStatus')).activeVersion,undefined);
+   console.log('PASS unapproved public Full, both install routes blocked, no lightweight execution or automatic installation');
    await uiClick('settings-nav-general');await uiClick('settings-theme-light');
    await until(()=>evaluate('getComputedStyle(document.documentElement).colorScheme==="light"'),15000,'Actual installed light theme');
    await uiClick('settings-theme-dark');await until(()=>evaluate('getComputedStyle(document.documentElement).colorScheme==="dark"'),15000,'Actual installed dark theme');
    assert(await evaluate('!!document.querySelector("[data-testid=settings-theme-light]")&&!!document.querySelector("[data-testid=settings-theme-dark]")'),'Two theme choices absent');
-   console.log('PASS actual installed Home role art, Auto read-only localhost reply and received notice, local direct create and duplicate safeguards with zero model calls, real dual themes');
+   console.log('PASS public installed Home role art, dual themes; actual authenticated model/session GUI checks separate');
 
   }));
   sameFile(state.media,state.mediaHash,'Original media');console.log(state.fresh?'PASS Windows default AppData actual fresh 2.0→uninstall→reinstall including DPAPI and real project (legacy upgrade not tested)':'PASS Windows default AppData actual 1.3.2→2.0→uninstall→reinstall including DPAPI and real project');

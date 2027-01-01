@@ -1,3 +1,4 @@
+import {enableFullPiNativeQa,clearFullPiNativeQa} from './fullPiNativeQaFixture';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -14,7 +15,7 @@ import {providerModelOptionId} from '../src/shared/providerProfiles';
 
 describe('Explicit main Workbench authorization with real bounded Pi loopback',()=>{
  it('ordinary questions read-only with no modal, explicit create/brief/handoff separate and project director reused',async()=>{
-  const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'vectrail-permission-')),old=process.env.VECTRAIL_CACHE_DIR;process.env.VECTRAIL_CACHE_DIR=path.join(tmp,'cache');
+  const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'vectrail-permission-')),old=process.env.VECTRAIL_CACHE_DIR;process.env.VECTRAIL_CACHE_DIR=path.join(tmp,'cache');enableFullPiNativeQa();
   const workspace=new ProjectWorkspaceService(path.join(tmp,'projects')),store=new ProjectStore(),manager=new AgentSessionManager(store);
   const prior=workspace.createProject({name:'Existing project'});let lease=false,requests=0,homeCalls=0,projectCalls=0,mode:'discuss'|'create'|'brief'|'handoff'='discuss',targetId='',badPalette=false,seq=0,approve=true,now=1000,expire=false,changeRevision=false,changeBinding=false,badTarget=false;
   const events:WorkbenchApprovalCard[]=[];let firstDirectorId:string|undefined;
@@ -79,6 +80,6 @@ describe('Explicit main Workbench authorization with real bounded Pi loopback',(
    const another=wb.createHomeSession('mock-model');const second=await gate.submit(request('handoff',targetId,another.id));expect(second.state).toBe('review');expect(second.projectSessionId).toBe(firstDirectorId);wb.review(second.taskId!,'discard');
    expect(wb.getLinkedProjectSession(another.id,targetId)?.id).toBe(firstDirectorId);store.openFromFile(prior.canonicalProjectPath);expect(()=>wb.getLinkedProjectSession(home.id,targetId)).toThrow(/exact linked workspace/);
    before=requests;changeBinding=true;await expect(gate.submit(request('discuss'))).rejects.toThrow(/binding changed/);expect(requests).toBe(before);expect(badPalette).toBe(false);expect(homeCalls).toBeGreaterThan(4);
-  }finally{store.dispose();server.closeAllConnections();await new Promise<void>(r=>server.close(()=>r()));if(old===undefined)delete process.env.VECTRAIL_CACHE_DIR;else process.env.VECTRAIL_CACHE_DIR=old;fs.rmSync(tmp,{recursive:true,force:true});}
+  }finally{store.dispose();server.closeAllConnections();await new Promise<void>(r=>server.close(()=>r()));clearFullPiNativeQa();if(old===undefined)delete process.env.VECTRAIL_CACHE_DIR;else process.env.VECTRAIL_CACHE_DIR=old;fs.rmSync(tmp,{recursive:true,force:true});}
  },45000);
 });

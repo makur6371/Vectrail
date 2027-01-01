@@ -1,3 +1,4 @@
+import {enableFullPiNativeQa,clearFullPiNativeQa} from './fullPiNativeQaFixture';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,16 +9,15 @@ import {WorkbenchPermissionGate} from '../src/main/magic/supervisor/permissionGa
 import {ProjectWorkspaceService} from '../src/main/projectWorkspace';
 import {ProjectStore} from '../src/main/state';
 import {AgentSessionManager} from '../src/main/magic/agentSessionManager';
-import {saveCloudAiConfig,setFullPiSdkEnabled} from '../src/main/settings';
+import {saveCloudAiConfig} from '../src/main/settings';
 import {providerModelOptionId} from '../src/shared/providerProfiles';
 import {bindNativeProvider} from '../src/main/providerProfiles';
 import {listResourcePresets,resourceCategories} from '../src/shared/editingResourceCatalog';
 import {registerWorkspacePluginReader} from '../src/main/mcp/workspaceCapabilityTools';
-import {nativeAgentRuntime} from '../src/main/magic/nativeAgent';
 
 describe('Home read-only resource inventory through real native worker',()=>{
  it('lists gallery and indexed project metadata with no write approval, path disclosure, editor switch, or media reads',async()=>{
-  expect(nativeAgentRuntime()).toBeTruthy();
+
   const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'vectrail-home-inventory-'));
   const old=process.env.VECTRAIL_CACHE_DIR;
   process.env.VECTRAIL_CACHE_DIR=path.join(tmp,'profile');
@@ -72,7 +72,7 @@ describe('Home read-only resource inventory through real native worker',()=>{
   });
   await new Promise<void>(r=>server.listen(0,'127.0.0.1',r));
   try{
-   setFullPiSdkEnabled(false);
+   enableFullPiNativeQa();
    saveCloudAiConfig({baseUrl:'http://127.0.0.1:'+(server.address() as {port:number}).port+'/v1',model:'mock-model',apiKey:'fake-loopback-only'});
    const wb=new SupervisorWorkbench(workspace,manager,host,path.join(tmp,'workbench')),home=wb.createHomeSession('mock-model');
    const gate=new WorkbenchPermissionGate({getHome:id=>wb.getHomeSession(id),assertBinding:b=>{bindNativeProvider(undefined,b);},resolveWorkspace:id=>workspace.resolveProject(id),isIdle:()=>!wb.isBusy(),approve:async()=>{approval++;return false;},run:i=>wb.run(i)});
@@ -92,7 +92,7 @@ describe('Home read-only resource inventory through real native worker',()=>{
    expect(fs.readFileSync(first.canonicalProjectPath,'utf8')).toBe(original);expect(fs.readFileSync(second.canonicalProjectPath,'utf8')).toBe(other);
   }finally{
    registerWorkspacePluginReader(undefined);store.dispose();server.closeAllConnections();await new Promise<void>(r=>server.close(()=>r()));
-   if(old===undefined)delete process.env.VECTRAIL_CACHE_DIR;else process.env.VECTRAIL_CACHE_DIR=old;
+   clearFullPiNativeQa();if(old===undefined)delete process.env.VECTRAIL_CACHE_DIR;else process.env.VECTRAIL_CACHE_DIR=old;
    fs.rmSync(tmp,{recursive:true,force:true});
   }
  },60000);

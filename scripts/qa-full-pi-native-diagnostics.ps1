@@ -34,11 +34,12 @@ if($starts.Count -gt 0){
       $closed=@($exits | Where-Object {$_.pid -eq $pidValue -and $_.tag -eq $match[0].tag -and [DateTimeOffset]::Parse($_.at).LocalDateTime -ge [DateTimeOffset]::Parse($match[0].at).LocalDateTime} | Sort-Object at | Select-Object -First 1)
       if($closed.Count -eq 1 -and $entry.TimeCreated -gt [DateTimeOffset]::Parse($closed[0].at).LocalDateTime.AddSeconds(10)){continue}
       $app=$data['AppName'];$module=$data['ModuleName'];$exception=$data['ExceptionCode'];$offset=$data['FaultingOffset']
-      if($app -ne 'node.exe'){continue}
+      $expectedApp=if($match[0].transport -eq 'system-curl' -and $match[0].event -eq 'child-start'){'curl.exe'}else{'node.exe'}
+      if($app -ne $expectedApp){continue}
       $safeModule=if($module -match '^[A-Za-z0-9_.-]{1,100}$'){$module}else{'unknown'}
       $safeException=if($exception -match '^(0x)?[A-Fa-f0-9]{1,16}$'){$exception}else{'unknown'}
       $safeOffset=if($offset -match '^(0x)?[A-Fa-f0-9]{1,32}$'){$offset}else{'unknown'}
-      $wer+=@{id=1000;at=$entry.TimeCreated.ToUniversalTime().ToString('o');pid=$pidValue;tag=$match[0].tag;module=$safeModule;exception=$safeException;offset=$safeOffset}
+      $wer+=@{id=1000;at=$entry.TimeCreated.ToUniversalTime().ToString('o');pid=$pidValue;tag=$match[0].tag;app=$expectedApp;module=$safeModule;exception=$safeException;offset=$safeOffset}
     }
     $status=if($wer.Count -gt 0){'matched'}else{'no-matching-event'}
   }catch{$status='unavailable-or-no-event'}

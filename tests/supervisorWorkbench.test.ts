@@ -1,3 +1,4 @@
+import {enableFullPiNativeQa,clearFullPiNativeQa} from './fullPiNativeQaFixture';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,15 +9,14 @@ import {SupervisorWorkbench} from '../src/main/magic/supervisor/workbench';
 import {ProjectWorkspaceService} from '../src/main/projectWorkspace';
 import {ProjectStore} from '../src/main/state';
 import {AgentSessionManager} from '../src/main/magic/agentSessionManager';
-import {nativeAgentRuntime} from '../src/main/magic/nativeAgent';
 import {saveCloudAiConfig} from '../src/main/settings';
 import type {ProjectWorkspaceRef} from '../src/shared/projectWorkspace';
 
 describe('Real Pi worker + project workspace + manager workbench, loopback mock inference only',()=>{
   it('home asks tools to create project and brief, hands off, previews actual title, keeps same session across reopening',async()=>{
-    expect(nativeAgentRuntime()).toBeTruthy();
+
     const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'vectrail-workbench-'));
-    const old=process.env.VECTRAIL_CACHE_DIR;process.env.VECTRAIL_CACHE_DIR=path.join(tmp,'cache');
+    const old=process.env.VECTRAIL_CACHE_DIR;process.env.VECTRAIL_CACHE_DIR=path.join(tmp,'cache');enableFullPiNativeQa();
     const workspace=new ProjectWorkspaceService(path.join(tmp,'projects'));
     const store=new ProjectStore();
     let manager=new AgentSessionManager(store);const memory=new WorkMemoryRuntime(store,workspace);manager.setWorkMemory(memory);store.onProjectPersisted(()=>memory.reconcileSaved());
@@ -100,13 +100,13 @@ describe('Real Pi worker + project workspace + manager workbench, loopback mock 
       expect(wb.getHomeSession(home.id)?.messages.at(-1)?.content).toContain('User committed');
     } finally{
       store.dispose();server.closeAllConnections();await new Promise<void>(r=>server.close(()=>r()));
-      if(old===undefined)delete process.env.VECTRAIL_CACHE_DIR;else process.env.VECTRAIL_CACHE_DIR=old;
+      clearFullPiNativeQa();if(old===undefined)delete process.env.VECTRAIL_CACHE_DIR;else process.env.VECTRAIL_CACHE_DIR=old;
       fs.rmSync(tmp,{force:true,recursive:true,maxRetries:5});
     }
   },60000);
   it('stop home worker cancels before any project dispatch, retaining already authorized created project only',async()=>{
     const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'vectrail-workbench-stop-'));
-    const old=process.env.VECTRAIL_CACHE_DIR;process.env.VECTRAIL_CACHE_DIR=path.join(tmp,'cache');
+    const old=process.env.VECTRAIL_CACHE_DIR;process.env.VECTRAIL_CACHE_DIR=path.join(tmp,'cache');enableFullPiNativeQa();
     const workspace=new ProjectWorkspaceService(path.join(tmp,'projects')),store=new ProjectStore(),manager=new AgentSessionManager(store);
     let created=false,projectCalls=0,count=0;const server=http.createServer(async(req,res)=>{
       let raw='';for await(const b of req)raw+=String(b);
@@ -135,6 +135,6 @@ describe('Real Pi worker + project workspace + manager workbench, loopback mock 
       const result=await running;expect(result.state).toBe('cancelled');expect(projectCalls).toBe(0);
       expect(workspace.list().some(p=>p.title==='Stop Case')).toBe(true);expect(store.filePath).toBeFalsy();
       expect(wb.getHomeSession(home.id)?.messages).toHaveLength(2);
-    }finally{store.dispose();server.closeAllConnections();await new Promise<void>(r=>server.close(()=>r()));if(old===undefined)delete process.env.VECTRAIL_CACHE_DIR;else process.env.VECTRAIL_CACHE_DIR=old;fs.rmSync(tmp,{recursive:true,force:true,maxRetries:5});}
+    }finally{store.dispose();server.closeAllConnections();await new Promise<void>(r=>server.close(()=>r()));clearFullPiNativeQa();if(old===undefined)delete process.env.VECTRAIL_CACHE_DIR;else process.env.VECTRAIL_CACHE_DIR=old;fs.rmSync(tmp,{recursive:true,force:true,maxRetries:5});}
   },30000);
 });

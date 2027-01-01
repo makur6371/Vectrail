@@ -11,10 +11,12 @@ const full={downloadAllowed:true,activationAllowed:true} as FullPiRuntimeStatus;
 const denied={downloadAllowed:false,activationAllowed:false} as FullPiRuntimeStatus;
 const ready:AgentProviderStatus={provider:'codex',installed:true,invocable:true,configured:true,loggedIn:true,models:[],discoveryStatus:'ready',checkedAt:1,availability:'available',turnSupported:true,binaryPath:'/fixture/private',authSummary:'fixture info'};
 describe('first-use Agent setup',()=>{
- it('real renderer wizard initial view exposes three choices and honest Home limitation',()=>{
+ it('real renderer wizard initial view exposes two choices and honest Home limitation',()=>{
   const html=renderToStaticMarkup(createElement(AgentSetupWizard,{onDone:()=>{}}));
-  for(const id of ['agent-setup-external','agent-setup-internal','agent-setup-auto','agent-setup-later'])expect(html).toContain(id);
+  for(const id of ['agent-setup-external','agent-setup-internal','agent-setup-later'])expect(html).toContain(id);
   expect(html).toContain('Home Little V still uses the built-in Agent and model API');
+  expect(html).not.toContain('agent-setup-auto');
+  expect(html).not.toContain('Lightweight');
  });
 
  it('only recommends frequent available Local when actual own metadata proves it',()=>{

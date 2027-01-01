@@ -18,11 +18,13 @@ describe('managed runtime marketplace semantics',()=>{
    expect(fullPiRuntimeLabel({...base,selected:'full-sdk',activationAllowed:true})[0]).toBe('已选完整版 · 不可确认可用');
  });
  it('distinguishes busy, optional uninstalled, validated candidate, enabled and retained rollback',()=>{
-   const supported={...base,downloadAllowed:true,activationAllowed:true};
+   const supported={...base,platformVerified:true,downloadAllowed:true,activationAllowed:true};
    expect(fullPiRuntimeLabel({...supported,busy:true})[0]).toBe('正在处理');
    expect(fullPiRuntimeLabel(supported)[0]).toBe('尚未安装');
    expect(fullPiRuntimeLabel({...supported,candidateAvailable:true})[0]).toBe('已安装记录 · 未启用');
    expect(fullPiRuntimeLabel({...supported,selected:'full-sdk',activeVersion:'1.12.0'})[0]).toBe('完整版已启用');
+   expect(fullPiRuntimeLabel({...supported,selected:'full-sdk',activeVersion:'1.12.0',runtimeIntegrityFailed:true})[0]).toBe('已选完整版 · 不可确认可用');
+   expect(fullPiRuntimeLabel({...supported,selected:'full-sdk',activeVersion:'1.12.0',platformVerified:false})[0]).toBe('已选完整版 · 不可确认可用');
    expect(fullPiRuntimeLabel({...supported,previousVersion:'1.12.0'})[0]).toBe('已安装记录 · 未启用');
  });
 });

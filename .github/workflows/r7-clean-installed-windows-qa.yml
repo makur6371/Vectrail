@@ -131,7 +131,7 @@ jobs:
       matrix:
         mode: ['Fresh', 'Upgrade']
     runs-on: windows-2025
-    timeout-minutes: 85
+    timeout-minutes: 145
     env:
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
       VECTRAIL_NSIS_QA: '1'
@@ -255,7 +255,7 @@ jobs:
           $cli=(Resolve-Path -LiteralPath 'qa-cache/nsis-stage-unverified/makur-vectrail-cli-2.0.0.tgz').Path
           npm run qa:cli-package -- $cli
           if($LASTEXITCODE -ne 0){throw 'Exact staged CLI consumer failed'}
-      - name: Qualify this exact staged installer for fresh minimal experience only
+      - name: Record exact public install/data QA proof only (Full remains blocked)
         if: success() && matrix.mode == 'Fresh'
         shell: pwsh
         env:
@@ -269,12 +269,12 @@ jobs:
           $set=Join-Path $dest 'Vectrail-Setup-2.0.0.exe';$cli=Join-Path $dest 'makur-vectrail-cli-2.0.0.tgz'
           if((Get-FileHash -LiteralPath $set -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:STAGE_SETUP_SHA -or (Get-FileHash -LiteralPath $cli -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:STAGE_CLI_SHA){throw 'Cannot qualify different package bytes'}
           @("$env:STAGE_SETUP_SHA  Vectrail-Setup-2.0.0.exe","$env:STAGE_CLI_SHA  makur-vectrail-cli-2.0.0.tgz") | Set-Content -LiteralPath (Join-Path $dest 'SHA256SUMS.txt') -Encoding ascii
-          @{schema=1;qualification='native-fresh-minimal-experience-only';productCommit=$env:GITHUB_SHA;stageArtifactId=$env:STAGE_ARTIFACT_ID;setupSha256=$env:STAGE_SETUP_SHA;cliSha256=$env:STAGE_CLI_SHA;legacyUpgrade='separate-not-certified-by-this-artifact';fullRuntime='candidate-unapproved'} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $dest 'QUALIFICATION.json') -Encoding ascii
+          @{schema=1;qualification='public-install-data-preservation-only';productCommit=$env:GITHUB_SHA;stageArtifactId=$env:STAGE_ARTIFACT_ID;setupSha256=$env:STAGE_SETUP_SHA;cliSha256=$env:STAGE_CLI_SHA;legacyUpgrade='separate-not-certified-by-this-artifact';fullRuntime='candidate-unapproved'} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $dest 'QUALIFICATION.json') -Encoding ascii
           Copy-Item -LiteralPath 'qa-cache/installed-final-guard.json' -Destination (Join-Path $dest 'INSTALLED_FINAL_GUARD.json')
       - uses: actions/upload-artifact@v4
         if: success() && matrix.mode == 'Fresh'
         with:
-          name: vectrail-windows-x64-clean-installed-minimal-only-${{ github.sha }}
+          name: vectrail-windows-x64-public-install-data-qa-only-${{ github.sha }}
           path: qa-cache/nsis-review-artifact/*
           if-no-files-found: error
           retention-days: 1
@@ -286,6 +286,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
       - name: Stage exact official Full Pi dependencies on this runner (no SDK artifact upload)
+        id: stage-full-pi
         if: success() && matrix.mode == 'Fresh' && env.VECTRAIL_FINAL_MATRIX == '1'
         timeout-minutes: 15
         shell: pwsh
@@ -301,9 +302,17 @@ jobs:
           $source=(Resolve-Path -LiteralPath '.').Path
           $stage=Join-Path $env:RUNNER_TEMP ('VectrailPiOffline-'+[Guid]::NewGuid().ToString('N'))
           $progress=Join-Path (Resolve-Path -LiteralPath 'qa-cache').Path 'full-pi-stage-progress.jsonl'
-          & $actual --experimental-strip-types --test tests/full-pi-native-qa-driver.test.mjs
+          $curlPath=Join-Path $env:SystemRoot 'System32\curl.exe'
+          if(-not(Test-Path -LiteralPath $curlPath -PathType Leaf)){throw 'Official Windows System32 curl required'}
+          $curlInfo=Get-Item -LiteralPath $curlPath
+          if($curlInfo.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'System32 curl reparse point refused'}
+          $curlSignature=Get-AuthenticodeSignature -LiteralPath $curlPath
+          if($curlSignature.Status -ne 'Valid' -or $curlSignature.SignerCertificate.Subject -notmatch '(?:^|,\s*)O=Microsoft Corporation(?:,|$)'){throw 'System32 curl valid Microsoft signature required'}
+          $curlSha=(Get-FileHash -LiteralPath $curlPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host ('Verified Microsoft System32 curl SHA256='+$curlSha+' fileVersion='+$curlInfo.VersionInfo.FileVersion)
+          & $actual --experimental-strip-types --test tests/full-pi-native-qa-driver.test.mjs tests/full-pi-native-curl-transport.test.mjs
           if($LASTEXITCODE -ne 0){throw 'Isolated QA driver boundary tests failed'}
-          & $actual --experimental-strip-types scripts/qa-full-pi-native-driver.mjs --isolated-qa --action stage --source $source --stage $stage --progress $progress
+          & $actual --experimental-strip-types scripts/qa-full-pi-native-driver.mjs --isolated-qa --action stage --source $source --stage $stage --progress $progress --curl-sha256 $curlSha
           $stageExit=$LASTEXITCODE
           if($stageExit -ne 0){throw "Official staging failed (exit=$stageExit); no retry; exact checkpoints retained"}
           if(-not(Test-Path -LiteralPath (Join-Path $stage 'tarballs') -PathType Container)){throw 'No verified local tarball stage'}
@@ -331,7 +340,7 @@ jobs:
           $p=Get-Content -Raw -LiteralPath (Join-Path $targetPlan 'candidate-evidence.json')|ConvertFrom-Json
           $r=Get-Content -Raw -LiteralPath $report|ConvertFrom-Json
           if($qaExit -ne 0){Write-Host ('Full Pi QA failedAt: '+($r.failedAt|ConvertTo-Json -Compress -Depth 5));throw 'Actual official Full Pi host integrations failed; retained detailed report'}
-          if(-not $r.ok -or -not $r.hostIntegrations -or -not $r.deep -or $r.actualPlatform -ne 'win32' -or $r.arch -ne 'x64' -or $r.productionPolicy -ne 'candidate-unapproved' -or $r.planHash -ne $p.planSha256 -or $p.allowOfficialLocal -or $p.allowBundledDistribution -or $r.stdout -notmatch 'ACTUAL_FULL_AND_MINIMAL_HOST_INTEGRATIONS_PASS'){throw 'Exact deep/host/policy/target evidence mismatch'}
+          if(-not $r.ok -or -not $r.hostIntegrations -or -not $r.deep -or $r.actualPlatform -ne 'win32' -or $r.arch -ne 'x64' -or $r.productionPolicy -ne 'candidate-unapproved' -or $r.planHash -ne $p.planSha256 -or $p.allowOfficialLocal -or $p.allowBundledDistribution -or ($r.stdout -notmatch 'ACTUAL_FULL_ONLY_HOST_INTEGRATIONS_PASS' -or $r.stdout -notmatch 'ACTUAL_FULL_MIGRATED_REGRESSIONS_PASS')){throw 'Exact deep/host/policy/target evidence mismatch'}
       - name: Record scoped Full Pi native driver failure diagnostics (no private data or dumps)
         if: always() && matrix.mode == 'Fresh' && env.VECTRAIL_FINAL_MATRIX == '1'
         shell: pwsh
@@ -352,6 +361,30 @@ jobs:
             qa-cache/full-pi-candidate-plan.json
           retention-days: 1
           if-no-files-found: warn
+      - name: Actual isolated source Full Pi first launch, offline activation and 25-turn durable GUI
+        if: always() && steps.stage-full-pi.outcome == 'success' && matrix.mode == 'Fresh' && env.VECTRAIL_FINAL_MATRIX == '1'
+        timeout-minutes: 60
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $actual=$env:VECTRAIL_VERIFIED_PACKAGED_NODE
+          if(-not $actual -or -not(Test-Path -LiteralPath $actual -PathType Leaf) -or -not $env:VECTRAIL_QA_OFFLINE_STAGE -or -not $env:VECTRAIL_QA_TARGET_PLAN){throw 'Actual verified Node and same-runner official offline inputs required'}
+          $target='resources/native-agent'
+          if(Test-Path -LiteralPath $target){throw 'Source bootstrap path must be pristine; no overwrites'}
+          Copy-Item -LiteralPath (Split-Path -Parent $actual) -Destination $target -Recurse
+          $srcNode=Join-Path $target 'node.exe'
+          if((Get-FileHash -LiteralPath $srcNode -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $actual -Algorithm SHA256).Hash){throw 'Source bootstrap differs from installed verified Node'}
+          foreach($name in @('build:three','build:renderer','build:main')){npm run $name;if($LASTEXITCODE -ne 0){throw "Source build step failed: $name"}}
+          node scripts/qa-native-longline-source.mjs
+          if($LASTEXITCODE -ne 0){throw 'Actual source Full-only GUI gate failed'}
+      - name: Upload source-only Full authority evidence, not SDK/bundle/profile
+        if: always() && matrix.mode == 'Fresh' && env.VECTRAIL_FINAL_MATRIX == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: vectrail-source-full-gui-authority-only-${{ github.sha }}
+          path: qa-cache/workbench-gui-*/full-runtime-qa-evidence.jsonl
+          if-no-files-found: warn
+          retention-days: 1
   r8-source-regression:
     if: github.repository == 'makur6371/Vectrail' && github.ref == 'refs/heads/qa/v20-new-home-review-20261231' && github.event_name == 'push' && (contains(github.event.head_commit.message, '[v20-r8-native]') || contains(github.event.head_commit.message, '[v20-r9-native]') || contains(github.event.head_commit.message, '[v20-r9-win-fresh-mac-chooser]') || contains(github.event.head_commit.message, '[v20-r9-win-fresh]'))
     runs-on: windows-2025
@@ -394,17 +427,14 @@ jobs:
       - run: npm run typecheck
       - id: source-build
         run: npm run build
-      - name: Actual native R8 no-execution-evidence, partial draft and durable vault regression
+      - name: Independent pure data, dispatch, permission-vault and UX regressions (real model suites run with actual Full above)
         shell: bash
         run: |
-          npx vitest run --no-file-parallelism tests/v20-manual-handoff-durable-history.test.ts tests/v20-director-partial-stream.test.ts tests/v20-terminal-director-retry.test.ts tests/supervisorDispatch.test.ts tests/v20-native-provider-directory.test.ts tests/v20-durable-user-data.test.ts tests/v20-director-partial-timeout.test.ts tests/workbenchPermissionGate.test.ts tests/specialistCollaboration.test.ts tests/supervisorWorkbench.test.ts tests/publicSearchSettings.test.ts tests/v20-close-readiness.test.ts tests/v20-director-inline-team.test.ts tests/v20-director-native-rebind.test.ts tests/v20-home-inventory.test.ts tests/v20-home-model-inventory.test.ts tests/v20-home-conversation-ux.test.ts tests/v20-public-web-native-workbench.test.ts
+          npx vitest run --no-file-parallelism tests/supervisorDispatch.test.ts tests/v20-durable-user-data.test.ts tests/publicSearchSettings.test.ts tests/v20-close-readiness.test.ts tests/v20-home-conversation-ux.test.ts
           export VECTRAIL_TEST_PINNED_PLAN="$(node -p "require('node:path').resolve('resources/full-pi-plan')")"
           export VECTRAIL_TEST_NATIVE_NODE="$(node -p "require('node:path').resolve('resources/native-agent',process.platform==='win32'?'node.exe':'node')")"
           node --test --test-concurrency=1 tests/full-pi-release-approval.test.cjs
           node --test --test-concurrency=1 tests/public-web.test.mjs
 
-      - name: Actual source 25-turn durable Agent and project coordination
-        if: always() && steps.source-build.outcome == 'success'
-        timeout-minutes: 12
-        shell: bash
-        run: node scripts/qa-native-longline-source.mjs
+      # The same 25-turn actual GUI witness now runs in Fresh, after exact
+      # target official SDK staging/host proof; no implicit lightweight execution.

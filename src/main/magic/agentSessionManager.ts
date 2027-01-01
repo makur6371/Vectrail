@@ -4,7 +4,7 @@ import {observedEditorCursor,startedEditorCursor} from '../../shared/editorToolP
 import {inspectOverlayLayout,requiresNonOcclusion,requestedPreservation,approvedPipOverwriteTracks,inspectPreservedBaseline} from './overlayLayout';
 import {verifiedPartialDraft,partialAssetHashes} from './partialDraft';
 import {boundedWorkHistory} from './workContext';
-import {configuredFullPiDirectorScope} from './fullPiSession';
+import {FULL_PI_REQUIRED,configuredFullPiDirectorScope,fullPiRuntimeReady,requireFullPiRuntime} from './fullPiSession';
 import path from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
 import {
@@ -39,7 +39,7 @@ import {
 import { CliRuntimeAdapter } from './cliAdapters';
 import { AgentConnector, DisabledAgentConnector, disabledProviderStatus } from './agentConnector';
 import { RETIRED_LOCAL_AGENT_MESSAGE, getRuntimeDescriptor, isRuntimeId } from '../../shared/agentRuntimes';
-import { nativeAgentRuntime, runNativeAgent } from './nativeAgent';
+import { runNativeAgent } from './nativeAgent';
 import type { WorkMemoryRuntime } from './workMemoryRuntime';
 
 const LEGACY_PI_HEADER = 'You are editing inside Vectrail for Windows via the vectrail MCP server.\n' +
@@ -458,7 +458,7 @@ export class AgentSessionManager {
     try {
       if (provider === 'cloud') {
         const directory = listProviders();
-        const runtimeAvailable = Boolean(nativeAgentRuntime());
+        const runtimeAvailable = fullPiRuntimeReady();
         const models = directory.profiles.filter(p => p.enabled && p.credentialStatus !== 'missing').flatMap(p => p.models.map(model => ({
           id: providerModelOptionId(p.id, model), displayName: `${providerDisplayName(p)} / ${model}`,
           source: 'manual' as const, group: providerDisplayName(p), providerRevision:p.revision,
@@ -469,16 +469,16 @@ export class AgentSessionManager {
         const unlocked=directory.profiles.some(p=>p.enabled&&p.models.length&&p.credentialStatus!=='missing'&&p.credentialStatus!=='locked');
         status = {
           provider: 'cloud',
-          installed: true,
+          installed: runtimeAvailable,
           loggedIn: configured && unlocked,
-          authSummary: configured ? locked?'Saved provider credentials; unlock on request':'Configured native API providers' : runtimeAvailable ? 'API Key required' : 'Embedded Agent runtime missing',
+          authSummary: configured ? locked?'Saved provider credentials; unlock on request':'Configured Full Pi API providers' : runtimeAvailable ? 'API Key required' : FULL_PI_REQUIRED,
           currentModel: models.find(m => m.isDefault)?.id,
           models,
           discoveryStatus: configured ? 'ready' : 'error',
-          discoveryError: configured ? undefined : runtimeAvailable ? 'Configure the API Key in Settings.' : 'Embedded Agent runtime missing or incompatible.',
+          discoveryError: configured ? undefined : runtimeAvailable ? 'Configure the API Key in Settings.' : FULL_PI_REQUIRED,
           checkedAt,
           protocol: 'builtin',
-          availability: configured ? 'available' : 'installed',
+          availability: configured ? 'available' : runtimeAvailable?'installed':'missing',
           modelProvider: 'Vectrail Native Agent',
           modelSource: 'cli-config',
           turnSupported: runtimeAvailable,
@@ -657,6 +657,7 @@ export class AgentSessionManager {
   }
 
   async sendTurn(input: AgentSendTurnInput,specialistGrant=false,attachmentContext?:string,requireDraft=false,trustedUserWebPrompt?:string): Promise<AgentSession> {
+    if(input.provider==='cloud')requireFullPiRuntime();
     this.ensureLoaded();
     const before=input.sessionId?this.loadSession(input.sessionId):undefined;
     const tracked=this.workMemory?.beginProject(input,before);
@@ -677,6 +678,7 @@ export class AgentSessionManager {
     if (this.activeRun) {
       throw new Error('Another Agent run is currently editing this project. Finish or stop it before starting a new turn.');
     }
+    if(input.provider==='cloud')requireFullPiRuntime();
     if (this.pendingDraft && (this.pendingDraft.projectKey !== this.currentProjectKey() || JSON.stringify(this.pendingDraft.liveProject) !== JSON.stringify(this.store.project))) {
       this.discardDraft(this.pendingDraft.sessionId);
       throw new Error('Project changed after draft preview. Start a new edit against current project.');

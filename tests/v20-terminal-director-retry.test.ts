@@ -1,3 +1,4 @@
+import {enableFullPiNativeQa,clearFullPiNativeQa} from './fullPiNativeQaFixture';
 import fs from 'node:fs';import path from 'node:path';import os from 'node:os';import http from 'node:http';
 import {it,expect} from 'vitest';
 import {ProjectStore} from '../src/main/state';
@@ -13,7 +14,7 @@ import {providerModelOptionId} from '../src/shared/providerProfiles';
 import type {AgentSessionItem} from '../src/shared/agentTypes';
 
 it('real saved terminal timeout/discarded director history accepts a new exact user-authorized manual task after restart, with no extra model call',async()=>{
- const root=fs.mkdtempSync(path.join(os.tmpdir(),'vt-terminal-retry-')),old=process.env.VECTRAIL_CACHE_DIR,cache=path.join(root,'cache');process.env.VECTRAIL_CACHE_DIR=cache;
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'vt-terminal-retry-')),old=process.env.VECTRAIL_CACHE_DIR,cache=path.join(root,'cache');process.env.VECTRAIL_CACHE_DIR=cache;enableFullPiNativeQa();
  let workspace=new ProjectWorkspaceService(path.join(root,'projects')),ref=workspace.createProject({name:'Synthetic restart fixture'}),store=new ProjectStore();store.openFromFile(ref.canonicalProjectPath);
  store.mutate(p=>p.clips.push({id:'original',kind:'solid',trackID:p.videoTracks[0].id,start:0,duration:2,color:{r:.1,g:.1,b:.1,a:1}}));store.saveToFile();
  const saved=fs.readFileSync(ref.canonicalProjectPath);
@@ -57,5 +58,5 @@ it('real saved terminal timeout/discarded director history accepts a new exact u
   app.wb.review(retry.taskId!,'commit');expect(app.wb.getTaskStatuses(home.id,retry.taskId!)[0]?.status).toBe('committed-unsaved');expect(fs.readFileSync(ref.canonicalProjectPath)).toEqual(saved);
   store.saveToFile();expect(app.wb.getTaskStatuses(home.id,retry.taskId!)[0]?.status).toBe('saved');expect(app.host.isIdle()).toBe(true);
   const reread=new AgentSessionManager(store);expect(reread.getSession(id)?.items.slice(0,45)).toEqual(prior.items);expect(reread.getSession(id)?.status).toBe('idle');expect(store.project.clips).toHaveLength(2);expect(calls).toBe(9);expect(approvals).toBe(6);
- }finally{store.dispose();srv.closeAllConnections();await new Promise<void>(r=>srv.close(()=>r()));if(old===undefined)delete process.env.VECTRAIL_CACHE_DIR;else process.env.VECTRAIL_CACHE_DIR=old;fs.rmSync(root,{recursive:true,force:true});}
+ }finally{store.dispose();srv.closeAllConnections();await new Promise<void>(r=>srv.close(()=>r()));clearFullPiNativeQa();if(old===undefined)delete process.env.VECTRAIL_CACHE_DIR;else process.env.VECTRAIL_CACHE_DIR=old;fs.rmSync(root,{recursive:true,force:true});}
 },30000);

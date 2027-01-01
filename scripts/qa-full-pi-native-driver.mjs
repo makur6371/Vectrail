@@ -1,14 +1,14 @@
 /** Standalone Windows hosted QA only. No application entry point, no product
  * policy modification. Official tarballs stay in the disposable runner TEMP;
  * only metadata/status/checkpoint reports may be uploaded. Each official HTTPS
- * fetch gets one isolated actual packaged Node process. No retries. */
+ * fetch uses one isolated signed Windows System32 curl process. No retries. */
 import fs from 'node:fs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {spawn} from 'node:child_process';
-import {fileURLToPath,pathToFileURL} from 'node:url';
+import {pathToFileURL} from 'node:url';
 import assert from 'node:assert/strict';
-const DRIVER=fileURLToPath(import.meta.url);
+import {createCurlTransport} from './qa-full-pi-curl-transport.mjs';
 const sha=(b,alg='sha256',encoding='hex')=>createHash(alg).update(b).digest(encoding);
 const PLAN_SHA='a83e3891bd27324132d0bc30523abfe690d2dff31616388182f8893e4e22b425';
 const LOCK_SHA='c1d689504c7e95093c9500c8f4c8aa56a618105fd0ec966bf48179db3b67364a';
@@ -54,8 +54,8 @@ export async function runChild(node,args,{cwd,env,timeout,tag,checkpoint}){
  });
 }
 function args(){
- const a=process.argv.slice(2);assert(a.shift()==='--isolated-qa','Explicit QA-only invocation required');const m=new Map();while(a.length){const k=a.shift(),v=a.shift();assert(['--action','--source','--stage','--progress','--report','--ffmpeg-bin','--index'].includes(k)&&v&&!m.has(k),'Unexpected QA argument');m.set(k,v);}
- const get=k=>m.get(k);assert(['stage','fetch-one','run-offline'].includes(get('--action')));return {action:get('--action'),source:get('--source'),stage:get('--stage'),progress:get('--progress'),report:get('--report'),ffmpeg:get('--ffmpeg-bin'),index:get('--index')};
+ const a=process.argv.slice(2);assert(a.shift()==='--isolated-qa','Explicit QA-only invocation required');const m=new Map();while(a.length){const k=a.shift(),v=a.shift();assert(['--action','--source','--stage','--progress','--report','--ffmpeg-bin','--curl-sha256'].includes(k)&&v&&!m.has(k),'Unexpected QA argument');m.set(k,v);}
+ const get=k=>m.get(k);assert(['stage','run-offline'].includes(get('--action')));return {action:get('--action'),source:get('--source'),stage:get('--stage'),progress:get('--progress'),report:get('--report'),ffmpeg:get('--ffmpeg-bin'),curlSha:get('--curl-sha256')};
 }
 function assertNative(){
  assert.equal(process.platform,'win32');assert.equal(process.arch,'x64');assert.equal(process.version,'v24.15.0');assert.equal(process.env.GITHUB_ACTIONS,'true');assert.equal(process.env.RUNNER_ENVIRONMENT,'github-hosted');assert.equal(process.env.GITHUB_REPOSITORY,'makur6371/Vectrail');assert.equal(process.env.GITHUB_REF,'refs/heads/qa/v20-new-home-review-20261231');
@@ -65,25 +65,28 @@ const childEnv=(stage)=>({PATH:path.dirname(process.execPath),SystemRoot:process
 async function main(){
  const opt=args();assertNative();const source=realDir(opt.source),runner=realDir(process.env.RUNNER_TEMP),directory=path.join(opt.stage,'tarballs');under(runner,opt.stage);
  const rows=readPinnedManifest(source);
- if(opt.action==='fetch-one'){
-  assert(!opt.progress&&!opt.report&&!opt.ffmpeg&&/^\d{1,3}$/.test(opt.index),'Only one pinned index in download child');
-  realDir(opt.stage);realDir(directory);const row=rows[Number(opt.index)-1];assert(row&&row.index===Number(opt.index));const file=path.join(directory,row.filename);assert(!fs.existsSync(file),'No retry or overwrite');
-  const {downloadOfficialTarball,verifyOfficialTarball}=await import('../src/main/magic/fullPiLocalInstall.ts');
-  const {makePinnedWebTransport}=await import('../src/main/magic/publicWeb.ts');
-  await downloadOfficialTarball(row,file,AbortSignal.timeout(30000),makePinnedWebTransport());assert(verifyOfficialTarball(file,row),'Pinned tarball SRI mismatch after download');return;
- }
- assert(!opt.index&&path.isAbsolute(opt.progress),'Expected checkpoint path');freshPath(opt.progress,path.join(source,'qa-cache'));const cp=openCheckpoint(opt.progress),deadline=Date.now()+STAGE_MS;
+ assert(path.isAbsolute(opt.progress),'Expected checkpoint path');freshPath(opt.progress,path.join(source,'qa-cache'));const cp=openCheckpoint(opt.progress),deadline=Date.now()+STAGE_MS;
  try{
   cp.emit({event:'driver-start',action:opt.action,pid:process.pid,platform:process.platform,arch:process.arch,nodeVersion:process.version,nodeSha256:WIN_NODE_SHA,lockSha256:LOCK_SHA,basePlanSha256:PLAN_SHA});
   if(opt.action==='stage'){
-   assert(!opt.report&&!opt.ffmpeg);freshPath(opt.stage,runner);fs.mkdirSync(opt.stage,{mode:0o700});fs.mkdirSync(directory,{mode:0o700});realDir(directory);let bytes=0;
+   assert(!opt.report&&!opt.ffmpeg&&/^[a-f0-9]{64}$/.test(opt.curlSha),'System32 curl SHA required');freshPath(opt.stage,runner);fs.mkdirSync(opt.stage,{mode:0o700});fs.mkdirSync(directory,{mode:0o700});realDir(directory);let bytes=0;
+   const curlExe=path.join(realDir(process.env.SystemRoot),'System32','curl.exe');
+   assert.equal(sha(regular(curlExe,100*1024*1024)),opt.curlSha,'Authenticated System32 curl hash mismatch');
+   cp.emit({event:'system-curl-pinned',sha256:opt.curlSha,transport:'system-curl'});
+   const {downloadOfficialTarball,verifyOfficialTarball}=await import('../src/main/magic/fullPiLocalInstall.ts');
+   const stageSignal=AbortSignal.timeout(STAGE_MS);
+   const transport=await createCurlTransport({executable:curlExe,cwd:opt.stage,env:childEnv(opt.stage),checkpoint:cp,signal:stageSignal});
    for(const row of rows){const remaining=deadline-Date.now();assert(remaining>0,'Official staging deadline exceeded');cp.emit({event:'tarball-start',...row,total:rows.length});
-    await runChild(process.execPath,['--experimental-strip-types',DRIVER,'--isolated-qa','--action','fetch-one','--source',source,'--stage',opt.stage,'--index',String(row.index)],{cwd:source,env:childEnv(opt.stage),timeout:Math.min(remaining,35000),tag:'tarball-'+row.index,checkpoint:cp});
+    const target=path.join(directory,row.filename);freshPath(target,directory);
+    assert.equal(sha(regular(curlExe,100*1024*1024)),opt.curlSha,'System32 curl changed');
+    const requestSignal=AbortSignal.timeout(Math.min(remaining,35000));
+    await downloadOfficialTarball(row,target,requestSignal,(url,signal)=>transport(url,signal,'tarball-'+row.index));
+    assert(verifyOfficialTarball(target,row),'Pinned tarball SRI mismatch after download');
     const receipt=verifyPinnedFile(directory,row);bytes+=receipt.bytes;assert(bytes<=160*1024*1024,'Official staging total limit exceeded');cp.emit({event:'tarball-verified',...row,...receipt,verifiedCount:row.index});
    }
    const verified=verifyExactStage(directory,rows);cp.emit({event:'offline-stage-verified',...verified});
   }else{
-   realDir(opt.stage);const verified=verifyExactStage(directory,rows);cp.emit({event:'offline-stage-reverified',...verified});assert(opt.report&&opt.ffmpeg);freshPath(opt.report,path.join(source,'qa-cache'));realDir(opt.ffmpeg);
+   assert(!opt.curlSha,'Offline host must not receive curl configuration');realDir(opt.stage);const verified=verifyExactStage(directory,rows);cp.emit({event:'offline-stage-reverified',...verified});assert(opt.report&&opt.ffmpeg);freshPath(opt.report,path.join(source,'qa-cache'));realDir(opt.ffmpeg);
    await runChild(process.execPath,['--experimental-strip-types',path.join(source,'scripts','qa-full-pi-local-runtime.mjs'),'--isolated-qa','--source',source,'--bundled-node',process.execPath,'--offline',directory,'--deep','--host-integrations','--ffmpeg-bin',opt.ffmpeg,'--report',opt.report],{cwd:source,env:childEnv(opt.stage),timeout:2550000,tag:'full-pi-offline-native-manager',checkpoint:cp});
    assert(fs.lstatSync(opt.report).isFile(),'Actual Full Pi report missing');cp.emit({event:'driver-completed',reportSha256:sha(regular(opt.report,32*1024*1024))});
   }

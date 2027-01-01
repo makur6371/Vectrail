@@ -174,7 +174,7 @@ jobs:
           cp "$targetPlan/candidate-evidence.json" qa-cache/full-pi-candidate-evidence.json
           cp "$targetPlan/plan/plan.json" qa-cache/full-pi-candidate-plan.json
           node --experimental-strip-types scripts/qa-full-pi-local-runtime.mjs --isolated-qa --source "$PWD" --bundled-node "$app/resources/native-agent/node" --official-download --deep --host-integrations --ffmpeg-bin "$(dirname "$(command -v ffmpeg)")" --report "$PWD/qa-cache/full-pi-platform-report.json"
-          node -e 'const a=require("./qa-cache/full-pi-platform-report.json"),p=require("./qa-cache/full-pi-candidate-evidence.json");if(!a.ok||!a.deep||!a.hostIntegrations||a.actualPlatform!=="linux"||a.arch!=="x64"||a.productionPolicy!=="candidate-unapproved"||a.planHash!==p.planSha256||p.allowOfficialLocal||p.allowBundledDistribution||!a.stdout.includes("ACTUAL_FULL_AND_MINIMAL_HOST_INTEGRATIONS_PASS"))throw Error("Exact deep/host/target proof missing")'
+          node -e 'const a=require("./qa-cache/full-pi-platform-report.json"),p=require("./qa-cache/full-pi-candidate-evidence.json");if(!a.ok||!a.deep||!a.hostIntegrations||a.actualPlatform!=="linux"||a.arch!=="x64"||a.productionPolicy!=="candidate-unapproved"||a.planHash!==p.planSha256||p.allowOfficialLocal||p.allowBundledDistribution||(!a.stdout.includes("ACTUAL_FULL_ONLY_HOST_INTEGRATIONS_PASS")||!a.stdout.includes("ACTUAL_FULL_MIGRATED_REGRESSIONS_PASS")))throw Error("Exact deep/host/target proof missing")'
       - name: Real source data restore fixture (separate from package native consent)
         timeout-minutes: 6
         shell: bash

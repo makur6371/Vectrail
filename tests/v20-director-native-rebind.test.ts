@@ -1,3 +1,4 @@
+import {enableFullPiNativeQa,clearFullPiNativeQa} from './fullPiNativeQaFixture';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,7 +7,6 @@ import {expect,it} from 'vitest';
 import {AgentSessionManager} from '../src/main/magic/agentSessionManager';
 import {configuredFullPiDirectorScope,fullPiInput} from '../src/main/magic/fullPiSession';
 import {setFullPiSdkEnabled} from '../src/main/settings';
-import {nativeAgentRuntime} from '../src/main/magic/nativeAgent';
 import {ProjectWorkspaceService} from '../src/main/projectWorkspace';
 import {ProjectStore} from '../src/main/state';
 import {WorkMemoryRuntime} from '../src/main/magic/workMemoryRuntime';
@@ -15,8 +15,8 @@ import {providerModelOptionId} from '../src/shared/providerProfiles';
 import type {AgentSession} from '../src/shared/agentTypes';
 
 it('keeps the real director, completed tasks/receipts and bounded history through same-account model rebind/restart; rejects busy, stale and other recipient',async()=>{
- expect(nativeAgentRuntime()).toBeTruthy();
- const root=fs.mkdtempSync(path.join(os.tmpdir(),'vectrail-native-rebind-')),old=process.env.VECTRAIL_CACHE_DIR;process.env.VECTRAIL_CACHE_DIR=path.join(root,'cache');
+
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'vectrail-native-rebind-')),old=process.env.VECTRAIL_CACHE_DIR;process.env.VECTRAIL_CACHE_DIR=path.join(root,'cache');enableFullPiNativeQa();
  const wp=new ProjectWorkspaceService(path.join(root,'projects')),ref=wp.createProject({name:'Director switch'});
  let store=new ProjectStore();store.openFromFile(ref.canonicalProjectPath);
  let manager=new AgentSessionManager(store),memory=new WorkMemoryRuntime(store,wp);manager.setWorkMemory(memory);store.onProjectPersisted(()=>memory.reconcileSaved());
@@ -58,7 +58,7 @@ it('keeps the real director, completed tasks/receipts and bounded history throug
   expect(fs.readFileSync(ref.canonicalProjectPath)).toEqual(disk);expect(calls).toHaveLength(count);expect(otherCalls).toBe(0);
   // Optional full SDK scopes are isolated by the host epoch; old SDK archives
   // remain untouched, no migration of prior raw tool/image data or permissions.
-  expect(configuredFullPiDirectorScope(sid,rebound.nativeBinding!,1)).toBeUndefined();
+  setFullPiSdkEnabled(false);expect(configuredFullPiDirectorScope(sid,rebound.nativeBinding!,1)).toBeUndefined();
   setFullPiSdkEnabled(true);
   const e0=configuredFullPiDirectorScope(sid,before.nativeBinding!,0)!,e1=configuredFullPiDirectorScope(sid,rebound.nativeBinding!,1)!;
   expect(e0.id).not.toBe(e1.id);
@@ -66,7 +66,7 @@ it('keeps the real director, completed tasks/receipts and bounded history throug
   fs.writeFileSync(priorFile,'PRIVATE_RAW_TOOL_OR_IMAGE_SENTINEL');const prior=fs.readFileSync(priorFile);
   const epochInput=fullPiInput(e1,{baseUrl:endpoint(server),apiKey:'',model:'model-B'} as any);
   expect(epochInput.expectedPreviousBinding).toBeUndefined();expect(fs.readFileSync(priorFile)).toEqual(prior);expect(JSON.stringify(epochInput)).not.toContain('PRIVATE_RAW_TOOL_OR_IMAGE_SENTINEL');
-  setFullPiSdkEnabled(false);
+  setFullPiSdkEnabled(true);
   expect(()=>change(before,a)).toThrow(/changed/);
   store.dispose();store=new ProjectStore();store.openFromFile(ref.canonicalProjectPath);manager=new AgentSessionManager(store);memory=new WorkMemoryRuntime(store,wp);manager.setWorkMemory(memory);
   const restored=manager.getSession(sid)!;expect(restored.nativeBinding).toEqual(rebound.nativeBinding);expect(restored.nativeBindingVersion).toBe(1);expect(restored.items).toEqual(rebound.items);expect(memory.get(scope)).toEqual(tasks);
@@ -83,6 +83,6 @@ it('keeps the real director, completed tasks/receipts and bounded history throug
   expect(manager.getSession(sid)?.nativeBinding?.model).toBe('model-B');expect(otherCalls).toBe(0);
   console.log('ACTUAL_DIRECTOR_MODEL_REBIND_PASS',JSON.stringify({sameSession:true,oldSavedReceipt:true,reload:true,priorUserText:true,priorAssistantText:true,toolRawOmitted:true,busyRejected:true,otherProviderCalls:0}));
  }finally{
-  store.dispose();server.closeAllConnections();other.closeAllConnections();await Promise.all([new Promise<void>(r=>server.close(()=>r())),new Promise<void>(r=>other.close(()=>r()))]);if(old===undefined)delete process.env.VECTRAIL_CACHE_DIR;else process.env.VECTRAIL_CACHE_DIR=old;fs.rmSync(root,{recursive:true,force:true});
+  store.dispose();server.closeAllConnections();other.closeAllConnections();await Promise.all([new Promise<void>(r=>server.close(()=>r())),new Promise<void>(r=>other.close(()=>r()))]);clearFullPiNativeQa();if(old===undefined)delete process.env.VECTRAIL_CACHE_DIR;else process.env.VECTRAIL_CACHE_DIR=old;fs.rmSync(root,{recursive:true,force:true});
  }
 },60000);

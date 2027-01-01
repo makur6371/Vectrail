@@ -76,7 +76,7 @@ export function fullPiRuntimeLabel(status?: FullPiRuntimeStatus): [string, strin
   if (!status || status.selected === 'unknown') return ['状态待确认', 'Status unknown'];
   if (status.busy) return ['正在处理', 'In progress'];
   if (status.selected === 'full-sdk') {
-    if (!status.activeVersion || !status.activationAllowed) return ['已选完整版 · 不可确认可用', 'Full selected · not confirmed usable'];
+    if (status.activeVersion!==status.sdkVersion || !status.activationAllowed || !status.platformVerified || status.runtimeIntegrityFailed) return ['已选完整版 · 不可确认可用', 'Full selected · not confirmed usable'];
     return ['完整版已启用', 'Full enabled'];
   }
   if (status.activeVersion || status.previousVersion || status.candidateAvailable) {
@@ -103,14 +103,14 @@ export function FullPiRuntimePanel({ management, inMarketplace = false }: { mana
     <div className="flex items-start justify-between gap-2">
       <div>
         <div className="font-semibold text-[14px]">{inMarketplace ? L('引擎扩展管理','Engine extension management') : L('内置 Agent 引擎','Built-in Agent engine')}</div>
-        <div style={{color:'var(--text-dim)'}}>{L('轻量引擎随软件提供；完整版独立按需安装，使用软件自己的 Agent，不调用本机其它 CLI。','The lightweight engine ships with the app. Full is optional and runs inside Vectrail, not via other installed CLIs.')}</div>
+        <div style={{color:'var(--text-dim)'}}>{L('完整内置 Agent 独立按需安装，使用软件自己的 Agent，不调用本机其它 CLI。','The full built-in Agent installs on demand and does not call other installed CLIs.')}</div>
       </div>
       <button type="button" data-testid="full-pi-refresh" disabled={busy} onClick={() => void refresh()} className="vt-hover shrink-0 rounded-lg px-2 py-1" style={{border:'1px solid var(--stroke)'}}>{L('刷新状态','Refresh status')}</button>
     </div>
     {!status && !error && <div role="status">{L('正在获取引擎状态…','Checking runtime status…')}</div>}
     {status && <>
       <div className="rounded-lg p-2 space-y-1" style={{background:'var(--surface-2)'}}>
-        <div data-testid="full-pi-selected">{L('当前选择：','Selected: ')}{status.selected==='full-sdk'?L('完整版','Full'):status.selected==='minimal'?L('轻量版','Lightweight'):L('未能确认','Unknown')}</div>
+        <div data-testid="full-pi-selected">{L('当前选择：','Selected: ')}{status.selected==='full-sdk'?L('完整版','Full'):status.selected==='minimal'?L('完整内置引擎未启用','Full built-in engine inactive'):L('未能确认','Unknown')}</div>
         <div data-testid="full-pi-state">{L(...fullPiRuntimeLabel(status))}</div>
         <div style={{color:'var(--text-dim)'}}>{L('固定 SDK 版本','Pinned SDK version')} {status.sdkVersion} · {status.platform}/{status.arch}</div>
         {!installed && <div>{L('尚未安装','Not installed')}</div>}
@@ -133,7 +133,7 @@ export function FullPiRuntimePanel({ management, inMarketplace = false }: { mana
         {status.selected!=='full-sdk' && !candidateNotActive && button('full-pi-download',L('下载并启用完整版','Download and enable full'),status.canDownload,window.vectrail.downloadFullPiRuntime)}
         {status.canInstallOffline && !installed && button('full-pi-offline',L('从离线包安装','Install offline'),status.canInstallOffline,window.vectrail.installFullPiRuntimeOffline)}
         {status.canCancel && button('full-pi-cancel',L('停止安装','Stop install'),status.canCancel,window.vectrail.cancelFullPiRuntimeInstall)}
-        {(status.selected==='full-sdk'||status.canDeactivate) && button('full-pi-minimal',L('切换轻量版（停用完整版）','Use lightweight (disable Full)'),status.canDeactivate,window.vectrail.useMinimalPiRuntime)}
+        {(status.selected==='full-sdk'||status.canDeactivate) && button('full-pi-minimal',L('停用完整内置引擎','Deactivate full built-in engine'),status.canDeactivate,window.vectrail.useMinimalPiRuntime)}
         {status.previousVersion && button('full-pi-rollback',L('回退保留版本','Restore retained version'),status.canRollback,window.vectrail.rollbackFullPiRuntime)}
       </div>
       <details className="rounded-lg p-2" style={{border:'1px solid var(--stroke)'}}>
@@ -164,7 +164,7 @@ export function FullPiRuntimeHomeCard({ onOpen }: { onOpen: () => void }) {
     <div className="space-y-1">
       <div className="text-[12.5px] font-semibold">{L('官方引擎扩展 · 完整版 Pi','Official engine extension · Full Pi')}</div>
       <div data-testid="home-full-pi-state" className="text-[10.5px]" style={{color:'var(--text-dim)'}}>{L(...fullPiRuntimeLabel(status))}</div>
-      <div className="text-[11px] leading-snug" style={{color:'var(--text-dim)'}}>{L('可选独立运行时。轻量引擎始终保留。','Optional standalone runtime. Lightweight remains available.')}</div>
+      <div className="text-[11px] leading-snug" style={{color:'var(--text-dim)'}}>{L('完整内置 Agent 的独立运行时。','Standalone runtime for the full built-in Agent.')}</div>
     </div>
     <div className="flex justify-end"><button data-testid="home-full-pi-open" type="button" onClick={onOpen} className="px-2.5 py-1 rounded text-[10.5px] font-semibold" style={{background:'var(--accent)',color:'#FFF'}}>{L('管理引擎','Manage engine')}</button></div>
   </article>;

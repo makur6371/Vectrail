@@ -7,7 +7,8 @@ import { testCloudAiConnection } from '../src/main/magic/agentConnect';
 import { AgentSessionManager } from '../src/main/magic/agentSessionManager';
 import { nativeAgentRuntime, nativeAgentTools } from '../src/main/magic/nativeAgent';
 import { ProjectStore } from '../src/main/state';
-import { saveCloudAiConfig } from '../src/main/settings';
+import { setFullPiWorkerForTest } from '../src/main/magic/fullPiSession';
+import { saveCloudAiConfig, setFullPiSdkEnabled } from '../src/main/settings';
 import type { AgentSessionEvent } from '../src/shared/agentTypes';
 
 type Request = { messages: Array<{ role: string; content?: string | unknown[] }>; tools?: Array<{ function?: { name: string } }> };
@@ -36,17 +37,23 @@ function mockServer(handle: (request: Request, res: http.ServerResponse) => void
   });
 }
 
-describe('Embedded official Pi Core Agent through real OpenAI SSE and ProjectStore', () => {
+describe('Actual complete official Pi SDK through real OpenAI SSE and ProjectStore', () => {
   let cache: string;
   let oldCache: string | undefined;
   let mock: Awaited<ReturnType<typeof mockServer>> | undefined;
   beforeEach(() => {
-    expect(nativeAgentRuntime(), 'Run npm run build:native-agent before this test').toBeTruthy();
+    const runtime=nativeAgentRuntime();
+    const worker=path.resolve('native-agent-full/full-session-worker.mjs');
+    expect(runtime, 'Actual target Node is required').toBeTruthy();
+    expect(fs.existsSync(worker), 'Verified complete official installed SDK worker is required').toBe(true);
+    setFullPiWorkerForTest({node:runtime!.node,worker});
     oldCache = process.env.VECTRAIL_CACHE_DIR;
     cache = fs.mkdtempSync(path.join(os.tmpdir(), 'vectrail-native-agent-test-'));
     process.env.VECTRAIL_CACHE_DIR = cache;
+    setFullPiSdkEnabled(true);
   });
   afterEach(async () => {
+    setFullPiWorkerForTest(undefined);
     if (mock) { mock.server.closeAllConnections(); await new Promise<void>(resolve => mock!.server.close(() => resolve())); mock = undefined; }
     if (oldCache === undefined) delete process.env.VECTRAIL_CACHE_DIR; else process.env.VECTRAIL_CACHE_DIR = oldCache;
     fs.rmSync(cache, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
@@ -188,7 +195,7 @@ describe('Embedded official Pi Core Agent through real OpenAI SSE and ProjectSto
       if (request.messages.at(-1)?.role === 'tool') return answer(res, 'OK');
       return tool(res, 'get_project', {});
     });
-    const outcome = await testCloudAiConnection({ baseUrl: mock.url, model: 'mock-model', apiKey: 'local-test-only' });
+    const outcome = await testCloudAiConnection({ baseUrl: mock.url, model: 'mock-model', apiKey: 'local-test-only' }, {providerId:'qa-full-diagnostic',model:'mock-model',revision:1});
     expect(outcome.ok, outcome.message).toBe(true);
     expect(names).toEqual(['get_project']);
     expect(count).toBe(2);

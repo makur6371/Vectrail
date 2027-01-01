@@ -1,3 +1,4 @@
+import {enableFullPiNativeQa,clearFullPiNativeQa} from './fullPiNativeQaFixture';
 import fs from 'node:fs';import path from 'node:path';import os from 'node:os';import http from 'node:http';
 import {it,expect} from 'vitest';
 import {ProjectStore} from '../src/main/state';
@@ -13,7 +14,7 @@ import {callMCPTool} from '../src/main/mcp/tools';
 
 const png='iVBORw0KGgoAAAANSUhEUgAAACAAAAAYCAIAAAAUMWhjAAAAJklEQVR4nGP8KqnLQEvARFPTRy0YtWDUglELRi0YtWDUglELqAYAEuYBa4e863oAAAAASUVORK5CYII=';
 it('actual native deadline preserves only verified append-only partial preview, invalid and user-cancelled changes are not recovered or committed',async()=>{
- const root=fs.mkdtempSync(path.join(os.tmpdir(),'vt-pip-safe-')),old=process.env.VECTRAIL_CACHE_DIR;process.env.VECTRAIL_CACHE_DIR=path.join(root,'cache');
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'vt-pip-safe-')),old=process.env.VECTRAIL_CACHE_DIR;process.env.VECTRAIL_CACHE_DIR=path.join(root,'cache');enableFullPiNativeQa();
  const workspace=new ProjectWorkspaceService(path.join(root,'projects')),ref=workspace.createProject({name:'Synthetic PiP safety fixture'}),store=new ProjectStore();store.openFromFile(ref.canonicalProjectPath);
  const fp=path.join(root,'fixture.png');fs.writeFileSync(fp,Buffer.from(png,'base64'));const [asset]=await store.importFiles([fp]);expect(asset.kind).toBe('image');
  store.mutate(p=>{const trackID=p.videoTracks[0].id;p.videoTracks.push({id:'brand-layer',kind:'video'});
@@ -68,5 +69,5 @@ it('actual native deadline preserves only verified append-only partial preview, 
   expect(again.state).toBe('review');expect(again.partial).toBe(true);expect(calls).toBe(10);wb.review(again.taskId!,'commit');
   expect(wb.getTaskStatuses(home.id,again.taskId!)[0]).toMatchObject({status:'committed-unsaved',partial:true});expect(fs.readFileSync(ref.canonicalProjectPath)).toEqual(saved);
   store.saveToFile();expect(wb.getTaskStatuses(home.id,again.taskId!)[0]).toMatchObject({status:'saved',partial:true});expect(wb.getHomeSession(home.id)?.notices?.some(n=>n.kind==='partial-saved')).toBe(true);expect(store.project.clips).toHaveLength(9);expect(calls).toBe(10);
- }finally{store.dispose();server.closeAllConnections();await new Promise<void>(r=>server.close(()=>r()));if(old===undefined)delete process.env.VECTRAIL_CACHE_DIR;else process.env.VECTRAIL_CACHE_DIR=old;fs.rmSync(root,{recursive:true,force:true});}
+ }finally{store.dispose();server.closeAllConnections();await new Promise<void>(r=>server.close(()=>r()));clearFullPiNativeQa();if(old===undefined)delete process.env.VECTRAIL_CACHE_DIR;else process.env.VECTRAIL_CACHE_DIR=old;fs.rmSync(root,{recursive:true,force:true});}
 },30000);

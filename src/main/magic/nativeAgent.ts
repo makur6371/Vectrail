@@ -1,7 +1,8 @@
 import {createDirectorCreativeTools} from './directorCreative';
 import type {DirectorQualityReview} from '../../shared/agentTypes';
 import {inspectOverlayLayout,inspectPreservedBaseline,type PreservationScope} from './overlayLayout';
-import {resolveFullPiWorker,fullPiInput,readFullPiBuiltinSkill,type FullPiSessionScope} from './fullPiSession';
+import {FULL_PI_REQUIRED,resolveFullPiWorker,fullPiInput,readFullPiBuiltinSkill,type FullPiSessionScope} from './fullPiSession';
+import {nativeRuntimeResourceDirectory} from './nodeBootstrap';
 import { providerConnection } from '../providerConnection';
 import { boundedWorkHistory } from './workContext';
 import { spawn } from 'node:child_process';
@@ -57,7 +58,7 @@ export interface NativeAgentTurn {
   onDelta?: (text: string) => void;
   onTool?: (event: { id: string; name: string; args: Record<string, unknown>; text?: string; status: 'running' | 'done' | 'error' }) => void;
 }
-export interface NativeAgentOutcome { qualityReview?:DirectorQualityReview; ok: boolean; summary: string; cancelled?: boolean; timedOut?:boolean; partialEligible?:boolean; interruption?:'model-stream-incomplete'|'model-output-limit' }
+export interface NativeAgentOutcome { qualityReview?:DirectorQualityReview; notStarted?:boolean; ok: boolean; summary: string; cancelled?: boolean; timedOut?:boolean; partialEligible?:boolean; interruption?:'model-stream-incomplete'|'model-output-limit' }
 
 /** Only completed, validated host tools can extend the budget, never tokens/heartbeat.
  * The maximum is absolute and the next request is never retried. */
@@ -69,14 +70,8 @@ export function createNativeBudget(input:Pick<NativeAgentTurn,'executionBudget'|
  arm();
  return {progress(){deadline=Math.min(start+b.maximumMs,Math.max(deadline,Date.now()+b.progressExtensionMs));arm();},close(){if(timer)clearTimeout(timer);},remaining};
 }
-function runtimeDir(): string {
-  const resourcePath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
-  const packaged = resourcePath ? path.join(resourcePath, 'native-agent') : '';
-  if (packaged && fs.existsSync(path.join(packaged, 'runtime.json'))) return packaged;
-  return path.resolve(__dirname, '../../../resources/native-agent');
-}
 export function nativeAgentRuntime(): { node: string; worker: string } | undefined {
-  const dir = runtimeDir();
+  const dir = nativeRuntimeResourceDirectory();
   try {
     const meta = JSON.parse(fs.readFileSync(path.join(dir, 'runtime.json'), 'utf8')) as { platform: string; arch: string; node: string; bundled?: boolean; coreVersion?: string; workerHash?: string; noticeHash?: string };
     const node = path.join(dir, process.platform === 'win32' ? 'node.exe' : 'node');
@@ -132,6 +127,13 @@ export interface NativeAgentScope extends Omit<NativeAgentTurn,'draft'|'allowedN
 }
 export async function runNativeAgentScope(input: NativeAgentScope): Promise<NativeAgentOutcome> {
   if(input.fullSession)return runFullPiScope(input,input.fullSession);
+  return {ok:false,notStarted:true,summary:FULL_PI_REQUIRED};
+}
+/** Temporary qualified-R15 historical test fixture only. No product path,
+ * renderer IPC, implicit environment switch, or automatic fallback calls it.
+ * Remove this fixture and old worker after Full native package qualification. */
+export async function runRetiredMinimalFixture(input:NativeAgentScope):Promise<NativeAgentOutcome>{
+  if(process.env.VITEST!=='true')throw Error('Retired lightweight fixture is not a product runtime');
   const runtime = nativeAgentRuntime();
   if (!runtime) return { ok: false, summary: 'The embedded Agent runtime is missing or built for a different platform. Reinstall the correct Vectrail package.' };
   const key = input.config.apiKey.trim();
@@ -277,8 +279,8 @@ export async function runNativeAgentScope(input: NativeAgentScope): Promise<Nati
  * caller releases its project lease. A missing experimental package is a
  * truthful unavailable error, not an automatic fallback or paid retry. */
 async function runFullPiScope(input:NativeAgentScope,scope:FullPiSessionScope):Promise<NativeAgentOutcome>{
- const original=nativeAgentRuntime(),runtime=original&&resolveFullPiWorker(original.node);
- if(!runtime)return {ok:false,summary:'Full Pi SDK runtime unavailable or failed integrity validation. The current task was not started. Select the verified minimal runtime or install a validated full SDK package.'};
+ const runtime=resolveFullPiWorker();
+ if(!runtime)return {ok:false,notStarted:true,summary:FULL_PI_REQUIRED+' 完整性或许可未通过；任务未启动。'};
  let connection:ReturnType<typeof providerConnection>,invocation:ReturnType<typeof fullPiInput>;
  const key=input.config.apiKey.trim();
  try{connection=providerConnection(input.config.baseUrl,input.config.protocol,input.config.authKind);invocation=fullPiInput(scope,input.config);

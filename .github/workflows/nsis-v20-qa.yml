@@ -159,7 +159,7 @@ jobs:
           if($LASTEXITCODE -ne 0){throw 'Actual official Full Pi host integrations failed'}
           $p=Get-Content -Raw -LiteralPath (Join-Path $targetPlan 'candidate-evidence.json')|ConvertFrom-Json
           $r=Get-Content -Raw -LiteralPath 'qa-cache/full-pi-platform-report.json'|ConvertFrom-Json
-          if(-not $r.ok -or -not $r.hostIntegrations -or -not $r.deep -or $r.actualPlatform -ne 'win32' -or $r.arch -ne 'x64' -or $r.productionPolicy -ne 'candidate-unapproved' -or $r.planHash -ne $p.planSha256 -or $p.allowOfficialLocal -or $p.allowBundledDistribution -or $r.stdout -notmatch 'ACTUAL_FULL_AND_MINIMAL_HOST_INTEGRATIONS_PASS'){throw 'Exact deep/host/policy/target evidence mismatch'}
+          if(-not $r.ok -or -not $r.hostIntegrations -or -not $r.deep -or $r.actualPlatform -ne 'win32' -or $r.arch -ne 'x64' -or $r.productionPolicy -ne 'candidate-unapproved' -or $r.planHash -ne $p.planSha256 -or $p.allowOfficialLocal -or $p.allowBundledDistribution -or ($r.stdout -notmatch 'ACTUAL_FULL_ONLY_HOST_INTEGRATIONS_PASS' -or $r.stdout -notmatch 'ACTUAL_FULL_MIGRATED_REGRESSIONS_PASS')){throw 'Exact deep/host/policy/target evidence mismatch'}
       - name: Independent post-package source security diagnostic (all assertions retained)
         if: always() && env.VECTRAIL_FINAL_MATRIX == '1' && steps.build.outcome == 'success'
         env:

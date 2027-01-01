@@ -1,4 +1,5 @@
-import {configuredFullPiScope,readFullPiBuiltinSkill} from '../fullPiSession';
+import {homeEnvironmentIntent} from '../../../shared/homeEnvironmentActions';
+import {configuredFullPiScope,readFullPiBuiltinSkill,requireFullPiRuntime} from '../fullPiSession';
 import {getFullPiSdkEnabled} from '../../settings';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -190,6 +191,13 @@ export class SupervisorWorkbench{
     const tmp=this.homeFile+'.'+randomUUID()+'.tmp';let fd:number|undefined,owned=false;
     try{fd=fs.openSync(tmp,'wx',0o600);owned=true;fs.writeFileSync(fd,text);fs.fsyncSync(fd);fs.closeSync(fd);fd=undefined;fs.renameSync(tmp,this.homeFile);}
     finally{if(fd!==undefined)fs.closeSync(fd);if(owned)try{fs.unlinkSync(tmp);}catch{/* absent */}}
+  }
+  /** Main-owned local environment result. No model or tool can call this. */
+  recordLocalEnvironmentMessage(homeId:string,prompt:string,summary:string):boolean{
+    const home=this.homes.get(homeId);
+    if(!home||this.homes.keys().next().value!==homeId||this.operation||!homeEnvironmentIntent(prompt)||typeof summary!=='string'||summary.length>4000)return false;
+    const prior=home.messages.slice();home.messages.push({role:'user',content:prompt},{role:'assistant',content:summary});
+    try{this.persistHomes();return true;}catch{home.messages=prior;return false;}
   }
   createHomeSession(modelSelection:string):HomeSession{
     if(this.operation)throw Error('Workbench busy');
@@ -405,6 +413,7 @@ export class SupervisorWorkbench{
     return {ok:false,homeSessionId:homeId,workspaceId:available?receipt.workspaceId:undefined,creativeIntake:receipt,importedAssetIds:receipt.assetIds,summary,state:'cancelled'};
   }
   async run(input:WorkbenchInput):Promise<WorkbenchResult>{
+    requireFullPiRuntime();
     if(input.autoProposal&&(input.allowCreate||input.allowBrief||input.allowHandoff||input.allowReferenceImport||input.approvedProposal||input.selectedWorkspaceId||input.expectedRevision))throw Error('Auto planning cannot have write scope');
     if(this.operation||!this.host.isIdle()||this.manager.hasWorkspaceLock())throw Error('Workbench or editor busy; finish current work.');
     const home=this.homes.get(input.sessionId);if(!home||!bounded(input.prompt,8000))throw Error('Home session or prompt missing.');
