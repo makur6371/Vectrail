@@ -1144,7 +1144,7 @@ export const App: React.FC = () => {
   const selectedClip = snap.project.clips.find((c) => c.id === selectedIds[0]);
   const displayProject = specialist.preview ?? agentDraftProject ?? magicPreviewProj ?? snap.project;
   const presenceVisible=workspaceMode==='agent'&&!agentSidebarCollapsed&&!timelineCollapsed;
-  const validDraftCursor=presenceVisible&&draftCursor?.sessionId===activeAgentSession?.id&&draftCursor.operationId===activeAgentSession?.activeRunId&&cursorMatchesProject(draftCursor,displayProject)?draftCursor:undefined;
+  const validDraftCursor=presenceVisible&&draftCursor&&activeAgentSession&&draftCursor.sessionId===activeAgentSession.id&&draftCursor.operationId===activeAgentSession.activeRunId&&cursorMatchesProject(draftCursor,displayProject)?draftCursor:undefined;
   const toolCursors=presenceVisible?Object.values(Object.fromEntries(specialist.marks.filter(m=>m.scope===(specialist.preview?'draft':'live')&&m.workspaceId===displayProject.workspace?.id&&m.change.kind!=='removed').map(m=>[m.role,{name:({subtitle:'字幕',audio:'音频',motion:'动效',material:'素材'} as const)[m.role],actorRole:m.role,activity:editorToolLabel(m.tool),toolName:m.tool,updatedAt:m.updatedAt??0,workspaceId:m.workspaceId,operationId:m.key,scope:m.scope,phase:'done' as const,targetKind:'clip' as const,clipID:m.change.clipId,trackID:m.change.trackId,time:m.change.start,clipDuration:m.change.end-m.change.start}]))).filter(c=>cursorMatchesProject(c,displayProject)):[];
   const visibleCursor=presenceVisible?(specialist.preview?undefined:validDraftCursor):undefined;
 

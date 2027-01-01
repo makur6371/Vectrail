@@ -135,7 +135,19 @@ async function startApp(label,project){
  ws.onmessage=e=>{const msg=JSON.parse(e.data),h=pending.get(msg.id);if(h){pending.delete(msg.id);msg.error?h.j(Error(JSON.stringify(msg.error))):h.r(msg.result)}};
  send=(method,params={})=>new Promise((r,j)=>{const id=++serial;pending.set(id,{r,j});ws.send(JSON.stringify({id,method,params}));setTimeout(()=>{if(pending.delete(id))j(Error('CDP timeout '+method))},30000).unref()});
  ev=async expression=>{const x=await send('Runtime.evaluate',{expression,awaitPromise:true,returnByValue:true});if(x.exceptionDetails)throw Error(x.exceptionDetails.exception?.description||x.exceptionDetails.text);return x.result.value};
- await until(()=>ev('!!window.vectrail&&!!document.querySelector("[data-testid=vectrail-app]")'),'app');
+ try{await until(()=>ev('!!window.vectrail&&!!document.querySelector("[data-testid=vectrail-app]")'),'app');}
+ catch(e){const diagnostics=await ev('({bridge:!!window.vectrail,readyState:document.readyState,rootChildren:document.querySelector("#root")?.children.length,app:!!document.querySelector("[data-testid=vectrail-app]"),agent:!!document.querySelector("[data-testid=agent-workspace]")})').catch(()=>null);console.error('Source native renderer mount failed:',JSON.stringify(diagnostics),'stderr tail:',tail);throw e;}
+ // First pristine launch must mount the ordinary editing surface with no
+ // director session or cursor. Switch with the real button before preference reload.
+ if(label==='electron-first'){
+   assert.deepEqual(await ev('window.vectrail.agentListSessions(true)'),[],'Fresh profile must have no pre-existing native session');
+   await until(()=>ev('!!document.querySelector("[data-testid=agent-workspace]")&&!!document.querySelector("[data-testid=btn-mode-home]")'),'fresh real editor without agent/session/cursor');
+   assert.equal(homeRequests+projectRequests,0,'Mount cannot request a model');
+   await ev('document.querySelector("[data-testid=btn-mode-home]").click();true');
+   await until(()=>ev('!!document.querySelector("[data-testid=workspace-home]")&&!!document.querySelector("[data-testid=home-workbench]")'),'actual return to Little V from untouched editor');
+   assert.equal(homeRequests+projectRequests,0,'Switching surface cannot request a model');
+   console.log('PASS native fresh empty director mounted, actual return to Little V, zero model calls');
+ }
  await send('Emulation.setDeviceMetricsOverride',{width:1440,height:900,deviceScaleFactor:1,mobile:false});
  await ev("window.vectrail.patchUiPreferences({'vectrail.locale.v1':'zh','vectrail.workspaceMode.v1':'home'})");await send('Page.reload');await until(()=>ev('!!document.querySelector("[data-testid=home-workbench]")'),'home');
 }
