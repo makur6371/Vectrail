@@ -1,7 +1,7 @@
 /** Test-only hosted source process. No production policy map or packaged app changes. */
 const fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict');
 const crypto=require('node:crypto'),zlib=require('node:zlib'),Module=require('node:module');
-const BASE='a83e3891bd27324132d0bc30523abfe690d2dff31616388182f8893e4e22b425';
+const BASE='254cda47c2bb1bebd989e7ade23c13ae8d0fd109b850fea2780a9e314d807325';
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');const norm=p=>process.platform==='win32'?path.resolve(p).toLowerCase():path.resolve(p);
 function beneath(a,b){const r=path.relative(a,b);assert(r&&r!=='..'&&!r.startsWith('..'+path.sep)&&!path.isAbsolute(r),'QA path escaped owned root');}
 function dir(p){assert(path.isAbsolute(p));assert(fs.lstatSync(p).isDirectory()&&!fs.lstatSync(p).isSymbolicLink());assert.equal(norm(fs.realpathSync(p)),norm(p));return p;}

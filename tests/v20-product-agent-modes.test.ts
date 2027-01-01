@@ -3,7 +3,7 @@ import {productAgentReadiness,recommendProductAgentMode} from '../src/shared/age
 import type {FullPiRuntimeStatus} from '../src/shared/fullPiRuntimeTypes';
 import type {AgentProviderStatus} from '../src/shared/agentTypes';
 import type {ProviderDirectory} from '../src/shared/providerProfiles';
-const runtime:FullPiRuntimeStatus={selected:'minimal',platform:'win32',arch:'x64',sdkVersion:'1.12.0',phase:'idle',busy:false,platformVerified:true,downloadAllowed:true,activationAllowed:true,reason:'',message:'',downloadBytes:29967069,installedBytes:125062178,minimumFreeBytes:615501416,done:0,total:0,candidateAvailable:false,canDownload:true,canInstallOffline:true,canActivate:false,canRollback:false,canDeactivate:false,canCancel:false,canRemoveCandidate:false};
+const runtime:FullPiRuntimeStatus={selected:'minimal',platform:'win32',arch:'x64',sdkVersion:'1.12.0',phase:'idle',busy:false,platformVerified:true,downloadAllowed:true,activationAllowed:true,reason:'',message:'',downloadBytes:29967069,installedBytes:125069923,minimumFreeBytes:615501416,done:0,total:0,candidateAvailable:false,canDownload:true,canInstallOffline:true,canActivate:false,canRollback:false,canDeactivate:false,canCancel:false,canRemoveCandidate:false};
 const profile={id:'saved',name:'Saved',baseUrl:'https://example.test/v1',protocol:'openai-chat',models:['model'],credentialRef:'saved-reference',authKind:'api-key',source:'manual',enabled:true,verification:'untested',revision:1,credentialStatus:'configured'} as const;
 const directory:ProviderDirectory={profiles:[{...profile,models:['model']}],selected:{providerId:'saved',model:'model'},secureStorageAvailable:true};
 const full={...runtime,selected:'full-sdk',activeVersion:'1.12.0',phase:'active'} as const;

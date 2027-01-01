@@ -10,7 +10,7 @@ import {pathToFileURL} from 'node:url';
 import assert from 'node:assert/strict';
 import {createCurlTransport} from './qa-full-pi-curl-transport.mjs';
 const sha=(b,alg='sha256',encoding='hex')=>createHash(alg).update(b).digest(encoding);
-const PLAN_SHA='a83e3891bd27324132d0bc30523abfe690d2dff31616388182f8893e4e22b425';
+const PLAN_SHA='254cda47c2bb1bebd989e7ade23c13ae8d0fd109b850fea2780a9e314d807325';
 const LOCK_SHA='c1d689504c7e95093c9500c8f4c8aa56a618105fd0ec966bf48179db3b67364a';
 const WIN_NODE_SHA='3331e1ffe19874215472217c5e94f5a0c6d8e18c4ac7111d3937aa0ad5e9b4a5';
 const DOWNLOAD_BYTES=29967069, FILE_CAP=32*1024*1024, STAGE_MS=600000;

@@ -9,7 +9,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {spawn} from 'node:child_process';
 import {Readable,Transform} from 'node:stream';
 import {pipeline} from 'node:stream/promises';
-import type {FullPiNpmDiagnostic} from '../../shared/fullPiRuntimeTypes';
+import type {FullPiNpmDiagnostic,FullPiInventoryDiagnostic} from '../../shared/fullPiRuntimeTypes';
 export type RuntimeFile={path:string;sha256:string;size:number};
 export type RuntimeExpected={sdkVersion:string;platform:NodeJS.Platform;arch:string;lockSha256:string;files:ReadonlyArray<RuntimeFile>};
 export type TrustedLocalInstallPlan={expected:RuntimeExpected;packageJson:Buffer;lockfile:Buffer;worker:Buffer;notices:Buffer};
@@ -18,7 +18,7 @@ export type TrustedPackageManager={node:string;npmCli:string;verifyTrustedToolch
 export type LocalInstallApproval={operation:'download-and-local-install';sdkVersion:string;registry:'registry.npmjs.org';tarballs:number;installedBytes:number;offline:boolean;lockSha256:string};
 export type LocalRuntimeReceipt={id:string;manifestSha256:string;lockSha256:string;sdkVersion:string;platform:NodeJS.Platform;arch:string;origin:'official-user-approved-local';validatedAt:string};
 type LocalPointer={current:LocalRuntimeReceipt|null;previous:LocalRuntimeReceipt|null};
-type InstallInput={root:string;plan:TrustedLocalInstallPlan;manager:TrustedPackageManager;offline:boolean;approve:(a:Readonly<LocalInstallApproval>)=>Promise<boolean>;signal:AbortSignal;isCurrent:()=>boolean;fetchTarball:(t:Readonly<OfficialTarball>,target:string,signal:AbortSignal)=>Promise<void>;selfTest:(runtime:string,signal:AbortSignal)=>Promise<boolean>;progress?:(p:{phase:'downloading'|'offline-install'|'verifying'|'self-test';done:number;total:number})=>void;npmDiagnostic?:(d:FullPiNpmDiagnostic)=>void;};
+type InstallInput={root:string;plan:TrustedLocalInstallPlan;manager:TrustedPackageManager;offline:boolean;approve:(a:Readonly<LocalInstallApproval>)=>Promise<boolean>;signal:AbortSignal;isCurrent:()=>boolean;fetchTarball:(t:Readonly<OfficialTarball>,target:string,signal:AbortSignal)=>Promise<void>;selfTest:(runtime:string,signal:AbortSignal)=>Promise<boolean>;progress?:(p:{phase:'downloading'|'offline-install'|'verifying'|'self-test';done:number;total:number})=>void;npmDiagnostic?:(d:FullPiNpmDiagnostic)=>void;inventoryDiagnostic?:(d:FullPiInventoryDiagnostic)=>void;};
 const sha=(b:Buffer)=>createHash('sha256').update(b).digest('hex');const safePath=(x:string)=>typeof x==='string'&&x.length<=500&&!x.startsWith('/')&&!x.includes('\\')&&!x.split('/').some(p=>!p||p==='.'||p==='..');
 const norm=(p:string)=>process.platform==='win32'?path.resolve(p).toLowerCase():path.resolve(p);
 function rootPath(root:string){const r=fs.realpathSync(root);if(norm(r)!==norm(root)||!fs.lstatSync(root).isDirectory()||fs.lstatSync(root).isSymbolicLink())throw Error('Local runtime root must be a real app-owned directory.');return r;}
@@ -26,11 +26,31 @@ function readFile(p:string,max=350*1024*1024){const s=fs.lstatSync(p);if(!s.isFi
 function hashManifest(e:RuntimeExpected){return sha(Buffer.from(JSON.stringify({...e,files:[...e.files].sort((a,b)=>a.path<b.path?-1:a.path>b.path?1:0)})));}
 function receiptId(s:string){return /^[A-Za-z0-9_-]{10,150}$/.test(s);}
 function versionPath(root:string,id:string){if(!receiptId(id))throw Error('Invalid runtime receipt id');return path.join(rootPath(path.join(rootPath(root),'versions')),id);}
-export function validateRuntimeInventory(runtime:string,expected:RuntimeExpected){
- if(expected.platform!==process.platform||expected.arch!==process.arch||expected.sdkVersion!=='1.12.0'||expected.files.length>22000||!/^([a-f0-9]{64})$/.test(expected.lockSha256))return false;
- const entries=new Map<string,RuntimeFile>();for(const f of expected.files){if(!safePath(f.path)||entries.has(f.path)||!/^([a-f0-9]{64})$/.test(f.sha256)||!Number.isSafeInteger(f.size)||f.size<0)return false;entries.set(f.path,f);}
- for(const name of ['package.json','package-lock.json','full-session-worker.mjs','THIRD_PARTY_NOTICES.txt'])if(!entries.has(name))return false;
- try{const r=rootPath(runtime);let count=0,total=0;const walk=(dir:string)=>{for(const name of fs.readdirSync(dir)){const p=path.join(dir,name),rel=path.relative(r,p).split(path.sep).join('/');if(rel==='runtime.json')continue;const st=fs.lstatSync(p);if(st.isSymbolicLink())throw Error('link');if(st.isDirectory()){walk(p);continue;}const f=entries.get(rel);if(!f||!st.isFile()||++count>entries.size||st.size!==f.size||(total+=st.size)>350*1024*1024||sha(readFile(p))!==f.sha256)throw Error('mismatch');}};walk(r);return count===entries.size&&sha(readFile(path.join(r,'package-lock.json')))===expected.lockSha256;}catch{return false;}
+export function validateRuntimeInventory(runtime:string,expected:RuntimeExpected,diagnostic?:(d:FullPiInventoryDiagnostic)=>void){
+ // Diagnostic reporting is advisory and cannot turn any failed verification
+ // into success. Never include the actual filesystem name of an unexpected
+ // entry, raw errors, absolute paths or file contents.
+ const entries=new Map<string,RuntimeFile>();
+ const fail=(code:FullPiInventoryDiagnostic['code'],relative?:string,extra:Partial<FullPiInventoryDiagnostic>={}):false=>{
+  const pinned=relative===undefined?undefined:entries.get(relative);
+  const expectedPath=pinned&&/^[A-Za-z0-9@._+/-]{1,500}$/.test(pinned.path)?pinned.path:undefined;
+  try{diagnostic?.({code,...(relative!==undefined?{pathIdentity:sha(Buffer.from(relative))}:{}),...(expectedPath?{expectedPath}:{}),...(pinned?{expectedBytes:pinned.size,expectedSha256:pinned.sha256}:{}),...extra});}catch{/* No callback can change validation. */}return false;
+ };
+ if(!expected||expected.platform!==process.platform||expected.arch!==process.arch||expected.sdkVersion!=='1.12.0'||!Array.isArray(expected.files)||expected.files.length>22000||!/^([a-f0-9]{64})$/.test(expected.lockSha256))return fail('invalid-target');
+ for(const f of expected.files){if(!f||!safePath(f.path)||entries.has(f.path)||!/^([a-f0-9]{64})$/.test(f.sha256)||!Number.isSafeInteger(f.size)||f.size<0)return fail('invalid-inventory');entries.set(f.path,f);}
+ for(const name of ['package.json','package-lock.json','full-session-worker.mjs','THIRD_PARTY_NOTICES.txt'])if(!entries.has(name))return fail('missing-required',name);
+ let r:string;try{r=rootPath(runtime);}catch{return fail('root-invalid');}
+ let count=0,total=0,current:string|undefined;const seen=new Set<string>();
+ const walk=(dir:string):boolean=>{for(const name of fs.readdirSync(dir)){const p=path.join(dir,name),rel=path.relative(r,p).split(path.sep).join('/');if(rel==='runtime.json')continue;current=rel;const st=fs.lstatSync(p);
+  if(st.isSymbolicLink())return fail('link',rel,{actualType:'link'});if(st.isDirectory()){if(!walk(p))return false;continue;}
+  const f=entries.get(rel);if(!f)return fail('unexpected-file',rel,{actualType:st.isFile()?'file':'other',actualBytes:st.size});
+  if(!st.isFile())return fail('not-regular',rel,{actualType:'other'});if(++count>entries.size)return fail('count-limit',rel);
+  if(st.size!==f.size)return fail('size-mismatch',rel,{actualType:'file',actualBytes:st.size});if((total+=st.size)>350*1024*1024)return fail('byte-limit',rel);
+  const actualSha256=sha(readFile(p));if(actualSha256!==f.sha256)return fail('hash-mismatch',rel,{actualType:'file',actualBytes:st.size,actualSha256});seen.add(rel);
+ }return true;};
+ try{if(!walk(r))return false;if(count!==entries.size)return fail('missing-file',[...entries.keys()].find(k=>!seen.has(k)));
+  current='package-lock.json';const actualSha256=sha(readFile(path.join(r,current)));return actualSha256===expected.lockSha256||fail('lock-mismatch',current,{actualSha256});
+ }catch{return fail('read-error',current);}
 }
 function parsePinnedLock(plan:TrustedLocalInstallPlan):OfficialTarball[]{
  if(sha(plan.lockfile)!==plan.expected.lockSha256)throw Error('Official dependency lock changed');const lock=JSON.parse(plan.lockfile.toString('utf8'));if(lock.lockfileVersion!==3||lock.packages?.['node_modules/@earendil-works/pi-coding-agent']?.version!==plan.expected.sdkVersion)throw Error('Not the trusted full SDK lock');const m=new Map<string,string>();
@@ -122,9 +142,9 @@ export async function prepareOfficialLocalRuntime(input:InstallInput):Promise<Lo
   const env=npmEnv(home,cache,input.manager),overallDeadline=performance.now()+(process.platform==='win32'?900000:600000);input.progress?.({phase:'offline-install',done:0,total:files.length});
   for(let i=0;i<files.length;i+=8){guard(input);await npmRun(input.manager,['cache','add',...files.slice(i,i+8)],runtime,env,input.signal,{stage:'cache-add',batch:Math.floor(i/8)+1,batches:Math.ceil(files.length/8)},overallDeadline,input.npmDiagnostic);input.progress?.({phase:'offline-install',done:Math.min(i+8,files.length),total:files.length});}
   await npmRun(input.manager,['ci','--omit=dev'],runtime,env,input.signal,{stage:'ci'},overallDeadline,input.npmDiagnostic);guard(input);for(const x of excluded)rmScoped(runtime,x);
-  input.progress?.({phase:'verifying',done:0,total:e.files.length});if(!validateRuntimeInventory(runtime,e))throw Error('Installed runtime does not match the app-pinned inventory');guard(input);
+  input.progress?.({phase:'verifying',done:0,total:e.files.length});if(!validateRuntimeInventory(runtime,e,d=>input.inventoryDiagnostic?.({...d,stage:'before-self-test'})))throw Error('Installed runtime does not match the app-pinned inventory');guard(input);
   input.progress?.({phase:'self-test',done:0,total:1});if(!await input.selfTest(runtime,input.signal))throw Error('Full SDK local synthetic handshake failed');guard(input);
-  if(!validateRuntimeInventory(runtime,e))throw Error('Runtime altered during synthetic handshake');
+  if(!validateRuntimeInventory(runtime,e,d=>input.inventoryDiagnostic?.({...d,stage:'after-self-test'})))throw Error('Runtime altered during synthetic handshake');
   const receipt:LocalRuntimeReceipt={id:'pi-'+e.sdkVersion.replaceAll('.','_')+'-'+randomUUID(),manifestSha256:hashManifest(e),lockSha256:e.lockSha256,sdkVersion:e.sdkVersion,platform:e.platform,arch:e.arch,origin:'official-user-approved-local',validatedAt:new Date().toISOString()};
   const destination=versionPath(root,receipt.id);fs.mkdirSync(destination);try{fs.renameSync(runtime,path.join(destination,'runtime'));atomicJson(path.join(destination,'receipt.json'),receipt);}catch(e){fs.rmSync(destination,{recursive:true,force:true});throw e;}
   // No runtime.json activation sentinel yet, no active pointer modification.

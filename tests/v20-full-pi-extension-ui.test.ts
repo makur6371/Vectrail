@@ -3,7 +3,7 @@ import { PLUGIN_MARKETPLACE_CATALOG, filterMarketplacePlugins } from '../src/sha
 import { fullPiRuntimeLabel } from '../src/renderer/components/FullPiRuntimeSettings';
 import type { FullPiRuntimeStatus } from '../src/shared/fullPiRuntimeTypes';
 
-const base:FullPiRuntimeStatus={selected:'minimal',platform:'linux',arch:'x64',sdkVersion:'1.12.0',phase:'idle',busy:false,platformVerified:false,downloadAllowed:false,activationAllowed:false,reason:'gate not approved',message:'',downloadBytes:29967069,installedBytes:125062178,minimumFreeBytes:615501416,done:0,total:0,candidateAvailable:false,canDownload:false,canInstallOffline:false,canActivate:false,canRollback:false,canDeactivate:false,canCancel:false,canRemoveCandidate:false};
+const base:FullPiRuntimeStatus={selected:'minimal',platform:'linux',arch:'x64',sdkVersion:'1.12.0',phase:'idle',busy:false,platformVerified:false,downloadAllowed:false,activationAllowed:false,reason:'gate not approved',message:'',downloadBytes:29967069,installedBytes:125069923,minimumFreeBytes:615501416,done:0,total:0,candidateAvailable:false,canDownload:false,canInstallOffline:false,canActivate:false,canRollback:false,canDeactivate:false,canCancel:false,canRemoveCandidate:false};
 describe('managed runtime marketplace semantics',()=>{
  it('searchable independently from seven ordinary registered plugins, without generic enable semantics',()=>{
    const found=filterMarketplacePlugins(PLUGIN_MARKETPLACE_CATALOG,'workflow','Pi SDK').find(p=>p.id==='full-pi-runtime');

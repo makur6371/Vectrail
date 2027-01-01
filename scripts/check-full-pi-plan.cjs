@@ -2,16 +2,19 @@
 // afterPack operates solely on the disposable package output; source plan is
 // the audited baseline. Final artifact verification is read-only.
 const fs=require('node:fs'),path=require('node:path'),{createHash}=require('node:crypto'),{gunzipSync,gzipSync}=require('node:zlib'),{spawnSync}=require('node:child_process');
-const BASE='a83e3891bd27324132d0bc30523abfe690d2dff31616388182f8893e4e22b425',LOCK='c1d689504c7e95093c9500c8f4c8aa56a618105fd0ec966bf48179db3b67364a';
+const BASE='254cda47c2bb1bebd989e7ade23c13ae8d0fd109b850fea2780a9e314d807325',LOCK='c1d689504c7e95093c9500c8f4c8aa56a618105fd0ec966bf48179db3b67364a';
 const sha=b=>createHash('sha256').update(b).digest('hex'),assert=(x,m)=>{if(!x)throw Error(m)};
 function read(file,max=8*1024*1024){const s=fs.lstatSync(file);assert(s.isFile()&&!s.isSymbolicLink()&&s.size<=max,'Invalid bounded ordinary resource');return fs.readFileSync(file);}
 function assertAbsent(p){try{fs.lstatSync(p);throw Error('Default package unexpectedly bundles a full SDK runtime');}catch(e){if(e.code!=='ENOENT')throw e;}}
 function exactDir(dir,names){const s=fs.lstatSync(dir);assert(s.isDirectory()&&!s.isSymbolicLink(),'Invalid optional runtime resource directory');assert(JSON.stringify(fs.readdirSync(dir).sort())===JSON.stringify([...names].sort()),'Unexpected or missing optional runtime plan resource');}
+// Guard the same first-party worker bytes against both the resource pin and
+// the installed runtime inventory row, before any native package or SDK install.
+function assertOwnedWorkerInventory(meta,expected,worker){const rows=expected.files.filter(f=>f.path==='full-session-worker.mjs');assert(rows.length===1&&rows[0].size===worker.length&&rows[0].sha256===sha(worker)&&meta.files['full-session-worker.mjs']===rows[0].sha256&&meta.installedBytes===expected.files.reduce((n,f)=>n+f.size,0),'Owned Full Pi worker inventory mismatch');}
 function deriveFullPiCandidate(baseDir,node,platform=process.platform,arch=process.arch){
  const target=platform+'/'+arch;assert(['win32/x64','linux/x64','darwin/x64','darwin/arm64'].includes(target)&&platform===process.platform&&arch===process.arch,'Actual matching native target required');
  const raw=read(path.join(baseDir,'plan.json'),65536);assert(sha(raw)===BASE,'Audited source full Pi plan changed');const meta=JSON.parse(raw);assert(meta.releasePolicy==='candidate-unapproved'&&meta.sdkVersion==='1.12.0'&&meta.nodeVersion==='24.15.0','Invalid audited baseline plan');
  const names=Object.keys(meta.files);exactDir(baseDir,['plan.json',...names]);const files=new Map();for(const n of names){assert(/^[A-Za-z0-9_.-]{1,150}$/.test(n),'Invalid plan file name');const b=read(path.join(baseDir,n));assert(sha(b)===meta.files[n],'Audited source plan resource mismatch');files.set(n,b);}
- assert(sha(files.get('package-lock.json'))===LOCK,'Full Pi SDK lock mismatch');const expected=JSON.parse(gunzipSync(files.get('runtime-expected.json.gz'),{maxOutputLength:8*1024*1024}));assert(expected.lockSha256===LOCK&&expected.files.length===16239&&expected.files.reduce((s,x)=>s+x.size,0)===125062178,'Audited inventory mismatch');
+ assert(sha(files.get('package-lock.json'))===LOCK,'Full Pi SDK lock mismatch');const expected=JSON.parse(gunzipSync(files.get('runtime-expected.json.gz'),{maxOutputLength:8*1024*1024}));assert(expected.lockSha256===LOCK&&expected.files.length===16239&&expected.files.reduce((s,x)=>s+x.size,0)===125069923,'Audited inventory mismatch');assertOwnedWorkerInventory(meta,expected,files.get('full-session-worker.mjs'));
  assert(path.isAbsolute(node),'Actual bundled Node absolute path required');const native=path.dirname(node);assert(fs.lstatSync(native).isDirectory()&&!fs.lstatSync(native).isSymbolicLink(),'Actual native runtime directory must not be linked');const nm=JSON.parse(read(path.join(native,'runtime.json'),65536));assert(nm.platform===platform&&nm.arch===arch&&nm.node===meta.nodeVersion&&nm.bundled===true&&nm.coreVersion==='1.12.0','Native bundled Node manifest mismatch');
  for(const [name,h] of [['worker.mjs',nm.workerHash],['THIRD_PARTY_NOTICES.txt',nm.noticeHash]])assert(sha(read(path.join(native,name)))===h,'Native Agent resource checksum mismatch');read(path.join(native,'NODE-LICENSE'),1024*1024);
  const nodeHash=sha(read(node,250*1024*1024)),out=spawnSync(node,['-p','JSON.stringify({platform:process.platform,arch:process.arch,version:process.versions.node})'],{encoding:'utf8',timeout:10000,maxBuffer:65536,windowsHide:true,env:{PATH:native,...(platform==='win32'&&process.env.SystemRoot?{SystemRoot:process.env.SystemRoot}:{})}});
@@ -57,4 +60,4 @@ function preparePackagedFullPiPlan(resources,sourceRoot=path.resolve(__dirname,'
  for(const n of ['runtime-expected.json.gz','plan.json']){const dst=path.join(dir,n),tmp=dst+'.target-plan.tmp';fs.writeFileSync(tmp,candidate.files.get(n),{flag:'wx'});fs.renameSync(tmp,dst);}
  return verifyPackagedFullPiPlan(resources,sourceRoot);
 }
-module.exports={deriveFullPiCandidate,sourceContentSha256,verifyCandidateDirectory,checkCompiledApproval,verifyPackagedFullPiPlan,preparePackagedFullPiPlan};
+module.exports={assertOwnedWorkerInventory,deriveFullPiCandidate,sourceContentSha256,verifyCandidateDirectory,checkCompiledApproval,verifyPackagedFullPiPlan,preparePackagedFullPiPlan};
