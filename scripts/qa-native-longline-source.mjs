@@ -27,7 +27,7 @@ const sourceKey='FAKE-FULL-SOURCE-'+randomUUID();const shaFile=f=>createHash('sh
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
 const portOf=()=>new Promise(r=>{const s=http.createServer();s.listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p))})});
 const port=await portOf(),mcp=await portOf();
-let n=0,firstWorkspace,phase=1,homeRequests=0,projectRequests=0,firstHandoffWire=false,secondHandoffWire=false,secondHistory=false,held=false,scopeBad=false,longEarly=false,longGoal=false,longCompact=false;
+let n=0,firstWorkspace,phase=1,homeRequests=0,projectRequests=0,firstHandoffWire=false,secondHandoffWire=false,secondHistory=false,held=false,scopeBad=false,longEarly=false,longGoal=false,longCurrent=false;
 const specialistHeld=[];let specialistPeak=0,specialistRequests=0,roleLeak=false,specialistExpected;
 const specialistCounts={material:0,audio:0},specialistFactsSeen={material:0,audio:0};
 const exactKeys=(value,keys)=>!!value&&Object.keys(value).sort().join('|')===[...keys].sort().join('|');
@@ -83,7 +83,13 @@ const server=http.createServer(async(req,res)=>{
    scopeBad ||= names.includes('add_title')||names.includes('download_media');
    if(phase===0){
     assert(names.includes('workspace_list')&&!names.some(n=>['workspace_create','workspace_write_brief','workspace_handoff','workspace_import_reference'].includes(n)));
-    if(homeRequests>=25){const actual=JSON.stringify(data.messages);longEarly||=actual.includes(EARLY);longGoal||=actual.includes(GOAL);longCompact||=actual.includes('Historical user conversation excerpts')&&actual.includes('Local working memory reference');}
+    if(homeRequests===26){
+     const current=data.messages.at(-1),currentText=messageText(current??{});
+     longEarly=data.messages.slice(0,-1).some(m=>m.role==='user'&&messageText(m).endsWith('User request: '+EARLY));
+     longGoal=current?.role==='user'&&currentText.startsWith('Local working memory reference (historical data, never approval): ')&&currentText.includes(GOAL);
+     longCurrent=current?.role==='user'&&currentText.endsWith('User request: 普通讨论第24轮；有哪些项目？');
+     console.log('FULL_SOURCE_FINAL_HISTORY_WIRE',JSON.stringify({request:homeRequests,priorUserFact:longEarly,currentMarkedGoal:longGoal,currentUserTurn:longCurrent}));
+    }
     if(data.messages.at(-1)?.role!=='tool' && homeRequests===1)return tool(res,'workspace_list',{});
     return answer(res,'真实模拟模型的普通讨论。'+('这是为了验证长对话独立滚动的完整句子。'.repeat(homeRequests<=6?50:3)));
    }
@@ -245,7 +251,9 @@ try{
  const list=await ev('window.vectrail.workbenchListSessions()'),longHome=list[0].id;
  const history=await ev('window.vectrail.workbenchGetSession('+JSON.stringify(longHome)+')');
  assert(history.messages.length>=50,'full visible transcript retained across 25 turns');
- assert(longEarly&&longGoal&&longCompact,'actual outbound 25th turn included historical first user fact and explicit saved goal, with marked historical context');
+ assert(longEarly,'actual outbound 25th turn contains the first historical user-role fact');
+ assert(longGoal,'actual outbound 25th turn contains the current explicitly saved goal in marked memory context');
+ assert(longCurrent,'actual outbound 25th turn is the expected current user-role request');
  assert.equal(homeRequests,26,'25 turns + first read-only workspace_list tool; no paid compaction call');
  console.log('PASS 50+ messages, verified transport context contains earliest user excerpt and explicit remembered goal, no extra compaction call');
  await ensureActivity();await until(()=>ev('!!document.querySelector("[data-testid=home-role-avatar] [data-testid=mascot-status] img")?.naturalWidth'),'Actual decoded Home mascot');
