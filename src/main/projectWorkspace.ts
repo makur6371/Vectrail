@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { createEmptyProject, projectDuration } from '../shared/project';
-import type { Project } from '../shared/types';
+import type { Project,MediaAsset } from '../shared/types';
 import type { RecentProjectCard } from '../shared/agentTypes';
 import { WORKSPACE_FOLDERS, type ProjectCreateRequest, type ProjectRenameRequest, type ProjectWorkspaceMetadata, type ProjectWorkspaceRef, type WorkspaceArtifact, type WorkspaceArtifactIndex } from '../shared/projectWorkspace';
 import { getWorkspaceProjectPaths, addRecentProject } from './settings';
@@ -136,6 +136,20 @@ export class ProjectWorkspaceService {
     if(refs.length!==1)throw new Error(refs.length?'Workspace identity is ambiguous (duplicate copy). Open the intended file explicitly.':'Project not found in the saved project index.');
     return refs[0];
   }
+  /** Exact indexed saved revision, independent of current editor/store. */
+  readSavedView(workspaceId:string,revision:string){
+    if(typeof workspaceId!=='string'||!/^(?:[a-f0-9-]{36}|legacy:[a-f0-9]{64})$/i.test(workspaceId)||typeof revision!=='string'||!/^([a-f0-9]{64})$/.test(revision))throw Error('Choose an indexed saved project and exact revision.');
+    const known=getWorkspaceProjectPaths();if(known.length>50)throw Error('Too many indexed projects for quick preview.');
+    let bytes=0;
+    for(const fp of known){let st:fs.Stats;try{st=fs.lstatSync(fp);}catch{continue;}
+      if(!st.isFile()||st.isSymbolicLink())continue;
+      bytes+=st.size;if(st.size>8*1024*1024||bytes>32*1024*1024)throw Error('Saved preview exceeds read budget.');
+    }
+    const ref=this.resolveProject(workspaceId);if(ref.revision!==revision)throw Error('Saved revision changed.');
+    const r=readProject(ref.canonicalProjectPath);
+    if(r.revision!==revision||getMeta(r.project,r.full).id!==workspaceId||r.full!==ref.canonicalProjectPath)throw Error('Saved project identity changed.');
+    return {ref,project:r.project};
+  }
   /** Indexed, saved-project metadata only. No media file reads, probes, paths or
    * editor switching. A revision token prevents paging across changed projects. */
   listProjectMedia(args:Record<string,unknown>) {
@@ -192,6 +206,20 @@ export class ProjectWorkspaceService {
       throw err;
     }
   }
+  /** Host-only append of verified local inbox assets to one exact managed saved
+   * project. Does not change clips, existing assets or another editor state. */
+  appendIntakeAssets(expected:ProjectWorkspaceRef,assets:readonly MediaAsset[]):ProjectWorkspaceRef {
+    const current=this.resolveProject(expected.workspaceId);
+    if(!current.managed||current.revision!==expected.revision||current.canonicalProjectPath!==expected.canonicalProjectPath||!assets.length||assets.length>4)throw Error('Project changed before media import.');
+    const r=readProject(current.canonicalProjectPath);if(r.revision!==current.revision)throw Error('Project changed before media import.');
+    const ids=new Set(r.project.assets.map(a=>a.id));
+    for(const a of assets){if(ids.has(a.id)||!a.relativePath||!/^Assets\/Attachment-[a-f0-9-]{36}\.[a-z0-9]{2,5}$/i.test(a.relativePath)||this.resolveProjectPath(current.workspaceId,a.relativePath)!==a.path||r.project.assets.some(x=>samePath(x.path,a.path)))throw Error('Duplicate or out-of-scope intake asset');ids.add(a.id);r.project.assets.push(structuredClone(a));if(!r.project.settingsLocked&&!r.project.clips.length&&a.kind==='video'&&a.width>0&&a.height>0){r.project.width=a.width;r.project.height=a.height;r.project.fps=a.fps;}}
+    const tmp=path.join(path.dirname(r.full),'.vectrail-intake-'+randomUUID()+'.tmp');let fd:number|undefined,owned=false;
+    try{fd=fs.openSync(tmp,'wx',r.stat.mode&0o777);owned=true;fs.writeFileSync(fd,JSON.stringify(r.project,null,2));fs.fsyncSync(fd);fs.closeSync(fd);fd=undefined;
+      const fresh=this.resolveProject(expected.workspaceId);if(!fresh.managed||fresh.revision!==r.revision||fresh.canonicalProjectPath!==r.full)throw Error('Project changed before media import.');fs.renameSync(tmp,r.full);
+      this.cardsCache.delete(r.full);const saved=readProject(r.full);if(saved.revision===r.revision||!assets.every(a=>saved.project.assets.some(x=>x.id===a.id&&x.relativePath===a.relativePath&&x.path===a.path)))throw Error('Media save could not be verified');return workspaceRef(saved);
+    }finally{if(fd!==undefined)fs.closeSync(fd);if(owned)try{fs.unlinkSync(tmp);}catch{/* no owned temporary file */}}
+  }
   renameProject(request:ProjectRenameRequest):ProjectWorkspaceRef {
     const name=validateWorkspaceName(request.name), ref=this.resolveProject(request.workspaceId);
     const r=readProject(ref.canonicalProjectPath);
@@ -222,7 +250,7 @@ export class ProjectWorkspaceService {
     assertSafePath(resolved,true);return resolved;
   }
   /** Bounded read-only inventory; never follows symlinks or scans outside project folders. */
-  listProjectArtifacts(workspaceId:string):WorkspaceArtifactIndex {
+  listProjectArtifacts(workspaceId:string, options?:{kinds:readonly WorkspaceArtifact['kind'][];excludeHidden:boolean}):WorkspaceArtifactIndex {
     const ref=this.resolveProject(workspaceId);
     if(!ref.managed||!ref.folders)return {files:[],truncated:false};
     const files:WorkspaceArtifact[]=[];let truncated=false,visited=0;
@@ -232,13 +260,13 @@ export class ProjectWorkspaceService {
       const directory=fs.opendirSync(dir);
       try{let entry:fs.Dirent|null;while((entry=directory.readSync())!==null){
         if(++visited>=2000||files.length>=1000){truncated=true;return;}
-        if(entry.isSymbolicLink()||kind==='assets'&&depth===0&&entry.name==='.media-staging')continue;
+        if(entry.isSymbolicLink()||options?.excludeHidden&&entry.name.startsWith('.')||kind==='assets'&&depth===0&&entry.name==='.media-staging')continue;
         const child=path.join(dir,entry.name);assertSafePath(child);
         if(entry.isDirectory())walk(child,kind,depth+1);
         else if(entry.isFile()){const stat=fs.lstatSync(child);files.push({path:path.relative(ref.rootPath,child).split(path.sep).join('/'),kind,source:'workspace-local',size:stat.size,updatedAt:stat.mtimeMs,regenerable:kind==='cache'||kind==='temp'});}
       }}finally{directory.closeSync();}
     };
-    for(const [kind,folder] of Object.entries(ref.folders))walk(folder,kind as WorkspaceArtifact['kind'],0);
+    for(const [kind,folder] of Object.entries(ref.folders)){const typed=kind as WorkspaceArtifact['kind'];if(!options||options.kinds.includes(typed))walk(folder,typed,0);}
     return {files,truncated};
   }
 

@@ -66,9 +66,11 @@ import { TitleBar } from './components/TitleBar';
 import { AgentStudioPanel } from './components/AgentStudioPanel';
 import { WorkMemoryHostPanel } from './components/WorkMemoryHostPanel';
 import { DirectorSpecialistActivity, SpecialistCollaboration, useSpecialistCollaboration } from './components/SpecialistCollaboration';
-import { SpecialistTimelineOverlay } from './components/SpecialistTimelineOverlay';
+import {cursorMatchesProject,editorToolLabel} from '../shared/editorToolPresence';
 import { LinkedAgentDock } from './components/LinkedAgentDock';
 import { agentSelectionReady } from './components/AgentConnectionPicker';
+import { AgentSetupWizard } from './components/AgentSetupWizard';
+import { AGENT_SETUP_REVIEW_KEY } from '../shared/agentOnboarding';
 import { WorkspaceHome } from './components/WorkspaceHome';
 import { HomeWorkbench, useHomeWorkbench } from './components/HomeWorkbench';
 import { ProjectWorkspaceDialog, type ProjectWorkspaceDialogState } from './components/ProjectWorkspaceDialog';
@@ -210,6 +212,8 @@ export const App: React.FC = () => {
   const [copiedGrade, setCopiedGrade] = useState<ColorGrade | undefined>();
   const [clipClipboard, setClipClipboard] = useState<Clip[]>([]);
   const [modal, setModal] = useState<EditorModalKind | null>(null);
+  const [marketplaceInitialPluginId, setMarketplaceInitialPluginId] = useState<string>();
+  useEffect(() => { if (modal !== 'marketplace') setMarketplaceInitialPluginId(undefined); }, [modal]);
   const dataSettingsBusy=useRef(false);
   const [settingsInitialCategory, setSettingsInitialCategory] = useState<'general' | 'providers'>('general');
   const [magicOpen, setMagicOpen] = useState(false);
@@ -267,6 +271,23 @@ export const App: React.FC = () => {
   const [agentProviderStatuses, setAgentProviderStatuses] = useState<Partial<Record<AgentProviderId, AgentProviderStatus>>>({});
   const [discoveringProvider, setDiscoveringProvider] = useState<AgentProviderId | null>(null);
   const [agentConnectorEnabled, setAgentConnectorEnabled] = useState(false);
+  const [showAgentSetup,setShowAgentSetup]=useState(false);
+  const [revisitAgentSetup,setRevisitAgentSetup]=useState(false);
+  useEffect(()=>{
+    let live=true;
+    // Existing installation/account/selection or prior choice must not be
+    // interrupted by a first-run welcome. Only read harmless local status.
+    try { if(localStorage.getItem(AGENT_SETUP_REVIEW_KEY)||localStorage.getItem('vectrail.agentProvider.v1')||localStorage.getItem('vectrail.workbench.session.v1'))return; } catch {return;}
+    void Promise.all([window.vectrail.listProviders(),window.vectrail.agentGetConnectorState(),window.vectrail.getFullPiRuntimeStatus()]).then(([directory,connector,runtime])=>{
+      if(live&&!connector.enabled&&!directory.profiles.some(p=>p.credentialStatus!=='missing')&&runtime.selected==='minimal'&&!runtime.candidateAvailable&&!runtime.activeVersion&&!runtime.previousVersion&&!runtime.busy)setShowAgentSetup(true);
+    }).catch(()=>{/* Unknown existing state: do not assume fresh. */});
+    return()=>{live=false;};
+  },[]);
+  const finishAgentSetup=(completed:boolean)=>{
+    try{localStorage.setItem(AGENT_SETUP_REVIEW_KEY,completed?'completed':'dismissed');}catch{/* Preference failure must not affect engine. */}
+    setShowAgentSetup(false);setRevisitAgentSetup(false);
+  };
+
   const [agentSessions, setAgentSessions] = useState<AgentSession[]>([]);
   const [activeAgentSessionId, setActiveAgentSessionId] = useState<string | null>(null);
   const [agentSuggestion, setAgentSuggestion] = useState('');
@@ -274,8 +295,9 @@ export const App: React.FC = () => {
   const [agentEffort, setAgentEffort] = useState('');
   const [agentReviewBeforeCommit, setAgentReviewBeforeCommit] = useState(false);
   const [agentDraftProject, setAgentDraftProject] = useState<Project | null>(null);
+  const [draftCursor,setDraftCursor]=useState<import('../shared/types').AgentCursorState>();
   const [agentSidebarCollapsed, setAgentSidebarCollapsed] = useState(false);
-  useEffect(()=>{if(agentSidebarCollapsed||workspaceMode!=='agent'||!specialistOpen)specialist.clearMarks();},[agentSidebarCollapsed,workspaceMode,specialistOpen]);
+  useEffect(()=>{if(agentSidebarCollapsed||workspaceMode!=='agent')specialist.clearMarks();},[agentSidebarCollapsed,workspaceMode,specialistOpen]);
   const [agentChatWidth, setAgentChatWidth] = useState<number | null>(() => {
     try {
       const raw = localStorage.getItem('vectrail.agentChatWidth');
@@ -417,8 +439,11 @@ export const App: React.FC = () => {
           return [ev.session!, ...prev];
         });
         setActiveAgentSessionId((cur) => cur ?? ev.session!.id);
+      } else if(ev.type==='cursor_presence'){
+        setDraftCursor(old=>ev.cursor??(old?.sessionId===ev.cursorSessionId&&old?.operationId===ev.cursorOperationId?undefined:old));
       } else if (ev.type === 'draft_preview') {
         setAgentDraftProject(ev.draftProject ?? null);
+        if(!ev.draftProject)setDraftCursor(undefined);
       }
     });
     const unsubDji = window.vectrail.onDjiState(setDjiState);
@@ -1118,6 +1143,11 @@ export const App: React.FC = () => {
 
   const selectedClip = snap.project.clips.find((c) => c.id === selectedIds[0]);
   const displayProject = specialist.preview ?? agentDraftProject ?? magicPreviewProj ?? snap.project;
+  const presenceVisible=workspaceMode==='agent'&&!agentSidebarCollapsed&&!timelineCollapsed;
+  const validDraftCursor=presenceVisible&&draftCursor?.sessionId===activeAgentSession?.id&&draftCursor.operationId===activeAgentSession?.activeRunId&&cursorMatchesProject(draftCursor,displayProject)?draftCursor:undefined;
+  const toolCursors=presenceVisible?Object.values(Object.fromEntries(specialist.marks.filter(m=>m.scope===(specialist.preview?'draft':'live')&&m.workspaceId===displayProject.workspace?.id&&m.change.kind!=='removed').map(m=>[m.role,{name:({subtitle:'字幕',audio:'音频',motion:'动效',material:'素材'} as const)[m.role],actorRole:m.role,activity:editorToolLabel(m.tool),toolName:m.tool,updatedAt:m.updatedAt??0,workspaceId:m.workspaceId,operationId:m.key,scope:m.scope,phase:'done' as const,targetKind:'clip' as const,clipID:m.change.clipId,trackID:m.change.trackId,time:m.change.start,clipDuration:m.change.end-m.change.start}]))).filter(c=>cursorMatchesProject(c,displayProject)):[];
+  const visibleCursor=presenceVisible?(specialist.preview?undefined:validDraftCursor):undefined;
+
 
   const changeWorkspaceMode = (nextMode: WorkspaceMode) => {
     setWorkspaceMode(nextMode);
@@ -2061,7 +2091,7 @@ export const App: React.FC = () => {
           workbenchController={homeWorkbench}
           workbench={welcomeProjects=><HomeWorkbench controller={homeWorkbench} status={agentProviderStatuses.cloud} cards={allProjectCards}
             isDirty={snap.isDirty} onSettings={()=>{setSettingsInitialCategory('providers');setModal('settings');}}
-            onOpenProject={openWorkbenchProject} welcomeProjects={welcomeProjects}
+            onOpenProject={openWorkbenchProject} welcomeProjects={<>{showAgentSetup&&<AgentSetupWizard onDone={finishAgentSetup} onProvider={selectAgentProvider} onConnector={(next,statuses)=>{setPlugins(next);setAgentConnectorEnabled(true);setAgentProviderStatuses(statuses);}} onModelSettings={()=>{setSettingsInitialCategory('providers');setModal('settings');}}/>}{welcomeProjects}</>}
             workMemoryPanel={<WorkMemoryHostPanel scope={{kind:'home',homeId:'supervisor'}} busy={homeWorkbench.busy||specialist.busy}
               onOpenHandoff={async(target)=>{await openWorkbenchProject(target.workspaceId);if(target.sessionId){const linked=await window.vectrail.agentGetSession(target.sessionId);const current=await window.vectrail.getSnapshot();if(!linked||linked.projectKey!==current.filePath)throw Error('Original project director unavailable.');setAgentSessions(prev=>[linked,...prev.filter(x=>x.id!==linked.id)]);setActiveAgentSessionId(linked.id);}}}/>}
           />}
@@ -2125,6 +2155,7 @@ export const App: React.FC = () => {
             else if (pluginId === 'voice-clone-dubbing') setModal('dubbing');
             else if (pluginId === 'rembg-matting') setModal('rembg');
             else if (pluginId === 'agent-connector') { setSettingsInitialCategory('providers'); setModal('settings'); }
+            else if (pluginId === 'full-pi-runtime') { setMarketplaceInitialPluginId(pluginId); setModal('marketplace'); }
             else setModal('marketplace');
           }}
           onOpenMarketplace={() => {
@@ -2534,7 +2565,7 @@ export const App: React.FC = () => {
                   copiedGrade={copiedGrade}
                   thumbs={snap.thumbs}
                   waveforms={snap.waveforms}
-                  agentCursor={specialist.busy?undefined:snap.agentCursor}
+                  agentCursor={specialist.busy?undefined:visibleCursor??(!agentDraftProject&&!specialist.preview?snap.agentCursor:undefined)}
                   readOnly={specialist.busy}
                   onSetTool={setTool}
                   onToggleSnap={() => setSnapping((s) => !s)}
@@ -2570,8 +2601,7 @@ export const App: React.FC = () => {
                 />
             </LinkedAgentDock>
           </div>
-          <SpecialistTimelineOverlay marks={specialist.marks} scope={specialist.preview?'draft':'live'} project={displayProject}
-            enabled={specialistOpen&&!agentSidebarCollapsed&&!timelineCollapsed&&!!specialist.group&&(specialist.group.status==='review'||specialist.group.status==='committed'||specialist.group.status==='save-required')}/>
+
         </div>
       ) : (
         <>
@@ -2809,7 +2839,7 @@ export const App: React.FC = () => {
         copiedGrade={copiedGrade}
         thumbs={snap.thumbs}
         waveforms={snap.waveforms}
-        agentCursor={specialist.busy?undefined:snap.agentCursor}
+        agentCursor={specialist.busy?undefined:visibleCursor??(!agentDraftProject&&!specialist.preview?snap.agentCursor:undefined)}
         readOnly={specialist.busy}
         onSetTool={setTool}
         onToggleSnap={() => setSnapping((s) => !s)}
@@ -2950,6 +2980,7 @@ export const App: React.FC = () => {
       )}
       {modal === 'marketplace' && (
         <PluginMarketplaceModal
+          initialPluginId={marketplaceInitialPluginId}
           onOpenAgentConnector={() => { setSettingsInitialCategory('providers'); setModal('settings'); }}
           plugins={plugins}
           onTogglePlugin={async (pluginId, enabled) => {
@@ -2974,6 +3005,7 @@ export const App: React.FC = () => {
       {modal === 'settings' && (
         <SettingsModal
           initialCategory={settingsInitialCategory}
+          onOpenAgentSetup={()=>{setModal(null);setRevisitAgentSetup(true);}}
           theme={theme}
           shortcutMap={shortcutMap}
           magicAnimated={magicAnimated}
@@ -3010,6 +3042,9 @@ export const App: React.FC = () => {
           onClose={() => { setSettingsInitialCategory('general'); setModal(null); refreshAgentProvider('cloud'); }}
         />
       )}
+      {revisitAgentSetup&&<div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/55" role="dialog" aria-modal="true" aria-label={L('Agent 工作方式设置','Agent setup')}>
+        <div className="w-[520px] max-h-[90vh] overflow-auto"><AgentSetupWizard onDone={finishAgentSetup} onProvider={selectAgentProvider} onConnector={(next,statuses)=>{setPlugins(next);setAgentConnectorEnabled(true);setAgentProviderStatuses(statuses);}} onModelSettings={()=>{setRevisitAgentSetup(false);setSettingsInitialCategory('providers');setModal('settings');}}/></div>
+      </div>}
       {projectDialog&&<ProjectWorkspaceDialog key={projectDialog.kind+(projectDialog.kind==='create'?'':projectDialog.card.filePath)} state={projectDialog} onClose={()=>setProjectDialog(null)}
         onCreate={async(request)=>{const next=await window.vectrail.createProjectWorkspace(request);setSnap(next);refreshProjectIndex();if(projectDialog.kind==='create'){changeWorkspaceMode(projectDialog.mode);if(projectDialog.prompt)setAgentSuggestion(projectDialog.prompt);}}}
         onRename={async(request)=>{await window.vectrail.renameProjectWorkspace(request);refreshProjectIndex();}}/>}
@@ -3024,7 +3059,8 @@ export const App: React.FC = () => {
         zoomPx={zoomPx}
         thinking={magicThinking}
         show={magicShow}
-        agentCursor={snap.agentCursor}
+        agentCursor={workspaceMode==='agent'?(visibleCursor??(presenceVisible&&!agentDraftProject&&!specialist.preview?snap.agentCursor:undefined)):workspaceMode==='edit'?snap.agentCursor:undefined}
+        toolCursors={toolCursors}
         animationsEnabled={magicAnimated}
         rightInset={magicOpen ? layout.magicW : 0}
         onStopMagic={handleStopMagic}

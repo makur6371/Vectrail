@@ -1,9 +1,11 @@
 import type { ProviderDraft, ProviderModelCatalogResult } from '../shared/providerProfiles';
 import { getProviderCatalogConnection } from './providerProfiles';
+import { readProviderStorage } from './settings';
+import { extractCatalogCapability,rememberCatalogCapabilities,forgetCatalogCapabilities } from './providerCapabilityReceipts';
 import { modelDirectoryUrl, providerHeaders } from './providerConnection';
 const active=new Map<string,AbortController>();
 const MAX_PAGES=8, MAX_MODELS=1000, MAX_BYTES=2*1024*1024;
-type Row={id:string;displayName?:string};
+type Row=ProviderModelCatalogResult['models'][number];
 const valid=(v:unknown):v is string=>typeof v==='string' && v.length>0 && v.length<=300 && ![...v].some(c=>c.charCodeAt(0)<32);
 async function boundedJson(response:Response):Promise<any>{
   if(!response.body)throw Error('Empty model catalog.');
@@ -14,12 +16,14 @@ async function boundedJson(response:Response):Promise<any>{
 }
 export async function listProviderModels(draft:ProviderDraft,requestId:string):Promise<ProviderModelCatalogResult>{
   if(typeof requestId!=='string'||!requestId||requestId.length>128||active.has(requestId)||active.size>=3) return {requestId,models:[],error:'Model catalog request busy or invalid.'};
-  const controller=new AbortController();active.set(requestId,controller);
+  forgetCatalogCapabilities(requestId);const controller=new AbortController();active.set(requestId,controller);
   let timedOut=false;const timer=setTimeout(()=>{timedOut=true;controller.abort()},12000);
   try{
     const connection=getProviderCatalogConnection(draft);
+    const revision=draft.id?readProviderStorage()?.profiles.find(p=>p.id===draft.id)?.revision:undefined;
     const base=modelDirectoryUrl(connection),headers=providerHeaders(connection,connection.apiKey);
     const rows=new Map<string,Row>(), cursors=new Set<string>();let cursor:string|undefined;
+    const finish=(truncated=false)=>{const models=[...rows.values()];rememberCatalogCapabilities(requestId,draft,connection,revision,models);return {requestId,models,...(truncated?{truncated:true}:{})};};
     for(let page=0;page<MAX_PAGES;page++){
       const url=new URL(base);
       if(cursor)url.searchParams.set(connection.protocol==='anthropic-messages'?'after_id':connection.protocol==='gemini-native'?'pageToken':'after',cursor);
@@ -43,19 +47,26 @@ export async function listProviderModels(draft:ProviderDraft,requestId:string):P
         if(!valid(id)|| (connection.apiKey && id.includes(connection.apiKey))) continue;
         const display=gemini?entry.displayName:entry.display_name;
         const displayName=valid(display)&&(!connection.apiKey||!display.includes(connection.apiKey))?display:undefined;
-        if(!rows.has(id))rows.set(id,{id,displayName});
-        if(rows.size>=MAX_MODELS)return {requestId,models:[...rows.values()],truncated:true};
+        const capability=extractCatalogCapability(entry,connection.protocol);
+        if(!rows.has(id))rows.set(id,{id,displayName,...(capability?{capability}:{})});
+        else{
+          const prior=rows.get(id)!;
+          // Contradictory declarations across pages do not pick the larger
+          // limit. Duplicate ids stay listed but capability remains unknown.
+          if(prior.capability?.contextWindow!==capability?.contextWindow||prior.capability?.maxOutputTokens!==capability?.maxOutputTokens){delete prior.capability;}
+        }
+        if(rows.size>=MAX_MODELS)return finish(true);
       }
       if(data.length&&!recognized)throw Error('Unexpected model catalog entries.');
       let next:unknown;
       if(gemini)next=value.nextPageToken;
       else if(value.has_more===true)next=value.last_id;
-      else return {requestId,models:[...rows.values()]};
-      if(gemini&&!next)return {requestId,models:[...rows.values()]};
+      else return finish();
+      if(gemini&&!next)return finish();
       if(!valid(next)||cursors.has(next)||(connection.apiKey&&next.includes(connection.apiKey)))throw Error('Invalid model catalog pagination.');
       cursors.add(next);cursor=next;
     }
-    return {requestId,models:[...rows.values()],truncated:true};
+    return finish(true);
   }catch(err){
     if(controller.signal.aborted)return {requestId,models:[],...(timedOut?{error:'Model catalog request timed out.'}:{cancelled:true})};
     // No response body, URL or credential from untrusted server/SDK is sent to the renderer.

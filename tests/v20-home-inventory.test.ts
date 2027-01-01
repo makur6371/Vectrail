@@ -59,13 +59,14 @@ describe('Home read-only resource inventory through real native worker',()=>{
     const tool=(name:string,args:object)=>{chunk({role:'assistant',tool_calls:[{index:0,id:'inventory_'+(++requests),type:'function',function:{name,arguments:JSON.stringify(args)}}]},null);chunk({},'tool_calls');res.end('data: [DONE]\n\n');};
     const last=data.messages.at(-1);
     if(last?.role==='tool')wire.push(JSON.parse(typeof last.content==='string'?last.content:last.content.map((x:any)=>x.text).join('')));
-    if(requests===0)return tool('list_editing_resources',{limit:2,for_agent:false});
-    if(requests===1)return tool('get_editing_resource',{resource_id:wire[0].resources[0].id});
-    if(requests===2)return tool('workspace_list',{});
-    if(requests===3)return tool('workspace_list_media',{workspace_id:first.workspaceId,revision:rev,limit:1});
-    if(requests===4)return tool('workspace_list_media',{workspace_id:first.workspaceId,revision:rev,offset:1,limit:1});
-    if(requests===5)return tool('list_plugins',{});
-    if(requests===6)return tool('get_workspace_preferences',{});
+    if(requests===0)return tool('list_editing_resources',{category:'made-up'});
+    if(requests===1){expect(wire.pop()).toMatchObject({ok:true,status:'correction_required',field:'category'});return tool('list_editing_resources',{limit:2,for_agent:false});}
+    if(requests===2)return tool('get_editing_resource',{resource_id:wire[0].resources[0].id});
+    if(requests===3)return tool('workspace_list',{});
+    if(requests===4)return tool('workspace_list_media',{workspace_id:first.workspaceId,revision:rev,limit:1});
+    if(requests===5)return tool('workspace_list_media',{workspace_id:first.workspaceId,revision:rev,offset:1,limit:1});
+    if(requests===6)return tool('list_plugins',{});
+    if(requests===7)return tool('get_workspace_preferences',{});
     chunk({role:'assistant',content:'Inventory read from actual tool results.'},null);chunk({},'stop');res.end('data: [DONE]\n\n');
    }catch(e){problem=e;if(!res.headersSent)res.writeHead(500);res.end();}
   });
@@ -77,7 +78,7 @@ describe('Home read-only resource inventory through real native worker',()=>{
    const gate=new WorkbenchPermissionGate({getHome:id=>wb.getHomeSession(id),assertBinding:b=>{bindNativeProvider(undefined,b);},resolveWorkspace:id=>workspace.resolveProject(id),isIdle:()=>!wb.isBusy(),approve:async()=>{approval++;return false;},run:i=>wb.run(i)});
    const result=await gate.submit({sessionId:home.id,prompt:'看我素材库都有什么，同时查看第一个项目的素材、插件状态和偏好。',mode:'auto',modelSelection:providerModelOptionId(home.binding.providerId,home.binding.model)});
    expect(problem).toBeUndefined();expect(result.state,JSON.stringify(result)).toBe('complete');
-   expect(requests).toBe(7);expect(approval).toBe(0);expect(dispatch).toBe(0);expect(store.filePath).toBeFalsy();expect(wb.getActive()).toBeUndefined();
+   expect(requests).toBe(8);expect(approval).toBe(0);expect(dispatch).toBe(0);expect(store.filePath).toBeFalsy();expect(wb.getActive()).toBeUndefined();
    expect(wire[0].count).toBe(listResourcePresets().length);expect(wire[0].resources).toHaveLength(2);expect(wire[0].next_offset).toBe(2);
    expect(wire[0].gallery_category_counts).toEqual(Object.fromEntries(resourceCategories.map(([id])=>[id,listResourcePresets({category:id}).length])));
    expect(wire[1].resource.id).toBe(wire[0].resources[0].id);expect(wire[1].machine.state).toBe('catalog_only');

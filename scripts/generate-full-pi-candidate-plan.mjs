@@ -1,7 +1,7 @@
 /** Candidate metadata only. Native target and actual bundled Node are required.
  * Never changes release policy or approves optional SDK distribution. */
 import fs from 'node:fs';import p from 'node:path';import {createHash} from 'node:crypto';import {spawnSync} from 'node:child_process';import {gunzipSync,gzipSync} from 'node:zlib';
-const BASE='8c70f7928dbd6dcb392e00abaa2b0abd50bc62272db49831e42a10c7028bbc58',LOCK='c1d689504c7e95093c9500c8f4c8aa56a618105fd0ec966bf48179db3b67364a';
+const BASE='a83e3891bd27324132d0bc30523abfe690d2dff31616388182f8893e4e22b425',LOCK='c1d689504c7e95093c9500c8f4c8aa56a618105fd0ec966bf48179db3b67364a';
 const targets=['win32/x64','linux/x64','darwin/x64','darwin/arm64'];const approvedOfficialLocal=Object.freeze({}),allowBundledDistribution=false;
 const sha=b=>createHash('sha256').update(b).digest('hex'),fail=m=>{throw Error(m)},real=x=>fs.realpathSync(x),within=(a,b)=>{let q=p.relative(a,b);return !q||(!q.startsWith('..'+p.sep)&&q!=='..'&&!p.isAbsolute(q))};
 const read=(x,max)=>{const s=fs.lstatSync(x);if(!s.isFile()||s.isSymbolicLink()||s.size>max)fail('Not regular/bounded: '+p.basename(x));return fs.readFileSync(x)};

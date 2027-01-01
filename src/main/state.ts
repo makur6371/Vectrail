@@ -1,3 +1,4 @@
+import {editorToolLabel} from '../shared/editorToolPresence';
 import { recoveryKeyFor,recoveryRecordKey,saveRecoveryRecord,newestRecoveryRecord,clearRecoveryRecord } from './storage/recoveryStore';
 import { readDurableJson,writeDurableJson,isRecord } from './storage/durableJson';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -365,6 +366,8 @@ export class ProjectStore {
     return()=>this.projectReplacingListeners.delete(fn);
   }
   private notifyProjectReplacing():void {
+    if(this.agentClearTimer)clearTimeout(this.agentClearTimer);
+    this.agentClearTimer=undefined;this.agentCursor=undefined;
     if(!this.isDraft)for(const fn of this.projectReplacingListeners)fn();
   }
 
@@ -725,19 +728,22 @@ export class ProjectStore {
 
   setAgentCursor(cursor?: Partial<AgentCursorState> & { name: string }): void {
     if (!cursor) {
+      if(this.agentClearTimer)clearTimeout(this.agentClearTimer);
+      this.agentClearTimer=undefined;
       this.agentCursor = undefined;
       this.emit();
       return;
     }
     this.agentCursor = {
       name: cursor.name,
-      activity: cursor.activity,
+      activity:cursor.toolName?editorToolLabel(cursor.toolName):undefined,
       targetKind: cursor.targetKind,
       assetID: cursor.assetID,
       clipID: cursor.clipID,
       trackID: cursor.trackID,
       time: cursor.time,
       toolName: cursor.toolName,
+      workspaceId:this.project.workspace?.id,
       updatedAt: Date.now(),
     };
     if (this.agentClearTimer) clearTimeout(this.agentClearTimer);

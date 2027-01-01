@@ -48,7 +48,7 @@ export function supervisorMascot(input:{active?:WorkbenchEvent;pending:boolean;r
  if(r?.state==='review')return visual('review','草稿待审阅 · 未提交','Draft awaits review · not applied');
  if(r?.ok&&r.state==='complete'&&r.receipt?.kind==='timeline-committed')return visual('inspect','时间线已应用 · 保存待核验','Timeline applied · save not verified');
  if(r?.ok&&r.state==='complete'&&r.receipt?.id){
-   const labels:Record<string,[string,string]>={'project-created':['新项目已建立','Project created'],'brief-saved':['简稿已保存','Brief saved'],'reference-saved':['参考素材已保存','Reference media saved'],'timeline-saved':['本次剪辑已验证保存','Editing verified saved']};
+   const labels:Record<string,[string,string]>={'project-created':['新项目已建立','Project created'],'project-renamed':['项目已更名','Project renamed'],'brief-saved':['简稿已保存','Brief saved'],'reference-saved':['参考素材已保存','Reference media saved'],'timeline-saved':['本次剪辑已验证保存','Editing verified saved']};
    const label=labels[r.receipt.kind];if(label)return visual('success',label[0],label[1],r.receipt.id);
  }
  if(input.pending||p)return visual('waiting','等待本轮结果','Waiting for result');

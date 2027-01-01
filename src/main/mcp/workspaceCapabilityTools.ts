@@ -51,11 +51,12 @@ function version(stdout: string, executable: string): string | undefined {
 }
 export function createFfmpegInspector(probe: Probe, binaries: () => { ffmpeg: string; ffprobe: string }) {
   let inFlight: Promise<unknown> | undefined;
+  let inFlightPair:{ffmpeg:string;ffprobe:string}|undefined;
   return (args: Record<string, unknown>) => {
     if (Object.keys(args).length !== 0) throw new Error('inspect_ffmpeg accepts no arguments.');
-    if (inFlight) return inFlight;
+    const pair=binaries();
+    if(inFlight){if(inFlightPair?.ffmpeg!==pair.ffmpeg||inFlightPair?.ffprobe!==pair.ffprobe)throw Error('FFmpeg selection changed during a local check; retry explicitly.');return inFlight;}
     const task = async () => {
-      const pair = binaries();
       const [engine, demuxer] = await Promise.all([
         probe(pair.ffmpeg, ['-version']).then(out => ({ available: true, version: version(out,'ffmpeg') }), () => ({ available: false })),
         probe(pair.ffprobe, ['-version']).then(out => ({ available: true, version: version(out,'ffprobe') }), () => ({ available: false })),
@@ -78,11 +79,26 @@ export function createFfmpegInspector(probe: Probe, binaries: () => { ffmpeg: st
         status: !engine.available || !demuxer.available ? 'needs_dependency' : filters !== 'checked' ? 'unverified' : !drawtext ? 'degraded' : 'available',
         guidance: 'Local version/filter checks only; no real encode/decode, hardware test, download or installation. Use Settings / Dependencies for explicit install, mirror or offline package selection.' };
     };
-    inFlight = task().finally(() => { inFlight = undefined; });
+    inFlightPair=pair;
+    inFlight = task().finally(() => { inFlight = undefined;inFlightPair=undefined; });
     return inFlight;
   };
 }
-export const inspectFfmpeg = createFfmpegInspector(localProbe, () => ({ ffmpeg: FFMPEG_BIN, ffprobe: FFPROBE_BIN }));
+const localFfmpegInspection=createFfmpegInspector(localProbe, () => ({ ffmpeg: FFMPEG_BIN, ffprobe: FFPROBE_BIN }));
+let lastFfmpegInspection:{ffmpeg:string;ffprobe:string;at:number;result:unknown}|undefined;
+export async function inspectFfmpeg(args:Record<string,unknown>){
+  const ffmpeg=FFMPEG_BIN,ffprobe=FFPROBE_BIN;
+  const result=await localFfmpegInspection(args);
+  if(ffmpeg===FFMPEG_BIN&&ffprobe===FFPROBE_BIN)lastFfmpegInspection={ffmpeg,ffprobe,at:Date.now(),result};
+  return result;
+}
+/** Read the last completed version/filter probe without starting a subprocess.
+ * Bind it to the currently resolved binary pair and never expose their paths. */
+export function lastWorkspaceFfmpegInspection(){
+  const last=lastFfmpegInspection;
+  if(!last||last.ffmpeg!==FFMPEG_BIN||last.ffprobe!==FFPROBE_BIN)return {status:'not_checked'};
+  return {status:'last_completed_probe',checked_at:last.at,result:last.result};
+}
 
 /** Only explicitly allowlisted harmless preferences. Never return provider config, keys, paths,
  * cookies, recent projects, or raw settings. */

@@ -1,6 +1,9 @@
+import type {DetachedProjectView,DetachedProjectViewRequest} from '../shared/detachedProjectView';
+import type { AgentSetupDiscovery } from '../shared/agentOnboarding';
 import type {FullPiRuntimeBridge} from '../shared/fullPiRuntimeTypes';
 import type {ComposerScopeKind,ComposerStageInput,ComposerAttachmentContext,ComposerAttachment} from '../shared/composerAttachments';
 import type {WorkMemoryScope,WorkMemorySnapshot} from '../shared/workMemory';
+import type {TaskActivityEvent,TaskActivityOperation} from '../shared/taskActivity';
 import type {WorkbenchRequest} from '../main/magic/supervisor/permissionGate';
 import type {ProfileStatus,ProfileVerificationProgress} from '../main/storage/profileActivation';
 import type {BackupSelection,BackupPlanSummary,BackupProgress,BackupOperationResult,DataOverview,BackupPickerGrant,DataLocationId,RestoredHistoryEntry} from '../shared/userDataBackup';
@@ -224,6 +227,7 @@ export interface VectrailBridgeAPI extends FullPiRuntimeBridge {
   getMagicAnimated: () => Promise<boolean>;
   setMagicAnimated: (enabled: boolean) => Promise<boolean>;
   agentDiscoverProvider: (provider: AgentProviderId, forceRefresh?: boolean) => Promise<AgentProviderStatus>;
+  agentScanSetup: () => Promise<AgentSetupDiscovery>;
   agentDiscoverAll: (forceRefresh?: boolean) => Promise<Record<AgentProviderId, AgentProviderStatus>>;
   agentGetConnectorState: () => Promise<{ enabled: boolean; pluginId: string; providers: AgentProviderMeta[] }>;
   agentGetModelCatalog: () => Promise<AgentModelCatalog>;
@@ -255,6 +259,10 @@ export interface VectrailBridgeAPI extends FullPiRuntimeBridge {
   onWorkbenchEvent:(cb:(event:WorkbenchEvent)=>void)=>()=>void;
   workbenchGetSession: (id:string)=>Promise<HomeSession|undefined>;
   workbenchGetActive:()=>Promise<WorkbenchEvent|undefined>;
+  workbenchOpenSavedView:(input:DetachedProjectViewRequest)=>Promise<DetachedProjectView>;
+  workbenchCloseSavedView:(homeId:string,viewId:string)=>Promise<boolean>;
+  taskActivitySnapshot:(homeId:string,includeArchived?:boolean)=>Promise<{operations:TaskActivityOperation[];warning:boolean}>;
+  onTaskActivityEvent:(cb:(event:TaskActivityEvent)=>void)=>()=>void;
   workbenchGetDraftPreview:(taskId:string)=>Promise<Project|undefined>;
   workbenchGetTask: (id:string)=>Promise<AgentTask|undefined>;
   workbenchQueryTaskStatus:(homeId:string)=>Promise<WorkbenchResult|undefined>;
@@ -524,6 +532,7 @@ const api: VectrailBridgeAPI = {
   setMagicAnimated: (enabled) => ipcRenderer.invoke('vectrail:set-magic-animated', enabled),
   agentDiscoverProvider: (provider, forceRefresh = false) =>
     ipcRenderer.invoke('vectrail:agent-discover-provider', provider, forceRefresh),
+  agentScanSetup: () => ipcRenderer.invoke('vectrail:agent-setup-scan'),
   agentDiscoverAll: (forceRefresh = false) =>
     ipcRenderer.invoke('vectrail:agent-discover-all', forceRefresh),
   agentGetConnectorState: () => ipcRenderer.invoke('vectrail:agent-get-connector-state'),
@@ -569,6 +578,10 @@ const api: VectrailBridgeAPI = {
   onWorkbenchEvent:cb=>{const listener=(_e:Electron.IpcRendererEvent,event:WorkbenchEvent)=>cb(event);ipcRenderer.on('vectrail:workbench-event',listener);return()=>ipcRenderer.removeListener('vectrail:workbench-event',listener);},
   workbenchGetSession:id=>ipcRenderer.invoke('vectrail:workbench-get-session',id),
   workbenchGetActive:()=>ipcRenderer.invoke('vectrail:workbench-get-active'),
+  workbenchOpenSavedView:input=>ipcRenderer.invoke('vectrail:workbench-open-saved-view',input),
+  workbenchCloseSavedView:(homeId,viewId)=>ipcRenderer.invoke('vectrail:workbench-close-saved-view',homeId,viewId),
+  taskActivitySnapshot:(homeId,includeArchived=false)=>ipcRenderer.invoke('vectrail:workbench-task-activity-snapshot',homeId,includeArchived),
+  onTaskActivityEvent:cb=>{const listener=(_e:Electron.IpcRendererEvent,event:TaskActivityEvent)=>cb(event);ipcRenderer.on('vectrail:task-activity-event',listener);return()=>ipcRenderer.removeListener('vectrail:task-activity-event',listener);},
   workbenchGetDraftPreview:taskId=>ipcRenderer.invoke('vectrail:workbench-get-draft-preview',taskId),
   workbenchGetTask:id=>ipcRenderer.invoke('vectrail:workbench-get-task',id),
   workbenchQueryTaskStatus:id=>ipcRenderer.invoke('vectrail:workbench-query-task-status',id),

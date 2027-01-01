@@ -26,6 +26,7 @@ import {
 } from '../../shared/pluginMarketplace';
 import { useI18n } from '../i18n';
 import { PluginDetailPanel } from './PluginDetailPanel';
+import { FullPiRuntimePanel, fullPiRuntimeLabel, useFullPiRuntimeManagement } from './FullPiRuntimeSettings';
 
 const WISHLIST_STORAGE_KEY = 'vectrail.marketplace.wishlist.v1';
 
@@ -59,6 +60,7 @@ function iconForEntry(entry: MarketplacePluginEntry): React.ReactNode {
 
 interface PluginMarketplaceModalProps {
   plugins: PluginSummary[];
+  initialPluginId?: string;
   onTogglePlugin: (pluginId: string, enabled: boolean) => Promise<void>;
   onOpenAgentConnector: () => void;
   onOpenDjiImport: () => void;
@@ -73,6 +75,7 @@ interface PluginMarketplaceModalProps {
 
 export const PluginMarketplaceModal: React.FC<PluginMarketplaceModalProps> = ({
   plugins,
+  initialPluginId,
   onTogglePlugin,
   onOpenAgentConnector,
   onOpenDjiImport,
@@ -89,7 +92,9 @@ export const PluginMarketplaceModal: React.FC<PluginMarketplaceModalProps> = ({
   const [query, setQuery] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [wishlist, setWishlist] = useState<string[]>(loadWishlist);
-  const [selectedPluginId, setSelectedPluginId] = useState<string | null>(null);
+  const [selectedPluginId, setSelectedPluginId] = useState<string | null>(initialPluginId ?? null);
+  const runtimeManagement = useFullPiRuntimeManagement();
+  const managesFullPi = selectedPluginId === 'full-pi-runtime';
 
   const runtimeMap = useMemo(() => {
     const map = new Map<string, PluginSummary>();
@@ -189,7 +194,7 @@ export const PluginMarketplaceModal: React.FC<PluginMarketplaceModalProps> = ({
           </div>
           <div className="flex items-center gap-3 shrink-0">
             <span className="text-[10.5px]" style={{ color: 'var(--text-faint)' }}>
-              {L(`已随应用安装 ${installedCount} · 规划中 ${roadmapCount}`, `${installedCount} Bundled · ${roadmapCount} Roadmap`)}
+              {L(`已随应用安装 ${installedCount} · 1 可选引擎 · 规划中 ${roadmapCount}`, `${installedCount} Bundled · 1 Optional engine · ${roadmapCount} Roadmap`)}
             </span>
             <button
               onClick={onClose}
@@ -255,10 +260,11 @@ export const PluginMarketplaceModal: React.FC<PluginMarketplaceModalProps> = ({
               </div>
             </div>
           ) : (
-            <div className="grid grid-cols-2 gap-3">
+            <div className={selectedPluginId ? "grid grid-cols-1 gap-3" : "grid grid-cols-2 gap-3"}>
               {filtered.map((item) => {
                 const runtime = item.runtimePluginId ? runtimeMap.get(item.runtimePluginId) : undefined;
-                const isEnabled = runtime ? runtime.enabled : !item.runtimePluginId && item.status !== 'coming_soon';
+                const isManaged = item.status === 'managed_runtime';
+                const isEnabled = runtime ? runtime.enabled : !item.runtimePluginId && !isManaged && item.status !== 'coming_soon';
                 const isComingSoon = item.status === 'coming_soon';
                 const wished = wishlist.includes(item.id);
 
@@ -266,14 +272,15 @@ export const PluginMarketplaceModal: React.FC<PluginMarketplaceModalProps> = ({
                   <div
                     key={item.id}
                     onClick={() => {
-                      if (item.runtimePluginId) setSelectedPluginId(item.runtimePluginId);
+                      if (isManaged) setSelectedPluginId(item.id);
+                      else if (item.runtimePluginId) setSelectedPluginId(item.runtimePluginId);
                     }}
                     data-testid={`plugin-card-${item.id}`}
                     className="flex flex-col justify-between gap-3 p-3.5 rounded-xl"
                     style={{
                       background: 'var(--sheet-field)',
                       border: `1px solid ${isComingSoon ? 'var(--stroke)' : 'var(--sheet-field-stroke)'}`,
-                      cursor: item.runtimePluginId ? 'pointer' : 'default',
+                      cursor: item.runtimePluginId || isManaged ? 'pointer' : 'default',
                     }}
                   >
                     <div className="space-y-2">
@@ -294,7 +301,7 @@ export const PluginMarketplaceModal: React.FC<PluginMarketplaceModalProps> = ({
                                 className="px-1.5 py-0.2 rounded text-[9.5px] mono-num"
                                 style={{ background: 'var(--button)', color: 'var(--text-dim)' }}
                               >
-                                {isComingSoon ? L('规划中', 'Roadmap') : `v${runtime?.version ?? item.version}`}
+                                {isComingSoon ? L('规划中', 'Roadmap') : isManaged ? `SDK ${runtimeManagement.status?.sdkVersion ?? item.version}` : `v${runtime?.version ?? item.version}`}
                               </span>
                             </div>
                             <div className="text-[10px] truncate" style={{ color: 'var(--text-faint)' }}>
@@ -303,7 +310,9 @@ export const PluginMarketplaceModal: React.FC<PluginMarketplaceModalProps> = ({
                           </div>
                         </div>
 
-                        {runtime ? (
+                        {isManaged ? (
+                          <span data-testid="full-pi-card-state" className="px-2 py-0.5 rounded-lg text-[10px] max-w-[120px] text-right" style={{background:'var(--field)',color:'var(--text-dim)'}}>{L(...fullPiRuntimeLabel(runtimeManagement.status))}</span>
+                        ) : runtime ? (
                           <label className="inline-flex items-center gap-1.5 text-[10.5px] cursor-pointer shrink-0">
                             <input
                               type="checkbox"
@@ -372,6 +381,11 @@ export const PluginMarketplaceModal: React.FC<PluginMarketplaceModalProps> = ({
                         ))}
                       </div>
 
+                      {isManaged && (
+                        <button type="button" data-testid="full-pi-open-management" onClick={(e)=>{e.stopPropagation();setSelectedPluginId(item.id);}} className="vt-btn inline-flex items-center gap-1 px-2.5 py-1 rounded text-[10.5px] font-semibold shrink-0" style={{background:'var(--accent)',color:'#FFF'}}>
+                          {L('管理引擎','Manage engine')}<ArrowUpRight size={11}/>
+                        </button>
+                      )}
                       {item.actionType === 'open_agent_connector' && (
                         <button disabled={!isEnabled} onClick={(e) => { e.stopPropagation(); onOpenAgentConnector(); }}
                           className="vt-btn px-2.5 py-1 rounded text-[10.5px] disabled:opacity-40">
@@ -488,9 +502,9 @@ export const PluginMarketplaceModal: React.FC<PluginMarketplaceModalProps> = ({
             </div>
           )}
         </div>
-        {selectedRuntime && (
+        {(selectedRuntime || managesFullPi) && (
           <aside
-            className="w-[320px] shrink-0 overflow-y-auto p-4 space-y-3"
+            className={managesFullPi ? "w-[380px] max-w-full shrink-0 overflow-y-auto p-4 space-y-3" : "w-[320px] shrink-0 overflow-y-auto p-4 space-y-3"}
             style={{ borderLeft: '1px solid var(--stroke)' }}
             data-testid="plugin-detail-panel"
           >
@@ -507,10 +521,10 @@ export const PluginMarketplaceModal: React.FC<PluginMarketplaceModalProps> = ({
                 <X size={13} />
               </button>
             </div>
-            <PluginDetailPanel
+            {managesFullPi ? <FullPiRuntimePanel management={runtimeManagement} inMarketplace/> : selectedRuntime && <PluginDetailPanel
               plugin={selectedRuntime}
               onOpenPlugin={openActionFor(selectedEntry?.actionType)}
-            />
+            />}
           </aside>
         )}
         </div>

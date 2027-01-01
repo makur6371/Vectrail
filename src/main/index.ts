@@ -1,3 +1,4 @@
+import { scanLocalAgentSetup } from './magic/agentSetupScan';
 import {Readable} from 'node:stream';
 import {authorizeProjectFile,RemotePreviewGrant} from './projectMediaAccess';
 import {editorDocumentUrl,assertTrustedEditorSender,matchesEditorDocument} from './editorSecurity';
@@ -25,9 +26,14 @@ import { SpecialistWorkbench,type SpecialistRequest } from './magic/specialists/
 import { listProviderModels, cancelProviderModels } from './providerCatalog';
 import { listProviders, saveProvider, deleteProvider, selectProvider, bindNativeProvider, acquireNativeProvider, markProviderVerification, setProviderSecretStorage, hasNativeProviderCredential, unlockNativeProvider } from './providerProfiles';
 import { providerModelOptionId, type ProviderDraft } from '../shared/providerProfiles';
+import {DetachedSavedProjectViews} from './magic/supervisor/detachedProjectView';
+import {DETACHED_MEDIA_PREFIX,type DetachedProjectViewRequest} from '../shared/detachedProjectView';
 import { ProjectWorkspaceService } from './projectWorkspace';
 import { ProjectCoverCache } from './engine/projectCoverCache';
+import {answerSavedWorkspaceQuery} from './magic/supervisor/savedWorkspaceQuery';
 import { SupervisorWorkbench, extractUserSourceUrls } from './magic/supervisor/workbench';
+import {resolveWorkspaceRenameTarget} from './magic/supervisor/workspaceInventory';
+import {connectTaskActivity} from './magic/supervisor/taskActivityBridge';
 import { SupervisorImportCapabilityHandler, mediaImportLinkFactory, type ImportApprovalCard } from './magic/supervisor/importCapabilityHandler';
 import { registerWorkspacePluginReader } from './mcp/workspaceCapabilityTools';
 import type { ProjectCreateRequest, ProjectRenameRequest } from '../shared/projectWorkspace';
@@ -178,6 +184,11 @@ if (process.argv.includes('--mcp')) {
   const agentManager = new AgentSessionManager(store, mcpServer, agentConnectorPlugin);
   agentConnectorPlugin.setOnDisabled(()=>agentManager.cancelExternalRun());
   const projectWorkspaces = new ProjectWorkspaceService(path.join(app.getPath('documents'), 'Vectrail Projects'));
+  const detachedViews=new DetachedSavedProjectViews(projectWorkspaces,(homeId,workspaceId)=>{
+    const wb=getWorkbench(),home=wb.getHomeSession(homeId);
+    if(!home||wb.listHomeSessions()[0]?.id!==homeId)return;
+    return {linked:!!home.workspaceSessions[workspaceId]};
+  });
   const projectCovers=new ProjectCoverCache(resolveAppDataRoot());
   let attachmentPending=false;
   const composerInbox=new ComposerInbox(path.join(resolveAppDataRoot(),'ComposerInbox'));
@@ -200,6 +211,7 @@ if (process.argv.includes('--mcp')) {
   // One main-owned workbench instance. Lazily opened by explicit editor IPC,
   // never starts a background worker or reads history at process startup.
   let workbench:SupervisorWorkbench|undefined;
+  let taskActivity:ReturnType<typeof connectTaskActivity>|undefined;
   let workbenchPermissions:WorkbenchPermissionGate|undefined;
   let workbenchLease=false;
   let specialistWorkbench:SpecialistWorkbench|undefined;
@@ -223,7 +235,7 @@ if (process.argv.includes('--mcp')) {
   });
   const workbenchHostIdle=()=>!attachmentPending&&!workbenchLease&&!store.isDirty&&!agentManager.hasWorkspaceLock()&&!hasActiveMagicRun()&&!store.replayCapture.active&&!store.exports.list().some(x=>x.status==='waiting'||x.status==='running');
   const getWorkbench=()=>{if(workbench)return workbench;
-  const host:{publicWeb:typeof makePublicWeb;isIdle:()=>boolean;canRebind:()=>boolean;isCurrentWorkspace:(target:import('../shared/projectWorkspace').ProjectWorkspaceRef)=>boolean;prepareForSession:(target:import('../shared/projectWorkspace').ProjectWorkspaceRef)=>void;acquire:(target:import('./magic/supervisor/dispatchBridge').WorkspaceTarget)=>import('./magic/supervisor/dispatchBridge').WorkspaceGuard}={
+  const host:{publicWeb:typeof makePublicWeb;isIdle:()=>boolean;canRebind:()=>boolean;isCurrentWorkspace:(target:import('../shared/projectWorkspace').ProjectWorkspaceRef)=>boolean;prepareForSession:(target:import('../shared/projectWorkspace').ProjectWorkspaceRef)=>void;refreshIntakeWorkspace?:(target:import('../shared/projectWorkspace').ProjectWorkspaceRef)=>void;acquire:(target:import('./magic/supervisor/dispatchBridge').WorkspaceTarget)=>import('./magic/supervisor/dispatchBridge').WorkspaceGuard}={
     publicWeb:makePublicWeb,
     isIdle:workbenchHostIdle,
     canRebind:()=>!workbenchPermissions?.isPending()&&!specialistWorkbench?.isBusy(),
@@ -234,6 +246,7 @@ if (process.argv.includes('--mcp')) {
       if(current.revision!==target.revision||current.canonicalProjectPath!==target.canonicalProjectPath)throw Error('Project changed.');
       if(store.filePath!==target.canonicalProjectPath)store.openFromFile(target.canonicalProjectPath);
     },
+    refreshIntakeWorkspace(target){if(store.filePath===target.canonicalProjectPath){if(!workbenchHostIdle()||projectWorkspaces.resolveProject(target.workspaceId).revision!==target.revision)throw Error('工程已变化，已保存素材将保留。');store.openFromFile(target.canonicalProjectPath);}},
     acquire(target){
       if(!workbenchHostIdle()||store.filePath!==target.canonicalProjectPath||projectWorkspaces.resolveProject(target.workspaceId).revision!==target.revision)throw Error('Project is busy or changed.');
       workbenchLease=true;
@@ -267,6 +280,8 @@ if (process.argv.includes('--mcp')) {
     },mediaImportLinkFactory(mediaImportPlugin),iosImport),workMemory);
 
   workbench.onEvent(event=>{if(mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('vectrail:workbench-event',event);});
+  taskActivity=connectTaskActivity(getCacheDir('SupervisorWorkbench'),workbench,projectWorkspaces,event=>{if(mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('vectrail:task-activity-event',event);});
+  taskActivity.recoverKnownHomes();
   return workbench;};
   const assertProjectIdle=(switching:boolean)=>{
     assertNoWorkbench();
@@ -697,7 +712,9 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   app.whenReady().then(() => {
     protocol.handle('vectrail-media', async (req) => {
       const u = new URL(req.url);
-      const filePath = authorizeProjectFile(u.searchParams.get('path')??'',[store.project,authorizedDraftMedia],store.scrubStrips);
+      const requested=u.searchParams.get('path')??'';
+      if(requested.startsWith(DETACHED_MEDIA_PREFIX))return detachedViews.serve(req,requested);
+      const filePath = authorizeProjectFile(requested,[store.project,authorizedDraftMedia],store.scrubStrips);
       if (!filePath) {
         return new Response('Not Found', { status: 404 });
       }
@@ -823,7 +840,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     pickRestoredRoot:async()=>{const res=await dialog.showOpenDialog(trustedDataWindow(),{title:'Choose completed restored profile folder',properties:['openDirectory']});return res.canceled?undefined:res.filePaths[0];},
     confirm:async preview=>{const activated=preview.action==='activate';const res=await dialog.showMessageBox(trustedDataWindow(),{type:'warning',title:activated?'Use restored profile and restart':'Return to previous profile and restart',message:activated?'Activate this verified restored data after restarting?':'Restart using the previous data profile?',detail:['Data directory: '+preview.dataRoot,'Restored projects: '+preview.projects,'Existing data is retained; no overwrite.','Models require reauthorization. Restored history is read-only. Plugins and skills require review.','Verify files before committing the profile pointer.'].join('\n'),buttons:['Cancel','Confirm and restart'],cancelId:0,defaultId:0});return res.response===1;}});
   let shutdownComplete=false,shuttingDown=false;
-  app.on('before-quit',event=>{if(!shutdownComplete&&(dataWriteLease.busy||dataWriteLease.inFlight)){event.preventDefault();}});
+  app.on('before-quit',event=>{detachedViews.closeCurrent();if(!shutdownComplete&&(dataWriteLease.busy||dataWriteLease.inFlight)){event.preventDefault();}});
   app.on('window-all-closed', () => {if(process.platform!=='darwin')app.quit();});
   app.on('will-quit',event=>{
     if(shutdownComplete)return;
@@ -1068,6 +1085,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   });
   registerDataIpc('vectrail:read-text', (_e, filePath: string) => {
     try {
+      if(typeof filePath==='string'&&filePath.startsWith(DETACHED_MEDIA_PREFIX))return detachedViews.readLut(filePath);
       const approved=authorizeProjectFile(filePath,[store.project,authorizedDraftMedia],store.scrubStrips,'lut');
       return approved?fs.readFileSync(approved,'utf8'):undefined;
     } catch {
@@ -1284,6 +1302,12 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   });
   registerDataIpc('vectrail:get-magic-animated', () => getMagicAnimated());
   registerDataIpc('vectrail:set-magic-animated', (_e, enabled: boolean) => setMagicAnimated(enabled));
+  let setupScan: ReturnType<typeof scanLocalAgentSetup>|undefined;
+  registerDataIpc('vectrail:agent-setup-scan', (_e,...args:unknown[])=>{
+    if(args.length)throw Error('Setup scan accepts no paths or account credentials');
+    if(!setupScan)setupScan=scanLocalAgentSetup(agentManager.recentSetupUsage()).finally(()=>{setupScan=undefined;});
+    return setupScan;
+  });
   registerDataIpc('vectrail:agent-discover-provider', (_e, provider: AgentProviderId, forceRefresh = false) =>
     agentManager.discoverProvider(provider, forceRefresh)
   );
@@ -1327,7 +1351,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     trustDataSender(event);
     const scopeKey=attachmentScope(kind);
     let textSendReady=false;try{if(scopeKey&&model){const b=bindNativeProvider(model);textSendReady=hasNativeProviderCredential(b);}}catch{/* unknown binding */}
-    return {scopeKey,imageSendReady:false,localReferenceReady:false,textSendReady,explanation:scopeKey?'Text attachments: up to 12 KB per turn with explicit delivery approval. Images/video/audio can be staged only; verified model capability is not yet available.':'Save the project first to create its local attachment inbox.'};
+    return {scopeKey,imageSendReady:false,localReferenceReady:false,textSendReady,creativeIntakeReady:kind==='home'&&!!scopeKey,explanation:scopeKey?(kind==='home'?'Auto can use selected media as local project inputs, without sending media bytes. Ordinary text attachments need delivery approval.':'Text attachments: up to 12 KB with delivery approval. Import images/video/audio locally; native model understanding is not verified.'):'Save the project first to create its local attachment inbox.'};
   });
   // Native file selection: paths come from dialog, not renderer. Scope is
   // rechecked after the user returns, then selected bytes are copied locally.
@@ -1445,6 +1469,10 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   registerWorkbench('list-sessions',()=>getWorkbench().listHomeSessions());
   registerWorkbench('get-session',(id:string)=>getWorkbench().getHomeSession(id));
   registerWorkbench('get-active',()=>getWorkbench().getActive());
+  registerWorkbench('open-saved-view',(input:DetachedProjectViewRequest)=>detachedViews.open(input));
+  registerWorkbench('close-saved-view',(homeId:string,viewId:string)=>detachedViews.close(homeId,viewId));
+  // Read only; no task authority or new conversation. Existing trusted main-frame gate applies.
+  registerWorkbench('task-activity-snapshot',(homeId:string,includeArchived=false)=>{const wb=workbench;if(!wb||typeof homeId!=='string'||homeId.length>200||typeof includeArchived!=='boolean'||!wb.listHomeSessions().some(h=>h.id===homeId))throw Error('Unknown activity conversation');if(!taskActivity)return {operations:[],warning:true};return {operations:taskActivity.journal.snapshot(homeId,{includeArchived}),warning:taskActivity.warning(homeId)};});
   registerWorkbench('get-draft-preview',(taskId:string)=>{const draft=getWorkbench().getDraftPreview(taskId);if(draft)authorizedDraftMedia=draft;return draft;});
   registerWorkbench('get-task',(id:string)=>getWorkbench().getTask(id));
   // Independent read-only UI status peek. Never invokes a model or alters a
@@ -1459,15 +1487,30 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     isIdle:()=>workbenchHostIdle()&&!getWorkbench().isBusy()&&!specialistWorkbench?.isBusy(),
     approve:async card=>{
       if(!mainWindow||mainWindow.isDestroyed()||!mainWindow.isVisible())return false;
-      const labels={create:'仅新建一个项目（不写稿、不剪辑）',brief:'仅在指定项目新建一份简稿（不启动剪辑）',handoff:'仅交给指定项目导演执行一个剪辑回合（草稿需审阅）','reference-import':'仅导入本轮明确提供的链接（解析与下载另行确认）'};
-      const detail=['操作：'+labels[card.scope],'供应商：'+card.providerId,'模型：'+card.model,'范围：'+(card.projectName??'默认项目目录中的一个新项目'),
-        card.scope==='handoff'?'确认后直接派发一次导演任务，不额外调用总Agent；导演回合可能包含多次模型请求，实际计费以供应商为准。':'最多 '+card.maxTurns+' 个模型回合；每回合可能包含多次工具请求，实际计费以供应商为准。','不切换供应商，不自动重试。',...(card.scope==='handoff'?['目标版本：'+card.revision,'导演可在相同项目、同一模型内咨询最多2个专项角色（每角色最多12次模型请求，仅真实指定素材/片段，另行计费随供应商规则；不自动重试）。专项只提方案，不直接写时间线。']:[]),...(card.proposal?['自动模式仅完成了只读理解，尚未执行。','拟执行：'+card.proposal,'目标版本：'+(card.revision??'新工程')]:[]),'请求：'+card.prompt].join('\n');
+      const labels={create:'仅新建一个项目（不写稿、不剪辑）',rename:'仅修改该项目显示名称（不移动文件、不剪辑）',brief:'仅在指定项目新建一份简稿（不启动剪辑）',handoff:'仅交给指定项目导演执行一个剪辑回合（草稿需审阅）','reference-import':'仅导入本轮明确提供的链接（解析与下载另行确认）'};
+      const detail=['操作：'+labels[card.scope],...(card.scope==='rename'?['原名：'+card.projectName,'新名：'+card.renameTo,'目标版本：'+card.revision]:['供应商：'+card.providerId,'模型：'+card.model]),'范围：'+(card.projectName??'默认项目目录中的一个新项目'),
+        card.scope==='rename'?'只改显示名称，不调用模型、不移动目录或素材。':card.scope==='handoff'?'确认后直接派发一次导演任务，不额外调用总Agent；导演回合可能包含多次模型请求，实际计费以供应商为准。':'最多 '+card.maxTurns+' 个模型回合；每回合可能包含多次工具请求，实际计费以供应商为准。','不切换供应商，不自动重试。',...(card.scope==='handoff'?['目标版本：'+card.revision,'导演可在相同项目、同一模型内咨询最多2个专项角色（每角色最多12次模型请求，仅真实指定素材/片段，另行计费随供应商规则；不自动重试）。专项只提方案，不直接写时间线。']:[]),...(card.creativeIntake?['项目已准备：'+card.creativeIntake.assetIds.length+' 个已保存素材；原文件未改。','模型可使用项目素材的元数据，不自动发送图片/音视频原始字节或本地文档内容。']:[]),...(card.proposal?['自动模式仅完成了只读理解，尚未执行。','拟执行：'+card.proposal,'目标版本：'+(card.revision??'新工程')]:[]),'请求：'+card.prompt].join('\n');
       const result=await dialog.showMessageBox(mainWindow,{type:'question',title:'确认工作台操作',message:labels[card.scope],detail,buttons:['取消','确认本次范围'],defaultId:0,cancelId:0});
       return result.response===1;
     },
     createDirect:(home,prompt,name)=>getWorkbench().createDirectProject(home,prompt,name),
+    resolveRenameTarget:name=>resolveWorkspaceRenameTarget(projectWorkspaces,name),
+    renameDirect:(home,prompt,grant)=>getWorkbench().renameDirectProject(home,prompt,grant,()=>{
+      // The trusted send IPC already owns a normal writer admission. Retain
+      // the editor/Director/backup exclusions; this one Home gate is active.
+      if(!workbenchHostIdle()||specialistWorkbench?.isBusy()||dataWriteLease.busy||dataWriteLease.writesSealed)throw Error('Project or data writer busy');
+    },ref=>{if(store.filePath){const live=path.resolve(store.filePath),saved=path.resolve(ref.canonicalProjectPath);
+      if(process.platform==='win32'?live.toLowerCase()===saved.toLowerCase():live===saved)store.adoptWorkspaceMetadata({id:ref.workspaceId,name:ref.displayName,...(ref.managed?{layoutVersion:1 as const}:{})});}}),
+    prepareCreativeIntake:(home,prompt,operationId,selection,current)=>{
+      if(getWorkbench().listHomeSessions()[0]?.id!==home.id)throw Error('仅当前小 V 会话可准备附件。');
+      if(selection)requireAttachmentScope('home',selection.scopeKey);
+      const entries=selection?composerInbox.inspectForTurn(selection.scopeKey,selection.ids):[];
+      return getWorkbench().prepareCreativeIntake(home,prompt,operationId,entries,current,()=>{if(selection){requireAttachmentScope('home',selection.scopeKey);const fresh=composerInbox.inspectForTurn(selection.scopeKey,selection.ids);if(fresh.length!==entries.length||fresh.some((e,i)=>!e.bytes.equals(entries[i]!.bytes)||JSON.stringify(e.attachment)!==JSON.stringify(entries[i]!.attachment)))throw Error('附件内容已变化；已保存项目保留。');composerInbox.claimForTurn(selection.scopeKey,selection.ids);}});
+    },
+    intakeWaiting:(id,receipt)=>getWorkbench().intakeWaiting(id,receipt),
+    abandonCreativeIntake:(id,receipt)=>getWorkbench().abandonCreativeIntake(id,receipt),
     prepareTextAttachments:(home,input,current)=>{if(getWorkbench().listHomeSessions()[0]?.id!==home.id)throw Error('Only the current main conversation may send attachments');return prepareTextAttachments('home',home.binding,input,current);},
-    statusReply:(id,prompt)=>getWorkbench().answerTaskStatus(id,prompt),
+    statusReply:(id,prompt)=>getWorkbench().answerTaskStatus(id,prompt)??answerSavedWorkspaceQuery(projectWorkspaces,id,prompt),
     notify:(id,requestId,kind,anchor)=>getWorkbench().publishNotice(id,requestId,kind,anchor),
     run:input=>getWorkbench().run(input)
   });

@@ -8,6 +8,7 @@ import type {ProjectWorkspaceService} from '../../projectWorkspace';
 import type {AgentSessionManager} from '../agentSessionManager';
 import type {NativeProviderBinding} from '../../../shared/providerProfiles';
 import type {Project} from '../../../shared/types';
+import {captureSpecialistParent} from '../../../shared/workbenchHandoff';
 import {bindNativeProvider} from '../../providerProfiles';
 import {ROLE_SKILLS,captureSpecialistSnapshot,projectSignature,type SpecialistRole} from './roles';
 import {SpecialistCoordinator,type SpecialistAttempt,type SpecialistEvent} from './coordinator';
@@ -61,8 +62,10 @@ export class SpecialistWorkbench {
   * draft writer. No renderer or model can provide inherited authority. */
  async consult(raw:SpecialistRequest,binding:NativeProviderBinding,signal:AbortSignal,isCurrent:()=>boolean,inherited=false){
   const input=validate(raw);if(this.isBusy()||!input.directorSessionId||input.roles.length>2||input.previousGroupId||signal.aborted)throw Error('Specialist consultation unavailable');
+  const initial=this.manager.getSession(input.directorSessionId);if(!initial)throw Error('Director consultation scope unavailable');
+  const sameRun=captureSpecialistParent(initial,binding);
   const check=()=>{const ref=this.workspaces.resolveProject(input.workspaceId),s=this.manager.getSession(input.directorSessionId!);
-   if(!ref.managed||ref.revision!==input.revision||this.store.filePath!==ref.canonicalProjectPath||this.store.project.workspace?.id!==input.workspaceId||this.store.isDirty||this.store.isDraft||!s||s.status!=='running'||s.projectKey!==ref.canonicalProjectPath||s.provider!=='cloud'||s.nativeBinding?.providerId!==binding.providerId||s.nativeBinding?.model!==binding.model||s.nativeBinding?.revision!==binding.revision||signal.aborted||!isCurrent())throw Error('Director consultation scope changed');
+   if(!ref.managed||ref.revision!==input.revision||this.store.filePath!==ref.canonicalProjectPath||this.store.project.workspace?.id!==input.workspaceId||this.store.isDirty||this.store.isDraft||!s||!sameRun(s)||s.status!=='running'||s.projectKey!==ref.canonicalProjectPath||s.provider!=='cloud'||s.nativeBinding?.providerId!==binding.providerId||s.nativeBinding?.model!==binding.model||s.nativeBinding?.revision!==binding.revision||signal.aborted||!isCurrent())throw Error('Director consultation scope changed');
    bindNativeProvider(undefined,binding);return ref;};
   check();captureSpecialistSnapshot(this.store,input);this.pending=true;
   try{

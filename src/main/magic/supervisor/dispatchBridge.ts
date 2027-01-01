@@ -3,6 +3,8 @@
  * an explicit next step, so this file never imports global app instances. */
 import type { AgentTask, Lease, SupervisorKernel } from './kernel';
 import type { SupervisorCheckpointStore } from './persistence';
+import {captureDirectorHandoff,matchesDirectorHandoff,type DirectorHandoffIdentity} from '../../../shared/workbenchHandoff';
+import type {NativeProviderBinding} from '../../../shared/providerProfiles';
 import type {AgentExecutionReceipt} from '../../../shared/agentTypes';
 export interface WorkspaceTarget { workspaceId:string;revision:string;canonicalProjectPath:string }
 export interface WorkspacePort { resolveProject(id:string):WorkspaceTarget }
@@ -14,7 +16,7 @@ export interface WorkspaceLeasePort {
   acquire(target:WorkspaceTarget):Promise<WorkspaceGuard>|WorkspaceGuard;
 }
 export interface ManagerSession<P extends string> {
-  id:string;provider:P;projectKey:string;model?:string;effort?:string;
+  id:string;provider:P;projectKey:string;model?:string;effort?:string;nativeBinding?:NativeProviderBinding;nativeBindingVersion?:number;
   status:'idle'|'running'|'waiting_approval'|'error';
   activeRunId?:string;
   lastExecutionReceipt?:AgentExecutionReceipt;
@@ -36,7 +38,7 @@ export interface DispatchAuthorizationPort<P extends string,S extends ManagerSes
   assertApproved(task:AgentTask,session:S):void;
 }
 export type DispatchEvent={taskId:string;phase:'preparing'|'running'|'waiting_approval'|'review'|'stopping'|'finished'|'blocked'|`tool-running:${string}`|`tool-completed:${string}`|`tool-error:${string}`|`director-budget:${number}`;callKey?:string;state?:AgentTask['state']};
-type Active={lease:Lease;task:AgentTask;guard?:WorkspaceGuard;unsubscribe?:()=>void;preview:boolean;running:boolean;stopped:boolean;resultRefs?:string[]};
+type Active={lease:Lease;task:AgentTask;guard?:WorkspaceGuard;unsubscribe?:()=>void;preview:boolean;running:boolean;stopped:boolean;resultRefs?:string[];handoff?:DirectorHandoffIdentity;previewRunId?:string};
 
 export class SupervisorDispatchBridge<P extends string,S extends ManagerSession<P>>{
   private active?:Active;
@@ -95,20 +97,21 @@ export class SupervisorDispatchBridge<P extends string,S extends ManagerSession<
       previousDraftRunId=session.draft.runId;
       failure='已批准的模型、账号、项目或版本绑定无法验证，请重新确认配置；未启动导演。';
       this.authorization.assertApproved(task,session);
+      a.handoff=captureDirectorHandoff(task,target,session);
       const previousReceiptRunId=session.lastExecutionReceipt?.runId;
       const priorTools=new Set((session.items??[]).filter(i=>i.kind==='tool').map(i=>i.id));const seen=new Map<string,string>();let lastBudget='';
       a.unsubscribe=this.manager.onEvent(e=>{
-        if(e.type!=='session_updated'||e.session?.id!==task.sessionId||this.active!==a||a.stopped)return;
+        if(e.type!=='session_updated'||!e.session||!matchesDirectorHandoff(a.handoff!,task,target,e.session)||this.active!==a||a.stopped)return;
         if(e.session.status==='waiting_approval')this.emit({taskId:task.id,phase:'waiting_approval'});
         else if(e.session.status==='running'){const item=e.session.items?.filter(i=>i.kind==='tool'&&!priorTools.has(i.id)).at(-1);if(item&&item.toolName&&/^[a-z_]{1,80}$/.test(item.toolName)&&['running','done','error'].includes(item.status??'')&&seen.get(item.id)!==item.status){seen.set(item.id,item.status!);const phase=item.status==='done'?'tool-completed':item.status==='error'?'tool-error':'tool-running';this.emit({taskId:task.id,phase:`${phase}:${item.toolName}`,callKey:item.id});}const progress=e.session.items?.filter(i=>i.kind==='progress'&&!i.done).at(-1),m=progress?.statusText?.match(/剩余预算约 (\d{1,3})秒/);if(m&&m[1]!==lastBudget){lastBudget=m[1];this.emit({taskId:task.id,phase:`director-budget:${Math.min(600,Number(m[1]))}`});}}
       });
       failure='项目编辑锁或版本在启动前变化，未启动导演。';
-      a.guard.assertCurrent();a.running=true;this.emit({taskId:task.id,phase:'running'});
+      a.guard.assertCurrent();if(!matchesDirectorHandoff(a.handoff,task,target,this.manager.getSession(task.sessionId)))throw Error('Director identity changed');a.running=true;this.emit({taskId:task.id,phase:'running'});
       failure='导演回合无法安全启动或执行；检查原模型连接、会话和项目状态。不会自动重试。';invoked=true;
       const result=await this.manager.sendTurn({sessionId:session.id,provider:session.provider,prompt:task.instruction,selectedClipIds:[],reviewBeforeCommit:true,autoApprove:false},specialistGrant,undefined,true);
       a.running=false;
-      if(result.id!==session.id||result.projectKey!==target.canonicalProjectPath||result.provider!==session.provider){
-        if(result.draft.status==='previewing')this.manager.discardDraft(session.id);
+      if(!matchesDirectorHandoff(a.handoff,task,target,result)||!matchesDirectorHandoff(a.handoff,task,target,this.manager.getSession(task.sessionId))){
+        const current=this.manager.getSession(task.sessionId);if(current?.draft.status==='previewing'&&current.draft.runId!==previousDraftRunId&&current.draft.runId===result.draft.runId)this.manager.discardDraft(task.sessionId);
         return this.end(a,false,'Project Agent session binding changed unexpectedly.');
       }
       if(a.stopped){if(result.draft.status==='previewing')this.manager.discardDraft(session.id);return this.end(a,false,'Task cancelled. Uncommitted draft discarded.');}
@@ -130,7 +133,7 @@ export class SupervisorDispatchBridge<P extends string,S extends ManagerSession<
           return this.end(a,false,'未找到本轮真实工具与新草稿的对应回执，未确认剪辑结果。',undefined,'no-change');
         }
         failure='实际草稿的待审检查点未能安全保存；未应用正式项目。';
-        a.resultRefs=[receipt.runId,...actualTools.slice(0,19)];a.preview=true;this.kernel.markPendingReview(a.lease,result.draft.partial===true,a.resultRefs);this.save();this.emit({taskId:task.id,phase:'review'});
+        a.resultRefs=[receipt.runId,...actualTools.slice(0,19)];a.preview=true;a.previewRunId=result.draft.runId;this.kernel.markPendingReview(a.lease,result.draft.partial===true,a.resultRefs);this.save();this.emit({taskId:task.id,phase:'review'});
         return this.kernel.get(task.id);
       }
       return this.end(a,false,'未执行：没有本轮真实剪辑草稿回执，未确认完成。正式时间线未修改，不会自动重试。',undefined,'not-executed');
@@ -152,10 +155,13 @@ export class SupervisorDispatchBridge<P extends string,S extends ManagerSession<
     try{
       a.guard!.assertCurrent();
       const target=this.workspaces.resolveProject(a.task.workspace.workspaceId);
-      if(target.revision!==a.task.workspace.revision)throw Error('Workspace revision changed');
+      const current=this.manager.getSession(a.task.sessionId);
+      if(!a.handoff||!matchesDirectorHandoff(a.handoff,a.task,target,current)||current?.draft.status!=='previewing'||current.draft.runId!==a.previewRunId)throw Error('Workspace, model epoch or reviewed draft changed');
     }catch{
-      this.manager.discardDraft(a.task.sessionId);
-      return this.end(a,false,'Workspace changed before review. Uncommitted draft discarded.');
+      const current=this.manager.getSession(a.task.sessionId);
+      const owned=current?.draft.status==='previewing'&&current.draft.runId===a.previewRunId;
+      if(owned)this.manager.discardDraft(a.task.sessionId);
+      return this.end(a,false,owned?'Workspace or model binding changed before review. Matching uncommitted draft discarded.':'Workspace or preview changed before review. No unrelated draft was modified.');
     }
     const partial=this.manager.getSession(a.task.sessionId)?.draft.partial===true;
     const result=decision==='commit'?this.manager.commitDraft(a.task.sessionId):this.manager.discardDraft(a.task.sessionId);
@@ -169,6 +175,8 @@ export class SupervisorDispatchBridge<P extends string,S extends ManagerSession<
     // Persistence failure must not stop cancellation of a running model.
     try{this.save();}finally{if(a.running)this.manager.cancelActiveRun(a.task.sessionId);}
     if(a.preview){
+      const current=this.manager.getSession(a.task.sessionId);
+      if(current?.draft.status!=='previewing'||current.draft.runId!==a.previewRunId)return this.end(a,false,'Reviewed draft identity changed; no unrelated draft was modified.');
       const result=this.manager.discardDraft(a.task.sessionId);
       if(!result.ok)throw Error('Draft cancellation not confirmed; host lock retained');
       return this.end(a,false,'Uncommitted draft cancelled.','discarded');

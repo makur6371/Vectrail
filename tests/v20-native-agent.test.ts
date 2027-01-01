@@ -86,6 +86,35 @@ describe('Embedded official Pi Core Agent through real OpenAI SSE and ProjectSto
     expect(events.some(e => e.type === 'draft_preview' && e.draftProject?.clips[0]?.text?.string === 'Episode 02')).toBe(true);
     expect(second.items.some(i => i.kind === 'tool' && i.status === 'done' && i.toolName === 'set_title_style')).toBe(true);
   }, 30000);
+  it('continues after catalog alias, empty search and typed correction; applies only an actual returned resource', async () => {
+    const store = new ProjectStore(), manager = new AgentSessionManager(store);
+    let requests=0; const wire:any[]=[]; let problem:unknown;
+    mock=await mockServer((request,res)=>{
+      try{
+        const last=request.messages.at(-1);
+        if(last?.role==='tool')wire.push(JSON.parse(typeof last.content==='string'?last.content:(last.content as any[]).map(x=>x.text).join('')));
+        switch(requests++){
+          case 0:return tool(res,'list_editing_resources',{category:'backgrounds',for_agent:true,limit:12,query:'textured paper grid graphite minimal'});
+          case 1:expect(wire[0].count).toBe(0);return tool(res,'list_editing_resources',{category:'invented'});
+          case 2:expect(wire[1]).toMatchObject({ok:true,status:'correction_required',field:'category',project_changed:false});return tool(res,'list_editing_resources',{category:'背景',query:'solid'});
+          case 3:expect(wire[2].resources[0].id).toBe('solid');return tool(res,'get_editing_resource',{resource_id:'not-a-real-id'});
+          case 4:expect(wire[3]).toMatchObject({ok:true,status:'correction_required',field:'resource_id'});return tool(res,'get_editing_resource',{resource_id:'solid'});
+          case 5:expect(wire[4].resource.id).toBe('solid');return tool(res,'apply_editing_resource',{resource_id:'solid',start:0,parameters:{primary:'#102030',duration:2}});
+          default:expect(wire[5].project_changed).toBe(true);return answer(res,'Applied the actual solid background.');
+        }
+      }catch(e){problem=e;res.end('data: [DONE]\n\n');}
+    });
+    try{
+      saveCloudAiConfig({baseUrl:mock.url,model:'mock-model',apiKey:'test-local-only'});
+      const before=JSON.stringify(store.project);
+      const result=await manager.sendTurn({provider:'cloud',prompt:'这个2027迎新片做得还是太简陋了；给我一个背景草稿',selectedClipIds:[],reviewBeforeCommit:true});
+      expect(problem).toBeUndefined();expect(requests).toBe(7);
+      expect(result.status,JSON.stringify(result.items)).toBe('idle');expect(result.draft.status).toBe('previewing');
+      expect(JSON.stringify(store.project)).toBe(before);
+      expect(manager.commitDraft(result.id).ok).toBe(true);expect(store.project.clips.some(c=>c.kind==='solid')).toBe(true);
+      expect(store.undo()).toBe(true);expect(JSON.stringify(store.project)).toBe(before);
+    }finally{store.dispose();}
+  },30000);
   it('cancellation after tool mutation leaves timeline unchanged', async () => {
     const store = new ProjectStore();
     const manager = new AgentSessionManager(store);

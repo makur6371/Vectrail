@@ -6,7 +6,7 @@ import {randomUUID} from 'node:crypto';
 import type {AgentSession} from '../../shared/agentTypes';
 import {SessionHistoryArchive,validateSessionArchivePage} from './supervisor/sessionArchive';
 const namespace='ordinary-agent-session-v1';
-type Meta={id:string;projectKey:string;updatedAt:number};
+type Meta={id:string;projectKey:string;updatedAt:number;provider?:AgentSession['provider'];hasExecutionReceipt?:boolean};
 const maxLegacy=256*1024*1024;
 const page=(s:AgentSession)=>validateSessionArchivePage({workspaceId:namespace,sessionId:s.id,payload:s as unknown as Record<string,unknown>});
 function checked(s:unknown):AgentSession{
@@ -64,8 +64,8 @@ export class OrdinarySessionArchive{
   }
   this.writeIndex();
  }
- private remember(s:AgentSession){this.metadata.set(s.id,{id:s.id,projectKey:s.projectKey,updatedAt:s.updatedAt});}
- private writeIndex(){atomic(path.join(this.dir,'index.json'),JSON.stringify({version:1,records:[...this.metadata.values()]}));}
+ private remember(s:AgentSession){this.metadata.set(s.id,{id:s.id,projectKey:s.projectKey,updatedAt:s.updatedAt,provider:s.provider,hasExecutionReceipt:!!s.lastExecutionReceipt});}
+ private writeIndex(){atomic(path.join(this.dir,'index.json'),JSON.stringify({version:1,records:[...this.metadata.values()].map(({id,projectKey,updatedAt})=>({id,projectKey,updatedAt}))}));}
  list(projectKey?:string){return [...this.metadata.values()].filter(s=>projectKey===undefined||s.projectKey===projectKey).sort((a,b)=>b.updatedAt-a.updatedAt);}
  load(id:string):AgentSession|undefined{
   if(!this.metadata.has(id))return undefined;

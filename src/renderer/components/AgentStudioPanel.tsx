@@ -1,3 +1,6 @@
+import {CreativeChoiceCard} from './CreativeChoiceCard';
+import {suggestCreativeChoices,applyCreativeChoices,creativeChoiceScope,type CreativeChoiceSelection} from '../../shared/creativeChoice';
+import {editorToolLabel} from '../../shared/editorToolPresence';
 import {ComposerAttachmentButton,ComposerAttachmentTray,useComposerAttachments} from './ComposerAttachments';
 import type {ComposerTurnAttachments} from '../../shared/composerAttachments';
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -139,7 +142,6 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
   const [attachMenuOpen, setAttachMenuOpen] = useState(false);
   const [sessionsOpen, setSessionsOpen] = useState(false);
   const [agentOptionsOpen, setAgentOptionsOpen] = useState(false);
-  const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [expandedReasoning, setExpandedReasoning] = useState<Record<string, boolean>>({});
   const [mentionIndex, setMentionIndex] = useState(0);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
@@ -182,6 +184,16 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
   const composerFiles=useComposerAttachments('project',attachmentScopeIdentity??activeSession?.projectKey??project.workspace?.id??'unsaved',provider==='cloud'?selectedModel:'',isRunning||historicLocal||collapsed);
   const [submittingFiles,setSubmittingFiles]=useState(false);
   const providerReady = agentSelectionReady(provider, providerStatuses, selectedModel, connectorEnabled);
+  const creativeQuestions=useMemo(()=>suggestCreativeChoices(prompt,{emptyTimeline:project.clips.length===0,initialConversation:!activeSession?.items.some(i=>i.kind==='user'),internalDirector:provider==='cloud'&&(!!project.workspace?.id||!!activeSession?.projectKey||Boolean(attachmentScopeIdentity&&attachmentScopeIdentity!=='unsaved')),width:project.width,height:project.height,settingsLocked:project.settingsLocked,assetCount:assets.length,hasAttachments:attachments.length>0||composerFiles.items.length>0}),[prompt,project.clips.length,project.width,project.height,project.settingsLocked,activeSession?.items,activeSession?.projectKey,project.workspace?.id,attachmentScopeIdentity,provider,assets.length,attachments.length,composerFiles.items.length]);
+  // A card can never carry choices from another project/session/model, modified
+  // request, or the previously selected attachments. It is not written to disk.
+  const creativeScope=creativeQuestions.length?creativeChoiceScope({prompt,projectIdentity:(attachmentScopeIdentity??'unsaved')+'|'+(project.workspace?.id??''),sessionIdentity:(activeSession?.id??'new')+'|'+(activeSession?.updatedAt??0),modelIdentity:provider+'|'+selectedModel,revisionIdentity:JSON.stringify([project.width,project.height,project.fps,project.settingsLocked,project.clips.map(x=>x.id),assets.map(x=>x.id),selectedIds]),attachmentIds:[...attachments.map(a=>a.kind+':'+(a.id??a.label)),...composerFiles.items.map(a=>a.id)]}):'';
+  const [creativeState,setCreativeState]=useState<{scope:string;open:boolean;selection:CreativeChoiceSelection}>({scope:'',open:false,selection:{}});
+  const creativeSelection=creativeState.scope===creativeScope?creativeState.selection:{};
+  const creativeOpen=creativeState.scope===creativeScope&&creativeState.open;
+  const submittingRef=useRef(false);
+  useEffect(()=>{if(creativeState.scope&&creativeState.scope!==creativeScope)setCreativeState({scope:'',open:false,selection:{}});},[creativeScope,creativeState.scope]);
+
 
   useEffect(() => {
     const update = `${activeSession?.id ?? ''}:${activeSession?.items.length ?? 0}:${activeSession?.updatedAt ?? 0}`;
@@ -239,15 +251,16 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
   };
 
   const handleSubmit = async () => {
-    if (isRunning || submittingFiles || !providerReady || historicLocal || !composerFiles.ready) return;
+    if (isRunning || submittingFiles || submittingRef.current || !providerReady || historicLocal || !composerFiles.ready) return;
     if (!prompt.trim() && attachments.length === 0 && composerFiles.items.length===0) return;
     const text=prompt, atts=attachments, files=composerFiles.turn();
-    setSubmittingFiles(true);
-    try{if(await onSendTurn(text,atts,files)){
+    const requested=applyCreativeChoices(text,creativeQuestions,creativeSelection);
+    submittingRef.current=true;setSubmittingFiles(true);
+    try{if(await onSendTurn(requested,atts,files)){
       setPrompt(previous=>previous===text?'':previous);
       setAttachments(previous=>previous===atts?[]:previous);
-      composerFiles.clear();
-    }}finally{setSubmittingFiles(false);}
+      composerFiles.clear();setCreativeState({scope:'',open:false,selection:{}});
+    }}finally{submittingRef.current=false;setSubmittingFiles(false);}
   };
   const canSend = !submittingFiles && providerReady && !historicLocal && composerFiles.ready && Boolean(prompt.trim() || attachments.length || composerFiles.items.length);
 
@@ -478,7 +491,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
             </p>
           </div>
         ) : (
-          items.map((item) => {
+          items.map((item,index) => {
             if (item.kind === 'user') {
               return (
                 <div key={item.id} className="flex flex-col items-end gap-1">
@@ -531,83 +544,33 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
             }
 
             if (item.kind === 'tool') {
-              const isExpanded = Boolean(expandedTools[item.id]);
-              return (
-                <div
-                  key={item.id}
-                  className="rounded-lg overflow-hidden text-[11px]"
-                  style={{ background: 'var(--bg)', border: '1px solid var(--stroke)' }}
-                >
-                  <button
-                    type="button"
-                    onClick={() => setExpandedTools((prev) => ({ ...prev, [item.id]: !prev[item.id] }))}
-                    className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-left vt-hover"
-                  >
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      {item.id===displayToolId&&activeSession?<MascotStatus visual={directorToolMascot(item,activeSession.id,freshMascotTool===item.id?activeSession.activeRunId:undefined)} scope={'director:'+activeSession.id} size={24} visible={!collapsed}/>:item.status === 'running' ? (
-                        <Loader2 size={11} className="animate-spin shrink-0" style={{ color: 'var(--accent)' }} />
-                      ) : item.status === 'error' ? (
-                        <AlertCircle size={11} className="shrink-0" style={{ color: '#EF4444' }} />
-                      ) : item.status === 'unknown' ? (
-                        <Clock size={11} className="shrink-0" style={{ color: 'var(--text-faint)' }} />
-                      ) : (
-                        <Wrench size={11} className="shrink-0" style={{ color: '#10B981' }} />
-                      )}
-                      <span className="mono-num font-medium truncate" style={{ color: 'var(--text)' }}>
-                        {item.toolName}
-                      </span>
-                      {item.status === 'unknown' && <span className="text-[9.5px] shrink-0" style={{ color: 'var(--text-faint)' }}>{L('状态未知', 'Status unknown')}</span>}
-                      {item.durationMs !== undefined && (
-                        <span className="text-[9.5px] mono-num shrink-0" style={{ color: 'var(--text-faint)' }}>
-                          {item.durationMs}ms
-                        </span>
-                      )}
-                    </div>
-                    {isExpanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
-                  </button>
-
-                  {(isExpanded || item.status === 'error') && (item.argsSummary || item.resultSummary) && (
-                    <div
-                      className="px-2.5 py-1.5 text-[10px] space-y-1 mono-num break-words select-text"
-                      style={{ borderTop: '1px solid var(--stroke)', color: 'var(--text-dim)' }}
-                    >
-                      {item.argsSummary && <div>args: {item.argsSummary}</div>}
-                      {item.resultSummary && (
-                        <div style={{ color: item.status === 'error' ? '#EF4444' : 'var(--text-dim)' }}>
-                          out: {item.resultSummary}
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {item.resultRefs && item.resultRefs.length > 0 && (
-                    <div
-                      className="px-2.5 py-1.5 flex flex-wrap gap-1.5"
-                      style={{ borderTop: '1px solid var(--stroke)' }}
-                    >
-                      {item.resultRefs.map((ref, idx) => (
-                        <button
-                          key={`${ref.kind}-${ref.id ?? idx}`}
-                          type="button"
-                          onClick={() => onSelectResultRef(ref)}
-                          data-testid={`agent-result-ref-${ref.kind}`}
-                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-medium transition-colors vt-hover"
-                          style={{
-                            background: 'var(--raised)',
-                            color: 'var(--text)',
-                            border: '1px solid var(--stroke)',
-                          }}
-                          title={L('点击定位到时间线/素材', 'Click to jump on timeline / media')}
-                        >
-                          {ref.kind === 'time' ? <Clock size={10} /> : <Film size={10} style={{ color: 'var(--accent)' }} />}
-                          <span>{ref.label}</span>
-                          {ref.detail && <span className="mono-num opacity-70">{ref.detail}</span>}
-                        </button>
-                      ))}
-                    </div>
-                  )}
+              if(index>0&&items[index-1].kind==='tool')return null;
+              const end=items.findIndex((t,i)=>i>index&&t.kind!=='tool');
+              const batch=items.slice(index,end===-1?undefined:end).filter((t):t is Extract<typeof item,{kind:'tool'}>=>t.kind==='tool');
+              const running=batch.filter(t=>t.status==='running').length,failed=batch.filter(t=>t.status==='error').length,unknown=batch.filter(t=>t.status==='unknown').length,done=batch.filter(t=>t.status==='done').length;
+              const current=[...batch].reverse().find(t=>t.status==='running')??batch[batch.length-1];
+              const english=L('中文','English')==='English';
+              return <details key={item.id} data-testid="agent-tool-trace-group" className="text-[11px]" style={{color:'var(--text-dim)'}}>
+                <summary className="list-none cursor-pointer flex gap-2 items-center py-1.5">
+                  {current.id===displayToolId&&activeSession?<MascotStatus visual={directorToolMascot(current,activeSession.id,freshMascotTool===current.id?activeSession.activeRunId:undefined)} scope={'director:'+activeSession.id} size={22} visible={!collapsed}/>:running?<Loader2 size={12} className="animate-spin"/>:failed?<AlertCircle size={12} style={{color:'#EF4444'}}/>:<Wrench size={12}/>}
+                  <span className="truncate font-medium" style={{color:'var(--text)'}}>{editorToolLabel(current.toolName,english)}{batch.length>1?' · '+L(batch.length+' 次工具调用',batch.length+' tool calls'):''}</span>
+                  <span className="ml-auto whitespace-nowrap text-[10px]">{running?L('进行中','Running'):failed?L(failed+' 失败',failed+' failed'):unknown?L(unknown+' 未知',unknown+' unknown'):L(done+' 已返回',done+' returned')}</span><ChevronDown size={11}/>
+                </summary>
+                <div className="pl-4 border-l space-y-1.5" style={{borderColor:'var(--stroke)'}}>
+                {batch.map(t=><details key={t.id} data-status={t.status}>
+                  <summary className="cursor-pointer flex flex-wrap items-center gap-1 py-1">
+                    <span>{editorToolLabel(t.toolName,english)}</span><span className="text-[10px] opacity-75">{L(({running:'进行中',done:'已返回',error:'失败',unknown:'未知'})[t.status],t.status)}{t.durationMs!==undefined?' · '+t.durationMs+'ms':''}</span>
+                  </summary>
+                  <div className="pl-2 break-all whitespace-pre-wrap select-text text-[10px]">
+                    <div>{t.toolName}</div>
+                    {t.argsSummary&&<div>{L('参数摘要：','Arguments: ')}{t.argsSummary}</div>}
+                    {t.resultSummary&&<div>{L('返回摘要：','Result: ')}{t.resultSummary}</div>}
+                    {t.resultRefs?.map((r,i)=><button type="button" key={i} data-testid={'agent-result-ref-'+r.kind} className="mr-1 px-1.5 py-1 rounded vt-hover" onClick={()=>onSelectResultRef(r)}>{r.kind==='time'?<Clock size={10}/>:<Film size={10}/>} {r.label}</button>)}
+                    <p className="opacity-70">{L('工具返回不代表项目已保存或已导出。','A tool result does not establish project save or export.')}</p>
+                  </div>
+                </details>)}
                 </div>
-              );
+              </details>;
             }
 
             if (item.kind === 'assistant') {
@@ -631,24 +594,6 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
               }
               return (
                 <div key={item.id} className="space-y-1.5">
-                  {item.reasoning && (
-                    <div
-                      className="rounded-lg px-2.5 py-1.5 text-[10.5px]"
-                      style={{ background: 'var(--bg)', border: '1px solid var(--stroke)', color: 'var(--text-faint)' }}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => setExpandedReasoning((p) => ({ ...p, [item.id]: !p[item.id] }))}
-                        className="flex items-center gap-1 font-medium"
-                      >
-                        {showReasoning ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
-                        <span>{L('思考过程', 'Reasoning')}</span>
-                      </button>
-                      {showReasoning && (
-                        <div className="mt-1 whitespace-pre-wrap break-words select-text">{item.reasoning}</div>
-                      )}
-                    </div>
-                  )}
                   <div
                     className="text-[11.5px] leading-relaxed whitespace-pre-wrap break-words select-text px-1"
                     style={{ color: 'var(--text)' }}
@@ -749,6 +694,12 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
                       {dr.summary}
                     </span>
                   </div>
+                  {dr.qualityReview&&<div className="text-[11px] leading-relaxed space-y-1" data-testid="director-creative-review">
+                    <div className="font-medium">{dr.qualityReview.status==='sampled'?L('已完成本地抽帧检查（非审美认证）','Local frame samples checked (not aesthetic certification)'):L('创意审片尚未闭环','Creative review not complete')}</div>
+                    <div>{dr.qualityReview.reviewedScenes}/{dr.qualityReview.plannedScenes} {L('场景','scenes')} · {dr.qualityReview.sampleCount} {L('实际帧','actual frames')} · {dr.qualityReview.audioStatus==='silent-no-audio-track'?L('未检测到音频轨片段','No active audio clips'):dr.qualityReview.audioStatus==='local-mix-measured'?L('已测本地混音指标（非听辨）','Local mix measured (not listening)'):L('未核验声音','Audio not verified')}</div>
+                    {dr.qualityReview.storyboard&&<div className="break-all">{L('分镜文件：','Storyboard: ')}{dr.qualityReview.storyboard}</div>}
+                    {dr.qualityReview.warnings.length>0&&<div>{L('有待处理的问题：','Review warnings: ')}{dr.qualityReview.warnings.length}</div>}
+                  </div>}
                   {dr.status === 'previewing' && activeSession && (
                     <div className="flex items-center gap-1.5">
                       <button
@@ -870,6 +821,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
           </div>
         )}
 
+        {!isRunning&&!historicLocal&&!collapsed&&<CreativeChoiceCard questions={creativeQuestions} selection={creativeSelection} open={creativeOpen} disabled={submittingFiles} onToggle={()=>setCreativeState({scope:creativeScope,open:!creativeOpen,selection:creativeSelection})} onChoose={(field,id)=>setCreativeState({scope:creativeScope,open:true,selection:{...creativeSelection,[field]:id}})} onReset={()=>setCreativeState({scope:creativeScope,open:true,selection:{}})}/>}
         <div data-testid="director-chat-composer"
           className="director-chat-composer p-2 space-y-2"
         >

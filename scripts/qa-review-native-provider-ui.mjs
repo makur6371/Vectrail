@@ -83,7 +83,16 @@ try{
  const a=await add('QA Alpha','fake-alpha-key',['workbuddy-DeepSeek-1024-free','claude-sonnet-4']);
  const b=await add('QA Beta','fake-beta-key',['workbuddy-DeepSeek-1024-free']);
  assert(a.id!==b.id);assert.equal(calls.length,0);
- await click('provider-open-'+a.id);await click('provider-test-workbuddy-DeepSeek-1024-free');assert(await evaluate('!!document.querySelector("[role=alertdialog]")'));assert.equal(calls.length,0);await click('provider-confirm');
+ await click('provider-open-'+a.id);
+ // Actual installed provider UI: context presets, custom output, save and
+ // restart persist metadata without invoking any completion.
+ await click('provider-context-workbuddy-DeepSeek-1024-free');await click('provider-context-preset-1000000');await input('provider-max-output-tokens','16384');await click('provider-capability-manual');
+ assert.equal(calls.length,0);await click('provider-save');await waitFor(async()=>row(await list(),'QA Alpha').modelCapabilities?.['workbuddy-DeepSeek-1024-free']?.contextWindow===1000000,'saved model context');
+ assert.equal(row(await list(),'QA Alpha').modelCapabilities['workbuddy-DeepSeek-1024-free'].maxOutputTokens,16384);
+ assert.equal(row(await list(),'QA Alpha').modelCapabilities['workbuddy-DeepSeek-1024-free'].source,'manual');
+ assert.equal(row(await list(),'QA Beta').modelCapabilities?.['workbuddy-DeepSeek-1024-free'],undefined);
+ assert.equal(calls.length,0);await screenshot('provider-context-configured');
+ await click('provider-test-workbuddy-DeepSeek-1024-free');assert(await evaluate('!!document.querySelector("[role=alertdialog]")'));assert.equal(calls.length,0);await click('provider-confirm');
  await waitFor(async()=>row(await list(),'QA Alpha').modelVerification?.['workbuddy-DeepSeek-1024-free']==='verified','verified');
  await click('provider-use-workbuddy-DeepSeek-1024-free');await waitFor(async()=>(await list()).selected?.providerId===a.id,'selected');
  assert.equal(calls.filter(c=>c.authorization==='Bearer fake-alpha-key').length,2);
@@ -114,7 +123,7 @@ try{
  // Restart: metadata and selection are persisted; memory-only keys explicitly expire.
  const pre=await list(), previous=row(pre,'QA Alpha').credentialStatus;
  await stop();await start();await showSettings('dark',1440,900);
- const post=await list();assert.equal(row(post,'QA Alpha').id,a.id);assert.equal(post.selected.providerId,a.id);assert.equal(row(post,'QA Alpha').credentialStatus,previous==='session-only'?'missing':'locked');assert(!row(post,'QA Beta revised'));
+ const post=await list();assert.equal(row(post,'QA Alpha').modelCapabilities?.['workbuddy-DeepSeek-1024-free']?.contextWindow,1000000);assert.equal(row(post,'QA Alpha').id,a.id);assert.equal(post.selected.providerId,a.id);assert.equal(row(post,'QA Alpha').credentialStatus,previous==='session-only'?'missing':'locked');assert(!row(post,'QA Beta revised'));
  if(process.platform==='darwin'){
   assert.equal(previous,'configured','Native macOS Keychain permission required; session-only credentials are not full acceptance.');
   assert.equal(post.secureStorageStatus,'unknown','Ordinary restart must not access the vault');

@@ -2,7 +2,7 @@
 // afterPack operates solely on the disposable package output; source plan is
 // the audited baseline. Final artifact verification is read-only.
 const fs=require('node:fs'),path=require('node:path'),{createHash}=require('node:crypto'),{gunzipSync,gzipSync}=require('node:zlib'),{spawnSync}=require('node:child_process');
-const BASE='8c70f7928dbd6dcb392e00abaa2b0abd50bc62272db49831e42a10c7028bbc58',LOCK='c1d689504c7e95093c9500c8f4c8aa56a618105fd0ec966bf48179db3b67364a';
+const BASE='a83e3891bd27324132d0bc30523abfe690d2dff31616388182f8893e4e22b425',LOCK='c1d689504c7e95093c9500c8f4c8aa56a618105fd0ec966bf48179db3b67364a';
 const sha=b=>createHash('sha256').update(b).digest('hex'),assert=(x,m)=>{if(!x)throw Error(m)};
 function read(file,max=8*1024*1024){const s=fs.lstatSync(file);assert(s.isFile()&&!s.isSymbolicLink()&&s.size<=max,'Invalid bounded ordinary resource');return fs.readFileSync(file);}
 function assertAbsent(p){try{fs.lstatSync(p);throw Error('Default package unexpectedly bundles a full SDK runtime');}catch(e){if(e.code!=='ENOENT')throw e;}}

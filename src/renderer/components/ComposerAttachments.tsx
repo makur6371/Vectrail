@@ -13,7 +13,7 @@ function limit(file:File){
  const name=file.name.toLowerCase(),ext=name.split('.').at(-1)||'';
  return ['png','jpg','jpeg','webp'].includes(ext)?COMPOSER_IMAGE_MAX:['txt','md','json'].includes(ext)?COMPOSER_TEXT_MAX:COMPOSER_MEDIA_MAX;
 }
-export function useComposerAttachments(kind:ComposerScopeKind,ownerKey:string,model:string,disabled=false){
+export function useComposerAttachments(kind:ComposerScopeKind,ownerKey:string,model:string,disabled=false,creativeAuto=false){
  const [context,setContext]=useState<ComposerAttachmentContext>();const [items,setItems]=useState<LocalFile[]>([]);
  const [busy,setBusy]=useState(false),[error,setError]=useState(''),[dragging,setDragging]=useState(false);
  const itemsRef=useRef<LocalFile[]>([]),ownerRef=useRef(ownerKey),generation=useRef(0),staging=useRef(false),contextRef=useRef<ComposerAttachmentContext>();
@@ -63,12 +63,13 @@ export function useComposerAttachments(kind:ComposerScopeKind,ownerKey:string,mo
  const onDrop=(e:DragEvent)=>{if(e.dataTransfer.files.length){e.preventDefault();e.stopPropagation();setDragging(false);void add(Array.from(e.dataTransfer.files));}};
  const [imported,setImported]=useState('');
  const importAsset=async(id:string)=>{const key=contextRef.current?.scopeKey;if(kind!=='project'||!key||disabled||staging.current)return;staging.current=true;setBusy(true);setError('');try{const r=await window.vectrail.composerImportAttachment(key,id);if(r.status!=='imported-unsaved'||!r.assetId)throw Error('Import not confirmed');const f=itemsRef.current.find(x=>x.id===id);if(f?.preview?.startsWith('blob:'))URL.revokeObjectURL(f.preview);set(itemsRef.current.filter(x=>x.id!==id));setImported(L('已导入项目素材库，尚未放入时间线或保存工程。','Imported to project assets; not on timeline or saved yet.'));}catch(e){setError(err(e));}finally{staging.current=false;setBusy(false);}};
- const ready=items.filter(x=>x.kind==='text').reduce((n,x)=>n+x.size,0)<=12000&&items.every(item=>item.kind==='image'?context?.imageSendReady===true:item.kind==='text'?context?.textSendReady===true:item.kind==='media'&&context?.localReferenceReady===true)&&!busy;
+ const localCreative=kind==='home'&&creativeAuto&&context?.creativeIntakeReady===true&&items.some(item=>item.kind!=='text');
+ const ready=localCreative&&!busy||items.filter(x=>x.kind==='text').reduce((n,x)=>n+x.size,0)<=12000&&items.every(item=>item.kind==='image'?context?.imageSendReady===true:item.kind==='text'?context?.textSendReady===true:item.kind==='media'&&context?.localReferenceReady===true)&&!busy;
  const turn=():ComposerTurnAttachments|undefined=>{
    const scopeKey=contextRef.current?.scopeKey;if(!itemsRef.current.length||!scopeKey||!ready)return;
    return {scopeKey,ids:itemsRef.current.map(item=>item.id)};
  };
- return {kind,context,items,busy,error,dragging,ready,imported,importAsset,onPaste,onDragOver,onDragLeave,onDrop,remove,pick,clear,turn,disabled,L};
+ return {kind,context,items,busy,localCreative,error,dragging,ready,imported,importAsset,onPaste,onDragOver,onDragLeave,onDrop,remove,pick,clear,turn,disabled,L};
 }
 export type ComposerAttachmentControl=ReturnType<typeof useComposerAttachments>;
 export function ComposerAttachmentButton({control,testId}:{control:ComposerAttachmentControl;testId:string}){
@@ -90,7 +91,7 @@ export function ComposerAttachmentTray({control,testId}:{control:ComposerAttachm
     <button type="button" disabled={c.disabled||c.busy} data-testid={testId+'-remove'} aria-label={c.L('移除附件','Remove attachment')+' '+x.name} onClick={()=>void c.remove(x.id)} className="vt-hover rounded p-1 disabled:opacity-40"><X size={13}/></button>
   </div>)}</div>
   {c.items.length>0&&<p className="text-[11px] leading-relaxed" style={{color:c.ready?'var(--text-dim)':'var(--accent)'}} role="status" data-testid={testId+'-status'}>
-    {c.ready?c.L('所选附件将仅随本轮提交。','Selected attachments will be submitted only with this turn.'):c.L('文件已收取到本地。文本单轮最多12KB；图片/音视频暂未验证模型直接理解，可在项目中导入素材，或移除此附件继续发送。','Attachments are staged locally. This runtime/model has no verified capability for them; choose a compatible model or remove the attachments to send.')}
+    {c.kind==='home'&&c.disabled?c.L('当前请求正在处理；所选附件不会自动用于其他任务。','Current request in progress; selected attachments will not be reused automatically.'):c.localCreative?c.L('作为本机项目素材使用：最多4个、合计20MB。请说明要剪什么；原文件不修改，不自动上传。','Local project inputs: up to 4 files, 20 MB total. Describe the edit; original files stay untouched and are not automatically uploaded.'):c.ready?c.L('所选附件将仅随本轮提交。','Selected attachments will be submitted only with this turn.'):c.L('文件已收取到本地。文本单轮最多12KB；图片/音视频暂未验证模型直接理解，可在项目中导入素材，或移除此附件继续发送。','Attachments are staged locally. This runtime/model has no verified capability for them; choose a compatible model or remove the attachments to send.')}
   </p>}
   {c.imported&&<p role="status" data-testid={testId+'-import-receipt'} className="text-[11px]">{c.imported}</p>}
   {c.error&&<p role="alert" className="text-[11px] break-words" style={{color:'var(--accent)'}}>{c.error}</p>}

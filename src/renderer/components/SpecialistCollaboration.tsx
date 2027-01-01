@@ -19,10 +19,10 @@ export const specialistRoleVisual={
 } as const;
 const liveStatus=(r?:GroupRecord)=>!!r&&['running','review','committing'].includes(r.status);
 const validReceipt=(e:DirectorEvent)=>!!e.role&&!!e.receipt&&((e.stage==='draft-applied'&&e.scope==='draft')||(e.stage==='committed'&&e.scope==='live'));
-export type SpecialistMark={key:string,groupId:string,workspaceId:string,scope:'draft'|'live',role:SpecialistRole,tool:string,change:TimelineMutation};
+export type SpecialistMark={updatedAt?:number;key:string,groupId:string,workspaceId:string,scope:'draft'|'live',role:SpecialistRole,tool:string,change:TimelineMutation};
 export function receiptMarks(groupId:string,e:DirectorEvent):SpecialistMark[]{
  if(!validReceipt(e))return [];
- return e.receipt!.changes.filter(c=>!!c.clipId&&!!c.trackId&&Number.isFinite(c.start)&&Number.isFinite(c.end)&&c.start>=0&&c.end>=c.start).slice(-3).map(c=>({key:[groupId,e.stage,e.taskId,c.clipId,c.start,c.end,c.kind].join(':'),groupId,workspaceId:e.workspaceId,scope:e.scope,role:e.role!,tool:e.receipt!.toolName,change:c}));
+ return e.receipt!.changes.filter(c=>!!c.clipId&&!!c.trackId&&Number.isFinite(c.start)&&Number.isFinite(c.end)&&c.start>=0&&c.end>=c.start).slice(-3).map(c=>({updatedAt:Date.now(),key:[groupId,e.stage,e.taskId,c.clipId,c.start,c.end,c.kind].join(':'),groupId,workspaceId:e.workspaceId,scope:e.scope,role:e.role!,tool:e.receipt!.toolName,change:c}));
 }
 function mergeMarks(previous:SpecialistMark[],next:SpecialistMark[]){
  const unique=new Map(previous.map(m=>[m.key,m]));next.forEach(m=>unique.set(m.key,m));return [...unique.values()].slice(-12);

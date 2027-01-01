@@ -49,3 +49,10 @@
 .np-preset>span{min-width:0}
 .np-preset-text{min-width:0;display:flex;flex-direction:column;gap:2px}.np-preset-text strong{font-size:12px;font-weight:600;color:var(--text)}.np-preset-text small{font-size:11px;color:var(--text-dim)}
 .np-test-toolbar{flex-wrap:wrap}
+.np-model-text .np-context-summary,.np-catalog-row .np-context-summary{display:block;color:var(--text-dim);font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.np-capability-editor{background:var(--field);border:1px solid var(--stroke);border-radius:9px;padding:9px;margin:6px 0;display:grid;gap:8px}
+.np-capability-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+.np-capability-fields label{display:flex;flex-direction:column;gap:4px;font-size:11px;min-width:0}
+.np-capability-fields input{min-width:0;width:100%;height:30px;background:var(--sheet-field);border:1px solid var(--stroke);border-radius:6px;padding:3px 6px;color:var(--text)}
+.np-capability-actions,.np-capability-declared{display:flex;flex-wrap:wrap;align-items:center;gap:4px}
+.np-capability-declared{font-size:11px;justify-content:space-between}

@@ -63,10 +63,24 @@ try{
    assert(!await exists(q('agent-workspace')));await shot('home-'+w);
  }
  pass('native home responsive and workbench conversation controls');
+ await mustWait(()=>exists(q('agent-setup-wizard')),'fresh profile setup choices');
+ assert(await exists(q('agent-setup-external'))&&await exists(q('agent-setup-auto'))&&await exists(q('agent-setup-internal')));
+ await click(q('agent-setup-internal'));await mustWait(()=>ev('document.querySelector("[data-testid=full-pi-download]")?.disabled===true'),'first-run full engine remains gated');
+ await shot('fresh-setup-gated');await click(q('agent-setup-later'));
+ await mustWait(async()=>!await exists(q('agent-setup-wizard')),'later preserves selection and closes onboarding');
+ assert.equal((await ev('window.vectrail.getFullPiRuntimeStatus()')).selected,'minimal');
+ assert.equal((await ev('window.vectrail.agentGetConnectorState()')).enabled,false);
+ pass('native first-run setup has three choices and preserves current engine/connector on later');
+
  await click(q('home-nav-settings'));assert(await exists(q('settings-dialog')));await shot('settings');
  await click(q('settings-nav-providers'));await mustWait(()=>exists(q('full-pi-runtime-settings')),'native full runtime settings');
  const fullRuntime=await ev('window.vectrail.getFullPiRuntimeStatus()');assert.equal(fullRuntime.selected,'minimal');assert.equal(fullRuntime.downloadAllowed,false);assert.equal(fullRuntime.activationAllowed,false);assert.equal(fullRuntime.canDownload,false);assert.equal(fullRuntime.canActivate,false);
  pass('actual packaged optional SDK remains unapproved; lightweight default, no automatic installation');
+ await click(q('agent-setup-reopen'));await mustWait(()=>exists(q('agent-setup-wizard')),'reopen setup from Settings');
+ await click(q('agent-setup-later'));await mustWait(async()=>!await exists(q('agent-setup-wizard')),'reopened setup later');
+ await click(q('home-nav-settings'));await click(q('settings-nav-providers'));
+ pass('native setup can be reopened from settings after dismissing first run');
+
  await click(q('settings-nav-storage'));await mustWait(()=>exists(q('data-management-panel')),'native data storage panel');
  await mustWait(()=>ev('!document.querySelector("[data-testid=data-refresh]").disabled'),'bounded data overview');
  assert(await ev('!!document.querySelector("[data-testid=data-backup-open]")&&!!document.querySelector("[data-testid=data-restore-open]")&&!!document.querySelector("[data-testid=settings-autosave]")'));assert(!await exists(q('data-error')));await shot('data-storage');
@@ -81,7 +95,21 @@ try{
  await send('Input.dispatchKeyEvent',{type:'keyDown',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
  await send('Input.dispatchKeyEvent',{type:'keyUp',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
  await mustWait(async()=>!await exists(q('settings-dialog')),'settings close');
- await viewport(1440,900);await click(q('home-nav-explore'));
+ await viewport(1440,900);await click(q('home-nav-plugins'));
+ await mustWait(()=>exists(q('home-full-pi-extension')),'native optional runtime extension on Home plugin list');
+ await mustWait(()=>ev('document.querySelector("[data-testid=home-full-pi-state]")?.textContent.includes("平台暂不可安装")'),'Home card reflects actual runtime gate');
+ await click(q('home-full-pi-open'));
+ await mustWait(()=>exists(q('plugin-card-full-pi-runtime')),'native optional runtime extension card');
+ await mustWait(()=>ev('document.querySelector("[data-testid=full-pi-card-state]")?.textContent.includes("平台暂不可安装")'),'native managed runtime gate');
+ assert(!await ev('!!document.querySelector("[data-testid=plugin-card-full-pi-runtime] input[type=checkbox]")'));
+ await mustWait(()=>exists(q('full-pi-runtime-settings')),'native runtime management detail');
+ await mustWait(()=>ev('document.querySelector("[data-testid=full-pi-download]")?.disabled===true'),'blocked download remains unavailable from plugin centre');
+ await click(q('full-pi-refresh'));await mustWait(()=>ev('document.querySelector("[data-testid=full-pi-selected]")?.textContent.includes("轻量版")'),'runtime selection unchanged after refresh');
+ await shot('managed-runtime-extension');
+ assert.deepEqual(await ev('window.vectrail.getFullPiRuntimeStatus()'),fullRuntime);
+ await click('[aria-label="关闭插件市场"]');await mustWait(async()=>!await exists(q('marketplace-dialog')),'marketplace close');
+ pass('native plugin marketplace managed optional runtime: actual status, detail, refresh, gate, no registry toggle');
+ await click(q('home-nav-explore'));
 
  assert(await exists(q('resource-gallery')));
  const before=JSON.stringify((await snap()).project);
@@ -172,8 +200,18 @@ try{
  assert.equal(discussionCalls,beforeGoalCalls);assert.equal(JSON.stringify((await snap()).project),beforeDiscussion);
  await shot('packaged-longline-goal');pass('actual packaged longline durable goal and explicit save without additional model or write request');
 
+ const beforeIntakeCalls=discussionCalls,intakeName='QA 本机素材入口';
+ await ev(`(()=>{const target=document.querySelector('[data-testid=home-task-composer]');const bytes=Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP47yUDAAOxAWaGCzHaAAAAAElFTkSuQmCC'),x=>x.charCodeAt(0));const dt=new DataTransfer();dt.items.add(new File([bytes],'qa-local.png',{type:'image/png'}));target.dispatchEvent(new DragEvent('drop',{dataTransfer:dt,bubbles:true,cancelable:true}));return true})()`);
+ await mustWait(()=>exists(q('home-attachment-status')),'staged local image via composer drop');
+ await ev(`(()=>{const e=document.querySelector('[data-testid=home-task-input]');Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(e,'把这张图片导入新建项目叫「'+${JSON.stringify(intakeName)}+'」');e.dispatchEvent(new Event('input',{bubbles:true}));return true})()`);
+ await mustWait(()=>ev('!document.querySelector("[data-testid=btn-home-start-agent]").disabled'),'creative attachment send enabled');await click(q('btn-home-start-agent'));
+ await mustWait(async()=>{const cards=await ev('window.vectrail.listProjectWorkspaces()');return cards.some(c=>c.title===intakeName&&c.assetCount===1)&&!await ev('window.vectrail.workbenchGetActive()');},'local project and attachment saved',60000);
+ assert.equal(discussionCalls,beforeIntakeCalls);assert.equal(JSON.stringify((await snap()).project),beforeDiscussion);const intakeCard=(await ev('window.vectrail.listProjectWorkspaces()')).find(c=>c.title===intakeName);const intakeProject=JSON.parse(fs.readFileSync(intakeCard.filePath,'utf8'));assert.equal(intakeProject.assets.length,1);assert.equal(intakeProject.clips.length,0);assert(fs.existsSync(path.join(path.dirname(intakeCard.filePath),intakeProject.assets[0].relativePath)));
+ await shot('packaged-local-creative-intake');pass('actual packaged Home drop and explicit local media intake saved one new project, zero provider calls, current project unchanged');
+ await mustWait(()=>exists(q('home-creative-intake-open')),'prepared project action');await click(q('home-creative-intake-open'));await mustWait(async()=>await exists(q('agent-workspace'))&&(await snap()).filePath===intakeCard.filePath,'enter independent prepared project');
+ await click(q('btn-mode-home'));await mustWait(()=>exists(q('home-workbench')),'return to same Home conversation');assert.equal((await ev('window.vectrail.workbenchListSessions()')).length,beforeSessions.length+1);pass('prepared project opens separately; return keeps original personal conversation');
  discussionServer.closeAllConnections();await new Promise(r=>discussionServer.close(r));discussionServer=undefined;
- await closeNativeQaApp({child,cache,evaluate:ev,exe,projects:[first.filePath]});
+ await closeNativeQaApp({child,cache,evaluate:ev,exe,projects:[first.filePath,intakeCard.filePath]});
  result.ok=true;
 }catch(e){console.error(e.stack||e);process.exitCode=1;result.ok=false;try{await cleanupFailedNativeQaApp(child)}catch(cleanup){console.error(cleanup.message)}}
 finally{

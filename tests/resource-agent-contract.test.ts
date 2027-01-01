@@ -4,7 +4,7 @@ import path from 'node:path';
 import { describe,it,expect } from 'vitest';
 import { ProjectStore } from '../src/main/state';
 import { callMCPTool } from '../src/main/mcp/tools';
-import { resourcePresets } from '../src/shared/editingResourceCatalog';
+import { resourcePresets,resourceCategories } from '../src/shared/editingResourceCatalog';
 import { createEmptyProject } from '../src/shared/project';
 import { encodeRgbaPng } from '../src/main/engine/boardGenerator';
 import { nativeAgentTools } from '../src/main/magic/nativeAgent';
@@ -27,6 +27,28 @@ describe('Agent catalog contract: candidate is not evidence or rendered result',
  expect(results.resources[0].match_reasons.length).toBeGreaterThan(0);
  expect(nativeAgentTools().map(t=>t.name)).toEqual(expect.arrayContaining(['list_editing_resources','get_editing_resource','apply_editing_resource']));
  console.log('CATALOG',ids.length,'routes',routes.size,'empty project states',states,'page chars',JSON.stringify(results).length);
+ }finally{store.dispose();}
+ });
+ it('accepts canonical IDs and official display names without weakening filters; strict external MCP errors remain',async()=>{
+ const store=new ProjectStore(),call=makeCall(store);
+ try{
+   const before=JSON.stringify(store.project);
+   for(const [id,zh,en] of resourceCategories){
+     const canonical=await call('list_editing_resources',{category:id,for_agent:true,limit:12});
+     for(const category of [zh,en,' '+en.toUpperCase()+' ']){
+       const aliased=await call('list_editing_resources',{category,for_agent:true,limit:12});
+       expect(aliased).toEqual(canonical);
+     }
+     expect(canonical.resources.every((r:any)=>r.category===id)).toBe(true);
+   }
+   const empty=await call('list_editing_resources',{category:'backgrounds',query:'textured paper grid graphite minimal',for_agent:true});
+   expect(empty.count).toBe(0);expect(empty.guidance).toContain('one or two');
+   for(const args of [{category:'invented'},{category:'__proto__'},{intent:'invented'},{limit:99},{offset:-1},{query:'x'.repeat(501)},{mcp_ready:'true'},{unsupported:'x'}]){
+     await expect(call('list_editing_resources',args)).rejects.toThrow();
+   }
+   await expect(call('get_editing_resource',{resource_id:'missing'})).rejects.toThrow();
+   await expect(call('apply_editing_resource',{resource_id:'missing',start:0})).rejects.toThrow();
+   expect(JSON.stringify(store.project)).toBe(before);
  }finally{store.dispose();}
  });
  it('rejects ungrounded examples, malformed factual fields, and fake evidence before mutation; honest exact numeric apply works',async()=>{

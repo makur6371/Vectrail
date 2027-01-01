@@ -27,6 +27,7 @@ import type {
   RecentProjectCard,
 } from '../../shared/agentTypes';
 import { pluginStateLabel } from '../../shared/pluginLifecycle';
+import { FullPiRuntimeHomeCard } from './FullPiRuntimeSettings';
 import type { PluginSummary } from '../../shared/djiTypes';
 import { AgentConnectionPicker, agentSelectionReady } from './AgentConnectionPicker';
 import { formatTimecode, projectDuration } from '../../shared/project';
@@ -642,6 +643,7 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
                 </button>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                <FullPiRuntimeHomeCard onOpen={() => onOpenPluginAction?.('full-pi-runtime')} />
                 {plugins.map((pl) => (
                   <div
                     key={pl.id}

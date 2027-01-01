@@ -1,3 +1,4 @@
+import {cursorMatchesProject} from '../../shared/editorToolPresence';
 import React, { useEffect, useRef, useState } from 'react';
 import { applyMagicStep, MagicChoreography, MagicChoreoStep } from '../../shared/magicPlan';
 import { clipName } from '../../shared/project';
@@ -40,6 +41,7 @@ interface MagicOverlayProps {
   thinking: MagicProgressEvent | null;
   show: MagicShowSession | null;
   agentCursor?: AgentCursorState;
+  toolCursors?: AgentCursorState[];
   animationsEnabled: boolean;
   rightInset?: number;
   onStopMagic: () => void;
@@ -89,21 +91,22 @@ function controlPoint(a: Point, b: Point, seed: number, isFirst: boolean): Point
 
 function domRect(selector: string): Rect | null {
   const el = document.querySelector(selector) as HTMLElement | null;
-  if (!el) return null;
+  if (!el||el.closest('[aria-hidden="true"]')||getComputedStyle(el).visibility==='hidden') return null;
   const r = el.getBoundingClientRect();
-  if (r.width <= 0 || r.height <= 0) return null;
+  if (r.width <= 0 || r.height <= 0 || r.bottom<=0 || r.top>=window.innerHeight || r.right<=0 || r.left>=window.innerWidth) return null;
   return { x: r.left, y: r.top, w: r.width, h: r.height };
 }
 
 function listAssetRects(): Array<{ id: string; rect: Rect }> {
   const libRect = domRect('[data-magic-anchor="library"]');
+  if(!libRect)return [];
   const els = document.querySelectorAll<HTMLElement>('[data-magic-asset]');
   const out: Array<{ id: string; rect: Rect }> = [];
   els.forEach((el) => {
     const id = el.dataset.magicAsset;
     if (!id) return;
     const r = el.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0) return;
+    if (r.width <= 0 || r.height <= 0 || el.closest('[aria-hidden="true"]')||r.right<=libRect.x||r.left>=libRect.x+libRect.w) return;
     if (libRect && (r.bottom < libRect.y || r.top > libRect.y + libRect.h)) return;
     out.push({ id, rect: { x: r.left, y: r.top, w: r.width, h: r.height } });
   });
@@ -128,9 +131,9 @@ function getTrackRowGeometry(project: Project): Map<string, { y: number; h: numb
 
 function getTimelineRectInfo(): { rect: Rect; scrollLeft: number; scrollTop: number; zoomPx: number } | null {
   const el = document.querySelector('[data-magic-anchor="timeline-canvas"]') as HTMLElement | null;
-  if (!el) return null;
+  if (!el||el.closest('[aria-hidden="true"]')||getComputedStyle(el).visibility==='hidden') return null;
   const r = el.getBoundingClientRect();
-  if (r.width <= 0 || r.height <= 0) return null;
+  if (r.width <= 0 || r.height <= 0 || r.bottom<=0 || r.top>=window.innerHeight || r.right<=0 || r.left>=window.innerWidth) return null;
   const zoomAttr = Number(el.dataset.magicZoom || '48');
   return {
     rect: { x: r.left, y: r.top, w: r.width, h: r.height },
@@ -591,6 +594,7 @@ export const MagicOverlay: React.FC<MagicOverlayProps> = ({
   thinking,
   show,
   agentCursor,
+  toolCursors=[],
   animationsEnabled,
   rightInset = 0,
   onStopMagic,
@@ -608,6 +612,7 @@ export const MagicOverlay: React.FC<MagicOverlayProps> = ({
     thinking,
     show,
     agentCursor,
+    toolCursors,
     animationsEnabled,
     onStopMagic,
     onTogglePlay,
@@ -620,6 +625,7 @@ export const MagicOverlay: React.FC<MagicOverlayProps> = ({
     thinking,
     show,
     agentCursor,
+    toolCursors,
     animationsEnabled,
     onStopMagic,
     onTogglePlay,
@@ -628,19 +634,14 @@ export const MagicOverlay: React.FC<MagicOverlayProps> = ({
   };
 
   // Live presence interpolation state across MCP updates
-  const presenceRef = useRef<{
+  type Presence={
     from: Point;
     to: Point;
     current: Point;
     movedAt: number;
     lastKey: string;
-  }>({
-    from: { x: 400, y: 200 },
-    to: { x: 400, y: 200 },
-    current: { x: 400, y: 200 },
-    movedAt: 0,
-    lastKey: '',
-  });
+  };
+  const presenceRef = useRef(new Map<string,Presence>());
 
   // Show playback state
   const showRunRef = useRef<{
@@ -715,9 +716,12 @@ export const MagicOverlay: React.FC<MagicOverlayProps> = ({
   // The transparent overlay only needs frames while a replay, thinking animation,
   // or fresh MCP cursor is actually visible. Stop compositing it completely at idle.
   const thinkingActive = Boolean(thinking);
-  const cursorUpdatedAt = agentCursor?.updatedAt;
+  const cursorUpdatedAt = Math.max(agentCursor?.updatedAt??0,...toolCursors.map(c=>c.updatedAt));
+  const presenceKey=[agentCursor,...toolCursors].map(c=>(c?.toolCallId??c?.operationId)+':'+c?.updatedAt).join('|');
   useEffect(() => {
     let raf = 0;
+    let idleTimer=0;
+    const reduced=window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     const startedThinkingAt = performance.now();
     const releaseIdleCanvas = () => {
       const canvas = canvasRef.current;
@@ -736,13 +740,14 @@ export const MagicOverlay: React.FC<MagicOverlayProps> = ({
         zoomPx: curZoom,
         thinking: curThinking,
         show: curShow,
-        agentCursor: curAgent,
+        agentCursor: singleAgent,
+        toolCursors: currentToolCursors,
         animationsEnabled: animOn,
         onShowProjectUpdate: emitProj,
         onShowComplete: finishShow,
       } = latestPropsRef.current;
 
-      if (!isMagicOverlayActive(animOn, Boolean(curThinking), Boolean(curShow && showRunRef.current.session), curAgent?.updatedAt, Date.now())) {
+      if (document.visibilityState==='hidden'||!isMagicOverlayActive(animOn, Boolean(curThinking), Boolean(curShow && showRunRef.current.session), Math.max(singleAgent?.updatedAt??0,...currentToolCursors.map(c=>c.updatedAt)), Date.now())) {
         releaseIdleCanvas();
         return;
       }
@@ -1054,11 +1059,14 @@ export const MagicOverlay: React.FC<MagicOverlayProps> = ({
       }
 
       // 3. External MCP AgentPresence Cursor (gliding & bobbing between calls)
-      if (animOn && !curThinking && !curShow && curAgent) {
+      let renderedPresence=false;
+      const currentCursors=[singleAgent,...currentToolCursors].filter((c):c is AgentCursorState=>!!c);
+      if (animOn && !curThinking && !curShow) for(const curAgent of currentCursors) {
         const age = Date.now() - curAgent.updatedAt;
-        if (age < PRESENCE_LINGER_MS) {
-          const fadeAlpha = age > PRESENCE_LINGER_MS - 600 ? (PRESENCE_LINGER_MS - age) / 600 : 1;
-          const color = agentColorFor(curAgent.name);
+        const linger=curAgent.scope?(curAgent.phase==='running'?1800:2200):PRESENCE_LINGER_MS;
+        if (age >= 0 && age < linger && cursorMatchesProject(curAgent,curProj)) {
+          const fadeAlpha = age > linger - 600 ? (linger - age) / 600 : 1;
+          const color = curAgent.actorRole?({subtitle:'#FFD166',audio:'#5EE0A0',motion:'#B69EFF',material:'#64A8EC'})[curAgent.actorRole]:agentColorFor(curAgent.name);
 
           let targetPt: Point | null = null;
           let highlightRect: Rect | null = null;
@@ -1088,32 +1096,33 @@ export const MagicOverlay: React.FC<MagicOverlayProps> = ({
             }
           }
 
-          if (!targetPt && curAgent.clipID) {
+          if (!targetPt && curAgent.targetKind==='clip' && curAgent.clipID) {
             const c = curProj.clips.find((x) => x.id === curAgent.clipID);
             if (c) {
-              const cr = clipRectOnScreen(curProj, c.trackID, c.start, c.duration, curZoom);
-              if (cr) {
-                highlightRect = cr;
-                targetPt = { x: cr.x + Math.min(cr.w * 0.5, 42), y: cr.y + cr.h * 0.5 };
+              const cr=domRect('[data-magic-anchor="timeline-canvas"] [data-clip-id="'+CSS.escape(c.id)+'"]');
+              const tl=getTimelineRectInfo();
+              if (cr&&tl&&cr.x<tl.rect.x+tl.rect.w&&cr.x+cr.w>tl.rect.x&&cr.y<tl.rect.y+tl.rect.h&&cr.y+cr.h>tl.rect.y) {
+                highlightRect = {x:Math.max(cr.x,tl.rect.x),y:Math.max(cr.y,tl.rect.y),w:Math.min(cr.x+cr.w,tl.rect.x+tl.rect.w)-Math.max(cr.x,tl.rect.x),h:Math.min(cr.y+cr.h,tl.rect.y+tl.rect.h)-Math.max(cr.y,tl.rect.y)};
+                targetPt = { x: highlightRect.x + Math.min(highlightRect.w * 0.5, 42), y: highlightRect.y + highlightRect.h * 0.5 };
               }
             }
           }
 
-          if (!targetPt) {
-            const tl = getTimelineRectInfo();
-            if (tl) {
-              const tVal = curAgent.time ?? 0;
-              const tx = tl.rect.x + tVal * (tl.zoomPx || curZoom) - tl.scrollLeft;
-              targetPt = {
-                x: Math.max(tl.rect.x + 24, Math.min(tl.rect.x + tl.rect.w - 40, tx)),
-                y: tl.rect.y + RULER_H + 34,
-              };
+          if (!targetPt&&(curAgent.targetKind==='timeline'||curAgent.targetKind==='track')) {
+            const tl=getTimelineRectInfo(),row=curAgent.trackID?getTrackRowGeometry(curProj).get(curAgent.trackID):undefined;
+            if(tl&&(curAgent.targetKind==='track'?!!row:Number.isFinite(curAgent.time))){
+              const tx=curAgent.targetKind==='track'?tl.rect.x+24:tl.rect.x+curAgent.time!*(tl.zoomPx||curZoom)-tl.scrollLeft;
+              const ty=tl.rect.y+(row?row.y+row.h/2-tl.scrollTop:RULER_H/2);
+              if(tx>=tl.rect.x&&tx<=tl.rect.x+tl.rect.w&&ty>=tl.rect.y&&ty<=tl.rect.y+tl.rect.h)targetPt={x:tx,y:ty};
             }
           }
-
           if (targetPt) {
-            const key = `${curAgent.updatedAt}-${curAgent.clipID ?? ''}-${curAgent.assetID ?? ''}-${curAgent.targetKind ?? ''}`;
-            const pr = presenceRef.current;
+            renderedPresence=true;
+            const key = `${curAgent.toolCallId??curAgent.operationId??''}-${curAgent.updatedAt}-${curAgent.clipID ?? ''}-${curAgent.assetID ?? ''}-${curAgent.targetKind ?? ''}`;
+            const actor=curAgent.actorRole??curAgent.sessionId??curAgent.name;
+            let pr=presenceRef.current.get(actor);
+            if(!pr){pr={from:{...targetPt},to:{...targetPt},current:{...targetPt},movedAt:now,lastKey:''};presenceRef.current.set(actor,pr);}
+            if(presenceRef.current.size>8)for(const id of presenceRef.current.keys())if(id!==actor){presenceRef.current.delete(id);break;}
             if (pr.lastKey !== key) {
               pr.from = { ...pr.current };
               pr.to = { ...targetPt };
@@ -1122,27 +1131,27 @@ export const MagicOverlay: React.FC<MagicOverlayProps> = ({
             } else {
               pr.to = { ...targetPt };
             }
-            const moveT = easeInOut(clamp01((now - pr.movedAt) / 360));
+            const moveT = reduced?1:easeInOut(clamp01((now - pr.movedAt) / 360));
             pr.current = quadBezier(pr.from, controlPoint(pr.from, pr.to, 2, false), pr.to, moveT);
 
             if (highlightRect) {
               if (isScanTarget) {
-                drawScanTarget(ctx, highlightRect, age < 1400 ? (age % 900) / 900 : -1, fadeAlpha * 0.85, color);
+                drawScanTarget(ctx, highlightRect, !reduced&&age < 1400 ? (age % 900) / 900 : -1, fadeAlpha * 0.85, color);
               } else {
                 drawCornerBrackets(ctx, highlightRect, color, fadeAlpha * 0.85, 8, -2);
               }
             }
-            if (age < 420) {
+            if (!reduced&&age < 420) {
               drawClickRipple(ctx, pr.to.x, pr.to.y, color, age / 420);
             }
-            const bob = moveT >= 1 ? Math.sin((now / 1000) * 2.2) * 2.2 : 0;
+            const bob = !reduced&&moveT >= 1 ? Math.sin((now / 1000) * 2.2) * 2.2 : 0;
             drawPointerCursor(
               ctx,
               pr.current.x,
               pr.current.y + bob,
               color,
               curAgent.name,
-              curAgent.activity,
+              (curAgent.scope==='draft'?L('草稿 · ','Draft · '):curAgent.scope==='live'?L('已应用 · ','Applied · '):'')+(curAgent.activity??''),
               undefined,
               fadeAlpha
             );
@@ -1150,6 +1159,8 @@ export const MagicOverlay: React.FC<MagicOverlayProps> = ({
         }
       }
 
+      if(!curThinking&&!curShow&&!renderedPresence){releaseIdleCanvas();return;}
+      if(reduced&&!curThinking&&!curShow){idleTimer=window.setTimeout(releaseIdleCanvas,1000);return;}
       raf = requestAnimationFrame(step);
     };
 
@@ -1160,8 +1171,8 @@ export const MagicOverlay: React.FC<MagicOverlayProps> = ({
     } else {
       releaseIdleCanvas();
     }
-    return () => cancelAnimationFrame(raf);
-  }, [animationsEnabled, thinkingActive, show, cursorUpdatedAt]);
+    return () => {cancelAnimationFrame(raf);clearTimeout(idleTimer);if(!latestPropsRef.current.thinking&&!latestPropsRef.current.show)releaseIdleCanvas();};
+  }, [animationsEnabled, thinkingActive, show, cursorUpdatedAt,presenceKey]);
 
   const showEscHint = isLocked && (escHintNudge > 0 && performance.now() - escHintNudge < 2400 || Boolean(thinking));
 

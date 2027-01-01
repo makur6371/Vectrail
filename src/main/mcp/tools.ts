@@ -232,7 +232,7 @@ export const MCP_TOOL_DEFINITIONS: MCPToolDefinition[] = [
   def('inspect_ffmpeg', 'Inspect local FFmpeg capabilities', 'Bounded local version/filter probes only; no install.', {}, [], true),
   def('get_workspace_preferences', 'Read safe application preferences', 'Read safe preferences only; excludes accounts, paths and credentials.', {}, [], true),
 
-  def('list_editing_resources', 'List/search editing resources', 'Discover resource IDs, categories, apply routes and supported parameter schemas without opening UI.', {category:str('Optional category'),query:str('Optional query'),mcp_ready:bool('Filter for direct MCP support'),intent:{type:'string',enum:['opinion','evidence','causality','roles','humor','comparison','process'],description:'Optional storytelling intent; returns ranked candidate resources and planning guidance.'},style_id:str('Optional selected video style ID (from list_skills category video-style). Ranks conditional candidates.'),director_method_id:str('Optional director-method ID (from list_skills category director-method). Ranks compatible candidates.'),for_agent:bool('Compact paginated machine-ready candidates with project prerequisites; use true for Agent.'),limit:num('Compact page size 1–12, default 8'),offset:num('Next page offset from previous result')},[],true),
+  def('list_editing_resources', 'List/search editing resources', 'Discover resource IDs, categories, apply routes and supported parameter schemas without opening UI.', {category:str('Optional category ID: sound, background, caption, transition, pip, motion, graphic. English/Chinese display names and common aliases accepted; omit for all. The motion gallery is not all animations.'),family:{type:'string',enum:['code_motion','background','caption_style','sound','transition','clip_effect','visual_layout'],description:'Optional execution family, independent of gallery category. Use code_motion with no category for animated scenes/titles.'},query:str('Optional short concrete keywords; exact AND match against ID/title/description and truthful visual aliases. No exact match means no dedicated resource; follow separate suggested queries if shown.'),mcp_ready:bool('Filter for direct MCP support'),intent:{type:'string',enum:['opinion','evidence','causality','roles','humor','comparison','process'],description:'Optional storytelling intent; returns ranked candidate resources and planning guidance.'},style_id:str('Optional selected video style ID (from list_skills category video-style). Ranks conditional candidates.'),director_method_id:str('Optional director-method ID (from list_skills category director-method). Ranks compatible candidates.'),for_agent:bool('Compact paginated machine-ready candidates with project prerequisites; use true for Agent.'),limit:num('Compact page size 1–12, default 8'),offset:num('Next page offset from previous result')},[],true),
   def('get_editing_resource', 'Get editing resource', 'Get exact parameter schema, defaults and target requirements before applying a resource.', {resource_id:str('Catalog resource ID')},['resource_id'],true),
   def('preview_editing_resource', 'Preview editing resource', 'Preview an actual rendered frame or motion strip without changing the live project. SFX returns raw WAV base64; gain is applied on the timeline. Preview is optional.', {resource_id:str('Catalog resource ID'),parameters:{type:'object',description:'Parameters per get_editing_resource'},start:num('Required insertion timestamp in seconds; optional for style preview'),target_clip_id:str('Explicit clip for transitions/keyframes'),track:str('Optional fixed insertion policy (new-top/new-bottom/new-audio) or existing target track assertion'),preview_time:num('Optional actual staged timeline time to sample')},['resource_id'],true),
   def('apply_editing_resource', 'Apply editing resource', 'Apply a catalog preset directly, atomically. For new content specify start; for transitions/keyframes specify target_clip_id; use exact parameters from get_editing_resource. Does not require UI or preview.', {resource_id:str('Catalog resource ID'),parameters:{type:'object',description:'Parameters per get_editing_resource'},start:num('Required insertion timestamp in seconds; not applicable to clip effect/caption style'),target_clip_id:str('Explicit clip for transitions/keyframes'),track:str('Optional track assertion; fixed insertion policy new-top/new-bottom/new-audio'),intent:str('Actual visual intent, never use simulation as evidence'),evidence_refs:{type:'array',items:{type:'object',properties:{kind:{type:'string',enum:['asset','clip','user_statement']},ref:{type:'string'}},required:['kind','ref']},description:'Required for factual resources: existing asset/clip IDs or genuine user-supplied factual excerpts. Never invent references.'}},['resource_id']),
@@ -837,7 +837,7 @@ export const MCP_TOOL_DEFINITIONS: MCPToolDefinition[] = [
   def(
     'list_skills',
     'List vertical editing & motion skills',
-    'Lists on-demand editing playbooks, selectable video style cards and director methods. For creative work read video-style-library first, then selected cards. Optional category filters the listing.',
+    'Lists on-demand editing playbooks, video style cards and director methods. Use a focused category if needed; once the relevant listing or video-style-library is loaded this turn, read only the selected skill IDs and proceed. Do not repeat the same listing to discover resources.',
     { category: str('Optional exact category, e.g. video-style, director-method, workflow, motion, captions, promo, talking-head, custom') },
     [],
     true
@@ -845,7 +845,7 @@ export const MCP_TOOL_DEFINITIONS: MCPToolDefinition[] = [
   def(
     'get_skill',
     'Read a vertical editing skill',
-    'Returns the full playbook Markdown instructions for a skill id returned by list_skills.',
+    'Returns the full playbook Markdown for a selected skill ID. Reuse the already-read body for the rest of this turn instead of requesting the same ID again.',
     { id: str('Skill identifier, e.g. video-style-library, code-motion-ae, talking-head-polish, or a style/director ID returned by list_skills.') },
     ['id'],
     true
@@ -3238,6 +3238,8 @@ async function executeMCPTool(
         addTrack(draft, kind);
       });
       const count = kind === 'video' ? store.project.videoTracks.length : store.project.audioTracks.length;
+      const createdTrack=(kind==='video'?store.project.videoTracks:store.project.audioTracks)[count-1];
+      if(createdTrack)touchCursor('adding track',undefined,undefined,{targetKind:'track',trackID:createdTrack.id});
       return textOut(`Added ${kind === 'video' ? 'V' : 'A'}${count}.`);
     }
 

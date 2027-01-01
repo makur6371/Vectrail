@@ -2,6 +2,7 @@
  * secrets, access tokens, URLs, media paths, or arbitrary localStorage backup. */
 const enums:Record<string,readonly string[]> = {
  'vectrail.locale.v1':['zh','en'],
+ 'vectrail.agentSetup.v1':['dismissed','completed'],
  'vectrail.theme.v1':['dark','grey','amber','light'],
  'vectrail.lastDarkTheme.v1':['dark','grey','amber'],
  'vectrail.workspaceMode.v1':['home','edit','agent'],

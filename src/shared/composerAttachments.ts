@@ -9,6 +9,7 @@ export interface ComposerAttachment {
 export interface ComposerAttachmentContext {
  scopeKey:string|null;
  imageSendReady:boolean;
+ creativeIntakeReady?:boolean;
  textSendReady?:boolean;localReferenceReady:boolean;
  explanation:string;
 }

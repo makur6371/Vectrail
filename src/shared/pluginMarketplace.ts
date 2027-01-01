@@ -6,10 +6,11 @@ export type PluginMarketplaceCategory =
   | 'audio_voice'
   | 'workflow';
 
-export type PluginMarketplaceStatus = 'installed' | 'built_in' | 'coming_soon';
+export type PluginMarketplaceStatus = 'installed' | 'built_in' | 'managed_runtime' | 'coming_soon';
 
 export type MarketplaceActionType =
   | 'open_agent_connector'
+  | 'open_full_pi_runtime'
   | 'open_dji'
   | 'open_ios'
   | 'open_media'
@@ -54,6 +55,23 @@ export const MARKETPLACE_CATEGORIES: MarketplaceCategoryTab[] = [
 ];
 
 export const PLUGIN_MARKETPLACE_CATALOG: MarketplacePluginEntry[] = [
+  {
+    id: 'full-pi-runtime',
+    category: 'workflow',
+    status: 'managed_runtime',
+    version: '1.12.0',
+    author: 'Vectrail Official',
+    name: 'Official Agent Engine Extension · Full Pi SDK',
+    nameZh: '官方 Agent 引擎扩展 · 完整版 Pi',
+    tagline: 'Optional, separately installed runtime for Vectrail’s built-in Agent',
+    taglineZh: '内置 Agent 的可选独立完整版引擎',
+    description: 'The lightweight engine remains included. Manage the full engine separately: official pinned local download/offline installation, validation, switch and rollback. Platform and license gates apply.',
+    descriptionZh: '轻量引擎始终随应用提供。完整版独立按需安装，可从固定官方源下载或离线安装、验证、切换和回退。实际可用性受平台及许可门禁限制。',
+    capabilities: ['No permanent external CLI process', 'Pinned SDK version and local install validation', 'Preserve projects and sessions on engine switch'],
+    capabilitiesZh: ['不需要常驻外部 CLI 进程', '固定 SDK 版本和本地安装验证', '引擎切换保留项目与会话'],
+    tags: ['Pi', 'SDK', 'Agent', '运行时'],
+    actionType: 'open_full_pi_runtime',
+  },
   {
     id: 'agent-connector',
     runtimePluginId: 'agent-connector',

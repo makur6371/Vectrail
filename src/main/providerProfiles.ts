@@ -3,6 +3,8 @@ import { providerConnection, type ProviderConnection } from './providerConnectio
 import { getCloudAiConfig, updateProviderStorage, readProviderStorage } from './settings';
 import { decodeProviderModelOptionId, LEGACY_PROFILE_ID, type NativeProviderBinding, type ProviderDirectory, type ProviderDraft, type ProviderProfile } from '../shared/providerProfiles';
 import type { CloudAiConfig } from '../shared/types';
+import {checkedModelCapability,type ModelCapabilityRecord} from '../shared/modelCapabilities';
+import {adoptCatalogCapability} from './providerCapabilityReceipts';
 
 type RecordProfile = Omit<ProviderProfile, 'credentialStatus'> & { encrypted?: string; legacyCredential?: boolean; temporary?: boolean };
 export interface ProviderStorage { profiles: RecordProfile[]; selected?: { providerId: string; model: string } }
@@ -36,10 +38,40 @@ function credential(record: RecordProfile): string {
   if (!record.encrypted || !secureAvailable()) return '';
   try { const key=secretStorage!.decrypt(record.encrypted);if(key)unlocked.set(record.id,record.encrypted);else unlocked.delete(record.id);return key; } catch { unlocked.delete(record.id);return ''; }
 }
+/** Read only known exact models. Corrupt/unvalidated stored limits never
+ * increase the runtime budget, and unknown metadata is omitted on list. */
+function validStoredCapabilities(record:Pick<RecordProfile,'models'|'modelCapabilities'>):Record<string,ModelCapabilityRecord>{
+  const source=record.modelCapabilities;
+  if(!source||typeof source!=='object'||Array.isArray(source))return {};
+  return Object.fromEntries(record.models.flatMap(model=>{
+    const cap=Object.hasOwn(source,model)?checkedModelCapability(source[model]):undefined;
+    return cap?[[model,cap] as const]:[];
+  }));
+}
+function nextModelCapabilities(draft:ProviderDraft,fields:Pick<RecordProfile,'baseUrl'|'protocol'|'authKind'|'models'>,old:RecordProfile|undefined,unchanged:boolean){
+  const kept=new Map(Object.entries(unchanged&&old?validStoredCapabilities(old):{}).filter(([m])=>fields.models.includes(m)));
+  const edits=draft.modelCapabilityEdits;
+  if(edits===undefined)return Object.fromEntries(kept);
+  if(!edits||typeof edits!=='object'||Array.isArray(edits)||Object.keys(edits).length>200)throw Error('Invalid model limit edits.');
+  for(const [model,edit] of Object.entries(edits)){
+    if(!fields.models.includes(model)||!edit||typeof edit!=='object'||Array.isArray(edit))throw Error('Select an exact configured model for its limits.');
+    if(edit.kind==='clear'&&Object.keys(edit).length===1){kept.delete(model);continue;}
+    if(edit.kind==='manual'&&Object.keys(edit).every(k=>['kind','contextWindow','maxOutputTokens'].includes(k))){
+      const cap=checkedModelCapability({contextWindow:edit.contextWindow,maxOutputTokens:edit.maxOutputTokens,source:'manual',observedAt:Date.now()});
+      if(!cap)throw Error('Enter valid numeric context/output limits; output must be smaller than the context window.');
+      kept.set(model,cap);continue;
+    }
+    if(edit.kind==='catalog'&&Object.keys(edit).length===2&&typeof edit.requestId==='string'&&edit.requestId.length<=128){
+      kept.set(model,adoptCatalogCapability(edit.requestId,draft,fields,old?.revision,model));continue;
+    }
+    throw Error('Invalid or unproven model limit source.');
+  }
+  return Object.fromEntries(kept);
+}
 function publicProfile(record: RecordProfile): ProviderProfile {
   const { encrypted, legacyCredential, temporary, ...profile } = record;
   const credentialStatus:ProviderProfile['credentialStatus']=record.authKind==='none-loopback'?'not-required':legacyCredential?(getCloudAiConfig().apiKey?'configured':'missing'):temporary?(sessionKeys.has(record.credentialRef)?'session-only':'missing'):encrypted?(secretStorage&&unlocked.get(record.id)===encrypted?'configured':'locked'):'missing';
-  return { ...profile, credentialStatus };
+  return { ...profile, modelCapabilities:validStoredCapabilities(record), credentialStatus };
 }
 export function listProviders(): ProviderDirectory {
   const state = migrate();
@@ -74,7 +106,9 @@ export function inspectModelInventory(args:Record<string,unknown>) {
       const models=[...new Set(p.models)];
       const verification=(m:string)=>Object.hasOwn(p.modelVerification??{},m)&&p.modelVerification?.[m]==='verified'?'previously_verified':
         Object.hasOwn(p.modelVerification??{},m)&&p.modelVerification?.[m]==='failed'?'previous_test_failed':'untested';
-      return {id:p.id,label:safeInventoryLabel(p.name,100,'[Redacted provider label]'),enabled:p.enabled,configured,ready,models,verification};
+      const caps=validStoredCapabilities(p);
+      return {id:p.id,label:safeInventoryLabel(p.name,100,'[Redacted provider label]'),enabled:p.enabled,configured,ready,models,verification,
+        capability:(model:string)=>Object.hasOwn(caps,model)?caps[model]:undefined};
     });
     if(new Set(providers.map(p=>p.id)).size!==providers.length)throw Error('Invalid directory');
     const selected=providers.filter(p=>providerId===undefined||p.id===providerId);
@@ -95,7 +129,7 @@ export function inspectModelInventory(args:Record<string,unknown>) {
       let i=0;
       for(const p of selected)for(const model of p.models){
         if(i>=offset&&rows.length<limit)rows.push({provider_id:p.id,provider_label:p.label,model_id:safeInventoryLabel(model,300,'[Redacted model ID]'),
-          configured:p.configured,enabled:p.enabled,ready_by_metadata:p.ready,verification:p.verification(model)});
+          configured:p.configured,enabled:p.enabled,ready_by_metadata:p.ready,verification:p.verification(model),token_limits:p.capability(model)??null,token_limits_status:p.capability(model)?'saved_not_live_tested':'unknown'});
         i++;
       }
     }
@@ -139,9 +173,10 @@ export function saveProvider(draft: ProviderDraft): ProviderProfile {
     if (old?.authKind === 'none-loopback' && fields.authKind !== 'none-loopback' && !supplied) throw new Error('Enter a key for the new authenticated connection.');
     const unchangedConnection = old && old.baseUrl === fields.baseUrl && old.protocol === fields.protocol && old.authKind === fields.authKind && supplied === undefined;
     const modelVerification = unchangedConnection ? Object.fromEntries(Object.entries(old.modelVerification ?? {}).filter(([model])=>fields.models.includes(model))) : {};
+    const modelCapabilities=nextModelCapabilities(draft,fields,old,!!(sameConnection&&(supplied===undefined||fields.authKind==='none-loopback')));
     const next: RecordProfile = { ...fields, id, credentialRef: old?.credentialRef ?? randomUUID(),
       verification: Object.values(modelVerification).includes('failed') ? 'failed' : fields.models.every(m=>modelVerification[m]==='verified') ? 'verified' : 'untested',
-      revision: (old?.revision ?? 0) + 1, modelVerification, encrypted: old?.encrypted, legacyCredential: old?.legacyCredential, temporary: old?.temporary };
+      revision: (old?.revision ?? 0) + 1, modelVerification, modelCapabilities, encrypted: old?.encrypted, legacyCredential: old?.legacyCredential, temporary: old?.temporary };
     if (supplied !== undefined) {
       next.legacyCredential = false;
       next.encrypted = undefined;
@@ -218,7 +253,9 @@ export function acquireNativeProvider(binding: NativeProviderBinding): { config:
   if (!record?.enabled || binding.revision !== record.revision || !record.models.includes(binding.model)) throw new Error('Bound provider changed; start a new session.');
   const key = credential(record);
   if (!key && record.authKind !== 'none-loopback') throw new Error(record.encrypted?'The system credential could not be unlocked. Existing credentials retained; no provider request or fallback.':'The selected provider has no available API key; no fallback will be used.');
-  const config = { ...providerConnection(record.baseUrl,record.protocol,record.authKind), model: binding.model, apiKey: key };
+  const caps=validStoredCapabilities(record);
+  const modelCapability=Object.hasOwn(caps,binding.model)?caps[binding.model]:undefined;
+  const config:CloudAiConfig = { ...providerConnection(record.baseUrl,record.protocol,record.authKind), model: binding.model, apiKey: key, ...(modelCapability?{modelCapability}:{}) };
   leases.set(record.id, (leases.get(record.id) ?? 0) + 1);
   let released = false;
   return { config, release() {

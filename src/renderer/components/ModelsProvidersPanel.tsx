@@ -34,10 +34,11 @@ function RuntimeBadge({ id, size = 26 }: { id: string; size?: number }) {
 
 interface Props {
   onOpenPluginCenter?: () => void;
+  onOpenAgentSetup?:()=>void;
   onUseModel?: (provider: AgentProviderId, model: string, effort: string) => void;
 }
 
-export const ModelsProvidersPanel: React.FC<Props> = ({ onOpenPluginCenter, onUseModel }) => {
+export const ModelsProvidersPanel: React.FC<Props> = ({ onOpenPluginCenter, onUseModel, onOpenAgentSetup }) => {
   const { L } = useI18n();
   const [enabled, setEnabled] = useState<boolean | null>(null);
   const [statuses, setStatuses] = useState<Record<string, AgentProviderStatus>>({});
@@ -277,6 +278,7 @@ export const ModelsProvidersPanel: React.FC<Props> = ({ onOpenPluginCenter, onUs
         )
       ) : (
         <div className="space-y-3">
+          {onOpenAgentSetup&&<button type="button" data-testid="agent-setup-reopen" onClick={onOpenAgentSetup} className="vt-btn rounded-lg px-3 py-2 text-[12px]" style={{border:'1px solid var(--stroke)'}}>{L('重新选择 Agent 工作方式','Choose Agent setup again')}</button>}
           <NativeProvidersPanel onUseModel={onUseModel} onOpenPluginCenter={onOpenPluginCenter} />
           <FullPiRuntimeSettings/>
           <PublicWebSettings/>

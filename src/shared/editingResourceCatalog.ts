@@ -119,8 +119,60 @@ export type ResourceParameter = {
 };
 export type ResourceApplyMode = 'asset'|'project-style'|'clip-effect'|'timeline-content';
 export type ResourcePreviewFidelity = 'rendered'|'illustrative'|'audio';
+/** Execution families are independent from the human gallery tab. For example
+ * 66 real Code Motion presets currently live in the graphic gallery. */
+export const resourceExecutionFamilies=['code_motion','background','caption_style','sound','transition','clip_effect','visual_layout'] as const;
+export type ResourceExecutionFamily=typeof resourceExecutionFamilies[number];
+function executionFamily(p:ResourcePreset,route:string,mode:ResourceApplyMode):ResourceExecutionFamily{
+  if(route==='renderOpenDesignMotion')return 'code_motion';
+  if(p.category==='background')return 'background';if(p.category==='caption')return 'caption_style';
+  if(p.category==='sound')return 'sound';if(p.category==='transition')return 'transition';
+  return mode==='clip-effect'?'clip_effect':'visual_layout';
+}
+const visualSearchAliases:Readonly<Record<string,readonly string[]>>={
+ od_product_light_leak:['光效','漏光','电影片头','电影感','cinematic light','film opening'],
+ od_product_liquid:['光效','液态光影','主视觉','流体','fluid light','abstract hero'],
+ od_product_logo_outro:['片尾','收束','品牌落版','logo reveal','end card'],
+ od_product_glitch_title:['文字动效','动态字幕','动态标题','色散','kinetic title','glitch text'],
+ od_edu_kinetic:['文字动效','动态标题','大字','kinetic typography','animated headline'],
+ od_editorial_chapter_grain:['颗粒质感','霓彩','渐变','章节开幕','grain texture','gradient chapter'],
+ od_vibe_halftone_chapter:['颗粒质感','网点','章节开幕','halftone texture'],
+ od_product_warm_grain:['颗粒质感','胶片感','film grain'],
+ od_adu_semantic_portal:['环形','同心圆','圆形揭幕','concentric aperture','abstract reveal'],
+ od_vibe_focus_spotlight:['光效','聚光','暗景','spotlight','focus light'],
+ od_hook_cinematic_spot:['光效','聚光','真人蒙版','spotlight','reveal mask'],
+ od_hook_flash_focus:['光效','瞬闪','聚焦','flash focus'],
+ od_caption_orbit:['环形文字','环绕','orbiting text'],
+ od_caption_ice_drift:['粒子','微粒','轻飘','floating particles','floating words'],
+ od_editorial_type_frame:['文字动效','动态标题','双语排版','framed title'],
+ od_editorial_triptych:['开场','蒙太奇','分屏','triptych','split panels'],
+ od_vibe_continuous_world:['连续动画','空间漫游','continuous scene'],
+};
+/** Some existing presets contain fixed illustrative chrome. Surface that to
+ * the Agent rather than passing stock labels off as a custom-designed scene. */
+const creativeNotes:Readonly<Record<string,string>>={
+ od_product_light_leak:'Includes a fixed small A NEW PERSPECTIVE label and graphic progress line; not a countdown or fully custom layout.',
+ od_product_liquid:'Includes fixed FLUID HERO and DISCOVER MORE decoration; use for a promotional visual, not an unrestricted scene.',
+ od_product_promo:'Animated illustrative UI/dashboard, not actual live product interaction or factual metrics.',
+ od_product_logo_outro:'Generated geometric mark, not the user’s real logo unless separately provided and composed.',
+ od_adu_semantic_portal:'Concentric graphic reveal of two concepts; not a time countdown, real metric, or clip-boundary transition.',
+};
+function searchAliases(p:ResourcePreset,family:ResourceExecutionFamily):string[]{
+ const generic=family==='code_motion'?['动画','代码动效','动态画面','code motion','animation']:
+  family==='caption_style'?['字幕样式','静态字幕样式','caption style']:
+  family==='clip_effect'?['片段关键帧','clip keyframe']:
+  family==='sound'?['音效','sound effect']:
+  family==='background'?['背景板','backdrop']:[];
+ // These are generated headline overlays, not automatic speech transcription.
+ const headline=p.id.startsWith('od_caption_')?['文字动效','动态字幕','重点文字','动态标题','kinetic typography']:[];
+ return [...new Set([...generic,...headline,...(visualSearchAliases[p.id]??[])])];
+}
+
 export interface ResourceCatalogEntry extends ResourcePreset {
   previewFidelity: ResourcePreviewFidelity;
+  executionFamily:ResourceExecutionFamily;
+  searchAliases:string[];
+  creativeNote?:string;
   route: string;
   applyMode: ResourceApplyMode;
   requires: string[];
@@ -239,20 +291,29 @@ function describePreset(p: ResourcePreset): ResourceCatalogEntry {
     useCases=['3D text headline, version label, or price annotation'];
   }
   const intentMatches=intentsForResource(p.id);
-  return {...p,route,applyMode,previewFidelity,requires,parameters,useCases:[...useCases,...intentMatches.map(x=>`${x.zh} / ${x.en}`)],visualIntents:intentMatches.map(x=>x.id),mcpReady:true,mcpTool:'apply_editing_resource'};
+  const family=executionFamily(p,route,applyMode);
+  return {...p,route,applyMode,previewFidelity,executionFamily:family,searchAliases:searchAliases(p,family),...(creativeNotes[p.id]?{creativeNote:creativeNotes[p.id]}:p.id.startsWith('od_caption_')?{creativeNote:'Animated headline/keyword layer; not word-timed transcript generation.'}:{}),requires,parameters,useCases:[...useCases,...intentMatches.map(x=>`${x.zh} / ${x.en}`)],visualIntents:intentMatches.map(x=>x.id),mcpReady:true,mcpTool:'apply_editing_resource'};
 }
 export const resourcePresets: ResourceCatalogEntry[]=baseResourcePresets.map(describePreset);
 export function getResourcePreset(id: string): ResourceCatalogEntry|undefined {
   return resourcePresets.find(p=>p.id===id);
 }
-export function listResourcePresets(filters:{category?:ResourceCategory;query?:string;mcpReady?:boolean;intent?:VisualIntentId}={}):ResourceCatalogEntry[] {
-  const words=(filters.query??'').trim().toLowerCase().split(/\s+/).filter(Boolean);
+export function listResourcePresets(filters:{category?:ResourceCategory;family?:ResourceExecutionFamily;query?:string;mcpReady?:boolean;intent?:VisualIntentId}={}):ResourceCatalogEntry[] {
+  const normalize=(v:string)=>v.normalize('NFKC').trim().toLowerCase();
+  const query=normalize(filters.query??''),words=query.split(/\s+/).filter(Boolean);
   const matching=resourcePresets.filter(p=>(!filters.category||p.category===filters.category) &&
+    (!filters.family||p.executionFamily===filters.family) &&
     (filters.mcpReady===undefined||p.mcpReady===filters.mcpReady) &&
     (!filters.intent||p.visualIntents.includes(filters.intent)) &&
-    words.every(word=>[p.titleZh,p.titleEn,p.tags??'',p.id,...p.useCases].join(' ').toLowerCase().includes(word)));
+    words.every(word=>normalize([p.titleZh,p.titleEn,p.tags??'',p.id,...p.useCases,...p.searchAliases].join(' ')).includes(word)));
   const ids=getVisualIntent(filters.intent??'')?.ids as readonly string[]|undefined;
-  return ids?matching.sort((a,b)=>ids.indexOf(a.id)-ids.indexOf(b.id)):matching;
+  if(ids)return matching.sort((a,b)=>ids.indexOf(a.id)-ids.indexOf(b.id));
+  if(!query)return matching;
+  const score=(p:ResourceCatalogEntry)=>{
+    const titles=[p.id,p.titleZh,p.titleEn].map(normalize),aliases=p.searchAliases.map(normalize);
+    return (titles.includes(query)?200:0)+(titles.some(t=>t.includes(query))?80:0)+(aliases.includes(query)?60:0)+words.reduce((n,w)=>n+(titles.some(t=>t.includes(w))?15:0)+(aliases.some(t=>t.includes(w))?7:0),0);
+  };
+  return matching.sort((a,b)=>score(b)-score(a));
 }
 export function searchResourcePresets(category:ResourceCategory,query:string):ResourceCatalogEntry[]{
   return listResourcePresets({category,query});

@@ -3,7 +3,7 @@
 import fs from 'node:fs';import path from 'node:path';import {createHash} from 'node:crypto';import {gunzipSync} from 'node:zlib';
 import type {TrustedLocalInstallPlan,OfficialTarball} from './fullPiLocalInstall';import type {NpmBootstrapExpected} from './npmBootstrap';
 import {currentFullPiLocalApproval,matchesFullPiApprovalPlan} from '../../shared/fullPiReleaseApproval';
-const PLAN_SHA='8c70f7928dbd6dcb392e00abaa2b0abd50bc62272db49831e42a10c7028bbc58';const canonicalPath=(p:string)=>process.platform==='win32'?path.resolve(p).toLowerCase():path.resolve(p);const sha=(x:Buffer)=>createHash('sha256').update(x).digest('hex');
+const PLAN_SHA='a83e3891bd27324132d0bc30523abfe690d2dff31616388182f8893e4e22b425';const canonicalPath=(p:string)=>process.platform==='win32'?path.resolve(p).toLowerCase():path.resolve(p);const sha=(x:Buffer)=>createHash('sha256').update(x).digest('hex');
 export interface RuntimePlanBundle{plan:TrustedLocalInstallPlan;npmExpected:NpmBootstrapExpected;npmTarball:OfficialTarball;nodeVersion:string;nodeSha256:string;downloadBytes:number;installedBytes:number;minFreeBytes:number;releasePolicy:'candidate-unapproved';}
 function file(dir:string,name:string,max=8*1024*1024){if(!/^[A-Za-z0-9_.-]{1,150}$/.test(name))throw Error('Invalid app plan file');const p=path.join(dir,name),s=fs.lstatSync(p);if(!s.isFile()||s.isSymbolicLink()||s.size>max)throw Error('Full runtime plan is not a regular app resource');return fs.readFileSync(p);}
 export function loadOfficialRuntimePlan(directory:string):RuntimePlanBundle{

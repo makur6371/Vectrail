@@ -400,6 +400,14 @@ export interface AgentCursorState {
   time?: number;
   toolName?: string;
   updatedAt: number;
+  workspaceId?: string;
+  sessionId?: string;
+  operationId?: string;
+  toolCallId?: string;
+  clipDuration?: number;
+  scope?: 'draft' | 'live';
+  phase?: 'running' | 'done';
+  actorRole?: 'subtitle' | 'audio' | 'motion' | 'material';
 }
 
 export type MagicStage = 'looking' | 'analyzing' | 'thinking' | 'editing';
@@ -488,6 +496,8 @@ export interface ExportSettings {
 }
 
 export interface CloudAiConfig {
+  /** Main-owned per-bound-model metadata; no automatic high-token request. */
+  modelCapability?: import('./modelCapabilities').ModelCapabilityRecord;
   protocol?: import('./providerProfiles').ProviderProtocol;
   authKind?: import('./providerProfiles').ProviderAuthKind;
   apiKeyConfigured?: boolean;

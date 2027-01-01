@@ -10,7 +10,7 @@ export function openProfileWriter(kind:'desktop'|'cli'):BackupWriteLease {
  try{activeDataProfile();refreshFfmpegBinaries();return writer;}catch(e){writer.close();throw e;}
 }
 /** Default deny every IPC, even reads which may lazily migrate or write caches. */
-export const pureViewIpcChannels=new Set(['vectrail:get-snapshot','vectrail:get-ui-state','vectrail:win-minimize','vectrail:win-maximize','vectrail:win-close']);
+export const pureViewIpcChannels=new Set(['vectrail:get-snapshot','vectrail:get-ui-state','vectrail:workbench-task-activity-snapshot','vectrail:win-minimize','vectrail:win-maximize','vectrail:win-close']);
 export function runGuardedIpc<T>(lease:BackupWriteLease,channel:string,fn:()=>T):T {
  return pureViewIpcChannels.has(channel)?fn():lease.run(fn);
 }

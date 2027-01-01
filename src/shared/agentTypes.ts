@@ -1,6 +1,6 @@
 import type {ComposerTurnAttachments} from './composerAttachments';
 import type { NativeProviderBinding } from './providerProfiles';
-import type { MagicStage, Project } from './types';
+import type { AgentCursorState, MagicStage, Project } from './types';
 
 /** A local CLI/runtime that can drive an editing agent loop. Kept separate from
  *  the model provider that actually answers requests. */
@@ -113,7 +113,19 @@ export interface AgentApprovalItem {
   status: 'pending' | 'approved' | 'approved_session' | 'declined';
 }
 
+/** Objective local sample evidence only; never an aesthetic or delivery certification. */
+export interface DirectorQualityReview {
+  status: 'sampled' | 'incomplete';
+  plannedScenes: number;
+  reviewedScenes: number;
+  sampleCount: number;
+  warnings: string[];
+  audioStatus: 'not-checked' | 'silent-no-audio-track' | 'local-mix-measured';
+  storyboard?: string;
+}
+
 export interface AgentDraftSummary {
+  qualityReview?: DirectorQualityReview;
   status: 'none' | 'previewing' | 'committed' | 'discarded';
   runId?: string;
   partial?:boolean;
@@ -216,7 +228,10 @@ export interface AgentSession {
 }
 
 export interface AgentSessionEvent {
-  type: 'session_updated' | 'draft_preview' | 'provider_status';
+  type: 'session_updated' | 'draft_preview' | 'provider_status' | 'cursor_presence';
+  cursor?: AgentCursorState;
+  cursorSessionId?: string;
+  cursorOperationId?: string;
   session?: AgentSession;
   draftProject?: Project;
   focusAssetId?: string;

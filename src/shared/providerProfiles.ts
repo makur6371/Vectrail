@@ -1,8 +1,9 @@
+import type { ModelCapabilityRecord, ModelCapabilityEdit } from './modelCapabilities';
 export type ProviderProtocol = 'openai-chat' | 'openai-responses' | 'anthropic-messages' | 'gemini-native';
 export type ProviderAuthKind = 'api-key' | 'gateway-key' | 'bearer-token' | 'none-loopback';
 export interface ProviderModelCatalogResult {
   requestId: string;
-  models: Array<{ id: string; displayName?: string }>;
+  models: Array<{ id: string; displayName?: string; capability?:ModelCapabilityRecord }>;
   cancelled?: boolean;
   truncated?: boolean;
   error?: string;
@@ -20,6 +21,7 @@ export interface ProviderProfile {
   enabled: boolean;
   verification: 'untested' | 'verified' | 'failed';
   modelVerification?: Record<string, 'verified' | 'failed'>;
+  modelCapabilities?:Record<string,ModelCapabilityRecord>;
   revision: number;
   credentialStatus: 'configured' | 'session-only' | 'missing' | 'not-required' | 'locked';
 }
@@ -33,6 +35,8 @@ export interface ProviderDraft {
   authKind: ProviderAuthKind;
   source: string;
   enabled?: boolean;
+  /** Explicit sparse edits, never implicit from imported model names. */
+  modelCapabilityEdits?:Record<string,ModelCapabilityEdit>;
 }
 export interface ProviderDirectory {
   profiles: ProviderProfile[];

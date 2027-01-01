@@ -1570,6 +1570,7 @@ export const SettingsModal: React.FC<{
   onChangeMagicAnimated?: (enabled: boolean) => void;
   onPluginsChange?: (plugins: PluginSummary[]) => void;
   onOpenMarketplace?: () => void;
+  onOpenAgentSetup?:()=>void;
   onUseAgentModel?: (provider: AgentProviderId, model: string, effort: string) => void;
   onUpdateShortcuts: (next: Record<string, string>) => void;
   onChangeTheme: (t: AppThemeName) => void;
@@ -1585,6 +1586,7 @@ export const SettingsModal: React.FC<{
   magicAnimated = true,
   onChangeMagicAnimated,
   onOpenMarketplace,
+  onOpenAgentSetup,
   onUseAgentModel,
   onUpdateShortcuts,
   onChangeTheme,
@@ -1842,6 +1844,7 @@ export const SettingsModal: React.FC<{
               {category === 'providers' && (
                 <ModelsProvidersPanel
                   onOpenPluginCenter={onOpenMarketplace}
+                  onOpenAgentSetup={onOpenAgentSetup}
                   onUseModel={onUseAgentModel}
                 />
               )}
