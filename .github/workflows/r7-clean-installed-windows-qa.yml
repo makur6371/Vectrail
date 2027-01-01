@@ -202,7 +202,10 @@ jobs:
       - name: Actual native R8 no-execution-evidence, partial draft and durable vault regression
         shell: bash
         run: |
-          npx vitest run --no-file-parallelism tests/v20-director-partial-stream.test.ts tests/v20-terminal-director-retry.test.ts tests/supervisorDispatch.test.ts tests/v20-native-provider-directory.test.ts tests/v20-durable-user-data.test.ts tests/v20-director-partial-timeout.test.ts tests/workbenchPermissionGate.test.ts tests/specialistCollaboration.test.ts tests/supervisorWorkbench.test.ts tests/publicSearchSettings.test.ts tests/v20-close-readiness.test.ts
+          npx vitest run --no-file-parallelism tests/v20-manual-handoff-durable-history.test.ts tests/v20-director-partial-stream.test.ts tests/v20-terminal-director-retry.test.ts tests/supervisorDispatch.test.ts tests/v20-native-provider-directory.test.ts tests/v20-durable-user-data.test.ts tests/v20-director-partial-timeout.test.ts tests/workbenchPermissionGate.test.ts tests/specialistCollaboration.test.ts tests/supervisorWorkbench.test.ts tests/publicSearchSettings.test.ts tests/v20-close-readiness.test.ts
+          export VECTRAIL_TEST_PINNED_PLAN="$(node -p "require('node:path').resolve('resources/full-pi-plan')")"
+          export VECTRAIL_TEST_NATIVE_NODE="$(node -p "require('node:path').resolve('resources/native-agent',process.platform==='win32'?'node.exe':'node')")"
+          node --test --test-concurrency=1 tests/full-pi-release-approval.test.cjs
           node --test --test-concurrency=1 tests/public-web.test.mjs
 
       - name: Actual source 25-turn durable Agent and project coordination

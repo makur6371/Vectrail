@@ -32,7 +32,7 @@ function sourceContentSha256(root){
 }
 function verifyCandidateDirectory(dir,candidate){exactDir(dir,[...candidate.files.keys()]);let bytes=0;for(const [n,want] of candidate.files){const got=read(path.join(dir,n));assert(sha(got)===sha(want),'Packaged optional target plan resource mismatch: '+n);bytes+=got.length;}assert(bytes<=1200*1024,'Optional plan exceeds size limit');return bytes;}
 function checkCompiledApproval(resources,sourceRoot,candidate){
- const rel='src/shared/fullPiLocalReleaseApprovals.json',compiled='dist-electron/shared/fullPiLocalReleaseApprovals.json',module='dist-electron/shared/fullPiReleaseApproval.js',sourceBytes=read(path.join(sourceRoot,rel),65536),asar=require('@electron/asar'),app=path.join(resources,'app.asar');
+ const rel='src/shared/fullPiLocalReleaseApprovals.json',compiled=path.join('dist-electron','shared','fullPiLocalReleaseApprovals.json'),module=path.join('dist-electron','shared','fullPiReleaseApproval.js'),sourceBytes=read(path.join(sourceRoot,rel),65536),asar=require('@electron/asar'),app=path.join(resources,'app.asar');
  // Production package and build use the exact same static approval bytes and
  // validator; do not accept an application-data override or packaged report.
  const builtMap=read(path.join(sourceRoot,compiled),65536),builtModule=read(path.join(sourceRoot,module),128*1024);

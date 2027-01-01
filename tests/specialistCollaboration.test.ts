@@ -257,19 +257,35 @@ it('actual imported PNG + selected title and solid retain independent facts; dir
 },30000);
 
 it('actual independent specialist deadline returns validated sibling artifact, no third model call or automatic retry',async()=>{
- const f=scene();let motion=0,audio=0;
+ const f=scene();let motion=0,audio=0,overlap=false,audioRead:http.ServerResponse|undefined;
+ const requestTimes:{role:string;at:number}[]=[];
  const local=await serverFor((body,res)=>{
   const names=body.tools.map((t:any)=>t.function.name);
-  if(names.includes('read_motion_facts')){motion++;return;} // actual stalled role
-  audio++;if(body.messages.at(-1)?.role!=='tool')return tool(res,'read_audio_facts',{});
+  if(names.includes('read_motion_facts')){
+   motion++;requestTimes.push({role:'motion',at:Date.now()});
+   // Wait forever on the real motion HTTP stream. If audio arrived first,
+   // release its read only after this second independent request exists.
+   if(audioRead){overlap=true;tool(audioRead,'read_audio_facts',{});audioRead=undefined;}
+   return;
+  }
+  audio++;requestTimes.push({role:'audio',at:Date.now()});
+  if(body.messages.at(-1)?.role!=='tool'){
+   if(motion){overlap=true;return tool(res,'read_audio_facts',{});}
+   audioRead=res;return;
+  }
   return tool(res,'propose_audio_plan',{summary:'Gain',operations:[{clipId:'a1',gainDb:2}]});
  });
  try{
-  const c=new SpecialistCoordinator(f.snapshot,f.current,1500),states:string[]=[];c.onEvent(e=>states.push(e.role+':'+e.status));
-  const before=Date.now(),r=await c.run(['audio','motion'],approval(local.binding,['audio','motion']));
-  expect(Date.now()-before).toBeLessThan(5000);
+  // Test-only wall clock budget, not the production 90s. Give both real Pi
+  // worker processes enough startup time on a loaded Intel hosted runner;
+  // the explicit barrier above proves concurrent HTTP rather than timing luck.
+  const budget=8000,c=new SpecialistCoordinator(f.snapshot,f.current,budget),states:string[]=[],events:{role:string;status:string;at:number;progress?:string}[]=[];c.onEvent(e=>{states.push(e.role+':'+e.status);events.push({role:e.role,status:e.status,at:Date.now(),progress:e.progress});});
+  const before=Date.now(),original=structuredClone(f.store.project),r=await c.run(['audio','motion'],approval(local.binding,['audio','motion']));
+  const elapsed=Date.now()-before;console.log('REAL_INDEPENDENT_SPECIALIST_DEADLINE',JSON.stringify({budget,elapsed,overlap,audio,motion,requestTimes:requestTimes.map(x=>({...x,at:x.at-before})),events:events.map(x=>({...x,at:x.at-before})),outcomes:r.map(x=>({role:x.role,status:x.status,progress:x.progress}))}));
+  expect(elapsed).toBeGreaterThanOrEqual(budget-150);expect(elapsed).toBeLessThan(budget+5000);
+  expect(overlap).toBe(true);
   expect(r.find(a=>a.role==='audio')).toMatchObject({status:'proposed',artifact:{operations:[{kind:'audio',clipId:'a1',gainDb:2}]}});
   expect(r.find(a=>a.role==='motion')).toMatchObject({status:'failed',progress:expect.stringContaining('独立时间预算')});
-  expect(states).toContain('audio:proposed');expect(audio).toBe(2);expect(motion).toBe(1);expect(f.store.project.clips.find(c=>c.id==='a1')?.gainDB).toBe(0);
+  expect(states).toContain('audio:proposed');expect(audio).toBe(2);expect(motion).toBe(1);expect(f.store.project.clips.find(c=>c.id==='a1')?.gainDB).toBe(0);expect(f.store.project).toEqual(original);
  }finally{await local.close();f.close();}
-},20000);
+},25000);

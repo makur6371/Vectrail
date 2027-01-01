@@ -15,10 +15,13 @@ const projectRoot=path.join(documents,'Vectrail Projects');
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
 const portOf=()=>new Promise(r=>{const s=http.createServer();s.listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p))})});
 const port=await portOf(),mcp=await portOf();
-let n=0,firstWorkspace,phase=1,homeRequests=0,projectRequests=0,secondHistory=false,held=false,scopeBad=false,longEarly=false,longGoal=false,longCompact=false;
+let n=0,firstWorkspace,phase=1,homeRequests=0,projectRequests=0,firstHandoffWire=false,secondHandoffWire=false,secondHistory=false,held=false,scopeBad=false,longEarly=false,longGoal=false,longCompact=false;
 const specialistHeld=[];let specialistPeak=0,specialistRequests=0,roleLeak=false;
 const EARLY='QA-FIRST-FACT: orange title, keep live footage unchanged';
 const GOAL='QA explicit long-term goal: truthful technology demo, preserve original media';
+const FIRST_HANDOFF='添加第一段真实标题',SECOND_HANDOFF='继续同一项目，添加第二个标题';
+const messageText=m=>typeof m.content==='string'?m.content:Array.isArray(m.content)?m.content.map(b=>b.type==='text'?String(b.text):'').join(''):'';
+
 const chunk=(res,delta,finish=null)=>res.write('data: '+JSON.stringify({id:'local-fixture',object:'chat.completion.chunk',created:1,model:'mock-model',choices:[{index:0,delta,finish_reason:finish}]})+'\n\n');
 function tool(res,name,args){chunk(res,{role:'assistant',tool_calls:[{index:0,id:'fixture_'+(++n),type:'function',function:{name,arguments:JSON.stringify(args)}}]});chunk(res,{},'tool_calls');res.end('data: [DONE]\n\n');}
 function answer(res,text){chunk(res,{role:'assistant',content:text});chunk(res,{},'stop');res.end('data: [DONE]\n\n');}
@@ -56,7 +59,11 @@ const server=http.createServer(async(req,res)=>{
   }
   projectRequests++;if(phase===8){held=true;return;}if(phase===9)return answer(res,'Resumed task verified read-only, no timeline change.');scopeBad ||= names.includes('workspace_create')||names.includes('download_media');
   if(data.messages.at(-1)?.role==='tool')return answer(res,'实际标题草稿已生成，待审阅。');
-  if(phase===2)secondHistory=data.messages.some(m=>m.role==='user'&&JSON.stringify(m.content).includes('Add title Episode 01'));
+  // A manual, explicitly granted handoff is dispatched directly by the trusted
+  // host, not via a second supervisor model. Its authoritative text is the
+  // user's original Chinese instruction, not the hypothetical model tool arg.
+  if(phase===5)firstHandoffWire||=messageText(data.messages.at(-1)).includes('User request: '+FIRST_HANDOFF);
+  if(phase===2){secondHandoffWire||=messageText(data.messages.at(-1)).includes('User request: '+SECOND_HANDOFF);secondHistory||=data.messages.slice(0,-1).some(m=>m.role==='user'&&messageText(m)===FIRST_HANDOFF);}
   return tool(res,'add_title',{text:phase===5?'Episode 01':'Episode 02',start:phase===5?0:4,duration:3,track:'V1'});
  } catch(e){console.error('Fixture error',e.message);res.end();}
 });
@@ -181,12 +188,12 @@ try{
  await until(()=>ev('!!document.querySelector("[data-testid=workbench-history-list]")'),'back home');
  phase=4;await manualScope('brief',firstWorkspace);await submit('写口播稿');
  await until(()=>fs.readdirSync(path.join(projectRoot,'Workbench Tech','Scripts')).some(f=>f.endsWith('.md')),'brief on disk');await until(async()=>!(await active()),'brief finished');await wait(500);
- phase=5;await manualScope('handoff',firstWorkspace);await submit('添加第一段真实标题');
+ phase=5;const beforeFirstHandoff=homeRequests;await manualScope('handoff',firstWorkspace);await submit(FIRST_HANDOFF);
 
  await until(async()=>{const a=await active();return a?.phase==='review'&&a.taskId},'real review',50000);
  await until(()=>ev('!!document.querySelector("[data-testid=workbench-preview-draft]")'),'review UI');
  const first=await active(),task=await ev(`window.vectrail.workbenchGetTask(${JSON.stringify(first.taskId)})`),firstSession=task.sessionId;
- assert.equal(task.workspace.workspaceId,firstWorkspace);assert.equal((await snap()).project.clips.length,0);
+ assert.equal(task.workspace.workspaceId,firstWorkspace);assert.equal((await snap()).project.clips.length,0);assert(firstHandoffWire,'first actual project request has exact granted text');assert.equal(homeRequests,beforeFirstHandoff,'manual grant does not spend an extra Home model turn');
  assert(fs.readdirSync(path.join(projectRoot,'Workbench Tech','Scripts')).some(f=>f.endsWith('.md')));
  await shot('02-home-review');
  // Rerender during the same in-flight review; authoritative active/preview
@@ -202,7 +209,7 @@ try{
  await ev('window.vectrail.saveProjectDialog()');
  await until(async()=>!(await snap()).isDirty,'saved project');
  await until(async()=>{const m=await getMemory(projectScope);return m?.tasks.some(t=>t.status==='completed'&&t.receipt?.source?.kind==='verified-host')},'actual saved revision verified');
- const projectPath=(await snap()).filePath;
+ const projectPath=(await snap()).filePath;const firstDirector=await ev('window.vectrail.agentGetSession('+JSON.stringify(firstSession)+')');assert.deepEqual(firstDirector.items.filter(i=>i.kind==='user').map(i=>i.text),[FIRST_HANDOFF]);
  await click('btn-mode-home');const homes=await ev('window.vectrail.workbenchListSessions()');assert.equal(homes.length,1);
  const homeId=homes[0].id;const beforeRestartCalls=homeRequests+projectRequests;await stopApp();await startApp('electron-restart',projectPath);await until(async()=>{const m=await getMemory(homeScope);return m?.goal?.value===GOAL},'goal durable restart');assert.equal(homeRequests+projectRequests,beforeRestartCalls,'restart cannot send a model call');
  await until(()=>ev('document.querySelector("[data-testid=home-workbench]").dataset.state==="conversation"&&document.querySelector("[data-testid=workbench-conversation]").textContent.includes('+JSON.stringify(EARLY)+')'),'same canonical history rendered after actual restart');
@@ -217,13 +224,16 @@ try{
  await until(async()=>{const x=await ev('window.vectrail.workbenchGetSession('+JSON.stringify(homeId)+')');return x.binding.providerId===altProfile.id},'real idle canonical rebind');
  await chooseModel(model);const rebound=await until(async()=>{const x=await ev('window.vectrail.workbenchGetSession('+JSON.stringify(homeId)+')');return x.binding.providerId===profile.id?x:false},'same model binding restored');assert.equal(rebound.binding.providerId,profile.id);assert.deepEqual(rebound.messages,restoredHistory.messages);assert.equal(homeRequests+projectRequests,beforeRebind,'idle model selection never invokes model');
  assert.equal((await ev('window.vectrail.workbenchListSessions()')).length,1);
- await click('workbench-linked-project-'+firstWorkspace);await until(()=>ev('!!document.querySelector("[data-testid=agent-workspace]")'),'linked project reopen');await click('btn-mode-home');await wait(500);phase=2;await manualScope('handoff',firstWorkspace);await submit('继续同一项目，添加第二个标题');
+ await click('workbench-linked-project-'+firstWorkspace);await until(()=>ev('!!document.querySelector("[data-testid=agent-workspace]")'),'linked project reopen');
+ const restoredDirector=await ev('window.vectrail.agentGetSession('+JSON.stringify(firstSession)+')');assert.equal(restoredDirector.id,firstSession);assert.deepEqual(restoredDirector.items.filter(i=>i.kind==='user').map(i=>i.text),[FIRST_HANDOFF],'actual durable director history restored after process restart');
+ await click('btn-mode-home');await wait(500);phase=2;const beforeSecondHandoff=homeRequests;await manualScope('handoff',firstWorkspace);await submit(SECOND_HANDOFF);
  await until(async()=>{const a=await active();return a?.phase==='review'&&a.taskId},'second review',50000);
  const two=await active(),secondTask=await ev(`window.vectrail.workbenchGetTask(${JSON.stringify(two.taskId)})`);assert.equal(secondTask.sessionId,firstSession);
  await until(()=>ev('!!document.querySelector("[data-testid=workbench-discard-draft]")'),'discard control');
  await shot('04-resumed-review');await click('workbench-discard-draft');
  await until(async()=>!(await active()),'discard complete');
- assert.equal((await snap()).project.clips.length,1);assert(secondHistory);assert(!scopeBad);
+ assert.equal((await snap()).project.clips.length,1);assert(secondHandoffWire,'current actual project request has exact second grant');assert(secondHistory,'prior separately serialized user-role message contains exact first actual grant');assert.equal(homeRequests,beforeSecondHandoff,'manual continuation uses no extra Home model calls');assert(!scopeBad);
+ const twiceDirector=await ev('window.vectrail.agentGetSession('+JSON.stringify(firstSession)+')');assert.deepEqual(twiceDirector.items.filter(i=>i.kind==='user').map(i=>i.text),[FIRST_HANDOFF,SECOND_HANDOFF]);console.log('PASS actual durable director first and second exact grant, separately serialized previous user history, no extra Home inference');
  // Explicit project task pause/continue with the actual same-task ledger.
  await click('workbench-linked-project-'+firstWorkspace);await until(()=>ev('!!document.querySelector("[data-testid=agent-workspace]")'),'director opens');
  const directorScope={kind:'project',workspaceId:firstWorkspace};
