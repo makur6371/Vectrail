@@ -260,14 +260,31 @@ async function run(){
    await paste('fixture-pixel.png','image/png',png);
    await until(()=>evaluate('document.querySelectorAll("[data-testid=home-attachment-item]").length===1&&document.querySelector("[data-testid=home-attachment-item] img")?.naturalWidth===1'),20000,'Actual local attachment thumbnail decode');
    await setField('home-task-input','Never submit this synthetic image');
-   assert(await evaluate('document.querySelector("[data-testid=btn-home-start-agent]").disabled'),'Minimal model without verified vision must block image send');
+   assert.equal(attachmentContext.creativeIntakeReady,true,'Auto local project intake must not be confused with vision capability');
    assert.match(attachmentContext.scopeKey,/^[a-f0-9]{64}$/);const inboxScope=path.join(profile,'ComposerInbox',attachmentContext.scopeKey);const items=fs.readdirSync(inboxScope);assert.equal(items.length,1);
-   assert.deepEqual(fs.readFileSync(path.join(inboxScope,items[0],'data.bin')),png);assert(!fs.existsSync(path.join(inboxScope,items[0],'claimed')));
+   const staged=()=>{assert.deepEqual(fs.readFileSync(path.join(inboxScope,items[0],'data.bin')),png);assert(!fs.existsSync(path.join(inboxScope,items[0],'claimed')));};
+   staged();const beforeImageWorkspaces=(await call('listProjectWorkspaces')).map(r=>[r.workspaceId,r.filePath,r.title]).sort(),beforeImageProject=hash(state.project);
+   // Explicit discussion is direct model delivery: text-only runtime must block the image.
+   await uiClick('workbench-actions');await setField('workbench-mode','discuss');
+   await until(()=>evaluate('document.querySelector("[data-testid=btn-home-start-agent]").disabled'),15000,'Minimal unverified model must block direct image discussion');
+   const canonical=(await call('workbenchListSessions'))[0];assert(canonical?.id);
+   await assert.rejects(call('workbenchSend',{sessionId:canonical.id,mode:'discuss',modelSelection:expectedModel,prompt:'Never submit this synthetic image',composerAttachments:{scopeKey:attachmentContext.scopeKey,ids:[items[0]]}}),'Trusted main handler must also refuse non-text direct model delivery');
+   assert.equal(modelCount(),beforeDraft,'Direct image send refusal must make zero requests');staged();
+   // Auto is deliberately different: it may accept local project inputs, but
+   // an ambiguous/negative user prompt must clarify, keep raw bytes and make
+   // zero requests/changes rather than upload or silently create a project.
+   await uiClick('workbench-actions');
+   await until(()=>evaluate('!document.querySelector("[data-testid=btn-home-start-agent]").disabled&&/not automatically uploaded|不自动上传/.test(document.querySelector("[data-testid=home-attachment-status]")?.textContent||"")'),15000,'Auto local-only intake affordance');
+   await uiClick('btn-home-start-agent');
+   await until(()=>evaluate('document.querySelector("[data-testid=home-turn-notification]")?.textContent.includes("附件已留在本机")&&!document.querySelector("[data-testid=home-reply-pending]")'),15000,'Auto ambiguous input clarified without upload');
+   assert(await evaluate('document.querySelector("[data-testid=home-task-input]")?.value==="Never submit this synthetic image"&&document.querySelectorAll("[data-testid=home-attachment-item]").length===1'),'Clarification must retain prompt and attachment');
+   staged();assert.equal(modelCount(),beforeDraft,'Auto clarification must make zero model requests');
+   assert.deepEqual((await call('listProjectWorkspaces')).map(r=>[r.workspaceId,r.filePath,r.title]).sort(),beforeImageWorkspaces,'Ambiguous intake cannot create/rename a workspace');assert.equal(hash(state.project),beforeImageProject,'Ambiguous intake cannot change saved project');
    await uiClick('home-attachment-remove');await until(()=>evaluate('!document.querySelector("[data-testid=home-attachment-item]")'),15000,'Local image removed');
    await setField('home-task-input','');assert.equal(modelCount(),beforeDraft,'Attachment staging/removal must make zero requests');
    await uiClick('home-nav-settings');await uiClick('settings-nav-providers');await until(()=>evaluate('!!document.querySelector("[data-testid=public-web-settings]")'),15000,'Real public search settings installed');
    const search=await call('getPublicSearchConfig');assert.equal(search.enabled,false);assert.equal(search.configured,false);assert(await evaluate('document.querySelector("[data-testid=public-search-key]")?.value===""'));assert.equal(modelCount(),beforeDraft);
-   console.log('PASS actual manual project scope selection without a model call, genuine local image bytes/thumbnail/vision send block/removal, public search disabled and empty key setting; no external HTTP');
+   console.log('PASS actual manual project scope selection without a model call, genuine local image bytes/thumbnail/direct vision send refused/Auto clarification retained bytes/no egress/removal, public search disabled and empty key setting; no external HTTP');
    await until(()=>evaluate('!!document.querySelector("[data-testid=media-capability-settings]")'),15000,'Real installed media capability settings');
    assert.deepEqual(await call('listMediaCapabilities'),[],'No unrequested media capabilities');
    await uiClick('media-capability-add');
