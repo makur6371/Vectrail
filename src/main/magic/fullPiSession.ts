@@ -29,6 +29,12 @@ export function configuredFullPiScope(role:'home'|'director'|'specialist',owner:
  const root=getDurableDataDir('FullPiSessions');
  return {root,id:role+'-'+sha(owner).slice(0,40),providerKey:'provider-'+sha(binding.providerId).slice(0,32),model:binding.model,revision:binding.revision,bindingVersion,skills:listBuiltinSkills().filter(s=>/^[-A-Za-z0-9_]{1,150}$/.test(s.id)).slice(0,32).map(s=>({id:s.id,description:s.summary.slice(0,500)}))};
 }
+/** A director's public conversation is durable, but model epochs never share
+ * the SDK's raw session archive. Old epoch directories stay untouched. */
+export function configuredFullPiDirectorScope(owner:string,binding:NativeProviderBinding,epoch=0):FullPiSessionScope|undefined{
+ if(!Number.isSafeInteger(epoch)||epoch<0)throw Error('Invalid director model epoch');
+ return configuredFullPiScope('director',owner+(epoch>0?'|epoch:'+epoch:''),binding,epoch);
+}
 /** Full SDK resource loader uses approved builtin metadata only. Bodies are
  * read through the host, not a filesystem/CLI tool. User custom skills need
  * separate explicit review/permission before this experimental route. */

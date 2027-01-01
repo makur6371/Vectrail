@@ -187,7 +187,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
               style={{background:'var(--bg)'}}>
         <div className="flex items-center gap-2 min-w-0 titlebar-nodrag justify-self-start">
           <button type="button" onClick={() => onChangeWorkspaceMode?.('home')} data-testid="btn-mode-home"
-                  className="vt-hover p-1.5 rounded-md" title={L('返回总 Agent','Back to supervisor')} aria-label={L('返回总 Agent','Back to supervisor')}>
+                  className="vt-hover p-1.5 rounded-md" title={L('返回小 V','Back to Little V')} aria-label={L('返回小 V','Back to Little V')}>
             <ArrowLeft size={16}/>
           </button>
           <div className="relative min-w-0">

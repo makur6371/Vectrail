@@ -299,10 +299,16 @@ jobs:
           if($LASTEXITCODE -ne 0){throw 'Candidate metadata generation failed'}
           Copy-Item -LiteralPath (Join-Path $targetPlan 'candidate-evidence.json') -Destination 'qa-cache/full-pi-candidate-evidence.json'
           Copy-Item -LiteralPath (Join-Path $targetPlan 'plan/plan.json') -Destination 'qa-cache/full-pi-candidate-plan.json'
-          node --experimental-strip-types scripts/qa-full-pi-local-runtime.mjs --isolated-qa --source "$PWD" --bundled-node $actual --official-download --deep --host-integrations --ffmpeg-bin (Split-Path -Parent $ffmpeg) --report "$PWD/qa-cache/full-pi-platform-report.json"
-          if($LASTEXITCODE -ne 0){throw 'Actual official Full Pi host integrations failed'}
+          $source=(Resolve-Path -LiteralPath '.').Path
+          $report=Join-Path (Resolve-Path -LiteralPath 'qa-cache').Path 'full-pi-platform-report.json'
+          if(Test-Path -LiteralPath $report){throw 'Unexpected existing Full Pi QA report; no overwrite'}
+          node --experimental-strip-types scripts/qa-full-pi-local-runtime.mjs --isolated-qa --source $source --bundled-node $actual --official-download --deep --host-integrations --ffmpeg-bin (Split-Path -Parent $ffmpeg) --report $report
+          $qaExit=$LASTEXITCODE
+          if(-not(Test-Path -LiteralPath $report -PathType Leaf)){throw "Actual Full Pi QA report missing (exit=$qaExit); check explicit driver diagnostic"}
+          Write-Host ('Full Pi QA report SHA256='+(Get-FileHash -LiteralPath $report -Algorithm SHA256).Hash.ToLowerInvariant())
           $p=Get-Content -Raw -LiteralPath (Join-Path $targetPlan 'candidate-evidence.json')|ConvertFrom-Json
-          $r=Get-Content -Raw -LiteralPath 'qa-cache/full-pi-platform-report.json'|ConvertFrom-Json
+          $r=Get-Content -Raw -LiteralPath $report|ConvertFrom-Json
+          if($qaExit -ne 0){Write-Host ('Full Pi QA failedAt: '+($r.failedAt|ConvertTo-Json -Compress -Depth 5));throw 'Actual official Full Pi host integrations failed; retained detailed report'}
           if(-not $r.ok -or -not $r.hostIntegrations -or -not $r.deep -or $r.actualPlatform -ne 'win32' -or $r.arch -ne 'x64' -or $r.productionPolicy -ne 'candidate-unapproved' -or $r.planHash -ne $p.planSha256 -or $p.allowOfficialLocal -or $p.allowBundledDistribution -or $r.stdout -notmatch 'ACTUAL_FULL_AND_MINIMAL_HOST_INTEGRATIONS_PASS'){throw 'Exact deep/host/policy/target evidence mismatch'}
       - name: Upload exact target candidate runtime proof only (not distribution approval)
         if: always() && matrix.mode == 'Fresh' && env.VECTRAIL_FINAL_MATRIX == '1'
@@ -310,6 +316,7 @@ jobs:
         with:
           name: vectrail-clean-windows-x64-full-pi-candidate-proof-${{ github.sha }}
           path: |
+            qa-cache/full-pi-platform-report.json
             qa-cache/full-pi-*-report.json
             qa-cache/full-pi-candidate-evidence.json
             qa-cache/full-pi-candidate-plan.json
@@ -360,7 +367,7 @@ jobs:
       - name: Actual native R8 no-execution-evidence, partial draft and durable vault regression
         shell: bash
         run: |
-          npx vitest run --no-file-parallelism tests/v20-manual-handoff-durable-history.test.ts tests/v20-director-partial-stream.test.ts tests/v20-terminal-director-retry.test.ts tests/supervisorDispatch.test.ts tests/v20-native-provider-directory.test.ts tests/v20-durable-user-data.test.ts tests/v20-director-partial-timeout.test.ts tests/workbenchPermissionGate.test.ts tests/specialistCollaboration.test.ts tests/supervisorWorkbench.test.ts tests/publicSearchSettings.test.ts tests/v20-close-readiness.test.ts
+          npx vitest run --no-file-parallelism tests/v20-manual-handoff-durable-history.test.ts tests/v20-director-partial-stream.test.ts tests/v20-terminal-director-retry.test.ts tests/supervisorDispatch.test.ts tests/v20-native-provider-directory.test.ts tests/v20-durable-user-data.test.ts tests/v20-director-partial-timeout.test.ts tests/workbenchPermissionGate.test.ts tests/specialistCollaboration.test.ts tests/supervisorWorkbench.test.ts tests/publicSearchSettings.test.ts tests/v20-close-readiness.test.ts tests/v20-director-inline-team.test.ts tests/v20-director-native-rebind.test.ts tests/v20-home-inventory.test.ts tests/v20-home-model-inventory.test.ts tests/v20-home-conversation-ux.test.ts tests/v20-public-web-native-workbench.test.ts
           export VECTRAIL_TEST_PINNED_PLAN="$(node -p "require('node:path').resolve('resources/full-pi-plan')")"
           export VECTRAIL_TEST_NATIVE_NODE="$(node -p "require('node:path').resolve('resources/native-agent',process.platform==='win32'?'node.exe':'node')")"
           node --test --test-concurrency=1 tests/full-pi-release-approval.test.cjs

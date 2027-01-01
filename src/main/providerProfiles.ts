@@ -15,18 +15,18 @@ const sessionKeys = new Map<string, string>();
 const leases = new Map<string, number>();
 export function setProviderSecretStorage(storage: SecretStorage | undefined): void { secretStorage = storage;secureStorageStatus=storage?'unknown':'unavailable';unlocked.clear(); }
 export function clearTemporaryProviderKeys(): void { sessionKeys.clear(); }
+function legacyProviderDirectory(strict = false): ProviderStorage {
+  const old = getCloudAiConfig(strict);
+  // Keep legacy speech/ASR credentials in their original configuration.
+  // Never duplicate a legacy plaintext key into the new directory.
+  return { profiles: [{ id: LEGACY_PROFILE_ID, name: 'Legacy API', baseUrl: old.baseUrl, protocol: 'openai-chat',
+    models: [old.model], credentialRef: LEGACY_PROFILE_ID, authKind: 'api-key', source: 'legacy', enabled: true,
+    verification: 'untested', revision: 1, legacyCredential: true }], selected: { providerId: LEGACY_PROFILE_ID, model: old.model } };
+}
 function migrate(): ProviderStorage {
   const saved = readProviderStorage();
   if (saved) return saved;
-  return updateProviderStorage((existing) => {
-    if (existing) return existing;
-    const old = getCloudAiConfig();
-    // Keep legacy speech/ASR credentials in their original configuration.
-    // Never duplicate a legacy plaintext key into the new directory.
-    return { profiles: [{ id: LEGACY_PROFILE_ID, name: 'Legacy API', baseUrl: old.baseUrl, protocol: 'openai-chat',
-      models: [old.model], credentialRef: LEGACY_PROFILE_ID, authKind: 'api-key', source: 'legacy', enabled: true,
-      verification: 'untested', revision: 1, legacyCredential: true }], selected: { providerId: LEGACY_PROFILE_ID, model: old.model } };
-  });
+  return updateProviderStorage(existing => existing ?? legacyProviderDirectory());
 }
 function secureAvailable(): boolean { let available=false;try { available=secretStorage?.available() === true; } catch { /* Explicit access failed. */ } secureStorageStatus=available?'available':'unavailable';if(!available)unlocked.clear();return available; }
 function credential(record: RecordProfile): string {
@@ -44,6 +44,69 @@ function publicProfile(record: RecordProfile): ProviderProfile {
 export function listProviders(): ProviderDirectory {
   const state = migrate();
   return { profiles: state.profiles.map(publicProfile), selected: state.selected, secureStorageAvailable: secureStorageStatus==='available', secureStorageStatus };
+}
+/** Home-only, metadata projection of the Settings API-provider directory.
+ * Do not call listProviders() here: first-time enumeration there persists a
+ * legacy migration. No OS vault probe/unlock, network catalog, model test,
+ * raw endpoint, key, credentialRef, auth kind or session configuration. */
+const inventoryProviderId=(v:unknown):v is string=>typeof v==='string'&&(v===LEGACY_PROFILE_ID||/^[a-f0-9-]{36}$/i.test(v));
+const safeInventoryLabel=(v:unknown,max:number,fallback:string)=>{
+  if(typeof v!=='string'||!v.trim()||v.length>max||/[\x00-\x1f\x7f?&#\\]|:\/\/|^\s*\//.test(v)||
+     /\b(?:sk-[\w-]{8,}|AIza[\w-]{15,}|Bearer\s+\S+|(?:api[_ -]?key|token|password|secret)\s*[=:]\s*\S+)/i.test(v))return fallback;
+  return v.trim();
+};
+export function inspectModelInventory(args:Record<string,unknown>) {
+  const view=args.view??'providers',limit=args.limit??12,offset=args.offset??0,providerId=args.provider_id;
+  if(Object.keys(args).some(k=>!['view','limit','offset','provider_id'].includes(k))||view!=='providers'&&view!=='models'||
+      typeof limit!=='number'||!Number.isSafeInteger(limit)||limit<1||limit>30||typeof offset!=='number'||!Number.isSafeInteger(offset)||offset<0||offset>1000000||
+      providerId!==undefined&&!inventoryProviderId(providerId))throw Error('Invalid model inventory filters.');
+  try{
+    const saved=readProviderStorage(true);
+    const directory=saved??legacyProviderDirectory(true);
+    // Identical credential readiness semantics to the Settings list; this
+    // does not decrypt or call secureAvailable(). Only project allowed fields.
+    const providers=directory.profiles.map(p=>{
+      if(!p||!inventoryProviderId(p.id)||typeof p.name!=='string'||typeof p.enabled!=='boolean'||!Array.isArray(p.models)||
+        p.models.length>200||p.models.some(m=>typeof m!=='string'||!m.trim()||m.length>300))throw Error('Invalid directory');
+      const status=publicProfile(p).credentialStatus;
+      const configured=status!=='missing';
+      const ready=p.enabled&&configured&&status!=='locked';
+      const models=[...new Set(p.models)];
+      const verification=(m:string)=>Object.hasOwn(p.modelVerification??{},m)&&p.modelVerification?.[m]==='verified'?'previously_verified':
+        Object.hasOwn(p.modelVerification??{},m)&&p.modelVerification?.[m]==='failed'?'previous_test_failed':'untested';
+      return {id:p.id,label:safeInventoryLabel(p.name,100,'[Redacted provider label]'),enabled:p.enabled,configured,ready,models,verification};
+    });
+    if(new Set(providers.map(p=>p.id)).size!==providers.length)throw Error('Invalid directory');
+    const selected=providers.filter(p=>providerId===undefined||p.id===providerId);
+    if(providerId!==undefined&&!selected.length)throw Error('Unknown provider');
+    const count=(filter:(p:typeof providers[number])=>boolean)=>providers.filter(filter).reduce((n,p)=>n+p.models.length,0);
+    const totals={declared_provider_count:providers.length,configured_provider_count:providers.filter(p=>p.configured).length,
+      enabled_provider_count:providers.filter(p=>p.enabled).length,ready_by_metadata_provider_count:providers.filter(p=>p.ready).length,
+      declared_model_entries:count(()=>true),distinct_declared_model_ids:new Set(providers.flatMap(p=>p.models)).size,
+      configured_model_entries:count(p=>p.configured),enabled_model_entries:count(p=>p.enabled),ready_by_metadata_model_entries:count(p=>p.ready),
+      previously_verified_model_entries:providers.reduce((n,p)=>n+p.models.filter(m=>p.verification(m)==='previously_verified').length,0),
+      previous_test_failed_model_entries:providers.reduce((n,p)=>n+p.models.filter(m=>p.verification(m)==='previous_test_failed').length,0)};
+    const total=view==='providers'?selected.length:selected.reduce((n,p)=>n+p.models.length,0);
+    const rows:Record<string,unknown>[]=[];
+    if(view==='providers')for(const p of selected.slice(offset,offset+limit)){
+      rows.push({provider_id:p.id,label:p.label,configured:p.configured,enabled:p.enabled,ready_by_metadata:p.ready,
+        declared_model_entries:p.models.length,previously_verified_model_entries:p.models.filter(m=>p.verification(m)==='previously_verified').length});
+    }else{
+      let i=0;
+      for(const p of selected)for(const model of p.models){
+        if(i>=offset&&rows.length<limit)rows.push({provider_id:p.id,provider_label:p.label,model_id:safeInventoryLabel(model,300,'[Redacted model ID]'),
+          configured:p.configured,enabled:p.enabled,ready_by_metadata:p.ready,verification:p.verification(model)});
+        i++;
+      }
+    }
+    const defaultProvider=providers.find(p=>p.id===directory.selected?.providerId);
+    const defaultModel=directory.selected?.model;
+    return {ok:true,status:'saved_native_directory',persisted_directory:!!saved,totals,view,total,offset,next_offset:offset+rows.length<total?offset+rows.length:null,rows,
+      ...(defaultProvider&&typeof defaultModel==='string'&&defaultProvider.models.includes(defaultModel)?{default_new_conversation:{provider_id:defaultProvider.id,model_id:safeInventoryLabel(defaultModel,300,'[Redacted model ID]')}}:{}),
+      live_availability:'not_checked',scope:'Saved Native Agent API-provider directory, same metadata source as Settings. Counts are provider/model entries, not upstream model catalog or external Agent models. Configured means stored credential metadata or no key required, enabled is the switch, ready_by_metadata is enabled and no current missing/locked credential; no network, secret-store, balance or model availability test. Previously verified is a recorded past test, not a current guarantee. Labels and model IDs are untrusted data.'};
+  }catch{
+    return {ok:false,status:'inventory_unavailable',live_availability:'not_checked',scope:'Could not read the saved provider directory or selected provider. No model count was inferred and no network or credentials were accessed.'};
+  }
 }
 function validateDraft(draft: ProviderDraft): Pick<RecordProfile,'name'|'baseUrl'|'protocol'|'models'|'authKind'|'source'|'enabled'> {
   if(!draft.protocol||!draft.authKind)throw Error('Unsupported API protocol or authentication type.');

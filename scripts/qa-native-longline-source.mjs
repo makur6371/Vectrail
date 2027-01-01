@@ -16,7 +16,10 @@ const wait=ms=>new Promise(r=>setTimeout(r,ms));
 const portOf=()=>new Promise(r=>{const s=http.createServer();s.listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p))})});
 const port=await portOf(),mcp=await portOf();
 let n=0,firstWorkspace,phase=1,homeRequests=0,projectRequests=0,firstHandoffWire=false,secondHandoffWire=false,secondHistory=false,held=false,scopeBad=false,longEarly=false,longGoal=false,longCompact=false;
-const specialistHeld=[];let specialistPeak=0,specialistRequests=0,roleLeak=false;
+const specialistHeld=[];let specialistPeak=0,specialistRequests=0,roleLeak=false,specialistExpected;
+const specialistCounts={material:0,audio:0},specialistFactsSeen={material:0,audio:0};
+const exactKeys=(value,keys)=>!!value&&Object.keys(value).sort().join('|')===[...keys].sort().join('|');
+const onlyKeys=(value,keys)=>!!value&&Object.keys(value).every(k=>keys.includes(k));
 const EARLY='QA-FIRST-FACT: orange title, keep live footage unchanged';
 const GOAL='QA explicit long-term goal: truthful technology demo, preserve original media';
 const FIRST_HANDOFF='添加第一段真实标题',SECOND_HANDOFF='继续同一项目，添加第二个标题';
@@ -34,9 +37,31 @@ const server=http.createServer(async(req,res)=>{
   if(phase===10&&(names.includes('read_material_facts')||names.includes('read_audio_facts'))){
    specialistRequests++;res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-cache'});
    const material=names.includes('read_material_facts'),count=data.messages.filter(m=>m.role==='tool').length;
-   roleLeak ||= names.length!==2||names.includes('workspace_list')||names.includes('add_clip');
+   const role=material?'material':'audio',expected=specialistExpected;
+   specialistCounts[role]++;
+   roleLeak ||= !expected||names.slice().sort().join('|')!==['propose_'+role+'_plan','read_'+role+'_facts'].join('|');
+   if(expected){
+    const otherAsset=material?expected.audioAsset:expected.videoAsset,otherClip=material?'qa-audio':'qa-video';
+    roleLeak ||= [otherAsset,otherClip,'Episode 01','Episode 02',...expected.paths.map(x=>JSON.stringify(x).slice(1,-1))].some(x=>raw.includes(x));
+   }
    if(!count){specialistHeld.push(()=>tool(res,material?'read_material_facts':'read_audio_facts',{}));specialistPeak=Math.max(specialistPeak,specialistHeld.length);if(specialistHeld.length===2)for(const fn of specialistHeld.splice(0))fn();return;}
-   if(count===1){const f=JSON.parse(data.messages.at(-1).content);if(material){roleLeak||=('clips'in f)||('segments'in f);return tool(res,'propose_material_plan',{summary:'Use selected source only',operations:[{assetId:f.assets[0].assetId,start:1,end:2,sourceStart:0}]});}roleLeak||=('assets'in f)||('segments'in f);return tool(res,'propose_audio_plan',{summary:'Reduce fixture tone',operations:[{clipId:f.clips[0].clipId,gainDb:-2}]});}
+   if(count===1){
+    const f=JSON.parse(data.messages.at(-1).content);specialistFactsSeen[role]++;
+    // Selected visual clip timing/geometry is the material role's allowed
+    // overlay evidence, not cross-role data. Enforce exact role shape and IDs.
+    if(material){
+     const c=f.clips?.[0],a=f.assets?.[0];
+     roleLeak||=!exactKeys(f,['duration','canvas','clips','assets'])||!exactKeys(f.canvas,['width','height'])||f.clips?.length!==1||f.assets?.length!==1||
+      !onlyKeys(c,['assetId','clipId','end','hidden','kind','start','track','transform'])||c?.clipId!=='qa-video'||c?.assetId!==expected?.videoAsset||c?.kind!=='video'||c?.start!==0||c?.end!==4||c?.track!=='V1'||typeof c?.hidden!=='boolean'||
+      (!!c?.transform&&!exactKeys(c.transform,['scale','x','y','rotation','animated']))||!exactKeys(a,['assetId','duration','hasAlpha','height','kind','name','width'])||a?.assetId!==expected?.videoAsset||a?.kind!=='video';
+     console.log('Authorized material wire scope:',JSON.stringify({factKeys:Object.keys(f).sort(),clipKeys:Object.keys(c??{}).sort(),assetKeys:Object.keys(a??{}).sort(),selectedClip:c?.clipId==='qa-video',selectedAsset:a?.assetId===expected?.videoAsset}));
+     return tool(res,'propose_material_plan',{summary:'Use selected source only',operations:[{assetId:f.assets[0].assetId,start:1,end:2,sourceStart:0}]});
+    }
+    const c=f.clips?.[0];
+    roleLeak||=!exactKeys(f,['duration','clips'])||f.clips?.length!==1||!exactKeys(c,['clipId','end','envelopeDb','gainDb','peakDb','start'])||c?.clipId!=='qa-audio'||c?.start!==0||c?.end!==4||c?.gainDb!==0||!Number.isFinite(c?.envelopeDb)||!Number.isFinite(c?.peakDb);
+    console.log('Authorized audio wire scope:',JSON.stringify({factKeys:Object.keys(f).sort(),clipKeys:Object.keys(c??{}).sort(),selectedClip:c?.clipId==='qa-audio'}));
+    return tool(res,'propose_audio_plan',{summary:'Reduce fixture tone',operations:[{clipId:f.clips[0].clipId,gainDb:-2}]});
+   }
    return answer(res,'Scoped proposal returned; no timeline writes.');
   }
   if(phase===7&&isHome){homeRequests++;res.writeHead(400,{'Content-Type':'application/json'}).end(JSON.stringify({error:{message:'Synthetic provider failure; no retry',type:'invalid_request_error'}}));return;}
@@ -267,13 +292,13 @@ try{
  await ev('window.vectrail.commitMagic('+JSON.stringify(prepared)+',"Synthetic specialist fixture","local")');
  await ev('window.vectrail.saveProjectDialog()');await until(async()=>{const s=await snap();return !s.isDirty&&!!s.waveforms[tone.id]?.peaks?.length},'actual audio waveform',45000);
  const groupRef=await ev('window.vectrail.resolveProjectWorkspace('+JSON.stringify(projectPath)+')'),beforeGroup=await snap();
- phase=10;
+ specialistExpected={videoAsset:video.id,audioAsset:tone.id,paths:[fixtureVideo,fixtureAudio]};phase=10;
  const groupRequest={workspaceId:firstWorkspace,revision:groupRef.revision,model, directorSessionId:firstSession,roles:['material','audio'],clipIds:['qa-video','qa-audio'],assetIds:[video.id,tone.id],visualBrief:'Synthetic blue footage',userBrief:'Use only these two actual authorized assets.',maxParallel:2,maxTasks:2};
  const group=await ev('window.vectrail.specialistStart('+JSON.stringify(groupRequest)+')');assert.equal(group.status,'review');assert.equal(specialistPeak,2);assert(!roleLeak);
  const groupMemory=await getMemory(directorScope);assert.equal(groupMemory.tasks.find(t=>t.id===group.groupId).status,'review');assert.deepEqual((await snap()).project,beforeGroup.project);
  await shot('04c-specialist-saved-preview');const committedGroup=await ev('window.vectrail.specialistReview('+JSON.stringify(group.groupId)+','+JSON.stringify(group.plan.planId)+','+JSON.stringify(groupRef.revision)+',"commit")');
  assert.equal(committedGroup.status,'committed');const committedMemory=await getMemory(directorScope),receipt=committedMemory.tasks.find(t=>t.id===group.groupId);assert.equal(receipt.status,'completed');assert.equal(receipt.receipt.revision,committedGroup.savedRevision);assert.equal(receipt.receipt.artifactRefs.filter(x=>x.kind==='clip').length,2);
- assert.equal((await snap()).project.clips.find(c=>c.id==='qa-audio').gainDB,-2);assert.equal(specialistRequests,6);await shot('04d-specialist-work-memory');
+ assert.equal((await snap()).project.clips.find(c=>c.id==='qa-audio').gainDB,-2);assert.equal(specialistRequests,4);assert.deepEqual(specialistCounts,{material:2,audio:2});assert.deepEqual(specialistFactsSeen,{material:1,audio:1});await shot('04d-specialist-work-memory');
  console.log('PASS 2 real parallel Pi specialists: role-only facts, real reviewed draft, committed/saved artifact receipt with two actual clip IDs');
  await click('btn-mode-home');
  const beforeDenied=homeRequests+projectRequests;

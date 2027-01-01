@@ -142,7 +142,7 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
   const canStartTask = !launchBusy && agentSelectionReady(provider, providerStatuses, selectedModel, connectorEnabled) && !incompatibleAttachments && Boolean(taskPrompt.trim() || attachments.length);
 
   const navItems: Array<{ id: HomeSection; label: string; icon: React.ReactNode }> = [
-    { id: 'home', label: L('总 Agent', 'Supervisor'), icon: <Home size={16} /> },
+    { id: 'home', label: L('小 V', 'Little V'), icon: <Home size={16} /> },
     { id: 'projects', label: L('项目', 'Projects'), icon: <FolderKanban size={16} /> },
     { id: 'explore', label: L('素材库', 'Resources'), icon: <Compass size={16} /> },
   ];

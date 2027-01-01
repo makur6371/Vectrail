@@ -12,6 +12,7 @@ const page=(s:AgentSession)=>validateSessionArchivePage({workspaceId:namespace,s
 function checked(s:unknown):AgentSession{
  const x=s as AgentSession;
  if(!x||typeof x.id!=='string'||!x.id||typeof x.projectKey!=='string'||typeof x.title!=='string'||!Number.isFinite(x.updatedAt)||!Number.isFinite(x.createdAt)||!Array.isArray(x.items)||!['idle','running','waiting_approval','error'].includes(x.status)||typeof x.provider!=='string')throw Error('Malformed session record');
+ if(x.nativeBindingVersion!==undefined&&(!Number.isSafeInteger(x.nativeBindingVersion)||x.nativeBindingVersion<0))throw Error('Malformed native model epoch');
  page(x);return x;
 }
 function readIfPresent(file:string,max:number):string|undefined{

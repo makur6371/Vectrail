@@ -65,7 +65,7 @@ import { useI18n } from './i18n';
 import { TitleBar } from './components/TitleBar';
 import { AgentStudioPanel } from './components/AgentStudioPanel';
 import { WorkMemoryHostPanel } from './components/WorkMemoryHostPanel';
-import { SpecialistCollaboration, useSpecialistCollaboration } from './components/SpecialistCollaboration';
+import { DirectorSpecialistActivity, SpecialistCollaboration, useSpecialistCollaboration } from './components/SpecialistCollaboration';
 import { SpecialistTimelineOverlay } from './components/SpecialistTimelineOverlay';
 import { LinkedAgentDock } from './components/LinkedAgentDock';
 import { agentSelectionReady } from './components/AgentConnectionPicker';
@@ -195,7 +195,7 @@ export const App: React.FC = () => {
   const [snap, setSnap] = useState<EditorSnapshot | null>(null);
   const specialist=useSpecialistCollaboration(snap?.project.workspace?.id);
   const [specialistOpen,setSpecialistOpen]=useState(false);
-  useEffect(()=>{if(specialist.group&&specialist.busy)setSpecialistOpen(true);},[specialist.group?.groupId,specialist.busy]);
+  useEffect(()=>{if(specialist.group&&specialist.group.origin!=='director-consult'&&specialist.busy)setSpecialistOpen(true);},[specialist.group?.groupId,specialist.busy]);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [tool, setTool] = useState<'select' | 'cut'>('select');
   const [snapping, setSnapping] = useState(true);
@@ -1138,7 +1138,7 @@ export const App: React.FC = () => {
     const next=await window.vectrail.openProjectWorkspace(fp);setSnap(next);refreshProjectIndex();changeWorkspaceMode(mode);return next;
   };
   const openWorkbenchProject=async(workspaceId:string,sessionId?:string,reviewTaskId?:string,homeId?:string)=>{
-    if(homeId&&homeWorkbench.session?.id!==homeId)throw Error(L('总 Agent 会话已切换，请重新选择项目。','The supervisor conversation changed; select the project again.'));
+    if(homeId&&homeWorkbench.session?.id!==homeId)throw Error(L('小 V 会话已切换，请重新选择项目。','The Little V conversation changed; select the project again.'));
     const cards=await window.vectrail.listProjectWorkspaces();setAllProjectCards(cards);
     const matches=cards.filter(c=>c.exists&&c.workspaceId===workspaceId);
     if(matches.length!==1)throw Error(L('关联项目不可用或存在重复标识，请在项目列表明确打开。','Linked project unavailable or identity ambiguous; open it explicitly from Projects.'));
@@ -1149,7 +1149,7 @@ export const App: React.FC = () => {
       const task=await window.vectrail.workbenchGetTask(reviewTaskId);
       const active=await window.vectrail.workbenchGetActive();
       if(active?.phase!=='review'||active.taskId!==reviewTaskId||task?.workspace.workspaceId!==workspaceId||task.sessionId!==sessionId||!samePath(current.filePath,card.filePath))
-        throw Error(L('草稿已变化或项目不匹配，请返回总 Agent 刷新。','The draft or project changed; return to the supervisor.'));
+        throw Error(L('草稿已变化或项目不匹配，请返回小 V 刷新。','The draft or project changed; return to Little V.'));
       const linked= await window.vectrail.agentGetSession(task.sessionId);
       if(!linked||linked.id!==task.sessionId)throw Error(L('原剪辑会话不可用，不能审阅。','The original editing session is unavailable; cannot review.'));
       const draft=await window.vectrail.workbenchGetDraftPreview(reviewTaskId);
@@ -1163,7 +1163,7 @@ export const App: React.FC = () => {
         const next=await window.vectrail.openProjectWorkspace(card.filePath);setSnap(next);refreshProjectIndex();
       }else setSnap(current);
       if(sessionId){
-        if(!homeId)throw Error(L('缺少总 Agent 会话标识，不能替换原项目导演。','Missing supervisor conversation; cannot replace the original director.'));
+        if(!homeId)throw Error(L('缺少小 V 会话标识，不能替换原项目导演。','Missing Little V conversation; cannot replace the original director.'));
         const linked=await window.vectrail.workbenchGetLinkedProjectSession(homeId,workspaceId);
         if(!linked||linked.id!==sessionId)throw Error(L('原项目导演会话暂不可用，不会创建替代会话。','The original director conversation is unavailable. No replacement is created.'));
         setAgentSessions(prev=>[linked,...prev.filter(s=>s.id!==linked.id)]);setActiveAgentSessionId(linked.id);
@@ -1249,7 +1249,18 @@ export const App: React.FC = () => {
       const binding = activeAgentSession?.nativeBinding;
       const explicit = decodeProviderModelOptionId(agentProvider === 'cloud' ? agentModel : undefined);
       const differentNative = !!explicit && activeAgentSession?.provider === 'cloud' && (binding ? binding.providerId !== explicit.providerId || binding.model !== explicit.model : explicit.providerId !== 'legacy-default' || explicit.model !== activeAgentSession.model);
-      if (!sid || (activeAgentSession && activeAgentSession.provider !== agentProvider) || differentNative) {
+      if (sid && activeAgentSession && activeAgentSession.provider !== agentProvider) {
+        showToast(L('不同 Agent 运行时需要你明确新建会话。原会话仍保留。','Different Agent runtimes require an explicit new conversation. The previous conversation is retained.'),'info');return false;
+      }
+      if (sid && activeAgentSession && differentNative) {
+        const option=agentProviderStatuses.cloud?.models.find(m=>m.id===agentModel);
+        if(!binding||!explicit||explicit.providerId!==binding.providerId||option?.providerRevision!==binding.revision){
+          showToast(L('更换 API 供应商或连接配置时，请明确新建会话；原历史不会自动发送。','Create a new conversation explicitly for a different API provider or connection; history will not be sent automatically.'),'info');return false;
+        }
+        const rebound=await window.vectrail.agentRebindNativeSession({sessionId:sid,modelSelection:agentModel,expectedBindingVersion:activeAgentSession.nativeBindingVersion??0,expectedUpdatedAt:activeAgentSession.updatedAt,expectedProviderRevision:option.providerRevision,expectedProjectKey:activeAgentSession.projectKey});
+        if(rebound.id!==sid)throw Error('Unexpected director conversation identity.');
+      }
+      if (!sid) {
         const created = await window.vectrail.agentCreateSession(agentProvider, agentModel || undefined, agentEffort || undefined);
         sid = created.id;
         setActiveAgentSessionId(created.id);
@@ -2148,10 +2159,18 @@ export const App: React.FC = () => {
             workMemoryPanel={snap.project.workspace?.layoutVersion===1&&snap.filePath?<WorkMemoryHostPanel scope={{kind:'project',workspaceId:snap.project.workspace.id}} filePath={snap.filePath} dirty={snap.isDirty}
               busy={homeWorkbench.busy||specialist.busy||activeAgentSession?.status==='running'||activeAgentSession?.status==='waiting_approval'}
               onProjectSession={session=>{setAgentSessions(prev=>[session,...prev.filter(x=>x.id!==session.id)]);setActiveAgentSessionId(session.id);}}/>:undefined}
+            specialistActivity={specialist.group?.origin==='director-consult'&&specialist.group.request.directorSessionId===activeAgentSession?.id&&specialist.group.updatedAt>=(activeAgentSession.items.filter(x=>x.kind==='user').at(-1)?.timestamp??0)?<DirectorSpecialistActivity record={specialist.group}/>:undefined}
             specialistOpen={specialistOpen}
             onOpenSpecialists={()=>{setSpecialistOpen(true);void refreshAgentProvider('cloud');}}
             specialistPanel={<SpecialistCollaboration controller={specialist} project={snap.project} selectedIds={selectedIds} isDirty={snap.isDirty}
-              directorSession={activeAgentSession?.provider==='local'?null:activeAgentSession}
+              directorSession={activeAgentSession?.provider==='cloud'&&activeAgentSession.status==='idle'&&activeAgentSession.draft.status!=='previewing'&&activeAgentSession.projectKey===snap.filePath?activeAgentSession:null}
+              resolveDirector={async model=>{
+                if(homeWorkbench.busy||specialist.busy||agentDraftProject||magicPreviewProj||agentSessions.some(s=>s.status==='running'||s.status==='waiting_approval'||s.draft.status==='previewing'))throw Error(L('请先结束当前导演任务或草稿。','Finish the current director task or draft first.'));
+                const compatible=(s:AgentSession)=>s.projectKey===snap.filePath&&s.provider==='cloud'&&s.status==='idle'&&!s.draft.partialRecovery&&s.draft.status!=='previewing'&&!!s.nativeBinding&&providerModelOptionId(s.nativeBinding.providerId,s.nativeBinding.model)===model;
+                const found=[...(activeAgentSession?[activeAgentSession]:[]),...agentSessions].find(compatible);
+                const selected=found??await window.vectrail.agentCreateSession('cloud',model);
+                setActiveAgentSessionId(selected.id);return selected.id;
+              }}
               blocked={homeWorkbench.busy||!!agentDraftProject||!!magicPreviewProj||activeAgentSession?.status==='running'||activeAgentSession?.status==='waiting_approval'}
               status={agentProviderStatuses.cloud} onRefresh={()=>void refreshAgentProvider('cloud')} onSettings={()=>{setSettingsInitialCategory('providers');setModal('settings');}}
               onShowTimeline={()=>setTimelineCollapsed(false)} onClose={()=>setSpecialistOpen(false)}/>}

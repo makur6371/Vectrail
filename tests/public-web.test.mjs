@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {Readable} from 'node:stream';
-import {createPublicWebCapability,makePinnedWebTransport,validatePublicWebUrl,publicWebIpv4,safeSearchQuery} from '../src/main/magic/publicWeb.ts';
+import {createPublicWebCapability,createCurrentMessagePublicWebApprover,literalPublicWebUrls,makePinnedWebTransport,validatePublicWebUrl,publicWebIpv4,safeSearchQuery} from '../src/main/magic/publicWeb.ts';
 const page=(body='<html><title>Public title</title><p>Hello</p></html>',status=200,extra={})=>({status,contentType:'text/html; charset=utf-8',body:Readable.from([Buffer.from(body)]),...extra});
 const json=(obj)=>page(JSON.stringify(obj),200,{contentType:'application/json'});
 const scope=(options={})=>{let current=true, provider,approved=true,calls=[];const controller=new AbortController();return {calls,controller,setCurrent:v=>current=v,setProvider:v=>provider=v,setApproved:v=>approved=v,scope:{sessionId:'home-synthetic',workspaceId:'project-synthetic',revision:'rev-1',signal:controller.signal,isCurrent:()=>current,approve:async a=>{calls.push(a);return approved;},getSearchProvider:()=>provider,...options}};};
@@ -49,3 +49,37 @@ test('search provider rebind after approval and redirect rejected; unknown tool 
 });
 
 test('public search metadata gate never unlocks before approval or after scope change',async()=>{let secretReads=0,requests=0,ref='fixture-ref';const s=scope({getSearchProviderRef:()=>ref,getSearchProvider:()=>{secretReads++;return {kind:'brave',enabled:true,apiKey:'fixture-only'}},approve:async()=>false});const c=createPublicWebCapability(s.scope,async()=>{requests++;return page()});await assert.rejects(c.search('news'),/declined/);assert.equal(secretReads,0);assert.equal(requests,0);const t=scope({getSearchProviderRef:()=>ref,getSearchProvider:()=>{secretReads++;return {kind:'brave',enabled:true,apiKey:'fixture-only'}},approve:async()=>{ref='changed';return true}});await assert.rejects(createPublicWebCapability(t.scope,async()=>{requests++;return page()}).search('news'),/changed/);assert.equal(secretReads,0);assert.equal(requests,0);});
+
+test('explicit current user bare domain or HTTPS normalized exactly; references, email, paths and insecure URLs cannot be promoted',()=>{
+ for(const text of ['makur.top','makur.top/','帮我打开 makur.top','查看makur.top','Read https://makur.top/'])assert.deepEqual([...literalPublicWebUrls(text)],['https://makur.top/'],text);
+ assert.deepEqual([...literalPublicWebUrls('查看 https://makur.top/read?page=2')],['https://makur.top/read?page=2']);
+ for(const text of ['我的域名是 makur.top','访问 user@makur.top','打开 C:\\somewhere\\makur.top','打开 /home/makur.top','打开 http://makur.top','打开 http://example.com/?next=https://makur.top/','查看 makur.top/private','查看 makur.top?token=private','打开 makur.top:8443','查看 a.local','查看 127.0.0.1','查看 https://makur.top/login','查看 https://makur.top/?shareKey=secret','不要访问 makur.top',"don't open https://makur.top/"])assert.deepEqual([...literalPublicWebUrls(text)],[],text);
+});
+
+test('one current-message fetch only; changed path/query/origin, repeats, searches and expired scope need approval or are refused',async()=>{
+ const s=scope(),reads=[],approved=[];
+ s.setProvider({kind:'brave',enabled:true,apiKey:'fixture-only'});
+ const c=createPublicWebCapability({...s.scope,approve:createCurrentMessagePublicWebApprover(s.scope,'makur.top',async a=>{approved.push(a);return false;})},async u=>{reads.push(u);return page();});
+ const r=await c.fetchPage('https://makur.top/');assert.equal(r.sourceUrl,'https://makur.top/');assert.deepEqual(approved,[]);assert.deepEqual(reads,['https://makur.top/']);
+ await assert.rejects(c.fetchPage('https://makur.top/'),/declined/); // one shot consumed
+ await assert.rejects(c.fetchPage('https://makur.top/?page=2'),/declined/);
+ await assert.rejects(c.search('makur.top'),/declined/);
+ assert.deepEqual(approved.map(a=>[a.action,a.target]),[['fetch','https://makur.top/'],['fetch','https://makur.top/?page=2'],['search','makur.top']]);assert.equal(reads.length,1);
+ const a=scope(),aReads=[];let confirmCount=0;
+ const denied=createPublicWebCapability({...a.scope,approve:createCurrentMessagePublicWebApprover(a.scope,'makur.top',async()=>{confirmCount++;return false;})},async u=>{aReads.push(u);return page();});
+ await assert.rejects(denied.fetchPage('https://makur.top/login'),/Private/);assert.equal(confirmCount,0);assert.equal(aReads.length,0);
+ await assert.rejects(denied.fetchPage('https://example.org/'),/declined/);assert.equal(confirmCount,1);assert.equal(aReads.length,0);
+ a.setCurrent(false);await assert.rejects(denied.fetchPage('https://makur.top/'),/scope/);assert.equal(confirmCount,1);
+});
+
+test('same-origin redirects retain existing bounds; an off-origin redirect needs its own confirmation even when listed; private DNS never dials',async()=>{
+ const s=scope(),reads=[],approved=[];
+ const c=createPublicWebCapability({...s.scope,approve:createCurrentMessagePublicWebApprover(s.scope,'查看 makur.top 和 https://example.org/',async a=>{approved.push(a);return false;})},async u=>{reads.push(u);return reads.length===1?page('',302,{location:'/page?page=2'}):page('',301,{location:'https://example.org/'});});
+ await assert.rejects(c.fetchPage('https://makur.top/'),/declined/);
+ assert.deepEqual(reads,['https://makur.top/','https://makur.top/page?page=2']);assert.equal(approved.length,1);assert.equal(approved[0].action,'redirect');assert.equal(approved[0].target,'https://example.org/');
+ const q=scope();let dialed=0,fallback=0;
+ const pinned=makePinnedWebTransport(async()=>['198.18.2.179'],async()=>{dialed++;return page();});
+ const restricted=createPublicWebCapability({...q.scope,approve:createCurrentMessagePublicWebApprover(q.scope,'makur.top',async()=>{fallback++;return false;})},pinned);
+ await assert.rejects(restricted.fetchPage('https://makur.top/'),/DNS resolved to restricted or unavailable address/);assert.equal(dialed,0);assert.equal(fallback,0);
+ await assert.rejects(restricted.fetchPage('https://makur.top/'),/declined/);assert.equal(dialed,0);assert.equal(fallback,1);
+});

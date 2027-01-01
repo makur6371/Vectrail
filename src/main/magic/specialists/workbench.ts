@@ -14,9 +14,9 @@ import {SpecialistCoordinator,type SpecialistAttempt,type SpecialistEvent} from 
 import {SpecialistDirector,type DirectorPlan,type DirectorEvent} from './director';
 export interface SpecialistRequest {workspaceId:string;revision:string;model:string;directorSessionId?:string;roles:SpecialistRole[];clipIds:string[];assetIds:string[];visualBrief:string;userBrief?:string;maxParallel:number;maxTasks:number;previousGroupId?:string}
 export type GroupStatus='running'|'review'|'proposed-only'|'blocked'|'cancelled'|'interrupted'|'committing'|'committed'|'save-required'|'failed';
-export interface GroupRecord {groupId:string;workspaceId:string;revision:string;request:SpecialistRequest;binding:NativeProviderBinding;status:GroupStatus;attempts:SpecialistAttempt[];plan?:DirectorPlan;updatedAt:number;savedRevision?:string}
+export interface GroupRecord {origin?:'director-consult'|'manual';groupId:string;workspaceId:string;revision:string;request:SpecialistRequest;binding:NativeProviderBinding;status:GroupStatus;attempts:SpecialistAttempt[];plan?:DirectorPlan;updatedAt:number;savedRevision?:string}
 export type GroupEvent={type:'attempt';event:SpecialistEvent}|{type:'timeline';groupId:string;event:DirectorEvent}|{type:'group';record:GroupRecord};
-export interface SpecialistHost {isIdle():boolean;acquire():()=>void;approve(request:Readonly<SpecialistRequest>,binding:Readonly<NativeProviderBinding>):Promise<boolean>}
+export interface SpecialistHost {isIdle():boolean;acquire():()=>void;approve(request:Readonly<SpecialistRequest>,binding:Readonly<NativeProviderBinding>,consultation?:{signal:AbortSignal}):Promise<boolean>}
 const states=new Set<GroupStatus>(['running','review','proposed-only','blocked','cancelled','interrupted','committing','committed','save-required','failed']);
 const validId=(s:unknown):s is string=>typeof s==='string'&&s.length>0&&s.length<=200;
 function validate(input:SpecialistRequest):SpecialistRequest{
@@ -64,11 +64,11 @@ export class SpecialistWorkbench {
   const check=()=>{const ref=this.workspaces.resolveProject(input.workspaceId),s=this.manager.getSession(input.directorSessionId!);
    if(!ref.managed||ref.revision!==input.revision||this.store.filePath!==ref.canonicalProjectPath||this.store.project.workspace?.id!==input.workspaceId||this.store.isDirty||this.store.isDraft||!s||s.status!=='running'||s.projectKey!==ref.canonicalProjectPath||s.provider!=='cloud'||s.nativeBinding?.providerId!==binding.providerId||s.nativeBinding?.model!==binding.model||s.nativeBinding?.revision!==binding.revision||signal.aborted||!isCurrent())throw Error('Director consultation scope changed');
    bindNativeProvider(undefined,binding);return ref;};
-  check();this.pending=true;
+  check();captureSpecialistSnapshot(this.store,input);this.pending=true;
   try{
-   if(!inherited&&!await this.host.approve(Object.freeze(structuredClone(input)),Object.freeze({...binding})))return {status:'not-authorized',attempts:[]};
+   if(!inherited&&!await this.host.approve(Object.freeze(structuredClone(input)),Object.freeze({...binding}),{signal}))return {status:'not-authorized',attempts:[]};
    check();const snapshot=captureSpecialistSnapshot(this.store,input),current=()=>{try{check();return projectSignature(this.store)===snapshot.projectSignature;}catch{return false;}};
-   const coordinator=new SpecialistCoordinator(snapshot,current),record:GroupRecord={groupId:coordinator.groupId,workspaceId:input.workspaceId,revision:input.revision,request:input,binding,status:'running',attempts:[],updatedAt:Date.now()};
+   const coordinator=new SpecialistCoordinator(snapshot,current),record:GroupRecord={origin:'director-consult',groupId:coordinator.groupId,workspaceId:input.workspaceId,revision:input.revision,request:input,binding,status:'running',attempts:[],updatedAt:Date.now()};
    this.consultation={record,coordinator};this.persist(record);
    const stop=()=>coordinator.stop();signal.addEventListener('abort',stop,{once:true});
    try{
@@ -98,7 +98,7 @@ export class SpecialistWorkbench {
     const snapshot=captureSpecialistSnapshot(this.store,input);
     const current=()=>!this.store.isDirty&&this.store.filePath===ref.canonicalProjectPath&&currentRevision()===snapshot.revision&&projectSignature(this.store)===snapshot.projectSignature;
     const coordinator=new SpecialistCoordinator(snapshot,current),director=new SpecialistDirector(this.store,snapshot,currentRevision);
-    const record:GroupRecord={groupId:coordinator.groupId,workspaceId:input.workspaceId,revision:input.revision,request:input,binding,status:'running',attempts:[],updatedAt:Date.now()};
+    const record:GroupRecord={origin:'manual',groupId:coordinator.groupId,workspaceId:input.workspaceId,revision:input.revision,request:input,binding,status:'running',attempts:[],updatedAt:Date.now()};
     active={record,coordinator,director,release,stop:false};this.active=active;this.persist(record);
     coordinator.onEvent(event=>{record.attempts=coordinator.list();this.persist(record);this.emit({type:'attempt',event});});
     director.onEvent(event=>this.emit({type:'timeline',groupId:record.groupId,event}));

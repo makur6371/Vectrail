@@ -12,7 +12,7 @@ const groups:Record<string,MascotPose>=Object.fromEntries(Object.entries({
  subtitle:['add_title','set_title_style','set_captions','get_transcript','transcribe_media'],
  audio:['set_audio','detach_audio'],
  material:['list_media','import_media','download_media','search_media','add_clip','place_broll','place_pip','analyze_media','note_media','add_solid','apply_editing_resource'],
- inspect:['workspace_list','workspace_task_status','get_project','get_ui_state','inspect_ffmpeg','list_plugins','list_editing_resources','get_editing_resource','get_workspace_preferences','discover_import_capability'],
+ inspect:['workspace_list','workspace_list_media','inspect_model_inventory','web_fetch_public','web_search_public','workspace_task_status','get_project','get_ui_state','inspect_ffmpeg','list_plugins','list_editing_resources','get_editing_resource','get_workspace_preferences','discover_import_capability'],
  project:['workspace_create','workspace_import_reference','workspace_import_phone_staged'],
  plan:['workspace_write_brief','workspace_propose_action'],handoff:['workspace_handoff'],
 }).flatMap(([pose,names])=>names.map(n=>[n,pose as MascotPose])));
@@ -37,7 +37,7 @@ export function supervisorMascot(input:{active?:WorkbenchEvent;pending:boolean;r
  if(p?.startsWith('tool-error:'))return visual('error','工具调用未完成','Tool failed');
  if(p?.startsWith('tool-completed:')){
   if(p.endsWith(':workspace_handoff'))return visual('handoff','交接请求记录 · 不代表完成','Handoff requested · not complete');
-  return visual('inspect','工具回执已返回','Tool returned');
+  return visual('inspect','工具已返回，等待本轮结果','Tool returned; awaiting turn result');
  }
  if(p?.startsWith('tool:'))return publicToolMascot(p.slice(5),'running',input.active?.callKey);
  if(p?.startsWith('plugin-import:'))return visual('material','参考素材任务状态','Reference media operation');

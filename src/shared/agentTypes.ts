@@ -105,6 +105,8 @@ export interface AgentResultRef {
 export interface AgentApprovalItem {
   requestId: string;
   kind: 'command' | 'file_change' | 'user_input' | 'permission';
+  scope?: 'specialist-consultation'; // main-owned, one-time approval only
+  scopeDetails?: string; // bounded actual selected IDs/timings; never prompt or credentials
   title: string;
   detail?: string;
   command?: string;
@@ -198,6 +200,8 @@ export interface AgentSession {
   provider: AgentProviderId;
   externalSessionId?: string;
   nativeBinding?: NativeProviderBinding;
+  /** Host-owned durable model epoch; absence is the legacy epoch zero. */
+  nativeBindingVersion?: number;
   projectKey: string;
   model?: string;
   effort?: string;
@@ -217,6 +221,11 @@ export interface AgentSessionEvent {
   draftProject?: Project;
   focusAssetId?: string;
   providerStatus?: AgentProviderStatus;
+}
+
+export interface DirectorNativeRebindInput {
+  sessionId: string; modelSelection: string; expectedBindingVersion: number;
+  expectedUpdatedAt: number; expectedProviderRevision: number; expectedProjectKey: string;
 }
 
 export interface AgentSendTurnInput {

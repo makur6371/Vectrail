@@ -84,6 +84,7 @@ interface AgentStudioPanelProps {
   onToggleCollapse?: () => void;
   onClose?: () => void;
   specialistPanel?: React.ReactNode;
+  specialistActivity?: React.ReactNode;
   workMemoryPanel?: React.ReactNode;
   specialistOpen?: boolean;
   onOpenSpecialists?: () => void;
@@ -98,7 +99,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
   playhead,
   width = 368,
   collapsed = false,
-  specialistPanel, workMemoryPanel, specialistOpen=false, onOpenSpecialists,
+  specialistPanel, specialistActivity, workMemoryPanel, specialistOpen=false, onOpenSpecialists,
   provider,
   providerStatuses,
   sessions,
@@ -332,7 +333,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
-          {onOpenSpecialists&&!specialistOpen&&<button data-testid="btn-specialist-open" type="button" onClick={()=>{setSessionsOpen(false);setAgentOptionsOpen(false);onOpenSpecialists();}} className="vt-hover px-1.5 py-1 rounded text-[11px] font-medium" title={L('专项协作','Specialist team')}>{L('协作','Team')}</button>}
+          {onOpenSpecialists&&!specialistOpen&&<button data-testid="btn-specialist-open" type="button" onClick={()=>{setSessionsOpen(false);setAgentOptionsOpen(false);onOpenSpecialists();}} className="vt-hover px-1.5 py-1 rounded text-[11px] font-medium" title={L('高级专项协作（一般由导演自动发起）','Advanced specialist team (usually initiated by the director)')}>{L('高级协作','Advanced team')}</button>}
           {!specialistOpen&&<button type="button" onClick={() => {setAgentOptionsOpen((v) => !v); setSessionsOpen(false);}}
                   aria-expanded={agentOptionsOpen}
                   className="vt-hover p-1.5 rounded"
@@ -473,7 +474,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
           <div className="min-h-[48%] flex flex-col items-center justify-center text-center px-3 gap-2">
             <div className="text-[15px] font-medium" style={{color:'var(--text)'}}>{L('想怎么剪？','How would you edit it?')}</div>
             <p className="text-[12px] leading-relaxed" style={{color:'var(--text-dim)'}}>
-              {L('说说你的想法，左边实时预览。','Tell me what you want and watch the preview update.')}
+              {L('直接告诉导演你的目标；需要时会自己分派专项，左边实时预览。','Tell the director your goal; it delegates when needed and updates the preview.')}
             </p>
           </div>
         ) : (
@@ -681,10 +682,11 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
                     </div>
                   )}
                   {apr.detail && (
-                    <div className="text-[10.5px]" style={{ color: 'var(--text-dim)' }}>
+                    <div className="text-[10.5px] whitespace-pre-line break-words" style={{ color: 'var(--text-dim)' }}>
                       {apr.detail}
                     </div>
                   )}
+                  {apr.scope==='specialist-consultation'&&apr.scopeDetails&&<details className="text-[10px]" style={{color:'var(--text-dim)'}}><summary className="cursor-pointer">{L('展开具体范围','Show exact scope')}</summary><div className="max-h-28 overflow-y-auto whitespace-pre-line break-words">{apr.scopeDetails}</div></details>}
                   {apr.status === 'pending' && activeSession ? (
                     <div className="flex items-center gap-1.5 pt-0.5">
                       <button
@@ -693,16 +695,16 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
                         className="px-2.5 py-1 rounded-md text-[10.5px] font-semibold"
                         style={{ background: 'var(--accent)', color: '#FFFFFF' }}
                       >
-                        {L('允许本次', 'Approve')}
+                        {apr.scope==='specialist-consultation'?L('开始协作','Run specialists'):L('允许本次', 'Approve')}
                       </button>
-                      <button
+                      {apr.scope!=='specialist-consultation'&&<button
                         type="button"
                         onClick={() => onResolveApproval(activeSession.id, apr.requestId, 'approved_session')}
                         className="vt-btn px-2.5 py-1 rounded-md text-[10.5px]"
                         style={{ background: 'var(--button)', color: 'var(--text)' }}
                       >
                         {L('本会话允许', 'Allow Session')}
-                      </button>
+                      </button>}
                       <button
                         type="button"
                         onClick={() => onResolveApproval(activeSession.id, apr.requestId, 'declined')}
@@ -812,6 +814,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
             );
           })
         )}
+        {specialistActivity}
         <div ref={scrollEndRef} />
       </div>
 

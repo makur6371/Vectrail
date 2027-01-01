@@ -114,7 +114,20 @@ function progressText(value:string|undefined,L:(a:string,b:string)=>string){
  if(value.startsWith('propose_'))return L('正在提交专项提案','Submitting specialist proposal');
  return value;
 }
-type TeamProps={controller:SpecialistController;project:Project;selectedIds:string[];isDirty:boolean;blocked:boolean;directorSession?:AgentSession|null;status?:AgentProviderStatus;onRefresh:()=>void;onSettings:()=>void;onShowTimeline:()=>void;onClose:()=>void};
+/** Read-only receipts attached to the matching director conversation. */
+export function DirectorSpecialistActivity({record}:{record:GroupRecord}){
+ const {L}=useI18n();
+ const roles=record.request.roles;
+ return <div className="rounded-xl px-3 py-2 space-y-1.5 text-[11px]" style={{border:'1px solid var(--stroke)',background:'var(--raised)'}} data-testid="director-specialist-activity">
+  <div className="font-semibold flex items-center gap-1"><Users size={13}/>{L('导演协作','Director team')} · {label(record.status,L)}</div>
+  {roles.map(role=>{const a=record.attempts.find(x=>x.role===role),v=specialistRoleVisual[role];return <div key={role} className="flex items-center gap-1.5" style={{color:'var(--text-dim)'}}><v.Icon size={12} style={{color:v.color}}/><span>{L(v.zh,v.en)} · {a?label(a.status,L):L('排队','Queued')}</span></div>})}
+  <details><summary className="cursor-pointer" style={{color:'var(--text-dim)'}}>{L('查看本次范围及真实提案','Scope and actual proposals')}</summary>
+    <p>{record.request.clipIds.length} {L('片段','clips')} · {record.request.assetIds.length} {L('素材','assets')}</p>
+    {record.attempts.filter(a=>a.artifact).map(a=><p key={a.attemptId} className="break-words">{L(specialistRoleVisual[a.role].zh,specialistRoleVisual[a.role].en)}：{a.artifact?.summary}</p>)}
+  </details>
+ </div>;
+}
+type TeamProps={controller:SpecialistController;project:Project;selectedIds:string[];isDirty:boolean;blocked:boolean;directorSession?:AgentSession|null;resolveDirector?:(model:string)=>Promise<string>;status?:AgentProviderStatus;onRefresh:()=>void;onSettings:()=>void;onShowTimeline:()=>void;onClose:()=>void};
 const suggestRoles=(brief:string):SpecialistRole[]=>{
  const roles:SpecialistRole[]=[];
  if(/字幕|口播文字|caption|subtitle/i.test(brief))roles.push('subtitle');
@@ -123,7 +136,7 @@ const suggestRoles=(brief:string):SpecialistRole[]=>{
  if(/素材|画面|插入视频|b-roll|media|footage/i.test(brief))roles.push('material');
  return roles.length?roles:['subtitle','audio'];
 };
-export function SpecialistCollaboration({controller:c,project,selectedIds,isDirty,blocked,directorSession,status,onRefresh,onSettings,onShowTimeline,onClose}:TeamProps){
+export function SpecialistCollaboration({controller:c,project,selectedIds,isDirty,blocked,directorSession,resolveDirector,status,onRefresh,onSettings,onShowTimeline,onClose}:TeamProps){
  const {L}=useI18n();
  const [roles,setRoles]=useState<SpecialistRole[]>(['subtitle','audio']);
  const [clipIds,setClipIds]=useState<string[]>([]),[assetIds,setAssetIds]=useState<string[]>([]),[model,setModel]=useState(''),[brief,setBrief]=useState(''),[parallel,setParallel]=useState(2),[historyId,setHistoryId]=useState(''),[scopeError,setScopeError]=useState('');
@@ -155,7 +168,8 @@ export function SpecialistCollaboration({controller:c,project,selectedIds,isDirt
      if(ref.workspaceId!==workspaceId||!ref.managed)throw Error('Select a managed workspace.');
      const userBrief=brief.replace(/[\r\n\t]+/g,' ').trim();
      onShowTimeline();
-     const accepted=await c.start({workspaceId,revision:ref.revision,model:selectedModel,...(directorSession?.id?{directorSessionId:directorSession.id}:{}),roles,clipIds:realClips,assetIds:realAssets,userBrief,visualBrief:roles.includes('motion')?userBrief:'',maxParallel:Math.min(parallel,roles.length),maxTasks:roles.length});
+     const sid=resolveDirector?await resolveDirector(selectedModel):directorSession?.id;
+     const accepted=await c.start({workspaceId,revision:ref.revision,model:selectedModel,...(sid?{directorSessionId:sid}:{}),roles,clipIds:realClips,assetIds:realAssets,userBrief,visualBrief:roles.includes('motion')?userBrief:'',maxParallel:Math.min(parallel,roles.length),maxTasks:roles.length});
      if(accepted){setBrief('');setPreparing(false);setScopeOpen(false);setAdvanced(false);setClipIds([]);setAssetIds([]);}
    }catch(e){setScopeError(errorText(e));}
    finally{setLocalPending(false);}

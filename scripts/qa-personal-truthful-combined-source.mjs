@@ -287,8 +287,9 @@ try{
  await sendFixture('MASCOT_DENY_CREATE');
  await find(()=>ev('window.vectrail.workbenchGetActive().then(a=>a?.phase==="waiting_approval")'),'trusted host waiting authorization');
  await find(()=>pose('waiting'),'waiting mascot');assert(await ev('!!document.querySelector("[data-testid=home-role-avatar] [data-pose=waiting][data-motion=static]")'));
- await find(async()=> (await noticeIds()).length>noticeBefore.length,'received notice visible while native confirmation pending');
+ await find(async()=> (await noticeIds()).length>noticeBefore.length,'durable received receipt while native confirmation pending');
  assert((await noticeKinds()).includes('received'));
+ assert(await ev('!!document.querySelector("[data-testid=home-process-notices] [data-kind=received]")&&!document.querySelector("[data-testid=workbench-conversation] [data-kind=received]")'));
  await shot('notice-pending-authorization');
  await shot('mascot-approval');
  await find(()=>pose('cancel'),'actual denied action cancel mascot');
@@ -429,7 +430,8 @@ try{
  await finish();await start(3);
  await find(async()=> (await noticeIds()).length===beforeRestartNotices.length,'actual restart exact notice history');
  assert(await ev('!!document.querySelector("[data-testid=home-role-avatar] [data-pose=idle][data-motion=static]")'));
- assert.deepEqual(await noticeIds(),beforeRestartNotices);assert.equal((await ev('window.vectrail.workbenchListSessions()'))[0].id,main);assert.equal(observations.length,beforeDirect);
+ assert.deepEqual(await noticeIds(),beforeRestartNotices);
+ assert(await ev('!!document.querySelector("[data-testid=home-process-notices] [data-kind=received]")&&!document.querySelector("[data-testid=workbench-conversation] [data-kind=received]")&&!document.querySelector("[data-testid=home-reply-pending]")'));assert.equal((await ev('window.vectrail.workbenchListSessions()'))[0].id,main);assert.equal(observations.length,beforeDirect);
  pass('real received/queued/running/review/declined/stopped/discarded/unsaved/saved notice bubbles, persisted unique IDs, archive isolation and restart with zero extra inference');
  await finish();
 }catch(e){console.error(e.stack||e);process.exitCode=1;if(child)await cleanupFailedNativeQaApp(child);ws?.close();closeLog?.();}

@@ -133,8 +133,8 @@ function withSettingsLock<T>(run: () => T): T {
   }
 }
 
-export function readProviderStorage(): ProviderStorage | undefined {
-  return readSettingsFile().providerDirectory;
+export function readProviderStorage(strict = false): ProviderStorage | undefined {
+  return readSettingsFile(strict).providerDirectory;
 }
 export function updateProviderStorage(update: (state?: ProviderStorage) => ProviderStorage): ProviderStorage {
   return withSettingsLock(() => {
@@ -145,8 +145,8 @@ export function updateProviderStorage(update: (state?: ProviderStorage) => Provi
   });
 }
 
-export function getCloudAiConfig(): CloudAiConfig {
-  const saved = readSettingsFile().cloudAi;
+export function getCloudAiConfig(strict = false): CloudAiConfig {
+  const saved = readSettingsFile(strict).cloudAi;
   return {
     baseUrl: (saved?.baseUrl ?? DEFAULT_CLOUD_AI.baseUrl).trim() || DEFAULT_CLOUD_AI.baseUrl,
     apiKey: saved?.apiKey ?? '',

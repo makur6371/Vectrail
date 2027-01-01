@@ -171,7 +171,7 @@ async function run(){
    assert.equal(modelCount(),countBefore+1,'Home Auto ordinary turn should make exactly one local inference');
    assert.deepEqual((await call('listProjectWorkspaces')).map(r=>[r.workspaceId,r.filePath,r.title]).sort(),projectsBefore.map(r=>[r.workspaceId,r.filePath,r.title]).sort(),'Read-only Home conversation modified workspace identity');assert.equal(hash(state.project),savedBeforeAuto,'Read-only Home changed saved project bytes');
    await until(async()=>{const rows=await noticeIds();return rows.length>beforeNotices.length&&new Set(rows).size===rows.length},15000,'Actual independent host notification');
-   assert(await evaluate('!!document.querySelector("[data-testid=home-host-notice][data-kind=received]")'),'Missing true received host notice');
+   assert(await evaluate('!!document.querySelector("[data-testid=home-process-notices] [data-testid=home-host-notice][data-kind=received]")&&!document.querySelector("[data-testid=workbench-conversation] [data-kind=received]")&&!document.querySelector("[data-testid=home-reply-pending]")'),'True received host receipt remains in Activity without a stale chat bubble');
    const directCount=modelCount(),name='Native Review Empty '+crypto.randomUUID().slice(0,8);
    const context=await call('getProjectWorkspaceContext'),relative=path.relative(process.env.USERPROFILE,context.defaultParent);
    assert(relative&&!relative.startsWith('..'+path.sep)&&relative!=='..'&&!path.isAbsolute(relative),'Refusing fixture create outside hosted runner profile');

@@ -6,14 +6,15 @@ import * as path from 'node:path';
 import { randomUUID,createHash } from 'node:crypto';
 export type SessionArchivePage={workspaceId:string;sessionId:string;payload:Record<string,unknown>};
 const MAX=16*1024*1024;
-const tops=new Set(['id','title','provider','externalSessionId','nativeBinding','projectKey','model','effort','reviewBeforeCommit','status','createdAt','updatedAt','activeRunId','lastExecutionReceipt','items','draft']);
+const tops=new Set(['id','title','provider','externalSessionId','nativeBinding','nativeBindingVersion','projectKey','model','effort','reviewBeforeCommit','status','createdAt','updatedAt','activeRunId','lastExecutionReceipt','items','draft']);
 const notCredentialFields=/^(?:apiKey|api_key|secret|password|token|accessToken|refreshToken|authorization|credentialRef)$/i;
 function textId(s:unknown){if(typeof s!=='string'||!s.trim()||s.length>200)throw Error('Invalid archive identity');return s;}
 export function validateSessionArchivePage(page:SessionArchivePage):SessionArchivePage{
   const workspaceId=textId(page.workspaceId),sessionId=textId(page.sessionId);
   const p=page.payload;
   if(!p||typeof p!=='object'||Array.isArray(p)||p.id!==sessionId||typeof p.projectKey!=='string'||typeof p.provider!=='string'||
-    !Array.isArray(p.items)||Object.keys(p).some(k=>!tops.has(k)))throw Error('Invalid manager session snapshot');
+    !Array.isArray(p.items)||Object.keys(p).some(k=>!tops.has(k))||
+    (p.nativeBindingVersion!==undefined&&(!Number.isSafeInteger(p.nativeBindingVersion)||Number(p.nativeBindingVersion)<0)))throw Error('Invalid manager session snapshot');
   // Never archive raw credential fields. Existing message strings may be
   // private user content, so pages stay app-owned and are never exported.
   let count=0;

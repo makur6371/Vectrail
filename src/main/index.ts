@@ -9,7 +9,7 @@ import {MediaCapabilitySettings,type MediaCapabilityDraft} from './media/capabil
 import {createDraftMediaHost} from './media/draftMediaHost';
 import {DurableMediaLedger} from './media/ledger';
 import {PublicSearchSettings} from './magic/publicSearchSettings';
-import {createPublicWebCapability,literalPublicWebUrls,type WebReadScope} from './magic/publicWeb';
+import {createPublicWebCapability,createCurrentMessagePublicWebApprover,type WebReadScope} from './magic/publicWeb';
 import {ComposerInbox,composerScopeKey,composerTextContext} from './magic/composerInbox';
 import type {ComposerScopeKind,ComposerStageInput} from '../shared/composerAttachments';
 import {registerDataManagementHost} from './backup/dataManagementHost';
@@ -205,7 +205,7 @@ if (process.argv.includes('--mcp')) {
   let specialistWorkbench:SpecialistWorkbench|undefined;
   const assertNoWorkbench=()=>{if(attachmentPending||workbenchLease||workbench?.isBusy()||specialistWorkbench?.isBusy()||workbenchPermissions?.isPending()||dataWriteLease.busy||dataWriteLease.writesSealed)throw Error('Finish or stop the Workbench task before changing this project.');};
   const publicSearch=new PublicSearchSettings({available:()=>safeStorage.isEncryptionAvailable()&&(process.platform!=='linux'||safeStorage.getSelectedStorageBackend()!=='basic_text'),encrypt:key=>safeStorage.encryptString(key).toString('base64'),decrypt:blob=>safeStorage.decryptString(Buffer.from(blob,'base64'))});
-  const makePublicWeb=(scope:Omit<WebReadScope,'approve'|'getSearchProvider'>,prompt:string)=>{const original=literalPublicWebUrls(prompt);return createPublicWebCapability({...scope,getSearchProvider:()=>publicSearch.provider(),getSearchProviderRef:()=>publicSearch.providerRef(),approve:async request=>{if(!scope.isCurrent()||scope.signal.aborted)return false;if(request.action==='fetch'&&original.has(request.target))return true;if(!mainWindow||mainWindow.isDestroyed()||!mainWindow.isVisible())return false;const r=await dialog.showMessageBox(mainWindow,{type:'question',title:'公开网页访问 / Public web access',message:request.action==='search'?'允许公开搜索？':'允许读取此公开网页？',detail:['Recipient: '+request.recipient,'Target: '+request.target,'Public read only; no private token, file upload, login or media import.',request.mayIncurCost?'The search provider may charge.':'Same-origin redirects only.'].join('\n'),buttons:['取消','允许一次'],cancelId:0,defaultId:0});return r.response===1;}});};
+  const makePublicWeb=(scope:Omit<WebReadScope,'approve'|'getSearchProvider'>,trustedCurrentUserPrompt:string)=>createPublicWebCapability({...scope,getSearchProvider:()=>publicSearch.provider(),getSearchProviderRef:()=>publicSearch.providerRef(),approve:createCurrentMessagePublicWebApprover(scope,trustedCurrentUserPrompt,async request=>{if(!mainWindow||mainWindow.isDestroyed()||!mainWindow.isVisible())return false;const r=await dialog.showMessageBox(mainWindow,{type:'question',title:'公开网页访问 / Public web access',message:request.action==='search'?'允许公开搜索？':'允许读取此公开网页？',detail:['Recipient: '+request.recipient,'Target: '+request.target,'Public read only; no private token, file upload, login or media import.',request.mayIncurCost?'The search provider may charge.':'Same-origin redirects only.'].join('\n'),buttons:['取消','允许一次'],cancelId:0,defaultId:0});return r.response===1;})});
   agentManager.setPublicWebFactory(makePublicWeb);
   const mediaSettings=new MediaCapabilitySettings();
   agentManager.setMediaFactory((session,draft,signal,isCurrent)=>{
@@ -1308,6 +1308,10 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   registerDataIpc('vectrail:agent-create-session', (_e, provider: AgentProviderId, model?: string, effort?: string) =>
     agentManager.createSession(provider, model, effort)
   );
+  registerDataIpc('vectrail:agent-rebind-native-session',(event,input:import('../shared/agentTypes').DirectorNativeRebindInput)=>{
+    trustDataSender(event);assertNoWorkbench();
+    return agentManager.rebindNativeSession(input);
+  });
   registerDataIpc('vectrail:agent-delete-session', (_e, sessionId: string) =>
     agentManager.deleteSession(sessionId)
   );
@@ -1387,12 +1391,12 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   };
   registerDataIpc('vectrail:agent-send-turn', async (event,input: AgentSendTurnInput) => {
     trustDataSender(event);assertNoWorkbench();
-    if(!input.composerAttachments?.ids.length)return agentManager.sendTurn(input);
+    if(!input.composerAttachments?.ids.length)return agentManager.sendTurn(input,false,undefined,false,input.prompt);
     if(input.provider!=='cloud'||!input.sessionId)throw Error('Choose an existing native director conversation to send text attachments.');
     const s=agentManager.getSession(input.sessionId),binding=s?.nativeBinding,projectPath=store.filePath;if(!binding||s?.provider!=='cloud'||s.projectKey!==projectPath)throw Error('Choose the current native director conversation.');
     const current=()=>store.filePath===projectPath&&!store.isDirty&&!agentManager.hasWorkspaceLock()&&agentManager.getSession(s.id)?.nativeBinding?.revision===binding.revision&&!workbench?.isBusy()&&!workbenchPermissions?.isPending();
     attachmentPending=true;let context:string;try{context=await prepareTextAttachments('project',binding,input.composerAttachments,current);}finally{attachmentPending=false;}
-    assertNoWorkbench();if(!current())throw Error('Attachment scope expired');return agentManager.sendTurn(input,false,context);
+    assertNoWorkbench();if(!current())throw Error('Attachment scope expired');return agentManager.sendTurn(input,false,context,false,input.prompt);
   });
   // Safe entry point for a future homepage UI. Only the visible editor may
   // call; a single confirmation authorizes at most the selected two turns
@@ -1473,24 +1477,29 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   });
   registerWorkbench('review',(taskId:string,decision:'commit'|'discard')=>{if(decision!=='commit'&&decision!=='discard')throw Error('Invalid review decision');return getWorkbench().review(taskId,decision);});
   registerWorkbench('stop',(sessionId:string)=>workbenchPermissions?.revoke(sessionId)||getWorkbench().stop(sessionId));
-  // Separate opt-in specialist group; regular project Agent turns do not launch
-  // these roles. Shares the same main process resource lease.
+  // Separate manual group and director's bounded consultations; no automatic paid launch.
+  // Shares the same main process resource lease.
   const getSpecialists=()=>{
     if(specialistWorkbench)return specialistWorkbench;
     const idle=()=>workbenchHostIdle()&&!workbench?.isBusy()&&!workbenchPermissions?.isPending();
     specialistWorkbench=new SpecialistWorkbench(store,projectWorkspaces,agentManager,{
       isIdle:idle,
       acquire:()=>{if(!idle())throw Error('Another edit is active');workbenchLease=true;return()=>{workbenchLease=false;};},
-      approve:async(input,binding)=>{
-        if(!mainWindow||mainWindow.isDestroyed()||!mainWindow.isVisible())return false;
+      approve:async(input,binding,consultation)=>{
+        const visible=()=>!!mainWindow&&!mainWindow.isDestroyed()&&mainWindow.isVisible();
+        if(!visible())return false;
         const target=projectWorkspaces.resolveProject(input.workspaceId);
-        const choice=await dialog.showMessageBox(mainWindow,{type:'warning',title:'Run specialist group',message:'Authorize the selected role agents on this provider?',defaultId:0,cancelId:0,buttons:['Cancel','Run selected roles'],
-          detail:['Project: '+target.displayName,'Provider: '+binding.providerId,'Model: '+binding.model,'Roles: '+input.roles.join(', '),input.directorSessionId?'Director conversation: '+input.directorSessionId:'Explicit manual specialist group',
-            'Approved clips: '+input.clipIds.length+'; approved assets: '+input.assetIds.length,
-            input.userBrief?'User request (sent to selected roles; do not include secrets): '+input.userBrief.slice(0,280)+(input.userBrief.length>280?'…':''):'No additional user request.',
-            'Maximum workers: '+input.maxParallel+'; total specialist attempts: '+input.maxTasks,
-            'Each role sends only its own selected facts. Up to 12 model requests per worker; actual billing depends on provider.',
-            'No fallback, no automatic retry; all edits require separate review.'].join('\n')});
+        if(consultation&&input.directorSessionId){
+          const labels={subtitle:'字幕',audio:'音频',motion:'动效',material:'素材'};
+          const detail=['专项：'+input.roles.map(r=>labels[r]).join('、'),'模型：'+binding.model+' · '+binding.providerId,'范围：'+target.displayName+' · '+input.clipIds.length+' 个片段 / '+input.assetIds.length+' 个素材','最多 '+input.roles.length+' 个专项，每个最多 12 次模型请求（可能产生供应商费用）。','仅提交提案；无自动重试、无切换供应商。'].join('\n');
+          const clipDetails=input.clipIds.map(id=>{const c=store.project.clips.find(x=>x.id===id)!;return c.kind+' · '+c.id+' · '+c.start.toFixed(2)+'–'+(c.start+c.duration).toFixed(2)+' s';});
+          const assetDetails=input.assetIds.map(id=>{const a=store.project.assets.find(x=>x.id===id)!;return (a.name||a.id).replace(/[\p{Cc}\p{Cf}]/gu,' ').slice(0,100)+' · '+a.kind;});
+          return agentManager.requestSpecialistApproval(input.directorSessionId,detail,consultation.signal,visible,[...clipDetails,...assetDetails].join('\n'));
+        }
+        const choice=await dialog.showMessageBox(mainWindow!,{type:'warning',title:'确认专项协作',message:'是否启动本次专项协作？',defaultId:0,cancelId:0,buttons:['取消','开始协作'],
+          detail:['项目：'+target.displayName,'模型：'+binding.model+' · '+binding.providerId,'专项：'+input.roles.join('、')+' · '+input.clipIds.length+' 个片段 / '+input.assetIds.length+' 个素材',
+            '最多 '+input.maxParallel+' 个并行、'+input.maxTasks+' 个专项，每个最多 12 次模型请求（供应商可能收费）。',
+            '不自动重试、不切换供应商；草稿仍需审阅。'].join('\n')});
         return choice.response===1;
       }
     },getCacheDir('SpecialistWorkbench'));
@@ -1527,8 +1536,9 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   );
   registerDataIpc(
     'vectrail:agent-resolve-approval',
-    (_e, sessionId: string, requestId: string, decision: AgentApprovalDecision) =>
-      agentManager.resolveApproval(sessionId, requestId, decision)
+    (event, sessionId: string, requestId: string, decision: AgentApprovalDecision) => {
+      trustDataSender(event);return agentManager.resolveApproval(sessionId, requestId, decision);
+    }
   );
   registerDataIpc('vectrail:agent-restore-partial',async(event,sessionId:string)=>{if(!mainWindow||event.sender!==mainWindow.webContents||event.senderFrame!==mainWindow.webContents.mainFrame)throw Error('Only editor may restore a local checkpoint');assertNoWorkbench();return agentManager.restorePartialDraft(sessionId);});
   registerDataIpc('vectrail:agent-commit-draft', (_e, sessionId: string) => {assertNoWorkbench();return {...agentManager.commitDraft(sessionId),snapshot:store.snapshot()};});
