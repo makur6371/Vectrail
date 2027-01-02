@@ -6,6 +6,7 @@ import type { SupervisorCheckpointStore } from './persistence';
 import {captureDirectorHandoff,matchesDirectorHandoff,type DirectorHandoffIdentity} from '../../../shared/workbenchHandoff';
 import type {NativeProviderBinding} from '../../../shared/providerProfiles';
 import type {AgentExecutionReceipt} from '../../../shared/agentTypes';
+import type {FreshDirectorRecoveryAuthorization} from '../fullPiSession';
 export interface WorkspaceTarget { workspaceId:string;revision:string;canonicalProjectPath:string }
 export interface WorkspacePort { resolveProject(id:string):WorkspaceTarget }
 export interface WorkspaceGuard { assertCurrent():void; release():void }
@@ -25,7 +26,7 @@ export interface ManagerSession<P extends string> {
 }
 export interface ManagerPort<P extends string,S extends ManagerSession<P>> {
   getSession(id:string):S|undefined;
-  sendTurn(input:{sessionId:string;provider:P;prompt:string;selectedClipIds:string[];reviewBeforeCommit:true;autoApprove:false},specialistGrant?:boolean,attachmentContext?:string,requireDraft?:boolean):Promise<S>;
+  sendTurn(input:{sessionId:string;provider:P;prompt:string;selectedClipIds:string[];reviewBeforeCommit:true;autoApprove:false},specialistGrant?:boolean,attachmentContext?:string,requireDraft?:boolean,trustedUserWebPrompt?:string,recoveryAuthorization?:FreshDirectorRecoveryAuthorization):Promise<S>;
   cancelActiveRun(id:string):boolean;
   commitDraft(id:string):{ok:boolean;message:string};
   discardDraft(id:string):{ok:boolean;message:string};
@@ -108,7 +109,7 @@ export class SupervisorDispatchBridge<P extends string,S extends ManagerSession<
       failure='项目编辑锁或版本在启动前变化，未启动导演。';
       a.guard.assertCurrent();if(!matchesDirectorHandoff(a.handoff,task,target,this.manager.getSession(task.sessionId)))throw Error('Director identity changed');a.running=true;this.emit({taskId:task.id,phase:'running'});
       failure='导演回合无法安全启动或执行；检查原模型连接、会话和项目状态。不会自动重试。';invoked=true;
-      const result=await this.manager.sendTurn({sessionId:session.id,provider:session.provider,prompt:task.instruction,selectedClipIds:[],reviewBeforeCommit:true,autoApprove:false},specialistGrant,undefined,true);
+      const result=await this.manager.sendTurn({sessionId:session.id,provider:session.provider,prompt:task.instruction,selectedClipIds:[],reviewBeforeCommit:true,autoApprove:false},specialistGrant,undefined,true,undefined,'approved-dispatch');
       a.running=false;
       if(!matchesDirectorHandoff(a.handoff,task,target,result)||!matchesDirectorHandoff(a.handoff,task,target,this.manager.getSession(task.sessionId))){
         const current=this.manager.getSession(task.sessionId);if(current?.draft.status==='previewing'&&current.draft.runId!==previousDraftRunId&&current.draft.runId===result.draft.runId)this.manager.discardDraft(task.sessionId);

@@ -108,7 +108,8 @@ describe('Real Pi worker + project workspace + manager workbench, loopback mock 
     const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'vectrail-workbench-stop-'));
     const old=process.env.VECTRAIL_CACHE_DIR;process.env.VECTRAIL_CACHE_DIR=path.join(tmp,'cache');enableFullPiNativeQa();
     const workspace=new ProjectWorkspaceService(path.join(tmp,'projects')),store=new ProjectStore(),manager=new AgentSessionManager(store);
-    let created=false,projectCalls=0,count=0;const server=http.createServer(async(req,res)=>{
+    let created=false,projectCalls=0,count=0;let notifyCreated!:()=>void;const createdSignal=new Promise<void>(r=>{notifyCreated=r;});
+    const server=http.createServer(async(req,res)=>{
       let raw='';for await(const b of req)raw+=String(b);
       if(req.method!=='POST'||req.url!=='/v1/chat/completions'){res.writeHead(404).end();return;}
       const data=JSON.parse(raw);const names=(data.tools||[]).map((t:any)=>t.function.name);
@@ -118,7 +119,7 @@ describe('Real Pi worker + project workspace + manager workbench, loopback mock 
         const chunk=(delta:unknown,finish:string|null)=>res.write('data: '+JSON.stringify({id:'test',object:'chat.completion.chunk',created:1,model:'mock-model',choices:[{index:0,delta,finish_reason:finish}]})+'\n\n');
         chunk({role:'assistant',tool_calls:[{index:0,id:'create_1',type:'function',function:{name:'workspace_create',arguments:JSON.stringify({name:'Stop Case'})}}]},null);
         chunk({},'tool_calls');res.end('data: [DONE]\n\n');
-      }else created=true; // Hold return; actual bundled worker must be canceled.
+      }else{created=true;notifyCreated();} // Hold return; actual bundled worker must be canceled.
     });
     await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
     try{
@@ -130,7 +131,10 @@ describe('Real Pi worker + project workspace + manager workbench, loopback mock 
       },path.join(tmp,'workbench'));
       const home=wb.createHomeSession('mock-model');
       const running=wb.run({sessionId:home.id,prompt:'Create one project then stop',allowCreate:true,allowBrief:false,allowHandoff:true});
-      for(let i=0;i<100&&!created;i++)await new Promise(r=>setTimeout(r,25));
+      let startupTimer:ReturnType<typeof setTimeout>|undefined;
+      const reached=await Promise.race([createdSignal.then(()=>true),running.then(()=>false),new Promise<boolean>(r=>{startupTimer=setTimeout(()=>r(false),12000);})]).finally(()=>{if(startupTimer)clearTimeout(startupTimer);});
+      if(!reached){wb.stop(home.id);await running;}
+      expect(reached).toBe(true);
       expect(created).toBe(true);expect(wb.stop(home.id)).toBe(true);
       const result=await running;expect(result.state).toBe('cancelled');expect(projectCalls).toBe(0);
       expect(workspace.list().some(p=>p.title==='Stop Case')).toBe(true);expect(store.filePath).toBeFalsy();

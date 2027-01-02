@@ -85,7 +85,7 @@ describe('atomic checkpoint and actual manager-shaped dispatch adapter',()=>{
     f.bridge.onEvent(e=>events.push(e.phase));
     expect((await f.bridge.runNext())?.id).toBe(a.id);expect(f.isLocked()).toBe(true);
     expect(f.manager.sendTurn).toHaveBeenCalledTimes(1);
-    expect(f.manager.sendTurn).toHaveBeenCalledWith({sessionId:'s-a',provider:'cloud',prompt:'trim intro',selectedClipIds:[],reviewBeforeCommit:true,autoApprove:false},false,undefined,true);
+    expect(f.manager.sendTurn).toHaveBeenCalledWith({sessionId:'s-a',provider:'cloud',prompt:'trim intro',selectedClipIds:[],reviewBeforeCommit:true,autoApprove:false},false,undefined,true,undefined,'approved-dispatch');
     expect(await f.bridge.runNext()).toBeUndefined();
     expect(events).toContain('review');expect(f.kernel.get(a.id)?.reviewOutcome).toBe('pending-review');expect(f.persist.load()?.tasks.find(t=>t.id===a.id)?.reviewOutcome).toBe('pending-review');const interrupted=new SupervisorKernel(f.lookup);interrupted.restore(f.persist.load()!);expect(interrupted.get(a.id)).toMatchObject({state:'interrupted',reviewOutcome:'interrupted'});expect(interrupted.startNext()).toBeUndefined();expect(f.manager.commitDraft).not.toHaveBeenCalled();
     expect(f.bridge.resolveReview(a.id,'commit')).toMatchObject({state:'succeeded',reviewOutcome:'committed-unsaved'});expect(f.isLocked()).toBe(false);

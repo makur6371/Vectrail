@@ -203,6 +203,18 @@ export type AgentSessionItem =
       message: string;
     };
 
+/** Host-persisted recovery boundary. It is not an assistant utterance, grant,
+ * or provider input. Its identity and visible text are validated on restart. */
+export const DIRECTOR_RECOVERY_BOUNDARY_TEXT='上次运行未确认结束；已保留原完整引擎会话，本次明确请求使用独立新会话，不重放旧任务。';
+export function directorRecoveryBoundaryEpoch(value:unknown):number|undefined{
+ if(!value||typeof value!=='object')return;
+ const item=value as Record<string,unknown>;
+ if(typeof item.id!=='string'||!item.id.startsWith('native-recovery-'))return;
+ const match=/^native-recovery-([1-9][0-9]*)-run-[0-9]+-[a-z0-9]{1,8}$/.exec(item.id),epoch=match?Number(match[1]):0;
+ if(!Number.isSafeInteger(epoch)||epoch<1||item.kind!=='progress'||item.stage!=='thinking'||item.done!==true||item.statusText!==DIRECTOR_RECOVERY_BOUNDARY_TEXT||typeof item.timestamp!=='number'||!Number.isFinite(item.timestamp))throw Error('Invalid director recovery boundary.');
+ return epoch;
+}
+
 /** Main-owned receipt of the latest explicitly delegated edit turn. Never inferred from prose or historical draft. */
 export interface AgentExecutionReceipt {runId:string;kind:'text-only'|'tools-no-change'|'draft'|'partial-draft';toolIds:string[];mutationToolIds:string[];changed:boolean}
 
@@ -214,6 +226,8 @@ export interface AgentSession {
   nativeBinding?: NativeProviderBinding;
   /** Host-owned durable model epoch; absence is the legacy epoch zero. */
   nativeBindingVersion?: number;
+  /** Host-owned recovery epoch; old interrupted raw SDK archives stay isolated. */
+  nativeRecoveryEpoch?: number;
   projectKey: string;
   model?: string;
   effort?: string;

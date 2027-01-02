@@ -11,6 +11,7 @@ import {WorkbenchPermissionGate} from '../src/main/magic/supervisor/permissionGa
 import {WorkMemoryRuntime} from '../src/main/magic/workMemoryRuntime';
 import {providerModelOptionId} from '../src/shared/providerProfiles';
 import {callMCPTool} from '../src/main/mcp/tools';
+import {configuredFullPiDirectorScope} from '../src/main/magic/fullPiSession';
 
 const png='iVBORw0KGgoAAAANSUhEUgAAACAAAAAYCAIAAAAUMWhjAAAAJklEQVR4nGP8KqnLQEvARFPTRy0YtWDUglELRi0YtWDUglELqAYAEuYBa4e863oAAAAASUVORK5CYII=';
 it('actual native deadline preserves only verified append-only partial preview, invalid and user-cancelled changes are not recovered or committed',async()=>{
@@ -35,9 +36,10 @@ it('actual native deadline preserves only verified append-only partial preview, 
  await new Promise<void>(r=>server.listen(0,'127.0.0.1',r));
  try{
   saveCloudAiConfig({baseUrl:'http://127.0.0.1:'+(server.address() as any).port+'/v1',apiKey:'fake-local-deadline-fixture',model:'mock-model'});
-  const manager=new AgentSessionManager(store,undefined,undefined,{initialMs:2000,maximumMs:3500,progressExtensionMs:2200});
+  const manager=new AgentSessionManager(store,undefined,undefined,{initialMs:7000,maximumMs:10000,progressExtensionMs:2200});
   const session=manager.createSession('cloud','mock-model');
-  const run=()=>{step=0;waiting=false;return manager.sendTurn({sessionId:session.id,provider:'cloud',prompt:'保留所有原8clips，标语不动，不遮挡，右下角追加小精灵。',selectedClipIds:[],reviewBeforeCommit:false});};
+  const turn=()=>({sessionId:session.id,provider:'cloud' as const,prompt:'保留所有原8clips，标语不动，不遮挡，右下角追加小精灵。',selectedClipIds:[],reviewBeforeCommit:false});
+  const run=()=>{step=0;waiting=false;const input=turn();return manager.sendTurn(input,false,undefined,false,input.prompt,'direct-user-turn');};
   const safe=await run();expect(safe.draft,JSON.stringify(safe.items)).toMatchObject({status:'previewing',partial:true});expect(manager.getWorkbenchDraftPreview(session.id)?.clips).toHaveLength(9);
   expect(calls).toBe(2);expect(store.project).toEqual(original);expect(fs.readFileSync(ref.canonicalProjectPath)).toEqual(saved);
   const reopened=new AgentSessionManager(store);
@@ -49,11 +51,19 @@ it('actual native deadline preserves only verified append-only partial preview, 
   expect(store.project).toEqual(original);expect(fs.readFileSync(ref.canonicalProjectPath)).toEqual(saved);
   // The first manager represents the stopped process; drop its memory for subsequent cases.
   manager.discardDraft(session.id);
-  phase='delete';const invalid=await run();expect(invalid.status).toBe('error');expect(manager.getWorkbenchDraftPreview(session.id)).toBeUndefined();expect(calls).toBe(4);
-  phase='cancel';const pending=run();for(let i=0;i<100&&!waiting;i++)await new Promise(r=>setTimeout(r,20));expect(waiting).toBe(true);manager.cancelActiveRun(session.id);const stopped=await pending;expect(stopped.items.at(-1)?.kind).toBe('cancelled');expect(manager.getWorkbenchDraftPreview(session.id)).toBeUndefined();expect(calls).toBe(6);
+  const priorScope=configuredFullPiDirectorScope(ref.workspaceId+'|'+session.id,session.nativeBinding!)!,priorDir=path.join(priorScope.root,priorScope.id),oldMarker=path.join(priorDir,'run-intent.json'),markerBytes=fs.readFileSync(oldMarker);
+  const priorFiles=fs.readdirSync(priorDir,{recursive:true}).map(String).filter(f=>fs.lstatSync(path.join(priorDir,f)).isFile()).map(f=>({f,bytes:fs.readFileSync(path.join(priorDir,f))}));
+  // A call without a fresh trusted user/approval provenance must not start an
+  // SDK scope or replay the old provider request.
+  await expect(manager.sendTurn(turn())).rejects.toThrow(/不.*自动重试/);expect(calls).toBe(2);expect(fs.readFileSync(oldMarker)).toEqual(markerBytes);expect(manager.getSession(session.id)?.nativeRecoveryEpoch??0).toBe(0);
+  const nextScope=configuredFullPiDirectorScope(ref.workspaceId+'|'+session.id,session.nativeBinding!,0,1)!,nextDir=path.join(nextScope.root,nextScope.id);expect(nextScope.id).not.toBe(priorScope.id);
+  fs.mkdirSync(nextDir);await expect(run()).rejects.toThrow(/already exists/);expect(calls).toBe(2);expect(manager.getSession(session.id)?.nativeRecoveryEpoch??0).toBe(0);expect(fs.readFileSync(oldMarker)).toEqual(markerBytes);fs.rmdirSync(nextDir);
+  phase='delete';const invalid=await run();expect(invalid.status).toBe('error');expect(invalid.nativeRecoveryEpoch).toBe(1);expect(invalid.id).toBe(session.id);expect(manager.getWorkbenchDraftPreview(session.id)).toBeUndefined();expect(calls).toBe(4);
+  expect(fs.existsSync(nextDir)).toBe(true);for(const f of priorFiles)expect(fs.readFileSync(path.join(priorDir,f.f))).toEqual(f.bytes);
+  phase='cancel';const pending=run();for(let i=0;i<200&&!waiting;i++)await new Promise(r=>setTimeout(r,50));expect(waiting).toBe(true);manager.cancelActiveRun(session.id);const stopped=await pending;expect(stopped.items.at(-1)?.kind).toBe('cancelled');expect(manager.getWorkbenchDraftPreview(session.id)).toBeUndefined();expect(calls).toBe(6);
   expect(store.project).toEqual(original);expect(fs.readFileSync(ref.canonicalProjectPath)).toEqual(saved);
   // Same real editor/provider result through the trusted manual Home dispatch and persistent task/notice ledger.
-  phase='safe';step=0;const mgr=new AgentSessionManager(store,undefined,undefined,{initialMs:2000,maximumMs:3500,progressExtensionMs:2200}),memory=new WorkMemoryRuntime(store,workspace);mgr.setWorkMemory(memory);
+  phase='safe';step=0;const mgr=new AgentSessionManager(store,undefined,undefined,{initialMs:7000,maximumMs:10000,progressExtensionMs:2200}),memory=new WorkMemoryRuntime(store,workspace);mgr.setWorkMemory(memory);
   let held=false,approvals=0;const host={isIdle:()=>!held&&!mgr.hasWorkspaceLock()&&!store.isDirty,prepareForSession:()=>{},acquire:()=>{held=true;return {assertCurrent:()=>{if(!held||store.isDirty)throw Error('stale');},release:()=>{held=false;}};}};
   const homeDir=path.join(root,'home'),wb=new SupervisorWorkbench(workspace,mgr,host,homeDir,undefined,memory);
   const home=wb.createHomeSession('mock-model');
@@ -70,4 +80,4 @@ it('actual native deadline preserves only verified append-only partial preview, 
   expect(wb.getTaskStatuses(home.id,again.taskId!)[0]).toMatchObject({status:'committed-unsaved',partial:true});expect(fs.readFileSync(ref.canonicalProjectPath)).toEqual(saved);
   store.saveToFile();expect(wb.getTaskStatuses(home.id,again.taskId!)[0]).toMatchObject({status:'saved',partial:true});expect(wb.getHomeSession(home.id)?.notices?.some(n=>n.kind==='partial-saved')).toBe(true);expect(store.project.clips).toHaveLength(9);expect(calls).toBe(10);
  }finally{store.dispose();server.closeAllConnections();await new Promise<void>(r=>server.close(()=>r()));clearFullPiNativeQa();if(old===undefined)delete process.env.VECTRAIL_CACHE_DIR;else process.env.VECTRAIL_CACHE_DIR=old;fs.rmSync(root,{recursive:true,force:true});}
-},30000);
+},90000);

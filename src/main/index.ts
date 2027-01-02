@@ -1420,12 +1420,12 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   };
   registerDataIpc('vectrail:agent-send-turn', async (event,input: AgentSendTurnInput) => {
     trustDataSender(event);assertNoWorkbench();if(input.provider==='cloud')requireFullPiRuntime();
-    if(!input.composerAttachments?.ids.length)return agentManager.sendTurn(input,false,undefined,false,input.prompt);
+    if(!input.composerAttachments?.ids.length)return agentManager.sendTurn(input,false,undefined,false,input.prompt,'direct-user-turn');
     if(input.provider!=='cloud'||!input.sessionId)throw Error('Choose an existing native director conversation to send text attachments.');
     const s=agentManager.getSession(input.sessionId),binding=s?.nativeBinding,projectPath=store.filePath;if(!binding||s?.provider!=='cloud'||s.projectKey!==projectPath)throw Error('Choose the current native director conversation.');
     const current=()=>fullPiRuntimeReady()&&store.filePath===projectPath&&!store.isDirty&&!agentManager.hasWorkspaceLock()&&agentManager.getSession(s.id)?.nativeBinding?.revision===binding.revision&&!workbench?.isBusy()&&!workbenchPermissions?.isPending();
     attachmentPending=true;let context:string;try{context=await prepareTextAttachments('project',binding,input.composerAttachments,current);}finally{attachmentPending=false;}
-    assertNoWorkbench();if(!current())throw Error('Attachment scope expired');return agentManager.sendTurn(input,false,context,false,input.prompt);
+    assertNoWorkbench();if(!current())throw Error('Attachment scope expired');return agentManager.sendTurn(input,false,context,false,input.prompt,'direct-user-turn');
   });
   // Safe entry point for a future homepage UI. Only the visible editor may
   // call; a single confirmation authorizes at most the selected two turns
@@ -1463,7 +1463,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     if(result.response!==1)return undefined;
     assertNoWorkbench();bindNativeProvider(undefined,session.nativeBinding);
     const prompt=workMemory.prepareResume(scope,id,expectedVersion,session);
-    try{return await agentManager.sendTurn({sessionId:session.id,provider:'cloud',prompt,selectedClipIds:[],reviewBeforeCommit:true,autoApprove:false});}
+    try{return await agentManager.sendTurn({sessionId:session.id,provider:'cloud',prompt,selectedClipIds:[],reviewBeforeCommit:true,autoApprove:false},false,undefined,false,undefined,'approved-memory-resume');}
     finally{workMemory.cancelReservation();}
   });
   registerWorkbench('create-session',(model:string)=>getWorkbench().createHomeSession(model));

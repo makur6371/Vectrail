@@ -4,9 +4,10 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { randomUUID,createHash } from 'node:crypto';
+import {directorRecoveryBoundaryEpoch} from '../../../shared/agentTypes';
 export type SessionArchivePage={workspaceId:string;sessionId:string;payload:Record<string,unknown>};
 const MAX=16*1024*1024;
-const tops=new Set(['id','title','provider','externalSessionId','nativeBinding','nativeBindingVersion','projectKey','model','effort','reviewBeforeCommit','status','createdAt','updatedAt','activeRunId','lastExecutionReceipt','items','draft']);
+const tops=new Set(['id','title','provider','externalSessionId','nativeBinding','nativeBindingVersion','nativeRecoveryEpoch','projectKey','model','effort','reviewBeforeCommit','status','createdAt','updatedAt','activeRunId','lastExecutionReceipt','items','draft']);
 const notCredentialFields=/^(?:apiKey|api_key|secret|password|token|accessToken|refreshToken|authorization|credentialRef)$/i;
 function textId(s:unknown){if(typeof s!=='string'||!s.trim()||s.length>200)throw Error('Invalid archive identity');return s;}
 export function validateSessionArchivePage(page:SessionArchivePage):SessionArchivePage{
@@ -14,7 +15,10 @@ export function validateSessionArchivePage(page:SessionArchivePage):SessionArchi
   const p=page.payload;
   if(!p||typeof p!=='object'||Array.isArray(p)||p.id!==sessionId||typeof p.projectKey!=='string'||typeof p.provider!=='string'||
     !Array.isArray(p.items)||Object.keys(p).some(k=>!tops.has(k))||
-    (p.nativeBindingVersion!==undefined&&(!Number.isSafeInteger(p.nativeBindingVersion)||Number(p.nativeBindingVersion)<0)))throw Error('Invalid manager session snapshot');
+    (p.nativeBindingVersion!==undefined&&(!Number.isSafeInteger(p.nativeBindingVersion)||Number(p.nativeBindingVersion)<0))||
+    (p.nativeRecoveryEpoch!==undefined&&(!Number.isSafeInteger(p.nativeRecoveryEpoch)||Number(p.nativeRecoveryEpoch)<0)))throw Error('Invalid manager session snapshot');
+  const recoveryEpoch=Number(p.nativeRecoveryEpoch??0),boundaries=p.items.map(directorRecoveryBoundaryEpoch).filter((n):n is number=>n!==undefined);
+  if(boundaries.length!==recoveryEpoch||boundaries.some((n,i)=>n!==i+1))throw Error('Missing, duplicate or out-of-order director recovery boundary.');
   // Never archive raw credential fields. Existing message strings may be
   // private user content, so pages stay app-owned and are never exported.
   let count=0;

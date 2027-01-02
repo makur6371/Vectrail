@@ -57,8 +57,8 @@ export class WorkMemoryRuntime {
   this.assertScope(scope);this.recover(scope);
   const next=this.ledger.setGoal(scope,{expectedVersion,value:goal,source:source('user-confirmed')});this.notify(scope);return next;
  }
- private contextFor(scope:WorkMemoryScope):string{
-  this.recover(scope);const result=this.ledger.context(scope,{maxChars:7000});
+ private contextFor(scope:WorkMemoryScope,recovery=false):string{
+  this.recover(scope);const result=this.ledger.context(scope,{maxChars:7000,recovery});
   if(!result.completeConstraints)throw Error('Work memory constraints exceed the safe context limit; review the goal before continuing.');
   return result.text+(result.truncated?'\nSome historical records were omitted; never infer their content.':'');
  }
@@ -66,8 +66,8 @@ export class WorkMemoryRuntime {
   const global=this.contextFor(supervisorMemoryScope);
   return global+(target?'\nSelected workspace reference (historical only): '+this.contextFor(projectScope(target.workspaceId)):'');
  }
- projectContext():string{
-  const current=this.current();return current?this.contextFor(projectScope(current.workspaceId)):'';
+ projectContext(recovery=false):string{
+  const current=this.current();return current?this.contextFor(projectScope(current.workspaceId),recovery):'';
  }
  private update(scope:WorkMemoryScope,id:string,status:WorkMemoryTaskStatus,revision:string|null,reason?:string,refs?:WorkMemoryArtifactRef[],kind:WorkMemoryReceipt['kind']='artifact'){
   const old=this.ledger.read(scope),task=old.tasks.find(x=>x.id===id);if(!task)throw Error('Work task not found.');

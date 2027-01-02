@@ -128,10 +128,10 @@ describe('Role-scoped specialist collaboration with actual complete official Pi 
   }finally{f.close();}
  });
  it('failed specialist is not automatically retried; fresh explicit approval reuses identity with a new attempt',async()=>{
-  const f=scene();let attempt=0,requests=0;
+  const f=scene();let attempt=0,requests=0,retryPriorTools=0;
   const local=await serverFor((body,res)=>{
-   requests++;const toolCount=body.messages.filter((m:any)=>m.role==='tool').length;
-   if(!toolCount){attempt++;return tool(res,'read_audio_facts',{});}
+   requests++;const latest=body.messages.findLastIndex((m:any)=>m.role==='user'),prior=body.messages.slice(0,latest).filter((m:any)=>m.role==='tool').length,toolCount=body.messages.slice(latest+1).filter((m:any)=>m.role==='tool').length;
+   if(!toolCount){attempt++;if(attempt===2)retryPriorTools=prior;return tool(res,'read_audio_facts',{});}
    if(toolCount===1)return tool(res,'propose_audio_plan',{summary:'Gain',operations:[{clipId:attempt===1?'unauthorized-clip':'a1',gainDb:2}]});
    return answer(res);
   });
@@ -142,7 +142,7 @@ describe('Role-scoped specialist collaboration with actual complete official Pi 
    await expect(c.retry('audio',approval(local.binding,['audio'],'first'))).rejects.toThrow();
    const second=(await c.retry('audio',approval(local.binding,['audio'],'second')))[0];
    expect(second.status).toBe('proposed');expect(attempt).toBe(2);expect(second.sessionId).toBe(first.sessionId);expect(second.attemptId).not.toBe(first.attemptId);
-   expect(requests).toBeGreaterThan(3);expect(f.store.project.clips.find(c=>c.id==='a1')?.gainDB).toBe(0);
+   expect(requests).toBe(4);expect(retryPriorTools).toBe(2);expect(f.store.project.clips.find(c=>c.id==='a1')?.gainDB).toBe(0);
   }finally{await local.close();f.close();}
  },30000);
 });
@@ -207,12 +207,16 @@ describe('Production specialist workbench entry with real manager, workspace ser
  },45000);
  it('actual stop preserves scoped history; interrupted review on restart is read-only, never auto dispatched',async()=>{
   const f=scene(),manager=new AgentSessionManager(f.store);let requests=0,lease=false;
-  const local=await serverFor((_body,_res)=>{requests++;});
+  let notifyArrived!:()=>void;const arrived=new Promise<void>(r=>{notifyArrived=r;});
+  const local=await serverFor((_body,_res)=>{if(++requests===2)notifyArrived();});
   const req:SpecialistRequest={workspaceId:f.ref.workspaceId,revision:f.revision(),model:'mock-model',roles:['subtitle','audio','material'],clipIds:['v1','a1'],assetIds:['video-1','audio-1'],visualBrief:'grid',maxParallel:2,maxTasks:3};
   const host={isIdle:()=>!lease,acquire(){lease=true;return()=>{lease=false;}},approve:async()=>true};
   try{
    const history=path.join(f.root,'groups'),wb=new SpecialistWorkbench(f.store,f.workspaces,manager,host,history);
-   const run=wb.start(req);for(let i=0;i<160&&requests<2;i++)await new Promise(x=>setTimeout(x,25));
+   const run=wb.start(req);let startupTimer:ReturnType<typeof setTimeout>|undefined;
+   const reached=await Promise.race([arrived.then(()=>true),run.then(()=>false),new Promise<boolean>(r=>{startupTimer=setTimeout(()=>r(false),12000);})]).finally(()=>{if(startupTimer)clearTimeout(startupTimer);});
+   if(!reached){const active=wb.getActive();if(active)wb.stop(active.groupId);await run;}
+   expect(reached).toBe(true);
    expect(requests).toBe(2);const active=wb.getActive()!;expect(active.attempts).toHaveLength(3);expect(wb.stop('bad-id')).toBe(false);expect(wb.stop(active.groupId)).toBe(true);
    const cancelled=(await run)!;expect(cancelled.status).toBe('cancelled');expect(requests).toBe(2);expect(lease).toBe(false);expect(f.store.project.clips).toHaveLength(2);
    // Synthetic interrupted checkpoint derived from actual run: process restart
@@ -282,7 +286,9 @@ it('actual independent specialist deadline returns validated sibling artifact, n
   const budget=8000,c=new SpecialistCoordinator(f.snapshot,f.current,budget),states:string[]=[],events:{role:string;status:string;at:number;progress?:string}[]=[];c.onEvent(e=>{states.push(e.role+':'+e.status);events.push({role:e.role,status:e.status,at:Date.now(),progress:e.progress});});
   const before=Date.now(),original=structuredClone(f.store.project),r=await c.run(['audio','motion'],approval(local.binding,['audio','motion']));
   const elapsed=Date.now()-before;console.log('REAL_INDEPENDENT_SPECIALIST_DEADLINE',JSON.stringify({budget,elapsed,overlap,audio,motion,requestTimes:requestTimes.map(x=>({...x,at:x.at-before})),events:events.map(x=>({...x,at:x.at-before})),outcomes:r.map(x=>({role:x.role,status:x.status,progress:x.progress}))}));
-  expect(elapsed).toBeGreaterThanOrEqual(budget-150);expect(elapsed).toBeLessThan(budget+5000);
+  // Full Pi requests stop at budget and gives the worker up to 6000ms
+   // to settle before forced kill. Keep a bounded 1s native scheduler margin.
+   expect(elapsed).toBeGreaterThanOrEqual(budget-150);expect(elapsed).toBeLessThan(budget+6000+1000);
   expect(overlap).toBe(true);
   expect(r.find(a=>a.role==='audio')).toMatchObject({status:'proposed',artifact:{operations:[{kind:'audio',clipId:'a1',gainDb:2}]}});
   expect(r.find(a=>a.role==='motion')).toMatchObject({status:'failed',progress:expect.stringContaining('独立时间预算')});

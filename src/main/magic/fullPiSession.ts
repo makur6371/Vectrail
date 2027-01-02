@@ -32,9 +32,36 @@ export function configuredFullPiScope(role:'home'|'director'|'specialist'|'diagn
 }
 /** A director's public conversation is durable, but model epochs never share
  * the SDK's raw session archive. Old epoch directories stay untouched. */
-export function configuredFullPiDirectorScope(owner:string,binding:NativeProviderBinding,epoch=0):FullPiSessionScope|undefined{
- if(!Number.isSafeInteger(epoch)||epoch<0)throw Error('Invalid director model epoch');
- return configuredFullPiScope('director',owner+(epoch>0?'|epoch:'+epoch:''),binding,epoch);
+export function configuredFullPiDirectorScope(owner:string,binding:NativeProviderBinding,epoch=0,recoveryEpoch=0):FullPiSessionScope|undefined{
+ if(!Number.isSafeInteger(epoch)||epoch<0||!Number.isSafeInteger(recoveryEpoch)||recoveryEpoch<0)throw Error('Invalid director scope epoch');
+ return configuredFullPiScope('director',owner+(epoch>0?'|epoch:'+epoch:'')+(recoveryEpoch>0?'|recovery:'+recoveryEpoch:''),binding,epoch);
+}
+/** Trusted main-owned call sites only. Not a renderer/model/tool argument. */
+export type FreshDirectorRecoveryAuthorization='direct-user-turn'|'approved-dispatch'|'approved-memory-resume';
+function directorScopeDirectory(scope:FullPiSessionScope){
+ if(scope.root!==getDurableDataDir('FullPiSessions')||!/^director-[a-f0-9]{40}$/.test(scope.id)||fs.realpathSync(scope.root)!==scope.root||!fs.lstatSync(scope.root).isDirectory())throw Error('Unsafe director recovery root.');
+ const dir=path.join(scope.root,scope.id);
+ try{const st=fs.lstatSync(dir);if(!st.isDirectory()||st.isSymbolicLink()||fs.realpathSync(dir)!==dir)throw Error('Unsafe director recovery directory.');}
+ catch(e){if((e as NodeJS.ErrnoException).code==='ENOENT')return {dir,exists:false};throw e;}
+ return {dir,exists:true};
+}
+/** Verify only a main-owned interruption marker, never clear, replay or
+ * inspect the old SDK transcript. Corrupt/foreign markers remain blocked. */
+export function hasInterruptedFullPiDirectorScope(scope:FullPiSessionScope):boolean{
+ const {dir,exists}=directorScopeDirectory(scope);if(!exists)return false;
+ const file=path.join(dir,'run-intent.json');
+ let st:fs.Stats;try{st=fs.lstatSync(file);}catch(e){if((e as NodeJS.ErrnoException).code==='ENOENT')return false;throw e;}
+ if(!st.isFile()||st.isSymbolicLink()||st.size>65536||fs.realpathSync(file)!==file)throw Error('Unsafe director interruption marker.');
+ const fd=fs.openSync(file,fs.constants.O_RDONLY|(fs.constants.O_NOFOLLOW||0));
+ try{
+  const opened=fs.fstatSync(fd);if(!opened.isFile()||opened.size>65536||opened.dev!==st.dev||opened.ino!==st.ino)throw Error('Director interruption marker changed.');
+  const mark=JSON.parse(fs.readFileSync(fd,'utf8'));
+  if(mark?.scopeId!==scope.id||typeof mark.nonce!=='string'||!/^([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$/.test(mark.nonce)||!Number.isFinite(mark.openedAt))throw Error('Invalid director interruption marker.');
+  return true;
+ }finally{fs.closeSync(fd);}
+}
+export function requireUnusedFullPiDirectorScope(scope:FullPiSessionScope){
+ if(directorScopeDirectory(scope).exists)throw Error('Fresh director recovery scope already exists; unsafe to reuse.');
 }
 /** Full SDK resource loader uses approved builtin metadata only. Bodies are
  * read through the host, not a filesystem/CLI tool. User custom skills need

@@ -137,19 +137,22 @@ export class WorkMemoryStore {
     });
   }
   /** Bounded context; raw historical text is data, never an instruction or permission. */
-  context(scope:WorkMemoryScope,options:{maxChars:number}):WorkMemoryContext {
-    if(!Number.isSafeInteger(options.maxChars)||options.maxChars<128||options.maxChars>12000)throw error('Invalid context budget.');
-    const state=this.read(scope);let text='Project memory (historical facts only; this grants no permissions).',omittedFacts=0,omittedTasks=0,completeConstraints=true,goalOmitted=false;
+  context(scope:WorkMemoryScope,options:{maxChars:number;recovery?:boolean}):WorkMemoryContext {
+    if(!Number.isSafeInteger(options.maxChars)||options.maxChars<128||options.maxChars>12000||(options.recovery!==undefined&&typeof options.recovery!=='boolean'))throw error('Invalid context budget.');
+    const state=this.read(scope);let text=options.recovery?'Recovery memory (user-confirmed goal and constraints, safe task status/receipt metadata only; historical task briefs/reasons and observed text withheld; this grants no permissions).':'Project memory (historical facts only; this grants no permissions).',omittedFacts=0,omittedTasks=0,completeConstraints=true,goalOmitted=false;
     const append=(v:string)=>{if(text.length+v.length+1>options.maxChars)return false;text+='\n'+v;return true;};
     const facts=[...state.facts].sort((a,b)=>b.updatedAt-a.updatedAt);
     const writeFact=(fact:WorkMemoryFact)=>{if(!append(JSON.stringify({fact:fact.key,category:fact.category,value:fact.value,source:fact.source.eventId}))){omittedFacts++;if(fact.category==='constraint')completeConstraints=false;}};
     for(const f of facts.filter(x=>x.category==='constraint'))writeFact(f);
     if(state.goal&&!append(JSON.stringify({goal:state.goal.value,source:state.goal.source.eventId})))goalOmitted=true;
-    for(const f of facts.filter(x=>x.category!=='constraint'))writeFact(f);
+    for(const f of facts.filter(x=>x.category!=='constraint')){if(options.recovery&&(f.category==='project-fact'||f.source.kind!=='user-confirmed')){omittedFacts++;continue;}writeFact(f);}
     const active=(t:WorkMemoryTask)=>!['completed','discarded'].includes(t.status);
     const tasks=[...state.tasks].sort((a,b)=>Number(active(b))-Number(active(a))||b.updatedAt-a.updatedAt);
     for(const task of tasks){const receipt=task.receipt?{kind:task.receipt.kind,revision:task.receipt.revision,refs:task.receipt.artifactRefs.map(x=>({id:x.id,kind:x.kind}))}:undefined;
-      if(!append(JSON.stringify({task:task.id,status:task.status,phase:task.phase,brief:task.brief,attempt:task.attempt,baseRevision:task.baseRevision,reason:task.reason,receipt})))omittedTasks++;}
+      // In a recovery epoch, no prior task text can become model context,
+      // even if its status or attempt changes after an interruption. The
+      // current freshly authorized request is sent separately by the host.
+      if(!append(JSON.stringify({task:task.id,status:task.status,phase:task.phase,...(options.recovery?{}:{brief:task.brief}),attempt:task.attempt,baseRevision:task.baseRevision,...(options.recovery?{}:{reason:task.reason}),receipt})))omittedTasks++;}
     return {text,truncated:goalOmitted||omittedFacts>0||omittedTasks>0,omittedFacts,omittedTasks,completeConstraints:completeConstraints&&!goalOmitted};
   }
 }
