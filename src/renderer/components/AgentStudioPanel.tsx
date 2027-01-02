@@ -66,6 +66,7 @@ interface AgentStudioPanelProps {
   onRefreshProvider: (provider: AgentProviderId) => void;
   onSelectSession: (sessionId: string) => void;
   onNewSession: () => void;
+  onCompactHistory?:()=>void;
   onDeleteSession: (sessionId: string) => void;
   onSendTurn: (prompt: string, attachments: AgentAttachment[],composerAttachments?:ComposerTurnAttachments) => Promise<boolean>;
   attachmentScopeIdentity?:string;
@@ -117,6 +118,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
   onRefreshProvider,
   onSelectSession,
   onNewSession,
+  onCompactHistory,
   onDeleteSession,
   onSendTurn, attachmentScopeIdentity,
   onCancelRun,
@@ -389,6 +391,8 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
                     className="w-full flex items-center gap-2 px-2 py-2 rounded text-[12px] vt-hover disabled:opacity-40">
               <Plus size={13}/>{L('新建对话','New chat')}
             </button>
+            {onCompactHistory&&activeSession?.provider==='cloud'&&<button type="button" data-testid="btn-agent-compact-history" onClick={()=>{setAgentOptionsOpen(false);onCompactHistory();}}
+             disabled={isRunning||!activeSession.nativeBinding||!activeSession.items.some(i=>i.kind==='assistant')||activeSession.draft.status==='previewing'||!!activeSession.draft.partialRecovery} className="w-full flex items-center gap-2 px-2 py-2 rounded text-[12px] vt-hover disabled:opacity-40" title={L('需单次确认，可能消耗模型额度；不删除聊天。','Single consent, possible model quota; chat remains.')}>{L('压缩本会话上下文','Compact this conversation')}</button>}
             <button type="button" aria-pressed={reviewBeforeCommit}
                     onClick={() => onToggleReviewBeforeCommit(!reviewBeforeCommit)}
                     className="w-full flex items-center justify-between px-2 py-2 rounded text-[12px] vt-hover"

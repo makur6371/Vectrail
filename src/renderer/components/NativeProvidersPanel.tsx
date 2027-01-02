@@ -5,7 +5,7 @@ import { useI18n } from '../i18n';
 import './native-providers.css';
 import { AgentBrandIcon, ModelBrandIcon } from './AgentBrandIcon';
 import { ModelCapabilityEditor,modelCapabilitySummary } from './ModelCapabilityEditor';
-import type { ModelCapabilityRecord,ModelCapabilityEdit } from '../../shared/modelCapabilities';
+import {catalogEditsForUnknownModels,type ModelCapabilityRecord,type ModelCapabilityEdit} from '../../shared/modelCapabilities';
 
 type Props = {
   onUseModel?: (provider: 'cloud', model: string, effort: string) => void;
@@ -47,6 +47,7 @@ export function NativeProvidersPanel({onUseModel,onOpenPluginCenter}:Props) {
   const [keyClear,setKeyClear]=useState(false);
   const [newModel,setNewModel]=useState('');
   const [capabilityModel,setCapabilityModel]=useState<string|null>(null);
+  const [capabilityInvalid,setCapabilityInvalid]=useState(false);
   const [catalog,setCatalog]=useState<ProviderModelCatalogResult|null>(null);
   const [catalogLoading,setCatalogLoading]=useState(false);
   const [catalogQuery,setCatalogQuery]=useState('');
@@ -78,10 +79,10 @@ export function NativeProvidersPanel({onUseModel,onOpenPluginCenter}:Props) {
   };
   const editCapability=(model:string,edit:ModelCapabilityEdit)=>{
     if(!draft)return;
-    setDraft({...draft,modelCapabilityEdits:{...draft.modelCapabilityEdits,[model]:edit}});
+    setDraft(prev=>prev?{...prev,modelCapabilityEdits:{...prev.modelCapabilityEdits,[model]:edit}}:prev);
   };
   const visibleCatalog=catalogRows.filter(m=>!query||m.id.toLowerCase().includes(query)||m.displayName?.toLowerCase().includes(query));
-  const dirty=Boolean(draft && (!active || JSON.stringify(asDraft(active))!==JSON.stringify(draft) || keyClear));
+  const dirty=Boolean(draft && (capabilityInvalid||!active || JSON.stringify(asDraft(active))!==JSON.stringify(draft) || keyClear));
   const load=async()=>{const next=await window.vectrail.listProviders();setDirectory(next);return next;};
   useEffect(()=>{void load().catch(()=>setNotice({kind:'error',text:L('无法读取供应商，请重试。','Could not load providers. Retry.')}));},[]);
   const action=async(task:()=>Promise<void>)=>{
@@ -95,13 +96,13 @@ export function NativeProvidersPanel({onUseModel,onOpenPluginCenter}:Props) {
     if(!draft)return;
     clearCatalog();setTestSelected([]);
     const next={...draft,...change};
-    if(change.protocol!==undefined||change.authKind!==undefined||change.baseUrl!==undefined){delete next.modelCapabilityEdits;setCapabilityModel(null);declarationPreviews.current.clear();}
+    if(change.protocol!==undefined||change.authKind!==undefined||change.baseUrl!==undefined){delete next.modelCapabilityEdits;setCapabilityModel(null);setCapabilityInvalid(false);declarationPreviews.current.clear();}
     if((change.protocol&&change.protocol!==draft.protocol)||(change.authKind&&change.authKind!==draft.authKind)){delete next.apiKey;setKeyClear(false);setKeyEdit(next.authKind!=='none-loopback');}
     else if(change.baseUrl!==undefined&&change.baseUrl!==draft.baseUrl){delete next.apiKey;if(active&&!sameConnection(next,active)){setKeyEdit(next.authKind!=='none-loopback');setKeyClear(false);}}
     setDraft(next);
   };
   const reset=(value:ProviderDraft|null)=>{
-    clearCatalog();declarationPreviews.current.clear();setTestSelected([]);setCapabilityModel(null);setDraft(value);setKeyEdit(Boolean(value&&!value.id));setKeyClear(false);setNewModel('');setNotice(null);setConfirmation(null);
+    clearCatalog();declarationPreviews.current.clear();setTestSelected([]);setCapabilityModel(null);setCapabilityInvalid(false);setDraft(value);setKeyEdit(Boolean(value&&!value.id));setKeyClear(false);setNewModel('');setNotice(null);setConfirmation(null);
   };
   const start=(value:ProviderDraft|null)=>{if(dirty){setConfirmation({kind:'discard',nextDraft:value});return;}reset(value);};
   const presetMakur=()=>{const value={...blankDraft(),name:'MAKURAPI',baseUrl:'https://api.makur.top/v1',source:'makurapi',enabled:false};if(draft&&!draft.id&&!draft.name&&!draft.baseUrl&&!draft.apiKey&&!draft.models.length)reset(value);else start(value);};
@@ -121,12 +122,14 @@ export function NativeProvidersPanel({onUseModel,onOpenPluginCenter}:Props) {
   const modelState=(p:ProviderProfile|undefined,model:string):Status=>!p||p.credentialStatus==='missing'?'missing':p.credentialStatus==='locked'?'locked':p.modelVerification?.[model]??'untested';
   const visibleAll=visibleCatalog.length>0&&visibleCatalog.every(m=>catalogChecked.includes(m.id));
   const toggleVisible=()=>setCatalogChecked(prev=>visibleAll?prev.filter(id=>!visibleCatalog.some(m=>m.id===id)):[...new Set([...prev,...visibleCatalog.map(m=>m.id)])]);
-  const addCatalogModels=()=>{
+  const addCatalogModels=(adopt=true)=>{
     if(!draft)return;
     const available=new Set(catalogRows.map(m=>m.id));const models=[...new Set([...draft.models,...catalogChecked.filter(id=>available.has(id))])];
     if(models.length>200){setNotice({kind:'error',text:L('最多保存 200 个模型，请减少选择。','Choose no more than 200 models.')});return;}
-    setDraft({...draft,models});setCatalogChecked([]);setCatalogQuery('');setNotice({kind:'ok',text:L('已添加 '+(models.length-draft.models.length)+' 个模型，请保存配置。','Added '+(models.length-draft.models.length)+' models. Save the configuration.')});
+    const edits=adopt&&catalog?catalogEditsForUnknownModels(models.filter(model=>!draft.models.includes(model)),catalog.models,catalog.requestId,draftCapability,draft.modelCapabilityEdits):{};setDraft({...draft,models,...(Object.keys(edits).length?{modelCapabilityEdits:{...draft.modelCapabilityEdits,...edits}}:{})});setCatalogChecked([]);setCatalogQuery('');setNotice({kind:'ok',text:L('已添加 '+(models.length-draft.models.length)+' 个模型，采用 '+Object.keys(edits).length+' 项接口声明，请保存配置。','Added '+(models.length-draft.models.length)+' models; adopted '+Object.keys(edits).length+' declared limits. Save the configuration.')});
   };
+  const adoptableCatalogEdits=draft&&catalog?catalogEditsForUnknownModels(draft.models,catalog.models,catalog.requestId,draftCapability,draft.modelCapabilityEdits):{};
+  const adoptCatalogLimits=()=>{if(!draft||!Object.keys(adoptableCatalogEdits).length)return;setDraft({...draft,modelCapabilityEdits:{...draft.modelCapabilityEdits,...adoptableCatalogEdits}});setNotice({kind:'ok',text:L('已采用 '+Object.keys(adoptableCatalogEdits).length+' 个模型的接口声明，已有配置未覆盖；请保存。','Adopted '+Object.keys(adoptableCatalogEdits).length+' declared limits; existing values unchanged. Save to apply.')});};
   const fetchCatalog=async()=>{
     if(!draft||!authorized||!protocol.enabled||catalogLoading)return;
     clearCatalog();setNotice(null);
@@ -149,12 +152,13 @@ export function NativeProvidersPanel({onUseModel,onOpenPluginCenter}:Props) {
   };
   const save=async()=>{
     if(!draft)return;
+    if(capabilityInvalid)throw Error(L('请先修正模型上下文设置。','Fix invalid model context limits first.'));
     if(!draft.models.length)throw Error(L('至少添加一个模型 ID。','Add at least one model ID.'));
     if(noKey&&!loopbackUrl(draft.baseUrl))throw Error(L('免密仅支持本机回环地址。','No-key mode is restricted to loopback URLs.'));
     if(!noKey&&keyEdit&&!keyClear&&!draft.apiKey?.trim() && (!active||active.credentialStatus==='missing'||connectionChanged))throw Error(L('请输入 API 密钥。','Enter an API key.'));
     if(!noKey&&keyEdit&&!keyClear&&!draft.apiKey?.trim() && active)throw Error(L('输入新密钥或取消密钥修改。','Enter a new key or cancel key editing.'));
     const saved=await window.vectrail.saveProvider({...draft,apiKey:noKey?'':keyClear?'':keyEdit?draft.apiKey:undefined});
-    await load();setDraft(asDraft(saved));setCapabilityModel(null);setKeyEdit(false);setTestSelected([]);clearCatalog();declarationPreviews.current.clear();setKeyClear(false);setNotice({kind:'ok',text:draft.modelCapabilityEdits?L('模型上限已保存。已有会话请重新选择同一模型以应用新配置。','Model limits saved. Explicitly reselect the same model for existing conversations.'):L('已保存','Saved')});
+    const directoryAfterSave=await load();const persisted=directoryAfterSave.profiles.find(p=>p.id===saved.id);if(!persisted||persisted.revision!==saved.revision||JSON.stringify(persisted.modelCapabilities??{})!==JSON.stringify(saved.modelCapabilities??{}))throw Error(L('保存回读未确认，请刷新后检查。','Saved values could not be confirmed; refresh and check.'));setDraft(asDraft(persisted));setCapabilityModel(null);setCapabilityInvalid(false);setKeyEdit(false);setTestSelected([]);clearCatalog();declarationPreviews.current.clear();setKeyClear(false);setNotice({kind:'ok',text:draft.modelCapabilityEdits?L('模型上限已保存并回读确认。已有会话保留原绑定，请在同一项目新建会话以使用新配置。','Model limits saved and read back. Existing conversations retain their binding; start a new one in the same project to use new settings.'):L('已保存','Saved')});
   };
   return <section className="np" data-testid="native-providers-panel">
     <header className="np-heading">
@@ -198,9 +202,9 @@ export function NativeProvidersPanel({onUseModel,onOpenPluginCenter}:Props) {
           </select></label>
           <div className="np-key">
             <div className="np-key-head"><KeyRound size={14}/><strong>{noKey?L('本机免密','Local no-key'):draft.authKind==='bearer-token'?L('访问令牌','Access token'):draft.authKind==='gateway-key'?L('网关密钥 / 接口密码','Gateway key'):L('API 密钥','API key')}</strong><span className="np-muted">{noKey?(loopbackUrl(draft.baseUrl)?L('无需密钥','No key required'):L('仅允许本机回环地址','Loopback address only')):connectionChanged?L('需重新填写凭证','Re-enter credential'):keyClear?L('保存时清除','Clear on save'):active?.credentialStatus==='locked'?L('已保存 · 待系统授权','Saved · unlock required'):active?.credentialStatus==='configured'?L('已配置','Configured'):active?.credentialStatus==='session-only'?L('本次运行有效','Session only'):L('未配置','Not configured')}</span>
-              {!noKey&&draft.id&&!keyEdit&&!keyClear&&<button type="button" className="np-btn np-quiet" data-testid="provider-key-edit" onClick={()=>{clearCatalog();declarationPreviews.current.clear();setCapabilityModel(null);setKeyEdit(true);const next={...draft};delete next.modelCapabilityEdits;setDraft(next);}}>{L('修改','Change')}</button>}{!noKey&&draft.id&&!keyEdit&&active?.credentialStatus!=='missing'&&<button type="button" className="np-btn np-quiet" onClick={()=>{clearCatalog();declarationPreviews.current.clear();setCapabilityModel(null);setKeyClear(!keyClear);const next={...draft};delete next.modelCapabilityEdits;setDraft(next);}}>{keyClear?L('保留原密钥','Keep existing key'):L('清除密钥','Clear key')}</button>}
+              {!noKey&&draft.id&&!keyEdit&&!keyClear&&<button type="button" className="np-btn np-quiet" data-testid="provider-key-edit" onClick={()=>{clearCatalog();declarationPreviews.current.clear();setCapabilityModel(null);setCapabilityInvalid(false);setKeyEdit(true);const next={...draft};delete next.modelCapabilityEdits;setDraft(next);}}>{L('修改','Change')}</button>}{!noKey&&draft.id&&!keyEdit&&active?.credentialStatus!=='missing'&&<button type="button" className="np-btn np-quiet" onClick={()=>{clearCatalog();declarationPreviews.current.clear();setCapabilityModel(null);setCapabilityInvalid(false);setKeyClear(!keyClear);const next={...draft};delete next.modelCapabilityEdits;setDraft(next);}}>{keyClear?L('保留原密钥','Keep existing key'):L('清除密钥','Clear key')}</button>}
             </div>
-            {!noKey&&keyEdit&&<div className="np-inline"><input data-testid="provider-key" disabled={busy} aria-label="API key" type="password" autoComplete="off" value={draft.apiKey??''} placeholder={L('输入授权密钥','Enter authorized key')} onChange={e=>{clearCatalog();declarationPreviews.current.clear();setCapabilityModel(null);const next={...draft,apiKey:e.target.value};delete next.modelCapabilityEdits;setDraft(next);}}/>{draft.id&&<button type="button" className="np-btn np-quiet" onClick={()=>{clearCatalog();declarationPreviews.current.clear();setCapabilityModel(null);setKeyEdit(false);const {apiKey,modelCapabilityEdits,...rest}=draft;void apiKey;void modelCapabilityEdits;setDraft(rest);}}>{L('取消修改','Cancel')}</button>}</div>}
+            {!noKey&&keyEdit&&<div className="np-inline"><input data-testid="provider-key" disabled={busy} aria-label="API key" type="password" autoComplete="off" value={draft.apiKey??''} placeholder={L('输入授权密钥','Enter authorized key')} onChange={e=>{clearCatalog();declarationPreviews.current.clear();setCapabilityModel(null);setCapabilityInvalid(false);const next={...draft,apiKey:e.target.value};delete next.modelCapabilityEdits;setDraft(next);}}/>{draft.id&&<button type="button" className="np-btn np-quiet" onClick={()=>{clearCatalog();declarationPreviews.current.clear();setCapabilityModel(null);setCapabilityInvalid(false);setKeyEdit(false);const {apiKey,modelCapabilityEdits,...rest}=draft;void apiKey;void modelCapabilityEdits;setDraft(rest);}}>{L('取消修改','Cancel')}</button>}</div>}
             
             {!noKey&&directory&&directory.secureStorageStatus==='unknown'&&<p className="np-muted">{L('尚未访问系统密钥库；发送、测试或主动解锁时才请求授权。','System credential store not accessed. It will be requested only when sending, testing or unlocking.')}</p>}
             {!noKey&&active?.credentialStatus==='locked'&&<button type="button" data-testid="provider-unlock" className="np-btn np-quiet" disabled={busy} onClick={()=>void action(async()=>{setDirectory(await window.vectrail.unlockProvider(active.id));})}>{L('解锁已保存密钥','Unlock saved credential')}</button>}
@@ -221,7 +225,7 @@ export function NativeProvidersPanel({onUseModel,onOpenPluginCenter}:Props) {
               {!visibleCatalog.length&&<p className="np-muted np-empty">{L('没有匹配的未添加模型。','No matching models to add.')}</p>}
               {visibleCatalog.map(m=><label className="np-catalog-row" key={m.id}><input type="checkbox" checked={catalogChecked.includes(m.id)} onChange={e=>setCatalogChecked(prev=>e.target.checked?[...prev,m.id]:prev.filter(id=>id!==m.id))}/><ModelBrandIcon modelId={m.id} size={17}/><span title={m.id}>{m.id}{m.capability&&<small className="np-context-summary">{modelCapabilitySummary(m.capability,L)}</small>}</span></label>)}
             </div>
-            <div className="np-catalog-actions"><button type="button" className="np-btn np-quiet" disabled={!visibleCatalog.length} data-testid="provider-catalog-all" onClick={toggleVisible}>{visibleAll?L('取消可见选择','Clear visible'):L('全选当前结果','Select results')}</button><span>{L('已选','Selected')} {catalogChecked.length}</span><button type="button" data-testid="provider-catalog-add" className="np-btn np-primary" disabled={!catalogChecked.length} onClick={addCatalogModels}><ListPlus size={14}/>{L('批量添加','Add selected')}</button></div>
+            <div className="np-catalog-actions"><button type="button" className="np-btn np-quiet" disabled={!visibleCatalog.length} data-testid="provider-catalog-all" onClick={toggleVisible}>{visibleAll?L('取消可见选择','Clear visible'):L('全选当前结果','Select results')}</button><span>{L('已选','Selected')} {catalogChecked.length}</span><button type="button" data-testid="provider-catalog-add" className="np-btn np-primary" disabled={!catalogChecked.length} onClick={()=>addCatalogModels()}><ListPlus size={14}/>{L('批量添加（采用接口声明）','Add selected & declared limits')}</button></div><button type="button" data-testid="provider-catalog-adopt-unknown" className="np-btn" disabled={!Object.keys(adoptableCatalogEdits).length} onClick={adoptCatalogLimits}>{L('一键采用已添加模型的接口声明','Adopt declared limits for added models')} · {Object.keys(adoptableCatalogEdits).length}</button>
           </div>}
           {dirty&&active&&<p className="np-muted">{L('保存后可测试和使用','Save changes to test or use')}</p>}
           <div className="np-inline"><input value={newModel} data-testid="provider-model-input" disabled={busy} placeholder={L('输入模型 ID','Enter model ID')} autoComplete="off" onChange={e=>setNewModel(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault();addModel();}}}/><button type="button" className="np-btn" data-testid="provider-model-add" onClick={addModel} disabled={!newModel.trim()||busy}><Plus size={14}/>{L('添加','Add')}</button></div>
@@ -237,13 +241,13 @@ export function NativeProvidersPanel({onUseModel,onOpenPluginCenter}:Props) {
             return <div key={m}><div className="np-model-row">
               {allowed&&draft.models.length>1&&<input className="np-model-checkbox" type="checkbox" aria-label={L('选择用于测试','Select to test')+' '+m} checked={testSelected.includes(m)} disabled={busy} onChange={e=>setTestSelected(prev=>e.target.checked?[...prev,m]:prev.filter(x=>x!==m))}/>}<ModelBrandIcon modelId={m} size={18}/><div className="np-model-text"><strong title={m}>{m}</strong><Badge state={modelState(active,m)} label={statusLabel(modelState(active,m))}/><small className="np-context-summary" title={modelCapabilitySummary(draftCapability(m),L)}>{modelCapabilitySummary(draftCapability(m),L)}</small></div>
               <button type="button" disabled={busy||!allowed} className={'np-btn np-quiet'+(selected?' np-use-selected':'')} data-testid={'provider-use-'+m} onClick={()=>active&&void action(()=>choose(active,m))}>{selected?L('已选','Selected'):L('使用','Use')}</button>
-              <button type="button" disabled={busy} className="np-btn np-quiet" data-testid={'provider-context-'+m} aria-expanded={capabilityModel===m} onClick={()=>setCapabilityModel(p=>p===m?null:m)}>{L('上下文','Limits')}</button>
+              <button type="button" disabled={busy||capabilityInvalid} className="np-btn np-quiet" data-testid={'provider-context-'+m} aria-expanded={capabilityModel===m} onClick={()=>setCapabilityModel(p=>p===m?null:m)}>{L('上下文','Limits')}</button>
               <button type="button" disabled={busy||!allowed} className="np-btn np-quiet" data-testid={'provider-test-'+m} onClick={()=>setConfirmation({kind:'test',model:m,providerId:active?.id})}>{L('测试','Test')}</button>
-              <button type="button" disabled={busy} className="np-btn np-icon-btn" aria-label={L('移除模型','Remove model')+' '+m} onClick={()=>{setTestSelected(prev=>prev.filter(x=>x!==m));const next={...draft,models:draft.models.filter(x=>x!==m)};if(next.modelCapabilityEdits){const edits={...next.modelCapabilityEdits};delete edits[m];next.modelCapabilityEdits=Object.keys(edits).length?edits:undefined;}if(capabilityModel===m)setCapabilityModel(null);setDraft(next);}}><X size={14}/></button>
-            </div>{capabilityModel===m&&<ModelCapabilityEditor key={m} model={m} capability={draftCapability(m)} declared={catalog?.models.find(row=>row.id===m)?.capability} requestId={catalog?.requestId} disabled={busy} onEdit={edit=>editCapability(m,edit)}/>}</div>;
+              <button type="button" disabled={busy} className="np-btn np-icon-btn" aria-label={L('移除模型','Remove model')+' '+m} onClick={()=>{setTestSelected(prev=>prev.filter(x=>x!==m));const next={...draft,models:draft.models.filter(x=>x!==m)};if(next.modelCapabilityEdits){const edits={...next.modelCapabilityEdits};delete edits[m];next.modelCapabilityEdits=Object.keys(edits).length?edits:undefined;}if(capabilityModel===m){setCapabilityModel(null);setCapabilityInvalid(false);}setDraft(next);}}><X size={14}/></button>
+            </div>{capabilityModel===m&&<ModelCapabilityEditor key={m} model={m} capability={draftCapability(m)} declared={catalog?.models.find(row=>row.id===m)?.capability} requestId={catalog?.requestId} disabled={busy} onEdit={edit=>editCapability(m,edit)} onValidityChange={setCapabilityInvalid}/>}</div>;
           })}
         </div>
-        <div className="np-detail-actions"><button type="button" className="np-btn np-danger" data-testid="provider-delete" disabled={busy||!active} onClick={()=>setConfirmation({kind:'delete',providerId:active?.id})}><Trash2 size={14}/>{L('删除','Delete')}</button><span/><button type="button" className="np-btn" data-testid="provider-cancel" disabled={busy} onClick={()=>start(null)}>{L('取消','Cancel')}</button><button type="submit" data-testid="provider-save" className="np-btn np-primary" disabled={busy||catalogLoading||!dirty||!protocol.enabled||!draft.models.length||!draft.baseUrl.trim()||!draft.name.trim()||(noKey&&!loopbackUrl(draft.baseUrl))}>{busy?L('处理中…','Working…'):L('保存','Save')}</button></div>
+        <div className="np-detail-actions"><button type="button" className="np-btn np-danger" data-testid="provider-delete" disabled={busy||!active} onClick={()=>setConfirmation({kind:'delete',providerId:active?.id})}><Trash2 size={14}/>{L('删除','Delete')}</button><span/><button type="button" className="np-btn" data-testid="provider-cancel" disabled={busy} onClick={()=>start(null)}>{L('取消','Cancel')}</button><button type="submit" data-testid="provider-save" className="np-btn np-primary" disabled={busy||catalogLoading||capabilityInvalid||!dirty||!protocol.enabled||!draft.models.length||!draft.baseUrl.trim()||!draft.name.trim()||(noKey&&!loopbackUrl(draft.baseUrl))}>{busy?L('处理中…','Working…'):L('保存','Save')}</button></div>
       </form>}
     </div>
     {confirmation&&<div className="np-confirm" role="alertdialog" aria-modal="false" aria-label={L('确认操作','Confirm action')}>

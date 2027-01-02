@@ -430,7 +430,7 @@ jobs:
       - name: Independent pure data, dispatch, permission-vault and UX regressions (real model suites run with actual Full above)
         shell: bash
         run: |
-          npx vitest run --no-file-parallelism tests/supervisorDispatch.test.ts tests/v20-durable-user-data.test.ts tests/publicSearchSettings.test.ts tests/v20-close-readiness.test.ts tests/v20-home-conversation-ux.test.ts
+          npx vitest run --no-file-parallelism tests/supervisorDispatch.test.ts tests/v20-durable-user-data.test.ts tests/publicSearchSettings.test.ts tests/v20-close-readiness.test.ts tests/v20-home-conversation-ux.test.ts tests/v20-full-pi-onboarding.test.ts tests/v20-full-pi-extension-ui.test.ts tests/v20-model-capabilities.test.ts tests/v20-full-pi-context-guard.test.ts
           export VECTRAIL_TEST_PINNED_PLAN="$(node -p "require('node:path').resolve('resources/full-pi-plan')")"
           export VECTRAIL_TEST_NATIVE_NODE="$(node -p "require('node:path').resolve('resources/native-agent',process.platform==='win32'?'node.exe':'node')")"
           node --test --test-concurrency=1 tests/full-pi-release-approval.test.cjs

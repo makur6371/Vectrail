@@ -36,3 +36,19 @@ export function effectiveModelCapability(value:unknown){
  const maxOutputTokens=Math.max(1,Math.min(cap?.maxOutputTokens??4096,contextWindow-1,cap?.contextWindow===undefined?4096:MAX_MODEL_OUTPUT));
  return {contextWindow,maxOutputTokens,ordinaryRequestMaxTokens:Math.min(maxOutputTokens,4096),contextKnown:cap?.contextWindow!==undefined,outputKnown:cap?.maxOutputTokens!==undefined,source:cap?.source??'unknown' as const};
 }
+
+/** Explicit bulk adoption uses only exact model rows from the current catalog.
+ * Never overwrite even partial saved limits or an explicit pending reset/edit. */
+export function catalogEditsForUnknownModels(models:readonly string[],rows:readonly {id:string;capability?:ModelCapabilityRecord}[],requestId:string,existing:(id:string)=>ModelCapabilityRecord|undefined,pending:Record<string,ModelCapabilityEdit>={}):Record<string,ModelCapabilityEdit>{
+ const exact=new Map(rows.map(row=>[row.id,checkedModelCapability(row.capability)]));
+ return Object.fromEntries(models.flatMap(model=>!Object.hasOwn(pending,model)&&!existing(model)&&exact.get(model)?.source==='provider-declared'?[[model,{kind:'catalog' as const,requestId}]]:[]));
+}
+
+/** Controlled manual editor parses only exact bounded decimal token counts.
+ * Clearing both fields stages an explicit reset; invalid text must never save. */
+export function manualCapabilityEdit(context:string,output:string):ModelCapabilityEdit|undefined{
+ const parse=(s:string)=>s.trim()===''?undefined:/^\d+$/.test(s.trim())?Number(s):NaN;
+ const contextWindow=parse(context),maxOutputTokens=parse(output);
+ if(contextWindow===undefined&&maxOutputTokens===undefined)return {kind:'clear'};
+ return checkedModelCapability({contextWindow,maxOutputTokens,source:'manual',observedAt:1})?{kind:'manual',contextWindow,maxOutputTokens}:undefined;
+}

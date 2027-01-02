@@ -12,6 +12,7 @@ import {getFullPiSdkEnabled} from '../settings';
 import type {NativeProviderBinding} from '../../shared/providerProfiles';
 import {listBuiltinSkills,findBuiltinSkill} from '../../shared/skillsRegistry';
 import type {CloudAiConfig} from '../../shared/types';
+import {archivedLengthStop} from './fullPiContextGuard';
 const sha=(v:string|Buffer)=>createHash('sha256').update(v).digest('hex');
 export type FullPiImage={mimeType:'image/png'|'image/jpeg'|'image/webp';data:string};
 export type FullPiSessionScope={
@@ -59,6 +60,19 @@ export function hasInterruptedFullPiDirectorScope(scope:FullPiSessionScope):bool
   if(mark?.scopeId!==scope.id||typeof mark.nonce!=='string'||!/^([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$/.test(mark.nonce)||!Number.isFinite(mark.openedAt))throw Error('Invalid director interruption marker.');
   return true;
  }finally{fs.closeSync(fd);}
+}
+/** Explicit compression only reopens the exact settled, same-model SDK
+ * archive. No new scope can be created; no prior interruption is cleared. */
+export function requireDirectorCompactionArchive(scope:FullPiSessionScope){
+ const {dir,exists}=directorScopeDirectory(scope);
+ if(!exists||hasInterruptedFullPiDirectorScope(scope))throw Error('无已确认的完整会话可压缩，旧记录保留；请在同一项目新建会话继续。');
+ const manifest=path.join(dir,'session-binding.json'),st=fs.lstatSync(manifest);
+ if(!st.isFile()||st.isSymbolicLink()||st.size>65536||fs.realpathSync(manifest)!==manifest)throw Error('Unsafe compaction session record.');
+ const prior=JSON.parse(fs.readFileSync(manifest,'utf8'));
+ if(prior.scopeId!==scope.id||prior.binding?.providerKey!==scope.providerKey||prior.binding?.model!==scope.model||prior.binding?.revision!==scope.revision||prior.binding?.bindingVersion!==scope.bindingVersion||
+   typeof prior.file!=='string'||!/^[-a-zA-Z0-9_.:]+\.jsonl$/.test(prior.file)||path.basename(prior.file)!==prior.file)throw Error('会话绑定已变更，不能压缩旧记录。');
+ const sessions=path.join(dir,'sessions'),archive=path.join(sessions,prior.file),a=fs.lstatSync(archive);
+ if(!a.isFile()||a.isSymbolicLink()||!a.size||a.size>64*1024*1024||fs.realpathSync(sessions)!==sessions||fs.realpathSync(archive)!==archive)throw Error('Unsafe compaction archive.');
 }
 export function requireUnusedFullPiDirectorScope(scope:FullPiSessionScope){
  if(directorScopeDirectory(scope).exists)throw Error('Fresh director recovery scope already exists; unsafe to reuse.');
@@ -136,6 +150,10 @@ export function fullPiInput(scope:FullPiSessionScope,config:CloudAiConfig){
   // Only the main-owned canonical home binding supplies a newer accepted
   // version. Multiple idle rebinds since the last SDK turn are supported.
   if(scope.bindingVersion>prior.binding.bindingVersion)expectedPreviousBinding=prior.binding;
+  else if(!scope.compactionGrant&&prior.binding.providerKey===scope.providerKey&&prior.binding.model===scope.model&&prior.binding.revision===scope.revision&&prior.binding.bindingVersion===scope.bindingVersion){
+   const evidence=archivedLengthStop(path.dirname(file),prior,scope,config.modelCapability);
+   if(evidence)throw Error('上次本会话已收到模型长度限制，供应商报告输入约 '+evidence.inputTokens+' tokens，已达到本地窗口 '+evidence.contextWindow+'（'+(evidence.contextKnown?'已配置，非实时容量保证':'未知容量，保守默认')+'）。为避免重复消耗额度，未发送本次请求。请保留旧会话，明确新建导演会话或使用已核实更大上下文模型；如有明确历史压缩入口，可另行授权。');
+  }
  }catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e;}
  return {scope:{root:scope.root,id:scope.id},providerKey:scope.providerKey,revision:scope.revision,bindingVersion:scope.bindingVersion,imageCapability:vision?'verified':'unknown',images:vision?.images,imageGrant:vision?.imageGrant===true,toolImageGrant:vision?.toolImageGrant===true,expectedPreviousBinding,action:scope.compactionGrant?'compact':'turn',compactionGrant:scope.compactionGrant===true};
 }

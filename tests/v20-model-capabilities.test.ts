@@ -2,11 +2,12 @@ import fs from 'node:fs';import os from 'node:os';import path from 'node:path';i
 import {beforeEach,afterEach,describe,it,expect} from 'vitest';
 import {createElement} from 'react';import {renderToStaticMarkup} from 'react-dom/server';
 import {ModelCapabilityEditor} from '../src/renderer/components/ModelCapabilityEditor';
-import {checkedModelCapability,effectiveModelCapability} from '../src/shared/modelCapabilities';
+import {checkedModelCapability,effectiveModelCapability,manualCapabilityEdit,catalogEditsForUnknownModels} from '../src/shared/modelCapabilities';
 import {saveProvider,listProviders,bindNativeProvider,acquireNativeProvider,clearTemporaryProviderKeys,setProviderSecretStorage,inspectModelInventory} from '../src/main/providerProfiles';
 import {listProviderModels} from '../src/main/providerCatalog';
+import {saveCloudAiConfig} from '../src/main/settings';
 import {extractCatalogCapability} from '../src/main/providerCapabilityReceipts';
-import {providerModelOptionId,type ProviderDraft} from '../src/shared/providerProfiles';
+import {providerModelOptionId,LEGACY_PROFILE_ID,type ProviderDraft} from '../src/shared/providerProfiles';
 let cache:string,prior:string|undefined;const servers:http.Server[]=[];
 beforeEach(()=>{prior=process.env.VECTRAIL_CACHE_DIR;cache=fs.mkdtempSync(path.join(os.tmpdir(),'vt-capability-'));process.env.VECTRAIL_CACHE_DIR=cache;setProviderSecretStorage(undefined);clearTemporaryProviderKeys();});
 afterEach(async()=>{for(const s of servers.splice(0)){s.closeAllConnections();await new Promise<void>(r=>s.close(()=>r()));}clearTemporaryProviderKeys();setProviderSecretStorage(undefined);if(prior===undefined)delete process.env.VECTRAIL_CACHE_DIR;else process.env.VECTRAIL_CACHE_DIR=prior;fs.rmSync(cache,{recursive:true,force:true});});
@@ -60,6 +61,35 @@ describe('Provider exact model token limits: no live inference',()=>{
   expect(extractCatalogCapability({inputTokenLimit:1000000,outputTokenLimit:65536},'gemini-native',1)).toEqual({contextWindow:1000000,maxOutputTokens:65536,source:'provider-declared',observedAt:1});
   expect(extractCatalogCapability({id:'gpt-1M',max_tokens:8192},'openai-chat',1)).toBeUndefined();
   expect(extractCatalogCapability({context_length:128000},'openai-chat',1)).toMatchObject({contextWindow:128000});
+ });
+ it('stages manual presets, validates edits and persists the exact legacy gateway model on save and reopen without silently rebinding',()=>{
+  const model='codebuddy/deepseek-v4.1-flash';
+  saveCloudAiConfig({baseUrl:'https://example.invalid/v1',model,apiKey:'local-fixture-key'});
+  const previous=bindNativeProvider(providerModelOptionId(LEGACY_PROFILE_ID,model));
+  const legacy=listProviders().profiles.find(p=>p.id===LEGACY_PROFILE_ID)!;
+  const edit=manualCapabilityEdit('1000000','');
+  expect(edit).toMatchObject({kind:'manual',contextWindow:1000000});
+  expect(manualCapabilityEdit('1000000','1000000')).toBeUndefined();
+  expect(manualCapabilityEdit('1M','')).toBeUndefined();
+  expect(manualCapabilityEdit('','')).toEqual({kind:'clear'});
+  const p=saveProvider({id:legacy.id,name:legacy.name,baseUrl:legacy.baseUrl,protocol:legacy.protocol,authKind:legacy.authKind,source:legacy.source,enabled:legacy.enabled,models:legacy.models,modelCapabilityEdits:{[model]:edit!}});
+  const readback=listProviders().profiles.find(p=>p.id===legacy.id)!;
+  expect(readback.modelCapabilities?.[model]).toMatchObject({contextWindow:1000000,source:'manual'});
+  expect(p.revision).toBe(previous.revision+1);
+  expect(()=>acquireNativeProvider(previous)).toThrow();
+  const lease=acquireNativeProvider(bindNativeProvider(providerModelOptionId(p.id,model)));
+  expect(effectiveModelCapability(lease.config.modelCapability)).toMatchObject({contextWindow:1000000,contextKnown:true,ordinaryRequestMaxTokens:4096});lease.release();
+ });
+ it('only adopts exact, numeric gateway metadata; previous manual or pending reset wins',()=>{
+  const model='codebuddy/deepseek-v4.1-flash',now=1;
+  const cap=extractCatalogCapability({contextWindow:1000000,maxOutputTokens:65536},'openai-chat',now)!;
+  expect(cap).toMatchObject({contextWindow:1000000,maxOutputTokens:65536});
+  expect(extractCatalogCapability({id:model},'openai-chat',now)).toBeUndefined();
+  expect(extractCatalogCapability({contextWindow:1000000,context_length:128000},'openai-chat',now)).toBeUndefined();
+  expect(extractCatalogCapability({max_input_tokens:128000,contextWindow:1000000},'openai-chat',now)?.contextWindow).toBe(128000);
+  const rows=[{id:model,capability:cap},{id:'other/provider-model',capability:cap}];
+  expect(catalogEditsForUnknownModels([model,'deepseek-v4.1-flash','other/provider-model'],rows,'req',m=>m===model?{contextWindow:200000,source:'manual',observedAt:1}:undefined)).toEqual({'other/provider-model':{kind:'catalog',requestId:'req'}});
+  expect(catalogEditsForUnknownModels([model],rows,'req',()=>undefined,{[model]:{kind:'clear'}})).toEqual({});
  });
  it('real UI component has three presets, manual override, unknown reset, honest no automatic test, and optional adoption',()=>{
   const html=renderToStaticMarkup(createElement(ModelCapabilityEditor,{model:'fixture',onEdit:()=>{},declared:{source:'provider-declared',contextWindow:1000000,observedAt:1},requestId:'r'}));

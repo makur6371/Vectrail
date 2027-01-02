@@ -257,6 +257,10 @@ export interface DirectorNativeRebindInput {
   expectedUpdatedAt: number; expectedProviderRevision: number; expectedProjectKey: string;
 }
 
+export interface DirectorCompactionInput {
+  sessionId:string;expectedBindingVersion:number;expectedUpdatedAt:number;expectedProviderRevision:number;expectedProjectKey:string;
+}
+
 export interface AgentSendTurnInput {
   composerAttachments?:ComposerTurnAttachments;
   sessionId?: string;

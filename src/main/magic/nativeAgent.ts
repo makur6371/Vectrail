@@ -58,7 +58,7 @@ export interface NativeAgentTurn {
   onDelta?: (text: string) => void;
   onTool?: (event: { id: string; name: string; args: Record<string, unknown>; text?: string; status: 'running' | 'done' | 'error' }) => void;
 }
-export interface NativeAgentOutcome { qualityReview?:DirectorQualityReview; notStarted?:boolean; ok: boolean; summary: string; cancelled?: boolean; timedOut?:boolean; partialEligible?:boolean; interruption?:'model-stream-incomplete'|'model-output-limit' }
+export interface NativeAgentOutcome { compaction?:{requests:number;tokensBefore?:number;estimatedTokensAfter?:number};qualityReview?:DirectorQualityReview; notStarted?:boolean; ok: boolean; summary: string; cancelled?: boolean; timedOut?:boolean; partialEligible?:boolean; interruption?:'model-stream-incomplete'|'model-output-limit' }
 
 /** Only completed, validated host tools can extend the budget, never tokens/heartbeat.
  * The maximum is absolute and the next request is never retried. */
@@ -359,7 +359,7 @@ async function runFullPiScope(input:NativeAgentScope,scope:FullPiSessionScope):P
   lines.on('line',line=>{
    if(finished)return;
    if(line.length>28*1024*1024){requestStop({ok:false,summary:'Full SDK response exceeds bounds.'});return;}
-   let msg:{type?:string;id?:string;name?:string;args?:Record<string,unknown>;text?:string;ok?:boolean;summary?:string;cancelled?:boolean;receipt?:unknown;interruption?:unknown;completedTools?:number};
+   let msg:{type?:string;id?:string;name?:string;args?:Record<string,unknown>;text?:string;ok?:boolean;summary?:string;cancelled?:boolean;receipt?:unknown;interruption?:unknown;completedTools?:number;rounds?:number;calls?:number;compaction?:{tokensBefore?:number;estimatedTokensAfter?:number}};
    try{msg=JSON.parse(line);}catch{requestStop({ok:false,summary:'Invalid full SDK worker response.'});return;}
    if(forced){if(msg.type==='done'&&msg.cancelled===true&&msg.ok===false)child.stdin.end();else if(msg.type==='stop_settled'){stopReceipt=parseStopReceipt(msg.receipt);if(stopReceipt&&!child.stdin.writableEnded)child.stdin.end();}return;}
    if(partialCandidate&&msg.type!=='partial_settled'){partialSafe=false;requestStop({ok:false,summary:'完整 SDK 在终止后返回异常消息，未保留部分草稿。'});return;}
@@ -368,6 +368,11 @@ async function runFullPiScope(input:NativeAgentScope,scope:FullPiSessionScope):P
    else if(msg.type==='tool_error'){previousFailure??=redact(msg.text||'Full SDK tool failed');input.onTool?.({id:redact(msg.id),name:redact(msg.name),args:{},status:'error',text:previousFailure});}
    else if(msg.type==='done'){
     done=processing||!input.isCurrentProject()?{ok:false,summary:'Workspace changed or pending tool; no edit committed.'}:{ok:msg.ok===true&&!previousFailure,summary:previousFailure??redact(msg.summary),cancelled:msg.cancelled};
+    if(invocation.action==='compact'&&done.ok){
+     const validCount=(v:unknown):v is number=>typeof v==='number'&&Number.isSafeInteger(v)&&v>=0&&v<=1e9;
+     if(!msg.compaction||!validCount(msg.rounds)||msg.rounds<1||msg.rounds>2||msg.calls!==0){done={ok:false,summary:'SDK compaction receipt invalid; no automatic retry.'};}
+     else done.compaction={requests:msg.rounds,...(validCount(msg.compaction.tokensBefore)?{tokensBefore:msg.compaction.tokensBefore}:{}),...(validCount(msg.compaction.estimatedTokensAfter)?{estimatedTokensAfter:msg.compaction.estimatedTokensAfter}:{})};
+    }
     if(msg.ok===false&&!msg.cancelled&&!previousFailure&&!processing&&!input.signal.aborted&&input.isCurrentProject()&&partialSafe&&startedTools>0&&finishedTools===startedTools&&msg.completedTools===finishedTools&&(msg.interruption==='model-output-limit'||msg.interruption==='model-stream-incomplete'))partialCandidate={...done,interruption:msg.interruption};
     // A successful SDK worker emits done before disposing SessionManager;
     // keep lease until its real process exit, never kill a healthy done worker.

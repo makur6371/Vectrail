@@ -15,8 +15,18 @@ export function extractCatalogCapability(entry:Record<string,unknown>,protocol:P
   contextWindow=same([entry.inputTokenLimit],validContextWindow);
   maxOutputTokens=same([entry.outputTokenLimit],validOutputLimit);
  }else{
-  contextWindow=same([entry.context_window,entry.context_length,nested.context_length],validContextWindow);
-  maxOutputTokens=same([entry.max_output_tokens,entry.max_completion_tokens,nested.max_completion_tokens],validOutputLimit);
+  contextWindow=same([entry.context_window,entry.context_length,entry.contextWindow,entry.contextLength,entry.context_window_tokens,entry.max_context_tokens,entry.maxContextTokens,nested.context_length,nested.context_window,nested.contextWindow],validContextWindow);
+  // An explicitly declared input-only limit is a conservative local context
+  // budget, not a larger total-capacity claim. Conflicting aliases fail closed.
+  const inputFields=[entry.max_input_tokens,entry.maxInputTokens,entry.input_token_limit,entry.inputTokenLimit,nested.max_input_tokens];
+  const inputLimit=same(inputFields,validContextWindow);
+  const totalFields=[entry.context_window,entry.context_length,entry.contextWindow,entry.contextLength,entry.context_window_tokens,entry.max_context_tokens,entry.maxContextTokens,nested.context_length,nested.context_window,nested.contextWindow];
+  if(inputFields.some(v=>v!==undefined&&v!==null)){
+   if(inputLimit===undefined)contextWindow=undefined;
+   else if(contextWindow!==undefined)contextWindow=Math.min(contextWindow,inputLimit);
+   else if(!totalFields.some(v=>v!==undefined&&v!==null))contextWindow=inputLimit;
+  }
+  maxOutputTokens=same([entry.max_output_tokens,entry.max_completion_tokens,entry.maxOutputTokens,entry.maxCompletionTokens,entry.output_token_limit,entry.outputTokenLimit,nested.max_completion_tokens,nested.max_output_tokens],validOutputLimit);
  }
  if(contextWindow!==undefined&&maxOutputTokens!==undefined&&maxOutputTokens>=contextWindow)return;
  return checkedModelCapability({contextWindow,maxOutputTokens,source:'provider-declared',observedAt:now});

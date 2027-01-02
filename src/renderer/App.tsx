@@ -2231,6 +2231,7 @@ export const App: React.FC = () => {
             onToggleReviewBeforeCommit={setAgentReviewBeforeCommit}
             onRefreshProvider={refreshAgentProvider}
             onSelectSession={(sid) => setActiveAgentSessionId(sid)}
+            onCompactHistory={()=>{const session=activeAgentSession,binding=session?.nativeBinding;if(!session||!binding||homeWorkbench.busy||specialist.busy||snap.isDirty||!snap.filePath){showToast(L('请先保存项目并结束当前任务。','Save the project and finish current work first.'),'info');return;}void window.vectrail.agentCompactHistory({sessionId:session.id,expectedBindingVersion:session.nativeBindingVersion??0,expectedUpdatedAt:session.updatedAt,expectedProviderRevision:binding.revision,expectedProjectKey:session.projectKey}).then(result=>{if(result)setAgentSessions(prev=>[result,...prev.filter(x=>x.id!==result.id)]);}).catch(projectError);}}
             onNewSession={() => {if(homeWorkbench.busy){showToast(L('请先处理工作台当前任务。','Resolve the current Workbench task first.'),'info');return;}void handleAgentNewSession();}}
             onDeleteSession={(sid) => {
               if(homeWorkbench.busy){showToast(L('请先处理工作台当前任务。','Resolve the current Workbench task first.'),'info');return;}

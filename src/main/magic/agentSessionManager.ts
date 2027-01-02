@@ -4,7 +4,7 @@ import {observedEditorCursor,startedEditorCursor} from '../../shared/editorToolP
 import {inspectOverlayLayout,requiresNonOcclusion,requestedPreservation,approvedPipOverwriteTracks,inspectPreservedBaseline} from './overlayLayout';
 import {verifiedPartialDraft,partialAssetHashes} from './partialDraft';
 import {boundedWorkHistory} from './workContext';
-import {FULL_PI_REQUIRED,configuredFullPiDirectorScope,fullPiRuntimeReady,requireFullPiRuntime,hasInterruptedFullPiDirectorScope,requireUnusedFullPiDirectorScope,type FullPiSessionScope,type FreshDirectorRecoveryAuthorization} from './fullPiSession';
+import {FULL_PI_REQUIRED,configuredFullPiDirectorScope,fullPiRuntimeReady,requireFullPiRuntime,hasInterruptedFullPiDirectorScope,requireUnusedFullPiDirectorScope,requireDirectorCompactionArchive,type FullPiSessionScope,type FreshDirectorRecoveryAuthorization} from './fullPiSession';
 import path from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
 import {
@@ -17,6 +17,7 @@ import {
   AgentProviderId,
   AgentProviderStatus,
   DirectorNativeRebindInput,
+  DirectorCompactionInput,
   AgentResultRef,
   AgentSendTurnInput,
   AgentSession,
@@ -41,7 +42,7 @@ import {
 import { CliRuntimeAdapter } from './cliAdapters';
 import { AgentConnector, DisabledAgentConnector, disabledProviderStatus } from './agentConnector';
 import { RETIRED_LOCAL_AGENT_MESSAGE, getRuntimeDescriptor, isRuntimeId } from '../../shared/agentRuntimes';
-import { runNativeAgent } from './nativeAgent';
+import { runNativeAgent,runNativeAgentScope } from './nativeAgent';
 import type { WorkMemoryRuntime } from './workMemoryRuntime';
 
 const LEGACY_PI_HEADER = 'You are editing inside Vectrail for Windows via the vectrail MCP server.\n' +
@@ -207,6 +208,7 @@ export class AgentSessionManager {
   private sessions = new Map<string, AgentSession>();
   private providerStatusCache = new Map<AgentProviderId, AgentProviderStatus>();
   private listeners = new Set<(ev: AgentSessionEvent) => void>();
+  private compactionApprovalPending=false;
   private activeRun: { sessionId: string; runId: string; provider:AgentProviderId; abort: AbortController } | null = null;
   private pendingApproval: PendingApprovalWaiter | null = null;
   private pendingDraft: PendingDraftState | null = null;
@@ -337,7 +339,7 @@ export class AgentSessionManager {
     if(!pending||pending.sessionId!==sessionId||pending.projectKey!==this.currentProjectKey()||JSON.stringify(pending.liveProject)!==JSON.stringify(this.store.project))return undefined;
     return cloneProject(pending.draftProject);
   }
-  hasWorkspaceLock():boolean { return Boolean(this.activeRun||this.pendingDraft||this.pendingApproval); }
+  hasWorkspaceLock():boolean { return Boolean(this.activeRun||this.pendingDraft||this.pendingApproval||this.compactionApprovalPending); }
 
   clearPendingDraft(): void {
     if (this.pendingDraft) {
@@ -438,9 +440,56 @@ export class AgentSessionManager {
     this.persist(next);this.emit({type:'session_updated',session:structuredClone(next)});
     return structuredClone(next);
   }
+  /** A visible, one-shot host approval may summarize the already bound
+   * director SDK history. Nothing is sent until exact scope is revalidated;
+   * no editing, tools, implicit retry, automatic resume or model fallback. */
+  async compactNativeSession(input:DirectorCompactionInput,approve:(details:{providerId:string;providerLabel:string;endpoint:string;model:string})=>Promise<boolean>):Promise<AgentSession|undefined>{
+    if(this.compactionApprovalPending)throw Error('已有历史压缩确认正在等待。');
+    this.ensureLoaded();requireFullPiRuntime();
+    if(!input||typeof input.sessionId!=='string'||Object.keys(input).some(k=>!['sessionId','expectedBindingVersion','expectedUpdatedAt','expectedProviderRevision','expectedProjectKey'].includes(k)))throw Error('Invalid compaction request.');
+    const validate=()=>{
+      const session=this.loadSession(input.sessionId);
+      if(this.activeRun||this.pendingDraft||this.pendingApproval||this.store.isDirty||!this.store.filePath||!session||session.projectKey!==this.currentProjectKey()||session.projectKey!==input.expectedProjectKey||
+        session.provider!=='cloud'||!session.nativeBinding||session.activeRunId||!['idle','error'].includes(session.status)||session.draft.status==='previewing'||session.draft.partialRecovery||
+        session.updatedAt!==input.expectedUpdatedAt||(session.nativeBindingVersion??0)!==input.expectedBindingVersion||session.nativeBinding.revision!==input.expectedProviderRevision)throw Error('请先保存当前项目、结束任务或待审草稿，并刷新当前会话。');
+      bindNativeProvider(undefined,session.nativeBinding);
+      const scope=configuredFullPiDirectorScope((this.store.project.workspace?.id??session.projectKey)+'|'+session.id,session.nativeBinding,session.nativeBindingVersion??0,session.nativeRecoveryEpoch??0);
+      if(!scope)throw Error(FULL_PI_REQUIRED);
+      requireDirectorCompactionArchive(scope);
+      return {session,scope,projectHash:projectHash(this.store.project)};
+    };
+    const first=validate(),provider=listProviders().profiles.find(p=>p.id===first.session.nativeBinding!.providerId);
+    if(!provider)throw Error('Original provider unavailable.');
+    this.compactionApprovalPending=true;
+    try{
+      if(!await approve({providerId:provider.id,providerLabel:providerDisplayName(provider),endpoint:provider.baseUrl,model:first.scope.model}))return;
+      requireFullPiRuntime();
+      const {session,scope,projectHash:before}=validate();
+      if(first.projectHash!==before||first.scope.id!==scope.id||first.scope.providerKey!==scope.providerKey||first.scope.model!==scope.model||first.scope.revision!==scope.revision||first.scope.bindingVersion!==scope.bindingVersion)throw Error('确认范围已经变化，未发送任何历史。');
+      const runId='compact-'+randomUUID(),abort=new AbortController(),previousStatus=session.status;
+      const lease=acquireNativeProvider(session.nativeBinding!);if(lease.config.baseUrl!==provider.baseUrl||lease.config.protocol!==provider.protocol||lease.config.authKind!==provider.authKind){lease.release();throw Error('供应商连接已变化，未发送历史。');}this.activeRun={sessionId:session.id,runId,provider:'cloud',abort};
+      const progress:AgentSessionItem={id:runId,kind:'progress',timestamp:Date.now(),stage:'thinking',statusText:'正在压缩本会话的模型上下文（不会编辑视频）',done:false};
+      session.items.push(progress);session.status='running';session.activeRunId=runId;session.updatedAt=Math.max(Date.now(),session.updatedAt+1);
+      try{
+       this.persist(session);this.emit({type:'session_updated',session:structuredClone(session)});
+       const current=()=>this.activeRun?.runId===runId&&this.currentProjectKey()===input.expectedProjectKey&&!this.store.isDirty&&projectHash(this.store.project)===before;
+       const out=await runNativeAgentScope({config:lease.config,fullSession:{...scope,compactionGrant:true},prompt:'',systemPrompt:'Summarize only existing authorized historical context and verified receipts. No tools, edits, new tasks, or permission inheritance.',tools:[],callTool:async()=>{throw Error('Tools forbidden during compaction.');},signal:abort.signal,isCurrentProject:current,executionBudget:{initialMs:120000,maximumMs:120000,progressExtensionMs:0}});
+       const ok=!!(out.ok&&out.compaction&&current()&&!abort.signal.aborted);
+       session.status=ok?'idle':out.cancelled||abort.signal.aborted?previousStatus:'error';
+       session.items[session.items.findIndex(i=>i.id===runId)]={...progress,done:true,statusText:ok?'历史上下文已压缩 · 原聊天与项目仍保留（'+out.compaction!.requests+' 次模型请求）':out.cancelled||abort.signal.aborted?'压缩已停止 · 未自动重试':'压缩未完成 · 未自动重试'};
+       if(!ok&&!abort.signal.aborted&&!out.cancelled)session.items.push({id:runId+'-error',kind:'error',timestamp:Date.now(),message:'历史压缩未完成。当前供应商可能仍然无法处理过长的历史；可以在同一项目新建会话，原聊天与项目仍保留。未自动重试。'});
+       session.activeRunId=undefined;session.updatedAt=Math.max(Date.now(),session.updatedAt+1);this.persist(session);this.emit({type:'session_updated',session:structuredClone(session)});return structuredClone(session);
+      }catch(e){
+       session.status='error';session.activeRunId=undefined;session.updatedAt=Math.max(Date.now(),session.updatedAt+1);
+       const i=session.items.findIndex(x=>x.id===runId);if(i>=0)session.items[i]={...progress,done:true,statusText:'压缩未确认完成 · 未自动重试'};
+       this.persist(session);this.emit({type:'session_updated',session:structuredClone(session)});throw e;
+      }finally{lease.release();if(this.activeRun?.runId===runId)this.activeRun=null;}
+    }finally{this.compactionApprovalPending=false;}
+  }
+
   deleteSession(sessionId: string): boolean {
     this.ensureLoaded();
-    if (this.activeRun?.sessionId === sessionId) return false;
+    if (this.compactionApprovalPending||this.activeRun?.sessionId === sessionId) return false;
     if (this.pendingDraft?.sessionId === sessionId) {
       this.pendingDraft = null;
       this.emit({ type: 'draft_preview', draftProject: undefined });
@@ -677,7 +726,7 @@ export class AgentSessionManager {
     if (input.provider === 'local' || (input.sessionId && this.loadSession(input.sessionId)?.provider === 'local')) {
       throw new Error(RETIRED_LOCAL_AGENT_MESSAGE);
     }
-    if (this.activeRun) {
+    if (this.activeRun||this.compactionApprovalPending) {
       throw new Error('Another Agent run is currently editing this project. Finish or stop it before starting a new turn.');
     }
     if(input.provider==='cloud')requireFullPiRuntime();

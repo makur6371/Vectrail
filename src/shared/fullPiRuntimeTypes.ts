@@ -16,7 +16,7 @@ export interface FullPiRuntimeStatus{
   /** Most recent actual turn integrity verification failed; repair remains available. */
   runtimeIntegrityFailed?:boolean;
   downloadBytes:number;installedBytes:number;minimumFreeBytes:number;done:number;total:number;
-  npmDiagnostic?:FullPiNpmDiagnostic;inventoryDiagnostic?:FullPiInventoryDiagnostic;candidateAvailable:boolean;activeVersion?:string;previousVersion?:string;
+  npmDiagnostic?:FullPiNpmDiagnostic;inventoryDiagnostic?:FullPiInventoryDiagnostic;candidateAvailable:boolean;operation?:'download'|'offline'|'activate';activeVersion?:string;previousVersion?:string;
   canDownload:boolean;canInstallOffline:boolean;canActivate:boolean;canRollback:boolean;canDeactivate:boolean;canCancel:boolean;canRemoveCandidate:boolean;
 }
 export interface FullPiRuntimeBridge {

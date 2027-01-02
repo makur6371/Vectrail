@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import {FullPiInstallProgress} from './FullPiInstallProgress';
+import {fullPiOnboardingState} from '../../shared/fullPiOnboarding';
 import { useI18n } from '../i18n';
 import type { FullPiRuntimeStatus } from '../../shared/fullPiRuntimeTypes';
 
@@ -16,7 +18,7 @@ export function useFullPiRuntimeManagement() {
   const mutating = useRef(false);
   const reading = useRef(false);
   const refresh = useCallback(async () => {
-    if (mutating.current || reading.current) return;
+    if (reading.current) return;
     reading.current=true;
     const request = ++sequence.current;
     try {
@@ -64,8 +66,8 @@ export function useFullPiRuntimeManagement() {
         }
       }
     } finally {
-      mutating.current = false;
-      if (live.current) setBusy(false);
+      mutating.current = false; ++sequence.current;
+      if (live.current) {setBusy(false); void refresh();}
     }
   };
   return { status, busy, error, refresh, call };
@@ -97,6 +99,7 @@ export function FullPiRuntimePanel({ management, inMarketplace = false }: { mana
   const button = (id: string, label: string, enabled: boolean, fn: RuntimeAction) =>
     <button type="button" data-testid={id} disabled={busy || !enabled} onClick={() => void call(fn)}
       className="vt-hover rounded-lg px-3 py-1.5 text-[12px] disabled:opacity-40" style={{border:'1px solid var(--stroke)'}}>{label}</button>;
+  const repairNeeded=!!status&&status.selected==='full-sdk'&&!fullPiOnboardingState(status).active&&!status.busy;
   const installed = !!(status?.activeVersion || status?.previousVersion || status?.candidateAvailable);
   const candidateNotActive = !!status?.candidateAvailable && (status.selected !== 'full-sdk' || status.canRemoveCandidate);
   return <section data-testid="full-pi-runtime-settings" className="rounded-xl p-3 space-y-3 text-[12px]" style={{border:'1px solid var(--stroke)'}}>
@@ -121,17 +124,11 @@ export function FullPiRuntimePanel({ management, inMarketplace = false }: { mana
       </div>
       {status.downloadAllowed && status.activationAllowed && <div role="status" style={{color:'var(--text-dim)'}}>{L('当前目标的官方本地安装已通过验收。安装可能需要数分钟，需明确确认。','Official local install is approved for this target. Installation can take several minutes and requires confirmation.')}</div>}
       {(!status.downloadAllowed || !status.activationAllowed || status.reason) && <div role="status" className="rounded-lg px-2 py-2" style={{border:'1px solid var(--stroke)',color:'var(--text-dim)'}}>{status.reason || L('当前平台或许可发布门禁尚未完成。','Platform or release gate is not yet complete.')}</div>}
-      {status.busy && <div role="status" aria-live="polite" className="space-y-1">
-        <div>{status.message}</div>
-        {status.phase==='offline-install' && status.npmDiagnostic?.state==='running' && <div>{status.npmDiagnostic.stage==='ci'?L('正在离线展开依赖，可能持续数分钟。','Installing dependencies offline; this can take several minutes.'):L('正在校验离线缓存批次。','Verifying offline cache batch.')}</div>}
-        {status.phase==='offline-install' && status.npmDiagnostic?.stage==='ci' && status.npmDiagnostic.state==='running' && <progress className="w-full"/>}
-        {status.total>0 && !(status.phase==='offline-install' && status.npmDiagnostic?.stage==='ci') && <><progress className="w-full" max={status.total} value={Math.min(status.done,status.total)}/><div>{status.done} / {status.total}</div></>}
-      </div>}
-      {status.message && !status.busy && <div role="status">{status.message}</div>}
+      <FullPiInstallProgress management={management}/>
       <div className="flex flex-wrap gap-2">
         {candidateNotActive && button('full-pi-activate',L('启用已验证完整版','Enable validated full'),status.canActivate,window.vectrail.activateFullPiRuntime)}
         {status.selected!=='full-sdk' && !candidateNotActive && button('full-pi-download',L('下载并启用完整版','Download and enable full'),status.canDownload,window.vectrail.downloadFullPiRuntime)}
-        {status.canInstallOffline && !installed && button('full-pi-offline',L('从离线包安装','Install offline'),status.canInstallOffline,window.vectrail.installFullPiRuntimeOffline)}
+        {status.canInstallOffline && (!installed || repairNeeded) && button('full-pi-offline',repairNeeded?L('从离线包重新安装','Reinstall offline'):L('从离线包安装','Install offline'),status.canInstallOffline,window.vectrail.installFullPiRuntimeOffline)}
         {status.canCancel && button('full-pi-cancel',L('停止安装','Stop install'),status.canCancel,window.vectrail.cancelFullPiRuntimeInstall)}
         {(status.selected==='full-sdk'||status.canDeactivate) && button('full-pi-minimal',L('停用完整内置引擎','Deactivate full built-in engine'),status.canDeactivate,window.vectrail.useMinimalPiRuntime)}
         {status.previousVersion && button('full-pi-rollback',L('回退保留版本','Restore retained version'),status.canRollback,window.vectrail.rollbackFullPiRuntime)}
@@ -143,7 +140,7 @@ export function FullPiRuntimePanel({ management, inMarketplace = false }: { mana
           {status.npmDiagnostic && <div data-testid="full-pi-npm-diagnostic">{status.npmDiagnostic.stage==='ci'?L('离线依赖','Offline dependencies'):L('缓存校验','Cache verification')} · {status.npmDiagnostic.state} · {Math.round(status.npmDiagnostic.elapsedMs/1000)}s{status.npmDiagnostic.batch!==undefined && ` · ${status.npmDiagnostic.batch}/${status.npmDiagnostic.batches ?? '?'}`}{status.npmDiagnostic.errorCode && ` · ${status.npmDiagnostic.errorCode}`}{status.npmDiagnostic.exitCode!==undefined && ` · Exit ${status.npmDiagnostic.exitCode}`}</div>}
           <div className="flex flex-wrap gap-2">
             {installed && button('full-pi-reinstall',L('重新下载并校验同版本','Redownload and validate same version'),status.canDownload,window.vectrail.downloadFullPiRuntime)}
-            {installed && status.canInstallOffline && button('full-pi-offline',L('从离线包重新安装','Reinstall offline'),status.canInstallOffline,window.vectrail.installFullPiRuntimeOffline)}
+            {installed && !repairNeeded && status.canInstallOffline && button('full-pi-offline',L('从离线包重新安装','Reinstall offline'),status.canInstallOffline,window.vectrail.installFullPiRuntimeOffline)}
             {status.canRemoveCandidate && button('full-pi-remove-candidate',L('移除未启用候选','Remove inactive candidate'),status.canRemoveCandidate,window.vectrail.removeFullPiRuntimeCandidate)}
           </div>
           <div style={{color:'var(--text-dim)'}}>{L('停用不会删除文件；目前仅可移除不属于活动或回退版本的候选。保留版本的彻底卸载暂未提供。','Disabling retains files. Only a candidate outside active and rollback versions can be removed. Full removal of retained versions is not available yet.')}</div>

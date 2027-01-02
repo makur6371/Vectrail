@@ -15,7 +15,7 @@ it('host opt-in full SDK actually transfers authorized tool image, compacts only
   res.writeHead(200,{'Content-Type':'text/event-stream'});
   const chunk=(delta:unknown,finish_reason:string|null=null,usage?:unknown)=>res.write('data: '+JSON.stringify({id:'mock-'+requests,object:'chat.completion.chunk',created:1,model:p.model,choices:[{index:0,delta,finish_reason}],...(usage?{usage}:{})})+'\n\n');
   const last=p.messages.at(-1),joined=JSON.stringify(p.messages);
-  if(compacting)chunk({role:'assistant',content:'Retain EARLY_CONTEXT and actual host receipts'});
+  if(compacting){expect(joined).not.toContain(image);expect(joined).not.toContain('data:image/png;base64,');chunk({role:'assistant',content:'Retain EARLY_CONTEXT and actual host receipts'});}
   else if(last.role==='user'&&JSON.stringify(last).includes('LOOK_AT_MEDIA')){chunk({role:'assistant',tool_calls:[{index:0,id:'t'+requests,type:'function',function:{name:'look_at_media',arguments:JSON.stringify({asset_id:'synthetic'})}}]});chunk({},'tool_calls',{prompt_tokens:700,completion_tokens:200,total_tokens:900});return res.end('data: [DONE]\n\n');}
   else if(joined.includes('data:image/png;base64,'+image)){visionReceived=true;chunk({role:'assistant',content:'Actual synthetic picture was delivered.'});}
   else if(p.model==='mock-b')chunk({role:'assistant',content:'New model confirmed'});

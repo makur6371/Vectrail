@@ -38,6 +38,7 @@ import type {
   AgentSendTurnInput,
   AgentSession,
   DirectorNativeRebindInput,
+  DirectorCompactionInput,
   AgentSessionEvent,
   RecentProjectCard,
 } from '../shared/agentTypes';
@@ -237,6 +238,7 @@ export interface VectrailBridgeAPI extends FullPiRuntimeBridge {
   agentGetSession: (sessionId: string) => Promise<AgentSession | undefined>;
   agentCreateSession: (provider: AgentProviderId, model?: string, effort?: string) => Promise<AgentSession>;
   agentRebindNativeSession: (input:DirectorNativeRebindInput)=>Promise<AgentSession>;
+  agentCompactHistory:(input:DirectorCompactionInput)=>Promise<AgentSession|undefined>;
   agentDeleteSession: (sessionId: string) => Promise<boolean>;
   listMediaCapabilities:()=>Promise<import('../main/media/broker').MediaCapability[]>;
   saveMediaCapability:(draft:import('../main/media/capabilitySettings').MediaCapabilityDraft)=>Promise<import('../main/media/broker').MediaCapability[]>;
@@ -548,6 +550,7 @@ const api: VectrailBridgeAPI = {
   agentCreateSession: (provider, model, effort) =>
     ipcRenderer.invoke('vectrail:agent-create-session', provider, model, effort),
   agentRebindNativeSession:input=>ipcRenderer.invoke('vectrail:agent-rebind-native-session',input),
+  agentCompactHistory:input=>ipcRenderer.invoke('vectrail:agent-compact-history',input),
   agentDeleteSession: (sessionId) =>
     ipcRenderer.invoke('vectrail:agent-delete-session', sessionId),
   listMediaCapabilities:()=>ipcRenderer.invoke('vectrail:media-capability-list'),

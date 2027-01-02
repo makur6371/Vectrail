@@ -4,6 +4,7 @@ import {describe,expect,it,vi} from 'vitest';
 import {fullPiOnboardingState,setupModelState} from '../src/shared/fullPiOnboarding';
 import type {FullPiRuntimeStatus} from '../src/shared/fullPiRuntimeTypes';
 import type {ProviderDirectory,ProviderProfile} from '../src/shared/providerProfiles';
+import {FullPiRuntimePanel} from '../src/renderer/components/FullPiRuntimeSettings';
 import {FullPiOnboarding} from '../src/renderer/components/FullPiOnboarding';
 type P=Partial<FullPiRuntimeStatus>;
 const base:FullPiRuntimeStatus={selected:'minimal',platform:'linux',arch:'x64',sdkVersion:'1.12.0',phase:'idle',busy:false,platformVerified:true,downloadAllowed:true,activationAllowed:true,reason:'',message:'',downloadBytes:29967069,installedBytes:125069923,minimumFreeBytes:615501416,done:0,total:0,candidateAvailable:false,canDownload:true,canInstallOffline:true,canActivate:false,canRollback:false,canDeactivate:false,canCancel:false,canRemoveCandidate:false};
@@ -48,6 +49,15 @@ describe('actual Full Pi installer phase projection and first-launch presentatio
   for(const phase of ['failed','cancelled'] as const){const s={...base,phase,message:'Synthetic diagnostic',canDownload:true};const html=view(s);expect(html).toContain('Synthetic diagnostic');expect(html).toContain('Retry installation');expect(html).not.toContain('agent-setup-full-done');expect(fullPiOnboardingState(s).states.every(p=>p==='pending')).toBe(true);}
   const retained=view({phase:'failed',candidateAvailable:true,canActivate:true,message:'Previous candidate retained'});
   expect(retained).toContain('full-pi-activate');expect(retained).not.toContain('full-pi-download');expect(retained).not.toContain('agent-setup-full-done');
+ });
+ it('shares the same stage graphic with settings and identifies retained candidate vs offline installation',()=>{
+  const settings=(s:P)=>{vi.stubGlobal('window',{vectrail:{}});try{return renderToStaticMarkup(createElement(FullPiRuntimePanel,{management:{status:{...base,...s},busy:false,error:'',call:vi.fn(async()=>{}),refresh:vi.fn(async()=>{})}}));}finally{vi.unstubAllGlobals();}};
+  const retained={operation:'activate' as const,phase:'activating' as const,busy:true,candidateAvailable:true};
+  expect(fullPiOnboardingState({...base,...retained}).states).toEqual(['done','skipped','skipped','active','pending']);
+  for(const html of [view(retained),settings(retained)]){expect(html).toContain('full-pi-install-progress');expect(html).toContain('Revalidate local candidate and enable');expect(html).toContain('Not needed');expect(html).not.toContain('full-pi-phase-progress');}
+  const offline={operation:'offline' as const,phase:'downloading-sdk' as const,busy:true,done:2,total:4};
+  for(const html of [view(offline),settings(offline)]){expect(html).toContain('Read and validate offline package');expect(html).toContain('value="2"');}
+  expect(settings({selected:'full-sdk',activeVersion:'old',runtimeIntegrityFailed:true,canInstallOffline:true})).toContain('Reinstall offline');
  });
  it('configuration is not authentication success, profile verification alone does not certify selected model',()=>{
   expect(setupModelState()).toBe('unknown');

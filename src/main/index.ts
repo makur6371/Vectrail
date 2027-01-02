@@ -1341,6 +1341,16 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     trustDataSender(event);assertNoWorkbench();
     return agentManager.rebindNativeSession(input);
   });
+  registerDataIpc('vectrail:agent-compact-history',async(event,input:import('../shared/agentTypes').DirectorCompactionInput)=>{
+    trustDataSender(event);assertNoWorkbench();requireFullPiRuntime();
+    return agentManager.compactNativeSession(input,async details=>{
+      const win=mainWindow;if(!win||win.isDestroyed()||!win.isVisible())throw Error('Editor is unavailable.');
+      const reply=await dialog.showMessageBox(win,{type:'question',title:'压缩导演上下文 / Compact director context',message:'授权发送本会话历史文本以生成压缩摘要？',detail:['原供应商：'+details.providerLabel,'API 地址：'+details.endpoint,'原模型：'+details.model,'这会重新发送本会话的历史文本，包括既往已授权的文本附件、工具调用参数与结果，由同一供应商和模型生成摘要。原始图片内容块不会作为图像发送；已存在于文本的图片描述等仍可能参与摘要。','最多 2 次模型请求，可能消耗额度。不运行剪辑工具，不删除本地聊天或修改项目。过长历史仍可能失败；不会自动重试。'].join('\n'),buttons:['取消','确认压缩'],cancelId:0,defaultId:0});
+      if(reply.response!==1)return false;
+      trustDataSender(event);assertNoWorkbench();if(win!==mainWindow||win.isDestroyed()||!win.isVisible())throw Error('Editor changed before approval.');
+      return true;
+    });
+  });
   registerDataIpc('vectrail:agent-delete-session', (_e, sessionId: string) =>
     agentManager.deleteSession(sessionId)
   );
