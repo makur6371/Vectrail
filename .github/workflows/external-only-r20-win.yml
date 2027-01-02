@@ -8,7 +8,7 @@ concurrency:
   group: vectrail-external-only-r20
   cancel-in-progress: false
 jobs:
-  package:
+  source-regression:
     if: github.repository == 'makur6371/Vectrail' && github.ref == 'refs/heads/qa/v20-external-only-r20-20270102' && github.event_name == 'push' && github.run_attempt == 1
     runs-on: windows-2025
     timeout-minutes: 60
@@ -16,17 +16,11 @@ jobs:
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
       VECTRAIL_NSIS_QA: '1'
       VECTRAIL_FINAL_MATRIX: '1'
-    outputs:
-      artifact_id: ${{ steps.upload.outputs.artifact-id }}
-      setup_sha: ${{ steps.stage.outputs.setup_sha }}
-      manifest_sha: ${{ steps.stage.outputs.manifest_sha }}
-      cli_sha: ${{ steps.stage.outputs.cli_sha }}
-      resources_sha: ${{ steps.stage.outputs.resources_sha }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          fetch-depth: 4
+          fetch-depth: 5
       - uses: actions/setup-node@v4
         with:
           node-version: 24.15.0
@@ -35,11 +29,11 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
-          if((git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA -or (git rev-parse 'HEAD^^^{tree}').Trim() -ne '2b6428ac0ea27b4e951e39fd320e9cca43595d13'){throw 'Frozen product tree mismatch'}
-          if((git rev-parse 'HEAD^^^').Trim() -ne '115c91f271ae0ddb6d919dbcbd38b1ce77936afd' -or (git rev-parse 'HEAD^').Trim() -ne '8583296ecba7c3a26ce7e5c2bf017ff03f069f53'){throw 'Frozen candidate base or original QA commit mismatch'}
-          $repair=@(git diff --name-only HEAD^ HEAD);if($repair.Count -ne 1 -or $repair[0] -ne '.github/workflows/external-only-r20-win.yml'){throw 'Unexpected count-gate repair diff'}
+          if((git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA -or (git rev-parse 'HEAD^^^^{tree}').Trim() -ne '2b6428ac0ea27b4e951e39fd320e9cca43595d13'){throw 'Frozen product tree mismatch'}
+          if((git rev-parse 'HEAD^^^^').Trim() -ne '115c91f271ae0ddb6d919dbcbd38b1ce77936afd' -or (git rev-parse 'HEAD^^').Trim() -ne '8583296ecba7c3a26ce7e5c2bf017ff03f069f53' -or (git rev-parse 'HEAD^').Trim() -ne 'af3a64bde94bae13ca014f012a90f5ecce1b8c43'){throw 'Frozen candidate base or exact QA repair ancestry mismatch'}
+          $repair=@(git diff --name-only HEAD^ HEAD);$priorRepair=@(git diff --name-only HEAD^^ HEAD^);if($repair.Count -ne 1 -or $repair[0] -ne '.github/workflows/external-only-r20-win.yml' -or $priorRepair.Count -ne 1 -or $priorRepair[0] -ne '.github/workflows/external-only-r20-win.yml'){throw 'Unexpected QA repair diff'}
           $allowed=@('.github/workflows/external-only-r20-win.yml','scripts/qa-external-click-install.ps1','scripts/qa-external-native-cli-fixture.cjs','scripts/qa-external-nsis-fixture.mjs','scripts/qa-external-nsis-native.ps1','scripts/qa-external-package-config.cjs','scripts/qa-external-package-guard.cjs','scripts/qa-external-win-pristine-profile.ps1','tests/qwen-adapter.test.ts','tests/v20-opencode-v2-external.test.ts')
-          $changed=@(git diff --name-only HEAD^^ HEAD^);if($changed.Count -ne $allowed.Count -or ($changed | Where-Object {$_ -notin $allowed})){throw 'Unexpected QA diff'}
+          $changed=@(git diff --name-only HEAD^^^ HEAD^^);if($changed.Count -ne $allowed.Count -or ($changed | Where-Object {$_ -notin $allowed})){throw 'Unexpected QA diff'}
           node -e 'if(process.platform!=="win32"||process.arch!=="x64"||process.version!=="v24.15.0"||require("./package.json").version!=="2.0.0")process.exit(1)'
           if($LASTEXITCODE -ne 0){throw 'Unexpected toolchain'}
           New-Item -ItemType Directory -Path 'qa-cache' -Force | Out-Null
@@ -67,11 +61,17 @@ jobs:
           npm run build:cli
           if($LASTEXITCODE -ne 0){throw 'External-only compile failed'}
           if(Test-Path 'resources/native-agent'){throw 'Retired Pi worker unexpectedly built'}
+      - run: ./scripts/qa-external-win-pristine-profile.ps1 -Stage after-compile
+        shell: pwsh
       - name: Official pinned original Windows CLI archive installation/probe
         run: node scripts/qa-external-native-cli-fixture.cjs
       - name: Native Windows original CLI and scoped host regression (synthetic loopback only)
         shell: pwsh
         run: |
+          $isolated=Join-Path $env:RUNNER_TEMP ('Vectrail-SourceRegression-'+[Guid]::NewGuid().ToString('N'))
+          foreach($leaf in @('home','roaming','local','cache','cli-runtime')){New-Item -ItemType Directory -Path (Join-Path $isolated $leaf) -Force | Out-Null}
+          $env:HOME=Join-Path $isolated 'home';$env:USERPROFILE=$env:HOME;$env:APPDATA=Join-Path $isolated 'roaming';$env:LOCALAPPDATA=Join-Path $isolated 'local'
+          $env:VECTRAIL_CACHE_DIR=Join-Path $isolated 'cache';$env:VECTRAIL_CLI_RUNTIME_DIR=Join-Path $isolated 'cli-runtime'
           if(-not $env:VECTRAIL_QA_OPENCODE_2_7_BINARY -or -not $env:VECTRAIL_QWEN_FIXTURE_BUNDLE){throw 'Required tested native CLI paths absent (no skips allowed)'}
           & (Join-Path $PWD 'node_modules/.bin/vitest.cmd') run --no-file-parallelism tests/v20-external-continuation.test.ts tests/v20-external-home-director.test.ts tests/v20-external-director-specialists.test.ts tests/v20-agent-save-approved.test.ts tests/v20-external-batch-presence.test.ts tests/preview-playback.test.ts tests/v20-draft-cursor-queue.test.ts tests/timeline-raster.test.ts tests/v20-external-desktop-onboarding.test.ts tests/v20-external-agent-binding.test.ts tests/v20-external-agent-onboarding.test.ts tests/v20-codebuddy-adapter.test.ts tests/v20-opencode-v2-external.test.ts tests/qwen-adapter.test.ts --reporter=default --reporter=json --outputFile qa-cache/external-regression.json
           if($LASTEXITCODE -ne 0){throw 'Native external-only regression failed'}
@@ -85,7 +85,77 @@ jobs:
           if($LASTEXITCODE -ne 0){throw 'Role MCP failed'}
       - name: Independent CLI consumer (no internal Agent build)
         run: npm run pack:cli
-      - run: npm run qa:cli-package
+      - name: Independent CLI consumer in private runner profile
+        shell: pwsh
+        run: |
+          $isolated=Join-Path $env:RUNNER_TEMP ('Vectrail-SourceCliConsumer-'+[Guid]::NewGuid().ToString('N'))
+          foreach($leaf in @('home','roaming','local','cache','cli-runtime')){New-Item -ItemType Directory -Path (Join-Path $isolated $leaf) -Force | Out-Null}
+          $env:HOME=Join-Path $isolated 'home';$env:USERPROFILE=$env:HOME;$env:APPDATA=Join-Path $isolated 'roaming';$env:LOCALAPPDATA=Join-Path $isolated 'local'
+          $env:VECTRAIL_CACHE_DIR=Join-Path $isolated 'cache';$env:VECTRAIL_CLI_RUNTIME_DIR=Join-Path $isolated 'cli-runtime'
+          npm run qa:cli-package
+          if($LASTEXITCODE -ne 0){throw 'Independent CLI consumer failed'}
+  package:
+    needs: source-regression
+    if: success() && github.repository == 'makur6371/Vectrail' && github.ref == 'refs/heads/qa/v20-external-only-r20-20270102' && github.event_name == 'push' && github.run_attempt == 1
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      VECTRAIL_NSIS_QA: '1'
+      VECTRAIL_FINAL_MATRIX: '1'
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      setup_sha: ${{ steps.stage.outputs.setup_sha }}
+      manifest_sha: ${{ steps.stage.outputs.manifest_sha }}
+      cli_sha: ${{ steps.stage.outputs.cli_sha }}
+      resources_sha: ${{ steps.stage.outputs.resources_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.15.0
+          architecture: x64
+      - name: Exact frozen product source plus QA-only configuration
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if((git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA -or (git rev-parse 'HEAD^^^^{tree}').Trim() -ne '2b6428ac0ea27b4e951e39fd320e9cca43595d13'){throw 'Frozen product tree mismatch'}
+          if((git rev-parse 'HEAD^^^^').Trim() -ne '115c91f271ae0ddb6d919dbcbd38b1ce77936afd' -or (git rev-parse 'HEAD^^').Trim() -ne '8583296ecba7c3a26ce7e5c2bf017ff03f069f53' -or (git rev-parse 'HEAD^').Trim() -ne 'af3a64bde94bae13ca014f012a90f5ecce1b8c43'){throw 'Frozen candidate base or exact QA repair ancestry mismatch'}
+          $repair=@(git diff --name-only HEAD^ HEAD);$priorRepair=@(git diff --name-only HEAD^^ HEAD^);if($repair.Count -ne 1 -or $repair[0] -ne '.github/workflows/external-only-r20-win.yml' -or $priorRepair.Count -ne 1 -or $priorRepair[0] -ne '.github/workflows/external-only-r20-win.yml'){throw 'Unexpected QA repair diff'}
+          $allowed=@('.github/workflows/external-only-r20-win.yml','scripts/qa-external-click-install.ps1','scripts/qa-external-native-cli-fixture.cjs','scripts/qa-external-nsis-fixture.mjs','scripts/qa-external-nsis-native.ps1','scripts/qa-external-package-config.cjs','scripts/qa-external-package-guard.cjs','scripts/qa-external-win-pristine-profile.ps1','tests/qwen-adapter.test.ts','tests/v20-opencode-v2-external.test.ts')
+          $changed=@(git diff --name-only HEAD^^^ HEAD^^);if($changed.Count -ne $allowed.Count -or ($changed | Where-Object {$_ -notin $allowed})){throw 'Unexpected QA diff'}
+          node -e 'if(process.platform!=="win32"||process.arch!=="x64"||process.version!=="v24.15.0"||require("./package.json").version!=="2.0.0")process.exit(1)'
+          if($LASTEXITCODE -ne 0){throw 'Unexpected toolchain'}
+          New-Item -ItemType Directory -Path 'qa-cache' -Force | Out-Null
+      - name: Pinned actual FFmpeg for installed project and CLI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $dir=Join-Path $PWD 'qa-cache/ffmpeg-win'; New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          $zip=Join-Path $dir 'ffmpeg.zip'
+          curl.exe -fL --max-time 240 https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip -o $zip
+          if ($LASTEXITCODE -ne 0) { throw 'FFmpeg download failed' }
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd') { throw 'Unverified FFmpeg archive' }
+          Expand-Archive $zip -DestinationPath $dir
+          $bin=(Get-ChildItem $dir -Recurse -Filter ffmpeg.exe | Select-Object -First 1).Directory.FullName
+          if (-not (Test-Path "$bin/ffprobe.exe")) { throw 'FFprobe missing' }
+          if (-not (& "$bin/ffmpeg.exe" -hide_banner -filters 2>&1 | Select-String 'drawtext')) { throw 'drawtext missing' }
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - run: ./scripts/qa-external-win-pristine-profile.ps1 -Stage before-dependencies
+        shell: pwsh
+      - run: npm ci
+      - run: npm run typecheck
+      - name: Build only external desktop + shared editor runtime (never build native Agent)
+        shell: pwsh
+        run: |
+          npm run build:cli
+          if($LASTEXITCODE -ne 0){throw 'External-only compile failed'}
+          if(Test-Path 'resources/native-agent'){throw 'Retired Pi worker unexpectedly built'}
+      - name: Pack independent CLI without executing it on pristine packaging host
+        run: npm run pack:cli
       - run: ./scripts/qa-external-win-pristine-profile.ps1 -Stage after-compile
         shell: pwsh
       - name: Generate external-only package configuration retaining NSIS policy
@@ -109,7 +179,7 @@ jobs:
           Copy-Item 'qa-cache/EXTERNAL_RESOURCES.json' $d
           Copy-Item 'qa-cache/cli-release/makur-vectrail-cli-2.0.0.tgz' $d
           Copy-Item 'qa-cache/cli-release/package-evidence.json' $d
-          @((git rev-parse HEAD).Trim(),(git rev-parse 'HEAD^^^{tree}').Trim()) | Set-Content (Join-Path $d 'EXACT_SOURCE.txt') -Encoding ascii
+          @((git rev-parse HEAD).Trim(),(git rev-parse 'HEAD^^^^{tree}').Trim()) | Set-Content (Join-Path $d 'EXACT_SOURCE.txt') -Encoding ascii
           $s=@();foreach($f in @(Get-ChildItem -LiteralPath $d -File | Sort-Object Name)){$sha=(Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant();$s += "$sha  $($f.Name)";Write-Host "Unqualified: $($f.Name) $($f.Length) $sha"}
           $s | Set-Content (Join-Path $d 'SHA256SUMS.txt') -Encoding ascii
           "setup_sha=$((Get-FileHash (Join-Path $d 'Vectrail-Setup-2.0.0.exe')).Hash.ToLowerInvariant())" >> $env:GITHUB_OUTPUT
@@ -140,7 +210,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          fetch-depth: 4
+          fetch-depth: 5
       - uses: actions/setup-node@v4
         with:
           node-version: 24.15.0
@@ -210,6 +280,10 @@ jobs:
         if: matrix.mode == 'Fresh'
         shell: pwsh
         run: |
+          $isolated=Join-Path $env:RUNNER_TEMP ('Vectrail-StagedCliConsumer-'+[Guid]::NewGuid().ToString('N'))
+          foreach($leaf in @('home','roaming','local','cache','cli-runtime')){New-Item -ItemType Directory -Path (Join-Path $isolated $leaf) -Force | Out-Null}
+          $env:HOME=Join-Path $isolated 'home';$env:USERPROFILE=$env:HOME;$env:APPDATA=Join-Path $isolated 'roaming';$env:LOCALAPPDATA=Join-Path $isolated 'local'
+          $env:VECTRAIL_CACHE_DIR=Join-Path $isolated 'cache';$env:VECTRAIL_CLI_RUNTIME_DIR=Join-Path $isolated 'cli-runtime'
           New-Item -ItemType Directory -Path 'qa-cache/cli-release' -Force | Out-Null
           Copy-Item 'qa-cache/external-stage/package-evidence.json' 'qa-cache/cli-release/package-evidence.json'
           $cli=(Resolve-Path 'qa-cache/external-stage/makur-vectrail-cli-2.0.0.tgz').Path
