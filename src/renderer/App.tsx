@@ -1,6 +1,7 @@
+import { selectPlaybackProject, clampPreviewTime, canLiftPlaybackStrip } from './engine/previewPlayback';
 import type {ComposerTurnAttachments} from '../shared/composerAttachments';
 import { durableLocalStorage as localStorage,getUiPreferenceError } from './uiPreferences';
-import { providerModelOptionId, decodeProviderModelOptionId } from '../shared/providerProfiles';
+import { providerModelOptionId } from '../shared/providerProfiles';
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Clip,
@@ -67,10 +68,12 @@ import { AgentStudioPanel } from './components/AgentStudioPanel';
 import { WorkMemoryHostPanel } from './components/WorkMemoryHostPanel';
 import { DirectorSpecialistActivity, SpecialistCollaboration, useSpecialistCollaboration } from './components/SpecialistCollaboration';
 import {cursorMatchesProject,editorToolLabel} from '../shared/editorToolPresence';
+import {DraftCursorQueue,reviewedDraftDrainScope,type DraftCursorContext,type ReviewedDraftDrain} from './engine/draftCursorQueue';
+import {useDraftCursorPresentation} from './engine/useDraftCursorPresentation';
 import { LinkedAgentDock } from './components/LinkedAgentDock';
 import { agentSelectionReady } from './components/AgentConnectionPicker';
-import { AgentSetupWizard } from './components/AgentSetupWizard';
-import { AGENT_SETUP_REVIEW_KEY } from '../shared/agentOnboarding';
+import { AgentSetupWizard,ExternalSetupModal } from './components/AgentSetupWizard';
+import {externalSetupPresentation,type ExternalSetupCompletion} from '../shared/externalAgentOnboarding';
 import { WorkspaceHome } from './components/WorkspaceHome';
 import { HomeWorkbench, useHomeWorkbench } from './components/HomeWorkbench';
 import { ProjectWorkspaceDialog, type ProjectWorkspaceDialogState } from './components/ProjectWorkspaceDialog';
@@ -271,20 +274,22 @@ export const App: React.FC = () => {
   const [agentProviderStatuses, setAgentProviderStatuses] = useState<Partial<Record<AgentProviderId, AgentProviderStatus>>>({});
   const [discoveringProvider, setDiscoveringProvider] = useState<AgentProviderId | null>(null);
   const [agentConnectorEnabled, setAgentConnectorEnabled] = useState(false);
-  const [showAgentSetup,setShowAgentSetup]=useState(false);
+  const [showAgentSetup,setShowAgentSetup]=useState(true);
   const [revisitAgentSetup,setRevisitAgentSetup]=useState(false);
-  useEffect(()=>{
-    let live=true;
-    // Existing installation/account/selection or prior choice must not be
-    // interrupted by a first-run welcome. Only read harmless local status.
-    try { if(localStorage.getItem(AGENT_SETUP_REVIEW_KEY)||localStorage.getItem('vectrail.agentProvider.v1')||localStorage.getItem('vectrail.workbench.session.v1'))return; } catch {return;}
-    void Promise.all([window.vectrail.listProviders(),window.vectrail.agentGetConnectorState(),window.vectrail.getFullPiRuntimeStatus()]).then(([directory,connector,runtime])=>{
-      if(live&&!connector.enabled&&!directory.profiles.some(p=>p.credentialStatus!=='missing')&&runtime.selected==='minimal'&&!runtime.candidateAvailable&&!runtime.activeVersion&&!runtime.previousVersion&&!runtime.busy)setShowAgentSetup(true);
-    }).catch(()=>{/* Unknown existing state: do not assume fresh. */});
-    return()=>{live=false;};
-  },[]);
+  const [setupBrowseDismissed,setSetupBrowseDismissed]=useState(false);
+  const setupPresentation=externalSetupPresentation(showAgentSetup,workspaceMode,revisitAgentSetup,setupBrowseDismissed);
+  const [activeExternalSelection,setActiveExternalSelection]=useState<ExternalSetupCompletion>();
+  const activateExternalHome=async(result:ExternalSetupCompletion)=>{await homeWorkbench.activateExternalHome(providerModelOptionId(result.provider,result.model));setActiveExternalSelection(result);setAgentSessions(await window.vectrail.agentListSessions(true));};
+  const homeExternalStatus:AgentProviderStatus|undefined=activeExternalSelection?(()=>{
+    const status=agentProviderStatuses[activeExternalSelection.provider as AgentProviderId];
+    if(!status)return;
+    const model=status.models.find(m=>m.id===activeExternalSelection.model);if(!model)return;
+    return {...status,models:[{...model,id:providerModelOptionId(activeExternalSelection.provider,activeExternalSelection.model),providerRevision:activeExternalSelection.bindingGeneration}],currentModel:providerModelOptionId(activeExternalSelection.provider,activeExternalSelection.model)};
+  })():undefined;
+  // Every process launch verifies the external runtime again. Old preference
+  // flags and built-in credentials are retained as data, not setup authority.
   const finishAgentSetup=(completed:boolean)=>{
-    try{localStorage.setItem(AGENT_SETUP_REVIEW_KEY,completed?'completed':'dismissed');}catch{/* Preference failure must not affect engine. */}
+    if(!completed)return;
     setShowAgentSetup(false);setRevisitAgentSetup(false);
   };
 
@@ -295,7 +300,15 @@ export const App: React.FC = () => {
   const [agentEffort, setAgentEffort] = useState('');
   const [agentReviewBeforeCommit, setAgentReviewBeforeCommit] = useState(false);
   const [agentDraftProject, setAgentDraftProject] = useState<Project | null>(null);
-  const [draftCursor,setDraftCursor]=useState<import('../shared/types').AgentCursorState>();
+  const draftCursorQueueRef=useRef<DraftCursorQueue|null>(null);
+  if(!draftCursorQueueRef.current)draftCursorQueueRef.current=new DraftCursorQueue();
+  const draftCursorQueue=draftCursorQueueRef.current;
+  const [,wakeDraftCursor]=useState(0);
+  const cursorRevisionRef=useRef(0);
+  const cursorDraftRef=useRef<Project|null>(null);
+  const cursorSessionsRef=useRef(new Map<string,AgentSession>());
+  const cursorInputEnabledRef=useRef(false);
+  const cursorDrainRef=useRef<ReviewedDraftDrain|null>(null);
   const [agentSidebarCollapsed, setAgentSidebarCollapsed] = useState(false);
   useEffect(()=>{if(agentSidebarCollapsed||workspaceMode!=='agent')specialist.clearMarks();},[agentSidebarCollapsed,workspaceMode,specialistOpen]);
   const [agentChatWidth, setAgentChatWidth] = useState<number | null>(() => {
@@ -340,6 +353,8 @@ export const App: React.FC = () => {
   if (!mixerRef.current) mixerRef.current = new AudioMixer();
   const snapRef = useRef<EditorSnapshot | null>(null);
   snapRef.current = snap;
+  const previewProjectRef = useRef<Project | null>(null);
+  previewProjectRef.current = selectPlaybackProject(specialist.preview, agentDraftProject, magicPreviewProj, snap?.project);
   const livePlayheadRef = useRef<number>(0);
   const liveMeterRef = useRef<{ left: number; right: number }>({ left: 0, right: 0 });
   const externalSeekEpochRef = useRef<number>(0);
@@ -404,6 +419,7 @@ export const App: React.FC = () => {
     void window.vectrail.getDjiState().then(setDjiState);
     void window.vectrail.listPlugins().then(setPlugins);
     void window.vectrail.agentListSessions(true).then((list) => {
+      for(const session of list){const prior=cursorSessionsRef.current.get(session.id);if(!prior||prior.updatedAt<session.updatedAt)cursorSessionsRef.current.set(session.id,session);}
       setAgentSessions(list);
       if (list[0]?.id) setActiveAgentSessionId(list[0].id);
     });
@@ -423,12 +439,31 @@ export const App: React.FC = () => {
         livePlayheadRef.current = next.playhead;
         externalSeekEpochRef.current += 1;
       }
+      cursorRevisionRef.current++;
       setSnap(next);
     });
     const unsubAgent = window.vectrail.onAgentEvent((ev) => {
       if (ev.type === 'provider_status' && ev.providerStatus) {
         setAgentProviderStatuses((prev) => ({ ...prev, [ev.providerStatus!.provider]: ev.providerStatus }));
       } else if (ev.type === 'session_updated' && ev.session) {
+        const old=cursorSessionsRef.current.get(ev.session.id);
+        if(!old||ev.session.updatedAt>=old.updatedAt){
+          cursorSessionsRef.current.set(ev.session.id,ev.session);
+          const draining=cursorDrainRef.current;
+          if(draining&&(ev.session.status==='running'&&ev.session.activeRunId!==draining.operationId||ev.session.status==='error')){
+            draftCursorQueue.invalidate(draining.sessionId,draining.operationId);cursorDrainRef.current=null;
+          }
+          if(old?.activeRunId&&(ev.session.status==='idle'||ev.session.status==='error'||old.activeRunId!==ev.session.activeRunId)){
+            // Host finalizeTurnEdits emits its final real draft before this
+            // normal terminal receipt. Cancels, errors, partial or committed
+            // drafts cannot drain, even if an older draft exists.
+            const exactSuccessfulDraft=reviewedDraftDrainScope(old,ev.session,cursorDraftRef.current,snapRef.current?.project,Date.now());
+            if(exactSuccessfulDraft){
+              cursorDrainRef.current=exactSuccessfulDraft;
+            }else{draftCursorQueue.invalidate(old.id,old.activeRunId);cursorDrainRef.current=null;}
+            wakeDraftCursor(n=>n+1);
+          }
+        }
         setAgentSessions((prev) => {
           const idx = prev.findIndex((s) => s.id === ev.session!.id);
           if (idx >= 0) {
@@ -440,10 +475,21 @@ export const App: React.FC = () => {
         });
         setActiveAgentSessionId((cur) => cur ?? ev.session!.id);
       } else if(ev.type==='cursor_presence'){
-        setDraftCursor(old=>ev.cursor??(old?.sessionId===ev.cursorSessionId&&old?.operationId===ev.cursorOperationId?undefined:old));
+        const c=ev.cursor;
+        if(!c){
+          const recent=cursorDrainRef.current;
+          if(ev.cursorSessionId&&ev.cursorOperationId&&!(recent&&Date.now()<recent.until&&recent.sessionId===ev.cursorSessionId&&recent.operationId===ev.cursorOperationId)){draftCursorQueue.clear(ev.cursorSessionId,ev.cursorOperationId);wakeDraftCursor(n=>n+1);}
+        }else if(cursorInputEnabledRef.current&&c.sessionId===ev.cursorSessionId&&c.operationId===ev.cursorOperationId&&c.sessionId&&c.operationId&&c.workspaceId){
+          const session=cursorSessionsRef.current.get(c.sessionId);
+          if(session?.status==='running'&&session.activeRunId===c.operationId&&draftCursorQueue.enqueue(c,{sessionId:c.sessionId,operationId:c.operationId,workspaceId:c.workspaceId,projectKey:session.projectKey},cursorDraftRef.current??snapRef.current?.project,cursorRevisionRef.current,Date.now()))wakeDraftCursor(n=>n+1);
+        }
       } else if (ev.type === 'draft_preview') {
+        cursorRevisionRef.current++;
+        const recent=cursorDrainRef.current;
+        if(recent&&ev.draftProject!==recent.project){draftCursorQueue.invalidate(recent.sessionId,recent.operationId);cursorDrainRef.current=null;}
+        cursorDraftRef.current=ev.draftProject??null;
         setAgentDraftProject(ev.draftProject ?? null);
-        if(!ev.draftProject)setDraftCursor(undefined);
+        if(!ev.draftProject){draftCursorQueue.clear();wakeDraftCursor(n=>n+1);}
       }
     });
     const unsubDji = window.vectrail.onDjiState(setDjiState);
@@ -542,6 +588,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (!snap) return;
     void window.vectrail.agentListSessions(true).then((list) => {
+      for(const session of list){const prior=cursorSessionsRef.current.get(session.id);if(!prior||prior.updatedAt<session.updatedAt)cursorSessionsRef.current.set(session.id,session);}
       setAgentSessions(list);
       setActiveAgentSessionId((cur) => (cur && list.some((s) => s.id === cur) ? cur : list[0]?.id ?? null));
     });
@@ -735,7 +782,8 @@ export const App: React.FC = () => {
       }
       const dt = (now - last) / 1000;
       last = now;
-      const dur = Math.max(0.1, projectDuration(latestSnap.project));
+      const preview = previewProjectRef.current ?? latestSnap.project;
+      const dur = Math.max(0, projectDuration(preview));
       curTime += dt * shuttleRate;
       if (curTime <= 0 && shuttleRate < 0) {
         curTime = 0;
@@ -745,9 +793,11 @@ export const App: React.FC = () => {
         return;
       }
       if (curTime >= dur) {
-        if (loop) {
-          curTime = latestSnap.project.playRange?.in ?? 0;
+        if (loop && dur > 0) {
+          const start = clampPreviewTime(preview.playRange?.in ?? 0, dur);
+          curTime = start < dur ? start : 0;
         } else {
+          curTime = dur;
           livePlayheadRef.current = dur;
           void window.vectrail.setPlaying(false);
           void window.vectrail.setPlayhead(dur);
@@ -756,7 +806,7 @@ export const App: React.FC = () => {
       }
       livePlayheadRef.current = curTime;
       const m =
-        mixerRef.current?.sync(latestSnap.project, curTime, true, latestSnap.waveforms) ?? {
+        mixerRef.current?.sync(preview, curTime, true, latestSnap.waveforms) ?? {
           left: 0,
           right: 0,
         };
@@ -1117,18 +1167,22 @@ export const App: React.FC = () => {
   },[homeWorkbench.result?.workspaceId,homeWorkbench.task?.workspace.workspaceId,homeWorkbench.result?.state]);
 
 
-  // Preserve a resumed session's actual provider/model rather than silently using the newest account.
-  useEffect(() => {
-    if (!activeAgentSession) return;
-    setAgentProvider(activeAgentSession.provider);
-    const binding = activeAgentSession.nativeBinding;
-    setAgentModel(binding ? providerModelOptionId(binding.providerId, binding.model) : activeAgentSession.model || '');
-    setAgentEffort(activeAgentSession.effort || '');
-    if (activeAgentSession.provider === 'cloud') {
-      setDiscoveringProvider('cloud');
-      void window.vectrail.agentDiscoverProvider('cloud', true).then(st => setAgentProviderStatuses(prev => ({...prev, cloud:st}))).catch(() => undefined).finally(() => setDiscoveringProvider(cur=>cur==='cloud'?null:cur));
-    }
-  }, [activeAgentSession?.id]);
+  // Viewing an archive must not change the verified live Agent/model or
+  // accidentally send its old history. A different binding requires an
+  // explicit new conversation via the verified selection.
+  useEffect(()=>{
+    if(activeExternalSelection){setAgentProvider(activeExternalSelection.provider as AgentProviderId);setAgentModel(activeExternalSelection.model);setAgentEffort(activeAgentSession?.provider===activeExternalSelection.provider&&activeAgentSession?.model===activeExternalSelection.model?activeAgentSession.effort||'':'');}
+  },[activeAgentSession?.id,activeExternalSelection?.candidateId,activeExternalSelection?.bindingGeneration]);
+  // Actual cursor receipts are presented on the bounded renderer clock.
+  const presenceVisible=magicAnimated&&workspaceMode==='agent'&&!agentSidebarCollapsed&&!timelineCollapsed&&setupPresentation==='hidden';
+  const cursorProject=previewProjectRef.current??snap?.project;
+  cursorInputEnabledRef.current=presenceVisible&&magicAnimated&&!specialist.preview&&!magicPreviewProj;
+  const recentCursorDrain=cursorDrainRef.current;
+  const drainCurrent=recentCursorDrain&&Date.now()<recentCursorDrain.until&&activeAgentSession?.status==='idle'&&activeAgentSession.id===recentCursorDrain.sessionId&&activeAgentSession.projectKey===recentCursorDrain.projectKey&&activeAgentSession.draft.status==='previewing'&&activeAgentSession.draft.partial===false&&activeAgentSession.draft.runId===recentCursorDrain.operationId&&cursorProject===recentCursorDrain.project&&agentDraftProject===recentCursorDrain.project;
+  const cursorOperation=activeAgentSession?.status==='running'?activeAgentSession.activeRunId:drainCurrent?recentCursorDrain.operationId:undefined;
+  const cursorContext:DraftCursorContext|undefined=cursorInputEnabledRef.current&&cursorProject?.workspace?.id&&snap?.project.workspace?.id===cursorProject.workspace.id&&activeAgentSession&&cursorOperation
+    ?{enabled:true,project:cursorProject,revision:cursorRevisionRef.current,workspaceId:cursorProject.workspace.id,projectKey:activeAgentSession.projectKey,sessionId:activeAgentSession.id,operationId:cursorOperation,...(drainCurrent?{drainingUntil:recentCursorDrain.until}:{})}:undefined;
+  const presentedDraft=useDraftCursorPresentation(draftCursorQueue,cursorContext);
 
   if (!snap) {
     return (
@@ -1142,9 +1196,9 @@ export const App: React.FC = () => {
   }
 
   const selectedClip = snap.project.clips.find((c) => c.id === selectedIds[0]);
-  const displayProject = specialist.preview ?? agentDraftProject ?? magicPreviewProj ?? snap.project;
-  const presenceVisible=workspaceMode==='agent'&&!agentSidebarCollapsed&&!timelineCollapsed;
-  const validDraftCursor=presenceVisible&&draftCursor&&activeAgentSession&&draftCursor.sessionId===activeAgentSession.id&&draftCursor.operationId===activeAgentSession.activeRunId&&cursorMatchesProject(draftCursor,displayProject)?draftCursor:undefined;
+  const displayProject = previewProjectRef.current ?? snap.project;
+  const allowPlaybackStrip = canLiftPlaybackStrip(magicAnimated, !!magicThinking, magicShow ? magicShow.kind ?? "magic" : null, !!(modal || commandPaletteOpen || projectDialog || setupPresentation!=='hidden'));
+  const validDraftCursor=presentedDraft.presentations[0]?.cursor;
   const toolCursors=presenceVisible?Object.values(Object.fromEntries(specialist.marks.filter(m=>m.scope===(specialist.preview?'draft':'live')&&m.workspaceId===displayProject.workspace?.id&&m.change.kind!=='removed').map(m=>[m.role,{name:({subtitle:'字幕',audio:'音频',motion:'动效',material:'素材'} as const)[m.role],actorRole:m.role,activity:editorToolLabel(m.tool),toolName:m.tool,updatedAt:m.updatedAt??0,workspaceId:m.workspaceId,operationId:m.key,scope:m.scope,phase:'done' as const,targetKind:'clip' as const,clipID:m.change.clipId,trackID:m.change.trackId,time:m.change.start,clipDuration:m.change.end-m.change.start}]))).filter(c=>cursorMatchesProject(c,displayProject)):[];
   const visibleCursor=presenceVisible?(specialist.preview?undefined:validDraftCursor):undefined;
 
@@ -1164,6 +1218,21 @@ export const App: React.FC = () => {
 
   const refreshProjectIndex=()=>{void window.vectrail.getRecentProjects().then(setRecentProjects);void window.vectrail.getRecentProjectCards().then(setRecentCards);void window.vectrail.listProjectWorkspaces().then(setAllProjectCards);};
   const projectError=(e:unknown)=>showToast((e instanceof Error?e.message:String(e)).replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i,''),'error');
+  const seekViewer = (time: number) => {
+    const t=clampPreviewTime(time, projectDuration(displayProject));
+    setSourcePreview(null); setPinnedSource(null); setSkimTime(null);
+    livePlayheadRef.current=t; externalSeekEpochRef.current+=1;
+    void window.vectrail.setPlayhead(t).catch(projectError);
+  };
+  const toggleViewerPlay = async () => {
+    if (snap.playing) { await window.vectrail.setPlaying(false); return; }
+    const duration=projectDuration(displayProject);
+    if(duration<=0)return;
+    setSourcePreview(null);setPinnedSource(null);setSkimTime(null);
+    if(activePlayhead()>=duration)await window.vectrail.setPlayhead(0);
+    await window.vectrail.setPlaying(true);
+  };
+
   const openKnownProject=async(fp:string,mode:'agent'|'edit'='agent')=>{
     const next=await window.vectrail.openProjectWorkspace(fp);setSnap(next);refreshProjectIndex();changeWorkspaceMode(mode);return next;
   };
@@ -1201,7 +1270,7 @@ export const App: React.FC = () => {
     }
     setAgentSidebarCollapsed(false);setTimelineCollapsed(false);changeWorkspaceMode('agent');
   };
-  const resolveWorkbenchDraft=async(sid:string,decision:'commit'|'discard')=>{
+  const resolveWorkbenchDraft=async(sid:string,decision:'commit'|'commit-save'|'discard')=>{
     if(homeWorkbench.active?.phase==='review'&&homeWorkbench.task?.sessionId===sid){
       if(await homeWorkbench.review(decision)){
         setSnap(await window.vectrail.getSnapshot());setAgentDraftProject(null);refreshProjectIndex();
@@ -1209,8 +1278,8 @@ export const App: React.FC = () => {
       return;
     }
     if(homeWorkbench.busy){showToast(L('请先在工作台处理当前任务。','Resolve the current Workbench task first.'),'info');return;}
-    const res=decision==='commit'?await window.vectrail.agentCommitDraft(sid):await window.vectrail.agentDiscardDraft(sid);
-    setSnap(res.snapshot);setAgentDraftProject(null);showToast(res.message);
+    const res=decision==='commit-save'?await window.vectrail.agentCommitSaveDraft(sid):decision==='commit'?await window.vectrail.agentCommitDraft(sid):await window.vectrail.agentDiscardDraft(sid);
+    setSnap(res.snapshot);if(res.ok)setAgentDraftProject(null);showToast(res.message);
   };
   const editProjectName=(card:RecentProjectCard)=>{
     void window.vectrail.resolveProjectWorkspace(card.filePath).then(ref=>setProjectDialog({kind:'rename',card:{...card,title:ref.displayName,workspaceId:ref.workspaceId,revision:ref.revision}})).catch(projectError);
@@ -1244,7 +1313,7 @@ export const App: React.FC = () => {
   };
 
   const selectAgentProvider = (p: AgentProviderId) => {
-    if (p === 'local') return;
+    if (p === 'local' || p === 'cloud') {setRevisitAgentSetup(true);return;}
     setAgentProvider(p);
     let savedModel = '';
     let savedEffort = '';
@@ -1265,6 +1334,7 @@ export const App: React.FC = () => {
   };
 
   const handleAgentNewSession = async () => {
+    if(showAgentSetup){setRevisitAgentSetup(true);return;}
     if (!agentSelectionReady(agentProvider, agentProviderStatuses, agentModel, agentConnectorEnabled)) { showToast(L('请先选择可用模型。','Choose an available model first.'), 'info'); return; }
     try {
       const created = await window.vectrail.agentCreateSession(agentProvider, agentModel || undefined, agentEffort || undefined);
@@ -1273,22 +1343,12 @@ export const App: React.FC = () => {
   };
 
   const handleAgentSendTurn = async (promptText: string, attachments: AgentAttachment[],composerAttachments?:ComposerTurnAttachments):Promise<boolean> => {
-    if (agentProvider === 'local' || activeAgentSession?.provider === 'local') { showToast(L('旧本地会话仅供查看，请选择模型后新建会话。','Choose a model and start a new chat; retired Local history is read-only.'), 'info'); return false; }
+    if(showAgentSetup){setRevisitAgentSetup(true);return false;}
+    if (agentProvider === 'local' || agentProvider === 'cloud' || activeAgentSession?.provider === 'local' || activeAgentSession?.provider === 'cloud') { showToast(L('旧本地会话仅供查看，请选择模型后新建会话。','Choose a model and start a new chat; retired Local history is read-only.'), 'info'); return false; }
     try {
       let sid = activeAgentSession?.id;
-      const binding = activeAgentSession?.nativeBinding;
-      const explicit = decodeProviderModelOptionId(agentProvider === 'cloud' ? agentModel : undefined);
-      const differentNative = !!explicit && activeAgentSession?.provider === 'cloud' && (binding ? binding.providerId !== explicit.providerId || binding.model !== explicit.model : explicit.providerId !== 'legacy-default' || explicit.model !== activeAgentSession.model);
-      if (sid && activeAgentSession && activeAgentSession.provider !== agentProvider) {
-        showToast(L('不同 Agent 运行时需要你明确新建会话。原会话仍保留。','Different Agent runtimes require an explicit new conversation. The previous conversation is retained.'),'info');return false;
-      }
-      if (sid && activeAgentSession && differentNative) {
-        const option=agentProviderStatuses.cloud?.models.find(m=>m.id===agentModel);
-        if(!binding||!explicit||explicit.providerId!==binding.providerId||option?.providerRevision!==binding.revision){
-          showToast(L('更换 API 供应商或连接配置时，请明确新建会话；原历史不会自动发送。','Create a new conversation explicitly for a different API provider or connection; history will not be sent automatically.'),'info');return false;
-        }
-        const rebound=await window.vectrail.agentRebindNativeSession({sessionId:sid,modelSelection:agentModel,expectedBindingVersion:activeAgentSession.nativeBindingVersion??0,expectedUpdatedAt:activeAgentSession.updatedAt,expectedProviderRevision:option.providerRevision,expectedProjectKey:activeAgentSession.projectKey});
-        if(rebound.id!==sid)throw Error('Unexpected director conversation identity.');
+      if (sid && activeAgentSession && (activeAgentSession.provider !== agentProvider || activeAgentSession.model !== agentModel)) {
+        showToast(L('Agent 或模型已改变，请明确新建会话。原会话仍保留。','Agent or model changed; start a new conversation explicitly. The previous conversation is retained.'),'info');return false;
       }
       if (!sid) {
         const created = await window.vectrail.agentCreateSession(agentProvider, agentModel || undefined, agentEffort || undefined);
@@ -2089,9 +2149,9 @@ export const App: React.FC = () => {
       {workspaceMode === 'home' ? (
         <WorkspaceHome
           workbenchController={homeWorkbench}
-          workbench={welcomeProjects=><HomeWorkbench controller={homeWorkbench} status={agentProviderStatuses.cloud} cards={allProjectCards}
-            isDirty={snap.isDirty} onSettings={()=>{setSettingsInitialCategory('providers');setModal('settings');}}
-            onOpenProject={openWorkbenchProject} welcomeProjects={<>{showAgentSetup&&<AgentSetupWizard onDone={finishAgentSetup} onProvider={selectAgentProvider} onConnector={(next,statuses)=>{setPlugins(next);setAgentConnectorEnabled(true);setAgentProviderStatuses(statuses);}} onModelSettings={()=>{setSettingsInitialCategory('providers');setModal('settings');}}/>}{welcomeProjects}</>}
+          workbench={welcomeProjects=>setupPresentation==='home'?<><AgentSetupWizard onDone={finishAgentSetup} onProvider={selectAgentProvider} onModel={setAgentModel} onComplete={activateExternalHome} onConnector={(next,statuses)=>{setPlugins(next);setAgentConnectorEnabled(true);setAgentProviderStatuses(statuses);}}/>{welcomeProjects}</>:<HomeWorkbench controller={homeWorkbench} status={homeExternalStatus} cards={allProjectCards}
+            isDirty={snap.isDirty} onSettings={()=>setRevisitAgentSetup(true)}
+            onOpenProject={openWorkbenchProject} welcomeProjects={welcomeProjects}
             workMemoryPanel={<WorkMemoryHostPanel scope={{kind:'home',homeId:'supervisor'}} busy={homeWorkbench.busy||specialist.busy}
               onOpenHandoff={async(target)=>{await openWorkbenchProject(target.workspaceId);if(target.sessionId){const linked=await window.vectrail.agentGetSession(target.sessionId);const current=await window.vectrail.getSnapshot();if(!linked||linked.projectKey!==current.filePath)throw Error('Original project director unavailable.');setAgentSessions(prev=>[linked,...prev.filter(x=>x.id!==linked.id)]);setActiveAgentSessionId(linked.id);}}}/>}
           />}
@@ -2163,6 +2223,7 @@ export const App: React.FC = () => {
             setModal('marketplace');
           }}
           onOpenSettings={() => setModal('settings')}
+          onOpenAgentSetup={()=>setRevisitAgentSetup(true)}
           onApplyTemplatePrompt={(tplPrompt) => {
             changeWorkspaceMode('agent');
             void handleAgentSendTurn(tplPrompt, []);
@@ -2192,18 +2253,19 @@ export const App: React.FC = () => {
               onProjectSession={session=>{setAgentSessions(prev=>[session,...prev.filter(x=>x.id!==session.id)]);setActiveAgentSessionId(session.id);}}/>:undefined}
             specialistActivity={specialist.group?.origin==='director-consult'&&specialist.group.request.directorSessionId===activeAgentSession?.id&&specialist.group.updatedAt>=(activeAgentSession.items.filter(x=>x.kind==='user').at(-1)?.timestamp??0)?<DirectorSpecialistActivity record={specialist.group}/>:undefined}
             specialistOpen={specialistOpen}
-            onOpenSpecialists={()=>{setSpecialistOpen(true);void refreshAgentProvider('cloud');}}
+            onOpenSpecialists={()=>{if(!activeExternalSelection){setRevisitAgentSetup(true);return;}setSpecialistOpen(true);}}
             specialistPanel={<SpecialistCollaboration controller={specialist} project={snap.project} selectedIds={selectedIds} isDirty={snap.isDirty}
-              directorSession={activeAgentSession?.provider==='cloud'&&activeAgentSession.status==='idle'&&activeAgentSession.draft.status!=='previewing'&&activeAgentSession.projectKey===snap.filePath?activeAgentSession:null}
+              directorSession={activeAgentSession&&!activeAgentSession.readOnly&&activeAgentSession.provider===activeExternalSelection?.provider&&activeAgentSession.model===activeExternalSelection?.model&&activeAgentSession.status==='idle'&&activeAgentSession.draft.status!=='previewing'&&activeAgentSession.projectKey===snap.filePath?activeAgentSession:null}
               resolveDirector={async model=>{
+                const binding=activeExternalSelection;if(!binding||model!==providerModelOptionId(binding.provider,binding.model))throw Error(L('请选择当前已验证外置模型。','Select the current verified external model.'));
                 if(homeWorkbench.busy||specialist.busy||agentDraftProject||magicPreviewProj||agentSessions.some(s=>s.status==='running'||s.status==='waiting_approval'||s.draft.status==='previewing'))throw Error(L('请先结束当前导演任务或草稿。','Finish the current director task or draft first.'));
-                const compatible=(s:AgentSession)=>s.projectKey===snap.filePath&&s.provider==='cloud'&&s.status==='idle'&&!s.draft.partialRecovery&&s.draft.status!=='previewing'&&!!s.nativeBinding&&providerModelOptionId(s.nativeBinding.providerId,s.nativeBinding.model)===model;
-                const found=[...(activeAgentSession?[activeAgentSession]:[]),...agentSessions].find(compatible);
-                const selected=found??await window.vectrail.agentCreateSession('cloud',model);
+                const latest=await window.vectrail.agentListSessions(true);
+                const found=latest.find(s=>!s.readOnly&&s.projectKey===snap.filePath&&s.provider===binding.provider&&s.model===binding.model&&s.status==='idle'&&!s.draft.partialRecovery&&s.draft.status!=='previewing');
+                const selected=found??await window.vectrail.agentCreateSession(binding.provider as AgentProviderId,binding.model);
                 setActiveAgentSessionId(selected.id);return selected.id;
               }}
-              blocked={homeWorkbench.busy||!!agentDraftProject||!!magicPreviewProj||activeAgentSession?.status==='running'||activeAgentSession?.status==='waiting_approval'}
-              status={agentProviderStatuses.cloud} onRefresh={()=>void refreshAgentProvider('cloud')} onSettings={()=>{setSettingsInitialCategory('providers');setModal('settings');}}
+              blocked={!activeExternalSelection||homeWorkbench.busy||!!agentDraftProject||!!magicPreviewProj||activeAgentSession?.status==='running'||activeAgentSession?.status==='waiting_approval'}
+              status={homeExternalStatus} onRefresh={()=>{if(activeExternalSelection)void refreshAgentProvider(activeExternalSelection.provider as AgentProviderId);}} onSettings={()=>setRevisitAgentSetup(true)}
               onShowTimeline={()=>setTimelineCollapsed(false)} onClose={()=>setSpecialistOpen(false)}/>}
             project={displayProject}
             assets={displayProject.assets}
@@ -2231,7 +2293,7 @@ export const App: React.FC = () => {
             onToggleReviewBeforeCommit={setAgentReviewBeforeCommit}
             onRefreshProvider={refreshAgentProvider}
             onSelectSession={(sid) => setActiveAgentSessionId(sid)}
-            onCompactHistory={()=>{const session=activeAgentSession,binding=session?.nativeBinding;if(!session||!binding||homeWorkbench.busy||specialist.busy||snap.isDirty||!snap.filePath){showToast(L('请先保存项目并结束当前任务。','Save the project and finish current work first.'),'info');return;}void window.vectrail.agentCompactHistory({sessionId:session.id,expectedBindingVersion:session.nativeBindingVersion??0,expectedUpdatedAt:session.updatedAt,expectedProviderRevision:binding.revision,expectedProjectKey:session.projectKey}).then(result=>{if(result)setAgentSessions(prev=>[result,...prev.filter(x=>x.id!==result.id)]);}).catch(projectError);}}
+
             onNewSession={() => {if(homeWorkbench.busy){showToast(L('请先处理工作台当前任务。','Resolve the current Workbench task first.'),'info');return;}void handleAgentNewSession();}}
             onDeleteSession={(sid) => {
               if(homeWorkbench.busy){showToast(L('请先处理工作台当前任务。','Resolve the current Workbench task first.'),'info');return;}
@@ -2244,15 +2306,16 @@ export const App: React.FC = () => {
             }}
             attachmentScopeIdentity={snap.filePath??'unsaved'}
             onSendTurn={async(p, atts, files) => {if(specialist.busy){showToast(L('请先处理专项协作。','Resolve specialist team first.'),'info');return false;}if(homeWorkbench.busy){showToast(L('请先处理工作台当前任务。','Resolve the current Workbench task first.'),'info');return false;}return handleAgentSendTurn(p, atts,files);}}
-            onCancelRun={() => {if(homeWorkbench.active)void homeWorkbench.stop();else void window.vectrail.agentCancelRun(activeAgentSession?.id);}}
+            onCancelRun={() => {if(activeAgentSession?.activeRunId){draftCursorQueue.invalidate(activeAgentSession.id,activeAgentSession.activeRunId);cursorDrainRef.current=null;wakeDraftCursor(n=>n+1);}if(homeWorkbench.active)void homeWorkbench.stop();else void window.vectrail.agentCancelRun(activeAgentSession?.id);}}
             onResolveApproval={(sid, reqId, dec: AgentApprovalDecision) =>
               void window.vectrail.agentResolveApproval(sid, reqId, dec)
             }
             onRestorePartial={sid=>{if(homeWorkbench.busy){showToast(L('请先处理工作台任务。','Resolve the Workbench task first.'),'info');return;}void window.vectrail.agentRestorePartial(sid).then(r=>showToast(r.message)).catch(projectError);}}
             onCommitDraft={(sid)=>void resolveWorkbenchDraft(sid,'commit').catch(projectError)}
+            onCommitSaveDraft={snap?.filePath&&!snap.isDirty?(sid)=>void resolveWorkbenchDraft(sid,'commit-save').catch(projectError):undefined}
             onDiscardDraft={(sid)=>void resolveWorkbenchDraft(sid,'discard').catch(projectError)}
             onUndoLast={() => void window.vectrail.undo()}
-            onOpenSettings={() => setModal('settings')}
+            onOpenSettings={()=>setRevisitAgentSetup(true)}
             onImportMedia={() => void window.vectrail.importFilesDialog()}
             onSelectResultRef={handleAgentResultRef}
             onToggleCollapse={toggleAgentWatchMode}
@@ -2454,14 +2517,15 @@ export const App: React.FC = () => {
                   onChangePinnedSource={setPinnedSource}
                   onInsertSourceRange={(asset, inT, outT) => handleAddAsset(asset, inT, outT)}
                   onMutate={mutate}
-                  onTogglePlay={() => void window.vectrail.setPlaying(!snap.playing)}
-                  onSeek={(t) => void window.vectrail.setPlayhead(t)}
+                  playbackAboveMagicLock={allowPlaybackStrip}
+                  onTogglePlay={() => void toggleViewerPlay().catch(projectError)}
+                  onSeek={seekViewer}
                   onStep={(frames) =>
-                    void window.vectrail.setPlayhead(Math.max(0, activePlayhead() + frames / snap.project.fps))
+                    seekViewer(activePlayhead() + frames / displayProject.fps)
                   }
                   onJumpEdit={(forward) => {
-                    const target = nearestEditPoint(snap.project, activePlayhead(), forward);
-                    if (target !== undefined) void window.vectrail.setPlayhead(target);
+                    const target = nearestEditPoint(displayProject, activePlayhead(), forward);
+                    if (target !== undefined) seekViewer(target);
                   }}
                   onToggleLoop={() => setLoop((l) => !l)}
                   onImport={() => void window.vectrail.importFilesDialog()}
@@ -2566,7 +2630,7 @@ export const App: React.FC = () => {
                   copiedGrade={copiedGrade}
                   thumbs={snap.thumbs}
                   waveforms={snap.waveforms}
-                  agentCursor={specialist.busy?undefined:visibleCursor??(!agentDraftProject&&!specialist.preview?snap.agentCursor:undefined)}
+                  agentCursor={magicAnimated&&!specialist.busy?visibleCursor??(!agentDraftProject&&!specialist.preview?snap.agentCursor:undefined):undefined}
                   readOnly={specialist.busy}
                   onSetTool={setTool}
                   onToggleSnap={() => setSnapping((s) => !s)}
@@ -2690,14 +2754,15 @@ export const App: React.FC = () => {
           onChangePinnedSource={setPinnedSource}
           onInsertSourceRange={(asset, inT, outT) => handleAddAsset(asset, inT, outT)}
           onMutate={mutate}
-          onTogglePlay={() => void window.vectrail.setPlaying(!snap.playing)}
-          onSeek={(t) => void window.vectrail.setPlayhead(t)}
+          playbackAboveMagicLock={allowPlaybackStrip}
+          onTogglePlay={() => void toggleViewerPlay().catch(projectError)}
+          onSeek={seekViewer}
           onStep={(frames) =>
-            void window.vectrail.setPlayhead(Math.max(0, activePlayhead() + frames / snap.project.fps))
+            seekViewer(activePlayhead() + frames / displayProject.fps)
           }
           onJumpEdit={(forward) => {
-            const target = nearestEditPoint(snap.project, activePlayhead(), forward);
-            if (target !== undefined) void window.vectrail.setPlayhead(target);
+            const target = nearestEditPoint(displayProject, activePlayhead(), forward);
+            if (target !== undefined) seekViewer(target);
           }}
           onToggleLoop={() => setLoop((l) => !l)}
           onImport={() => void window.vectrail.importFilesDialog()}
@@ -2840,7 +2905,7 @@ export const App: React.FC = () => {
         copiedGrade={copiedGrade}
         thumbs={snap.thumbs}
         waveforms={snap.waveforms}
-        agentCursor={specialist.busy?undefined:visibleCursor??(!agentDraftProject&&!specialist.preview?snap.agentCursor:undefined)}
+        agentCursor={magicAnimated&&!specialist.busy?visibleCursor??(!agentDraftProject&&!specialist.preview?snap.agentCursor:undefined):undefined}
         readOnly={specialist.busy}
         onSetTool={setTool}
         onToggleSnap={() => setSnapping((s) => !s)}
@@ -3020,10 +3085,9 @@ export const App: React.FC = () => {
             setModal('marketplace');
           }}
           onUseAgentModel={(provider, model, effort) => {
-            if (provider === 'local') return;
+            if (provider === 'local' || provider === 'cloud') {setRevisitAgentSetup(true);return;}
             setAgentProvider(provider);
             setAgentModel(model || '');
-            if(provider === 'cloud') refreshAgentProvider('cloud');
             setAgentEffort(effort || '');
             try {
               localStorage.setItem('vectrail.agentProvider.v1', provider);
@@ -3043,9 +3107,7 @@ export const App: React.FC = () => {
           onClose={() => { setSettingsInitialCategory('general'); setModal(null); refreshAgentProvider('cloud'); }}
         />
       )}
-      {revisitAgentSetup&&<div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/55" role="dialog" aria-modal="true" aria-label={L('Agent 工作方式设置','Agent setup')}>
-        <div className="w-[520px] max-h-[90vh] overflow-auto"><AgentSetupWizard onDone={finishAgentSetup} onProvider={selectAgentProvider} onConnector={(next,statuses)=>{setPlugins(next);setAgentConnectorEnabled(true);setAgentProviderStatuses(statuses);}} onModelSettings={()=>{setRevisitAgentSetup(false);setSettingsInitialCategory('providers');setModal('settings');}}/></div>
-      </div>}
+      {setupPresentation==='dialog'&&<ExternalSetupModal onClose={()=>{setRevisitAgentSetup(false);setSetupBrowseDismissed(true);}} onDone={finishAgentSetup} onProvider={selectAgentProvider} onModel={setAgentModel} onComplete={activateExternalHome} onConnector={(next,statuses)=>{setPlugins(next);setAgentConnectorEnabled(true);setAgentProviderStatuses(statuses);}}/>}
       {projectDialog&&<ProjectWorkspaceDialog key={projectDialog.kind+(projectDialog.kind==='create'?'':projectDialog.card.filePath)} state={projectDialog} onClose={()=>setProjectDialog(null)}
         onCreate={async(request)=>{const next=await window.vectrail.createProjectWorkspace(request);setSnap(next);refreshProjectIndex();if(projectDialog.kind==='create'){changeWorkspaceMode(projectDialog.mode);if(projectDialog.prompt)setAgentSuggestion(projectDialog.prompt);}}}
         onRename={async(request)=>{await window.vectrail.renameProjectWorkspace(request);refreshProjectIndex();}}/>}
@@ -3060,12 +3122,15 @@ export const App: React.FC = () => {
         zoomPx={zoomPx}
         thinking={magicThinking}
         show={magicShow}
-        agentCursor={workspaceMode==='agent'?(visibleCursor??(presenceVisible&&!agentDraftProject&&!specialist.preview?snap.agentCursor:undefined)):workspaceMode==='edit'?snap.agentCursor:undefined}
+        agentCursor={workspaceMode==='agent'?(presenceVisible&&!agentDraftProject&&!specialist.preview&&!presentedDraft.presentations.length?snap.agentCursor:undefined):workspaceMode==='edit'?snap.agentCursor:undefined}
         toolCursors={toolCursors}
+        draftPresence={presentedDraft.presentations}
+        skippedDraftPresence={presentedDraft.skipped}
         animationsEnabled={magicAnimated}
         rightInset={magicOpen ? layout.magicW : 0}
         onStopMagic={handleStopMagic}
-        onTogglePlay={() => void window.vectrail.setPlaying(!snap.playing)}
+        allowPlaybackStrip={allowPlaybackStrip}
+        onTogglePlay={() => void toggleViewerPlay().catch(projectError)}
         onShowProjectUpdate={setMagicPreviewProj}
         onShowComplete={handleMagicShowComplete}
       />

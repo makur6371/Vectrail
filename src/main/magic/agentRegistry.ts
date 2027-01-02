@@ -58,7 +58,7 @@ export function resolveWindowsShim(bin: string): { bin: string; prefixArgs: stri
   } catch {
     // fall through to shell fallback
   }
-  return { bin, prefixArgs: [], shell: true };
+  throw new Error('Unsupported Windows CLI launcher; use the verified executable.');
 }
 
 /** Default subprocess runner. Never rejects: spawn/exit errors are folded into the result
@@ -76,7 +76,7 @@ export const defaultProbeRunner: ProbeRunner = (bin, args, timeoutMs) =>
       const child = execFile(
         target.bin,
         [...target.prefixArgs, ...args],
-        { cwd: os.tmpdir(), windowsHide: true, timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024, shell: target.shell },
+        { cwd: os.tmpdir(), windowsHide: true, timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024, shell: false },
         (err, stdout, stderr) => {
           const code =
             err && typeof (err as NodeJS.ErrnoException).code === 'number'

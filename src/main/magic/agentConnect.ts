@@ -62,7 +62,7 @@ export function getMcpStdioTarget(): McpStdioTargetInfo {
 export function resolveWinCliCommand(
   cli: string,
   args: string[],
-  backend: 'codex' | 'claude'
+  backend: 'codex' | 'claude' | 'pi'
 ): { bin: string; args: string[]; shell: boolean } {
   if (process.platform !== 'win32' || !/\.(cmd|bat)$/i.test(cli)) {
     return { bin: cli, args, shell: false };
@@ -90,13 +90,13 @@ export function resolveWinCliCommand(
     if (nodeBin && fs.existsSync(codexJs)) {
       return { bin: nodeBin, args: [codexJs, ...args], shell: false };
     }
-  } else {
+  } else if (backend === 'claude') {
     const claudeExe = path.join(shimDir, 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe');
     if (fs.existsSync(claudeExe)) {
       return { bin: claudeExe, args, shell: false };
     }
   }
-  return { bin: cli, args, shell: true };
+  throw new Error('Unsupported Windows CLI launcher; use the verified executable.');
 }
 
 export function extractCliError(stderr: string, stdout: string, worker: string, code: number | null): string {
@@ -598,7 +598,7 @@ export async function runMagicPrompt(
         const proc: ChildProcess = spawn(resolved.bin, resolved.args, {
           cwd: os.tmpdir(),
           windowsHide: true,
-          shell: resolved.shell,
+          shell: false,
           stdio: ['pipe', 'pipe', 'pipe'],
         });
         proc.stdin?.write(fullPromptWithMentions);

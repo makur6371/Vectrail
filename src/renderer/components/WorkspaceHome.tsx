@@ -27,7 +27,6 @@ import type {
   RecentProjectCard,
 } from '../../shared/agentTypes';
 import { pluginStateLabel } from '../../shared/pluginLifecycle';
-import { FullPiRuntimeHomeCard } from './FullPiRuntimeSettings';
 import type { PluginSummary } from '../../shared/djiTypes';
 import { AgentConnectionPicker, agentSelectionReady } from './AgentConnectionPicker';
 import { formatTimecode, projectDuration } from '../../shared/project';
@@ -80,6 +79,7 @@ interface WorkspaceHomeProps {
   onOpenPluginAction?: (pluginId: string) => void;
   onOpenMarketplace: () => void;
   onOpenSettings: () => void;
+  onOpenAgentSetup?:()=>void;
   onRefreshProvider?: (p: AgentProviderId) => void;
   onApplyTemplatePrompt: (prompt: string) => void;
   onPreviewResource?: (preset: ResourcePreset) => void;
@@ -126,6 +126,7 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
   onOpenPluginAction,
   onOpenMarketplace,
   onOpenSettings,
+  onOpenAgentSetup,
   onRefreshProvider,
   onApplyTemplatePrompt,
   onPreviewResource,
@@ -548,7 +549,7 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
 
                       <AgentConnectionPicker home provider={provider} providerStatuses={providerStatuses} selectedModel={selectedModel} selectedEffort={selectedEffort}
                         connectorEnabled={connectorEnabled} onChangeProvider={onChangeProvider} onChangeModel={onChangeModel} onChangeEffort={onChangeEffort}
-                        onOpenSettings={onOpenSettings} onOpenPluginCenter={onOpenPluginCenter} onRefreshProvider={onRefreshProvider}/>
+                        onOpenSettings={onOpenAgentSetup??onOpenSettings} onOpenPluginCenter={onOpenPluginCenter} onRefreshProvider={onRefreshProvider}/>
                     </div>
                     <button type="button" onClick={handleLaunchTask}
                       disabled={!canStartTask} data-testid="btn-home-start-agent"
@@ -643,7 +644,6 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
                 </button>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                <FullPiRuntimeHomeCard onOpen={() => onOpenPluginAction?.('full-pi-runtime')} />
                 {plugins.map((pl) => (
                   <div
                     key={pl.id}

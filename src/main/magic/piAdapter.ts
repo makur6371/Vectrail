@@ -108,7 +108,7 @@ export class PiCliAdapter implements CliRuntimeAdapter {
       };
     }
 
-    const args: string[] = ['--mode', 'json', '-p', '--approve', '--session-dir', sessionDir];
+    const args: string[] = ['--mode', 'json', '-p', '--session-dir', sessionDir];
     if (wanted) {
       const slash = wanted.indexOf('/');
       if (slash > 0) {
@@ -125,11 +125,11 @@ export class PiCliAdapter implements CliRuntimeAdapter {
     req.callbacks.onStage?.('thinking', 'Pi is planning');
 
     return new Promise<AdapterTurnResult>((resolve) => {
-      const resolved = resolveWinCliCommand(cli, args, 'claude');
+      const resolved = resolveWinCliCommand(cli, args, 'pi');
       const proc: ChildProcess = spawn(resolved.bin, resolved.args, {
         cwd: workDir,
         windowsHide: true,
-        shell: resolved.shell,
+        shell: false,
         stdio: ['ignore', 'pipe', 'pipe'],
         env: { ...process.env } as NodeJS.ProcessEnv,
       });

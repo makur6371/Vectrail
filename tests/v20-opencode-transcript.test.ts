@@ -103,27 +103,18 @@ const emit=o=>process.stdout.write(JSON.stringify(o)+'\\n');
   const cb={...callbacks(),onToolEvent:vi.fn(),onStage:vi.fn()};
   return {cb,req:{prompt:'synthetic hello',mcpPort:47999,mcpDraftCapabilityFile:capability,signal,callbacks:cb}};
  };
- it('old CLI fragmented Chinese events plus completed tool, export verified exactly once, safe final summary',async()=>{
+ it('detects unsupported V1 without running its old tool/session flags or exposing legacy output',async()=>{
   const a=new OpencodeCliAdapter({mode:'isolated',projectRoot:path.join(root,'projects')});
-  const {cb,req}=request();const res=await a.runTurn(req);
-  expect(res.ok,JSON.stringify(res)).toBe(true);
-  expect(res.summary).toBe('哈喽！\n\n'+legitimate.text);
-  expect(cb.onAssistantDelta.mock.calls.map(c=>c[0]).join('')).toBe(res.summary);
-  expect(cb.onToolEvent).toHaveBeenCalledWith(expect.objectContaining({id:'call1',status:'done'}));
-  expect(cb.onToolEvent.mock.calls.flat().some(c=>JSON.stringify(c).includes('RAW_TOOL_DATA'))).toBe(false);
-  expect(fs.readFileSync(log,'utf8')).toContain('["export","ses_fixture"]');
- },20000);
- it('export failure and runtime failure never emit raw summary; cancellation during local verification sends no late text',async()=>{
-  const a=new OpencodeCliAdapter({mode:'isolated',projectRoot:path.join(root,'projects')});
-  for(const state of ['bad-export','error']){
-   fs.writeFileSync(mode,state);const {cb,req}=request(),res=await a.runTurn(req);
-   expect(res.ok).toBe(false);expect(cb.onAssistantDelta).not.toHaveBeenCalled();
-   expect(res.summary).not.toContain('内部上下文');
-   expect(res.summary).toContain(state==='error'?'Synthetic runtime error':'Could not verify');
-  }
-  fs.writeFileSync(mode,'cancel-export');const ac=new AbortController();const {cb,req}=request(ac.signal);const pending=a.runTurn(req);
-  await vi.waitFor(()=>expect(cb.onStage).toHaveBeenCalledWith('thinking','Checking OpenCode reply ownership (local session metadata)'));
-  ac.abort();expect((await pending).cancelled).toBe(true);expect(cb.onAssistantDelta).not.toHaveBeenCalled();
+  const status=await a.discoverStatus();
+  expect(status.installed).toBe(true);expect(status.version).toBe('1.18.30');
+  expect(status.configured).toBe(false);expect(status.turnSupported).toBe(false);
+  expect(status.discoveryError).toContain('OpenCode 2.7.0');
+  const {cb,req}=request();
+  const oldBinding={runtimeId:'opencode' as const,version:'1.18.30',providerModel:'fixture/model',executableIdentity:'a'.repeat(64),binaryPath:status.binaryPath!,configGeneration:1,candidateId:'fixture-v1-candidate',bindingId:'fixture-v1-binding',resolvedLaunchTarget:{binaryPath:status.binaryPath!,argsPrefix:[] as string[]}};
+  const res=await a.runTurn({...req,model:'fixture/model',externalScopeId:'legacy-session',externalBinding:oldBinding} as typeof req);
+  expect(res.ok).toBe(false);expect(cb.onAssistantDelta).not.toHaveBeenCalled();expect(cb.onToolEvent).not.toHaveBeenCalled();
+  const commands=fs.readFileSync(log,'utf8').trim().split(/\r?\n/).map(x=>JSON.parse(x));
+  expect(commands).toEqual([['--version']]); // No paid model, tools, export or fallback.
  },20000);
  it('does not rewrite old persisted assistant transcript without source metadata',()=>{
   const store=new ProjectStore();const old={id:'prior-oc',title:'old',provider:'opencode',projectKey:store.sessionProjectKey,createdAt:1,updatedAt:2,status:'idle',items:[{id:'old-msg',kind:'assistant',timestamp:1,text:'## Objective\nA legitimate or legacy unknown text',streaming:false}],draft:{status:'none',summary:'',changedClips:0,changedAssets:0}};

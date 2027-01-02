@@ -6,6 +6,8 @@ import {
   AgentApprovalItem,
   AgentModelOption,
   AgentProviderStatus,
+  AgentRuntimeId,
+  ExternalAgentBinding,
 } from '../../shared/agentTypes';
 import { getVectrailVersion } from '../version';
 import {
@@ -35,7 +37,26 @@ export interface AdapterTurnCallbacks {
   requestApproval: (approval: AgentApprovalItem) => Promise<AgentApprovalDecision>;
 }
 
+export interface ExternalTurnScope {
+  role: 'supervisor' | 'director' | 'specialist';
+  workspaceId?:string;
+  revision?:string;
+  logicalSessionId:string;
+  attempt:number;
+  allowedTools:readonly string[];
+  deadline:number;
+  issuedCapability?:string;
+}
+
 export interface AdapterTurnRequest {
+  /** Main-owned fields; never renderer authority. */
+  externalBinding?:ExternalAgentBinding;
+  externalScopeId?:string;
+  roleAllowedTools?:readonly string[];
+  resumeApproved?:boolean;
+  verifyScopedMcp?: (signal:AbortSignal)=>Promise<boolean>;
+  mcpTargetOverride?: ReturnType<typeof getMcpStdioTarget>;
+  scope?:ExternalTurnScope;
   prompt: string;
   externalSessionId?: string;
   model?: string;
@@ -63,8 +84,10 @@ export interface AdapterTurnResult {
 }
 
 export interface CliRuntimeAdapter {
-  readonly id: 'codex' | 'claude' | 'opencode' | 'pi';
+  readonly id: AgentRuntimeId;
   discoverStatus(): Promise<AgentProviderStatus>;
+  /** Host-only stable recipient identity derived from safe vendor metadata; never raw account/config. */
+  recipientEvidence?(): {fingerprint:string;resumeVerified:boolean}|undefined;
   runTurn(req: AdapterTurnRequest): Promise<AdapterTurnResult>;
 }
 
@@ -82,7 +105,7 @@ function runShortCli(
       {
         cwd: os.tmpdir(),
         windowsHide: true,
-        shell: resolved.shell,
+        shell: false,
         timeout: timeoutMs,
         maxBuffer: 2 * 1024 * 1024,
       },
@@ -98,32 +121,15 @@ function runShortCli(
   });
 }
 
-function buildCodexMcpConfigArgs(mcpPort?: number, capabilityFile?: string): string[] {
-  const target = getMcpStdioTarget();
-  const args: string[] = [
-    '-c',
-    `mcp_servers.vectrail.command=${JSON.stringify(target.stdioCommand)}`,
-    '-c',
-    `mcp_servers.vectrail.args=[${target.stdioArgs.map((s) => JSON.stringify(s)).join(', ')}]`,
-  ];
-  const envPairs: string[] = [];
-  if (mcpPort && mcpPort > 0) {
-    envPairs.push(`VECTRAIL_MCP_PORT = ${JSON.stringify(String(mcpPort))}`);
-  }
-  if (process.env.VECTRAIL_CACHE_DIR) {
-    envPairs.push(`VECTRAIL_CACHE_DIR = ${JSON.stringify(process.env.VECTRAIL_CACHE_DIR)}`);
-  }
-  envPairs.push(`VECTRAIL_MCP_CLIENT = "Codex"`);
-  if (capabilityFile) envPairs.push(`VECTRAIL_MCP_DRAFT_CAPABILITY_FILE = ${JSON.stringify(capabilityFile)}`);
-  if (target.stdioEnv) {
-    for (const [k, v] of Object.entries(target.stdioEnv)) {
-      envPairs.push(`${k} = ${JSON.stringify(v)}`);
-    }
-  }
-  if (envPairs.length > 0) {
-    args.push('-c', `mcp_servers.vectrail.env={ ${envPairs.join(', ')} }`);
-  }
-  return args;
+function buildCodexMcpConfigArgs(mcpPort?: number, capabilityFile?: string,target=getMcpStdioTarget()): string[] {
+  const envPairs:string[]=[];
+  if(mcpPort&&mcpPort>0)envPairs.push(`VECTRAIL_MCP_PORT = ${JSON.stringify(String(mcpPort))}`);
+  if(process.env.VECTRAIL_CACHE_DIR)envPairs.push(`VECTRAIL_CACHE_DIR = ${JSON.stringify(process.env.VECTRAIL_CACHE_DIR)}`);
+  envPairs.push('VECTRAIL_MCP_CLIENT = "Codex"');
+  if(capabilityFile)envPairs.push(`VECTRAIL_MCP_DRAFT_CAPABILITY_FILE = ${JSON.stringify(capabilityFile)}`);
+  for(const [k,v] of Object.entries(target.stdioEnv??{}))envPairs.push(`${k} = ${JSON.stringify(v)}`);
+  const entry=`{ command=${JSON.stringify(target.stdioCommand)}, args=[${target.stdioArgs.map(s=>JSON.stringify(s)).join(', ')}], env={ ${envPairs.join(', ')} } }`;
+  return ['-c',`mcp_servers={ vectrail=${entry} }`,'-c','features.shell_tool=false','-c','features.hooks=false','-c','features.plugins=false','-c','features.apps=false','-c','web_search="disabled"','-c','approval_policy="never"','-c','sandbox_mode="read-only"'];
 }
 
 interface JsonRpcLineMsg {
@@ -146,13 +152,15 @@ class CodexAppServerClient {
     cli: string,
     extraArgs: string[],
     private readonly onNotification: (method: string, params: Record<string, unknown>) => void,
-    private readonly onServerRequest: (id: string | number, method: string, params: Record<string, unknown>) => void
+    private readonly onServerRequest: (id: string | number, method: string, params: Record<string, unknown>) => void,
+    boundTarget?: ExternalAgentBinding['resolvedLaunchTarget']
   ) {
-    const resolved = resolveWinCliCommand(cli, [...extraArgs, 'app-server', '--listen', 'stdio://'], 'codex');
+    const cmdArgs=[...extraArgs,'app-server','--listen','stdio://'];
+    const resolved=boundTarget?{bin:boundTarget.binaryPath,args:[...boundTarget.argsPrefix,...cmdArgs],shell:false}:resolveWinCliCommand(cli,cmdArgs,'codex');
     this.proc = spawn(resolved.bin, resolved.args, {
       cwd: os.tmpdir(),
       windowsHide: true,
-      shell: resolved.shell,
+      shell: false,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     this.proc.stdout?.on('data', (chunk: Buffer) => this.handleStdout(chunk.toString('utf8')));
@@ -260,8 +268,11 @@ class CodexAppServerClient {
 
 export class CodexAppServerAdapter implements CliRuntimeAdapter {
   readonly id = 'codex' as const;
+  private recipient?:{fingerprint:string;resumeVerified:boolean};
+  recipientEvidence(){return this.recipient;}
 
   async discoverStatus(): Promise<AgentProviderStatus> {
+    this.recipient=undefined;
     const checkedAt = Date.now();
     const cli = resolveRuntimeBinary('codex');
     if (!cli) {
@@ -311,7 +322,12 @@ export class CodexAppServerAdapter implements CliRuntimeAdapter {
         ? 'Local provider configured'
         : 'Not signed in';
 
-      const cfg = (configRes.config ?? {}) as { model?: string | null; model_reasoning_effort?: string | null };
+      const cfg = (configRes.config ?? {}) as { model?: string | null; model_reasoning_effort?: string | null; model_provider?:string; model_providers?:Record<string,{base_url?:string;wire_api?:string}> };
+      const route=cfg.model_provider??'openai';
+      const endpoint=cfg.model_providers?.[route]?.base_url??(route==='openai'?'official-openai':'unknown');
+      // Do not store or expose account identity, endpoint or credential value.
+      this.recipient={fingerprint:crypto.createHash('sha256').update(JSON.stringify({route,endpoint,wire:cfg.model_providers?.[route]?.wire_api??'',account:account?.type??'',email:account?.email??'',plan:account?.planType??'',overrideUrl:process.env.OPENAI_BASE_URL??'',apiKeyPresent:Boolean(process.env.OPENAI_API_KEY)})).digest('hex'),
+        resumeVerified:Boolean(account?.type==='chatgpt'&&account.email&&route==='openai'&&endpoint==='official-openai'&&!process.env.OPENAI_BASE_URL&&!process.env.OPENAI_API_KEY)};
       const currentModel = cfg.model ?? undefined;
       const currentEffort = cfg.model_reasoning_effort ?? undefined;
 
@@ -363,6 +379,9 @@ export class CodexAppServerAdapter implements CliRuntimeAdapter {
         installed: true,
         binaryPath: cli,
         version,
+        invocable: Boolean(version&&/codex/i.test(version)),
+        authKnown:true,
+        turnSupported:true,
         loggedIn: true,
         authSummary,
         currentModel: resolvedDefault,
@@ -413,7 +432,7 @@ export class CodexAppServerAdapter implements CliRuntimeAdapter {
 
       const client = new CodexAppServerClient(
         cli,
-        buildCodexMcpConfigArgs(req.mcpPort, req.mcpDraftCapabilityFile),
+        buildCodexMcpConfigArgs(req.mcpPort, req.mcpDraftCapabilityFile, req.mcpTargetOverride),
         (method, params) => {
           if (method === 'item/agentMessage/delta') {
             const delta = typeof params.delta === 'string' ? params.delta : '';
@@ -529,6 +548,7 @@ export class CodexAppServerAdapter implements CliRuntimeAdapter {
         (rpcId, method, params) => {
           void (async () => {
             try {
+              if(req.externalBinding){client.respond(rpcId,{decision:'decline'});return;}
               if (method === 'item/commandExecution/requestApproval') {
                 const decision = await req.callbacks.requestApproval({
                   requestId: String(rpcId),
@@ -568,7 +588,7 @@ export class CodexAppServerAdapter implements CliRuntimeAdapter {
               client.respond(rpcId, { decision: 'decline' });
             }
           })();
-        }
+        }, req.externalBinding?.resolvedLaunchTarget
       );
 
       const onAbort = () => {
@@ -601,14 +621,19 @@ export class CodexAppServerAdapter implements CliRuntimeAdapter {
             capabilities: { experimentalApi: true },
           });
           client.notify('initialized');
+          if(req.externalBinding){
+            const metadata=await client.request('config/read',{excludeOrigins:true});
+            const cfg=(metadata.config??{}) as Record<string,unknown>,servers=cfg.mcp_servers as Record<string,unknown>|undefined,features=cfg.features as Record<string,unknown>|undefined;
+            if(!servers||Object.keys(servers).length!==1||!servers.vectrail||!features||['shell_tool','hooks','plugins','apps'].some(k=>features[k]!==false)||cfg.web_search!=='disabled')throw Error('Codex exact read-only configuration is not supported by this version.');
+          }
 
           if (threadId) {
             const resumed = await client.request('thread/resume', {
               threadId,
               ...(req.model ? { model: req.model } : {}),
-              cwd: os.tmpdir(),
-              approvalPolicy: 'on-request',
-              sandbox: 'workspace-write',
+              cwd: req.mcpTargetOverride ? req.mcpTargetOverride.bridgePath.replace(/[\\/][^\\/]+$/,'') : os.tmpdir(),
+              approvalPolicy: req.externalBinding ? 'never' : 'on-request',
+              sandbox: req.externalBinding ? 'read-only' : 'workspace-write',
               excludeTurns: true,
             });
             const th = (resumed.thread ?? {}) as { id?: string };
@@ -617,9 +642,9 @@ export class CodexAppServerAdapter implements CliRuntimeAdapter {
           } else {
             const started = await client.request('thread/start', {
               ...(req.model ? { model: req.model } : {}),
-              cwd: os.tmpdir(),
-              approvalPolicy: 'on-request',
-              sandbox: 'workspace-write',
+              cwd: req.mcpTargetOverride ? req.mcpTargetOverride.bridgePath.replace(/[\\/][^\\/]+$/,'') : os.tmpdir(),
+              approvalPolicy: req.externalBinding ? 'never' : 'on-request',
+              sandbox: req.externalBinding ? 'read-only' : 'workspace-write',
             });
             const th = (started.thread ?? {}) as { id?: string };
             if (!th.id) throw new Error('Codex did not return a thread id.');
@@ -660,8 +685,11 @@ export class CodexAppServerAdapter implements CliRuntimeAdapter {
 
 export class ClaudeCliAdapter implements CliRuntimeAdapter {
   readonly id = 'claude' as const;
+  private recipient?:{fingerprint:string;resumeVerified:boolean};
+  recipientEvidence(){return this.recipient;}
 
   async discoverStatus(): Promise<AgentProviderStatus> {
+    this.recipient=undefined;
     const checkedAt = Date.now();
     const cli = resolveRuntimeBinary('claude');
     if (!cli) {
@@ -691,7 +719,8 @@ export class ClaudeCliAdapter implements CliRuntimeAdapter {
         authMethod?: string;
         apiProvider?: string;
       };
-      const loggedIn = Boolean(parsed.loggedIn);
+      const loggedIn = parsed.loggedIn===true;
+      this.recipient={fingerprint:crypto.createHash('sha256').update(JSON.stringify({authMethod:parsed.authMethod??'',provider:parsed.apiProvider??''})).digest('hex'),resumeVerified:false};
       const authSummary = loggedIn
         ? [parsed.authMethod || 'authenticated', parsed.apiProvider].filter(Boolean).join(' · ')
         : 'Not signed in';
@@ -745,6 +774,9 @@ export class ClaudeCliAdapter implements CliRuntimeAdapter {
         installed: true,
         binaryPath: cli,
         version,
+        invocable:Boolean(version&&/claude/i.test(version)),
+        authKnown:typeof parsed.loggedIn==='boolean',
+        turnSupported:true,
         loggedIn: true,
         authSummary,
         models,
@@ -773,7 +805,7 @@ export class ClaudeCliAdapter implements CliRuntimeAdapter {
       return { ok: false, summary: 'Claude Code CLI was not found on PATH.', error: 'Claude Code CLI was not found on PATH.' };
     }
 
-    const stdio = getMcpStdioTarget();
+    const stdio = req.mcpTargetOverride??getMcpStdioTarget();
     const mcpConfigJson = JSON.stringify({
       mcpServers: {
         vectrail: {
@@ -800,8 +832,11 @@ export class ClaudeCliAdapter implements CliRuntimeAdapter {
       '--mcp-config',
       mcpConfigJson,
       '--strict-mcp-config',
+      '--tools', '',
+      '--setting-sources', '',
+      '--settings', JSON.stringify({disableAllHooks:true,permissions:{defaultMode:'default'}}),
       '--allowedTools',
-      'mcp__vectrail__*',
+      ...(req.roleAllowedTools?.map(t=>'mcp__vectrail__'+t)??[]),
       ...(req.externalSessionId ? ['--resume', req.externalSessionId] : ['--session-id', sessionId]),
       ...(req.model ? ['--model', req.model] : []),
       ...(req.effort ? ['--effort', req.effort] : []),
@@ -810,11 +845,12 @@ export class ClaudeCliAdapter implements CliRuntimeAdapter {
     req.callbacks.onStage?.('thinking', 'Claude is thinking');
 
     return new Promise<AdapterTurnResult>((resolve) => {
-      const resolved = resolveWinCliCommand(cli, args, 'claude');
+      const bound=req.externalBinding?.resolvedLaunchTarget;
+      const resolved=bound?{bin:bound.binaryPath,args:[...bound.argsPrefix,...args],shell:false}:resolveWinCliCommand(cli,args,'claude');
       const proc: ChildProcess = spawn(resolved.bin, resolved.args, {
         cwd: os.tmpdir(),
         windowsHide: true,
-        shell: resolved.shell,
+        shell: false,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
 

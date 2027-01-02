@@ -1,4 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ChevronDown,
   ChevronsLeft,
@@ -17,6 +18,7 @@ import {
 import { Clip, MediaAsset, Project, ScrubStripInfo, Transcript, ViewerGuideMode } from '../../shared/types';
 import { clipEnd, formatTimecode, parseTimecode, projectDuration } from '../../shared/project';
 import { PreviewCompositor } from '../engine/compositor';
+import { clampPreviewTime } from '../engine/previewPlayback';
 import { useI18n } from '../i18n';
 
 export interface PinnedSourceState {
@@ -51,6 +53,8 @@ interface ViewerScreenProps {
   onToggleLoop: () => void;
   onImport: () => void;
   readOnly?: boolean;
+  /** Only the playback strip may cross the Magic interaction shield. */
+  playbackAboveMagicLock?: boolean;
 }
 
 export const ViewerScreen: React.FC<ViewerScreenProps> = ({
@@ -78,12 +82,34 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
   onToggleLoop,
   onImport,
   readOnly = false,
+  playbackAboveMagicLock = false,
 }) => {
   const { L } = useI18n();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const compositorRef = useRef<PreviewCompositor | null>(null);
   const timecodeRef = useRef<HTMLSpanElement | null>(null);
+  const seekRef = useRef<HTMLInputElement | null>(null);
+  const draggingSeekRef = useRef(false);
+  const playbackTimeRef = useRef<HTMLSpanElement | null>(null);
+  const playbackAnchorRef = useRef<HTMLDivElement | null>(null);
+  const playbackPortalRef = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    draggingSeekRef.current = false;
+    if (!playbackAboveMagicLock) return;
+    // Track the real anchor during dock transitions without rerendering the editor.
+    let raf = 0;
+    const sync = () => {
+      const anchor = playbackAnchorRef.current, portal = playbackPortalRef.current;
+      if (!anchor || !portal) return;
+      const r = anchor.getBoundingClientRect();
+      portal.style.left = r.left + 'px'; portal.style.top = r.top + 'px';
+      portal.style.width = r.width + 'px'; portal.style.height = r.height + 'px';
+      portal.style.visibility = r.width > 0 && r.height > 0 ? 'visible' : 'hidden';
+      raf = requestAnimationFrame(sync);
+    };
+    sync(); return () => cancelAnimationFrame(raf);
+  }, [playbackAboveMagicLock]);
   const meterBarRefs = useRef<[HTMLDivElement | null, HTMLDivElement | null]>([null, null]);
   const [editingTime, setEditingTime] = useState(false);
   const [timeInput, setTimeInput] = useState('');
@@ -93,9 +119,10 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
   const [guideMenuOpen, setGuideMenuOpen] = useState(false);
   const guideMode: ViewerGuideMode = project.viewerGuides ?? 'off';
   const activeSource = sourcePreview ?? (!playing ? pinnedSource : null);
-  const viewTime = !playing && !activeSource && skimTime !== null ? skimTime : playhead;
-  const latestRef = useRef({ project, playhead: viewTime, transcripts, activeSource });
-  latestRef.current = { project, playhead: viewTime, transcripts, activeSource };
+  const dur = Math.max(0, projectDuration(project));
+  const viewTime = clampPreviewTime(!playing && !activeSource && skimTime !== null ? skimTime : playhead,dur);
+  const latestRef = useRef({ project, playhead: viewTime, transcripts, activeSource, dur });
+  latestRef.current = { project, playhead: viewTime, transcripts, activeSource, dur };
 
   if (!compositorRef.current) compositorRef.current = new PreviewCompositor();
 
@@ -142,6 +169,9 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
         const t = livePlayheadRef ? livePlayheadRef.current : latest.playhead;
         compositorRef.current.syncMediaElements(latest.project, t, true);
         compositorRef.current.renderFrame(canvas, latest.project, t, latest.transcripts, true);
+        const shown = clampPreviewTime(t, latest.dur);
+        if (seekRef.current && !draggingSeekRef.current) seekRef.current.value = String(shown);
+        if (playbackTimeRef.current) playbackTimeRef.current.textContent = formatTimecode(shown, latest.project.fps);
         if (timecodeRef.current) {
           const formatted = formatTimecode(t, latest.project.fps);
           if (formatted !== lastTimecode) {
@@ -185,7 +215,10 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
   const canvasW = Math.max(2, Math.round(project.width * previewScale));
   const canvasH = Math.max(2, Math.round(project.height * previewScale));
 
-  const dur = Math.max(0.01, projectDuration(project));
+  const scrubValue = clampPreviewTime(playing && livePlayheadRef ? livePlayheadRef.current : playhead, dur);
+  useLayoutEffect(() => {
+    if (seekRef.current && !draggingSeekRef.current) seekRef.current.value = String(scrubValue);
+  }, [scrubValue, dur, playbackAboveMagicLock]);
   const hasClips = project.clips.length > 0;
   const gizmoClip =
     !activeSource &&
@@ -297,6 +330,41 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
     const bh = Math.min(100, Math.max(8, sc * 100));
     return { left: cx - bw / 2, top: cy - bh / 2, width: bw, height: bh };
   })();
+
+  const playbackStrip = (
+    <div data-preview-transport-lock-safe="" role="group" aria-label={L('预览播放控制','Preview playback controls')}
+      onKeyDown={(e) => { if (e.key !== 'Escape') e.stopPropagation(); }}
+      onDragOver={(e) => { e.preventDefault(); e.stopPropagation(); }}
+      onDrop={(e) => { e.preventDefault(); e.stopPropagation(); }}
+      className="flex items-center gap-2 min-w-0 h-full px-3"
+      style={{background:'var(--transport)', borderRadius:8}}>
+      <button
+            onClick={onTogglePlay}
+            disabled={!dur}
+            aria-label={playing ? L('暂停 (Space)', 'Pause (Space)') : L('播放 (Space)', 'Play (Space)')}
+            aria-pressed={playing}
+            data-testid="btn-play-pause"
+            className="w-8 h-8 rounded-full flex items-center justify-center transition-transform active:scale-95"
+            style={{ background: 'var(--text)', color: 'var(--on-text)' }}
+            title={L('播放 / 暂停 (Space)', 'Play / Pause (Space)')}
+          >
+            {playing ? <Pause size={14} fill="currentColor" /> : <Play size={14} fill="currentColor" className="ml-0.5" />}
+          </button>
+      <input ref={seekRef} type="range" min={0} max={dur || 1} step={1 / Math.max(1, project.fps)}
+        defaultValue={scrubValue} disabled={!dur}
+        data-testid="viewer-playback-seek" aria-label={L('视频播放进度','Video playback progress')}
+        className="min-w-0 flex-1 cursor-pointer" style={{accentColor:'var(--accent)'}}
+        onPointerDown={(e) => { draggingSeekRef.current=true; e.currentTarget.setPointerCapture(e.pointerId); }}
+        onPointerUp={() => {draggingSeekRef.current=false;}}
+        onPointerCancel={() => {draggingSeekRef.current=false;}}
+        onLostPointerCapture={() => {draggingSeekRef.current=false;}}
+        onBlur={() => {draggingSeekRef.current=false;}}
+        onChange={(e) => { const value=e.currentTarget.valueAsNumber; if(Number.isFinite(value)) onSeek(clampPreviewTime(value,dur)); }} />
+      <span className="mono-num shrink-0 text-[11px] whitespace-nowrap" style={{color:'var(--text-dim)'}}>
+        <span ref={playbackTimeRef}>{formatTimecode(scrubValue,project.fps)}</span> / {formatTimecode(dur,project.fps)}
+      </span>
+    </div>
+  );
 
   return (
     <section
@@ -561,9 +629,16 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
       </div>
 
       <div
-        className="viewer-transport flex items-center justify-between px-4 h-11 shrink-0"
+        className="viewer-transport flex flex-col shrink-0"
         style={{ background: 'var(--transport)', borderTop: '1px solid var(--stroke)' }}
       >
+        <div ref={playbackAnchorRef} className="h-10 min-w-0 w-full">
+          {playbackAboveMagicLock ? createPortal(
+            <div ref={playbackPortalRef} className="fixed z-[44]" style={{visibility:'hidden'}}>{playbackStrip}</div>,
+            document.fullscreenElement ?? document.body
+          ) : playbackStrip}
+        </div>
+        <div className="viewer-transport-details flex items-center justify-between px-4 h-9">
         <div className="flex items-center gap-2">
           {editingTime ? (
             <input
@@ -627,17 +702,6 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
             title={L('上一帧 (Left)', 'Previous frame (Left)')}
           >
             <SkipBack size={14} strokeWidth={1.5} />
-          </button>
-          <button
-            onClick={onTogglePlay}
-            aria-label={playing ? L('暂停 (Space)', 'Pause (Space)') : L('播放 (Space)', 'Play (Space)')}
-            aria-pressed={playing}
-            data-testid="btn-play-pause"
-            className="w-8 h-8 rounded-full flex items-center justify-center transition-transform active:scale-95"
-            style={{ background: 'var(--text)', color: 'var(--on-text)' }}
-            title={L('播放 / 暂停 (Space)', 'Play / Pause (Space)')}
-          >
-            {playing ? <Pause size={14} fill="currentColor" /> : <Play size={14} fill="currentColor" className="ml-0.5" />}
           </button>
           <button
             onClick={() => onStep(1)}
@@ -800,6 +864,7 @@ export const ViewerScreen: React.FC<ViewerScreenProps> = ({
           >
             <Maximize2 size={13} strokeWidth={1.5} />
           </button>
+        </div>
         </div>
       </div>
     </section>

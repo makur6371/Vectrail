@@ -149,8 +149,8 @@ export function SpecialistCollaboration({controller:c,project,selectedIds,isDirt
  const displayed=c.busy?current:archive??current;
  const [clock,setClock]=useState(Date.now());
  useEffect(()=>{if(displayed?.status!=='running')return;setClock(Date.now());const t=setInterval(()=>setClock(Date.now()),1000);return()=>clearInterval(t);},[displayed?.groupId,displayed?.status]);
- const boundDirectorModel=directorSession?.nativeBinding?providerModelOptionId(directorSession.nativeBinding.providerId,directorSession.nativeBinding.model):undefined;
- const selectedModel=boundDirectorModel||model;
+ const boundDirectorModel=directorSession&&!directorSession.readOnly&&directorSession.model?providerModelOptionId(directorSession.provider,directorSession.model):undefined;
+ const selectedModel=boundDirectorModel||status?.currentModel||model;
  const actualModel=status?.models.find(x=>x.id===selectedModel);
  const ready=!!workspaceId&&!!project.workspace?.layoutVersion&&!isDirty&&!blocked&&!c.busy&&!localPending&&!!brief.trim()&&roles.length>0&&!!realClips.length&&!!realAssets.length&&status?.availability==='available'&&status.turnSupported!==false&&!!actualModel;
  const toggle=<T,>(v:T,items:T[],set:(v:T[])=>void)=>set(items.includes(v)?items.filter(x=>x!==v):[...items,v]);

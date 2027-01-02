@@ -99,13 +99,13 @@ export class SpecialistDirector {
   }catch(error){this.emit({planId:plan.planId,workspaceId:plan.workspaceId,stage:'failed',scope:'draft'});draft.dispose();throw error;}
  }
  /** Trusted main UI only, explicit exact planId/revision approval. */
- review(planId:string,revision:string,approval:boolean):boolean {
+ review(planId:string,revision:string,approval:boolean,scheduleAutomaticSave=true,actor='cloud'):boolean {
   const p=this.preview;
   if(!p||p.plan.planId!==planId||p.plan.revision!==revision||this.used.has(planId))throw Error('No matching unconsumed director draft');
   this.used.add(planId);this.preview=undefined;
   try{if(!approval){this.emit({planId,workspaceId:p.plan.workspaceId,stage:'discarded',scope:'draft'});return false;}
    if(!this.current())throw Error('Project changed; discard stale draft');
-   const before=structuredClone(this.store.project);this.store.commitMagicProject(p.draft.project,'Specialist coordination draft','cloud');
+   const before=structuredClone(this.store.project);this.store.commitMagicProject(p.draft.project,'Specialist coordination draft',actor,scheduleAutomaticSave);
    const actual=this.changes(before,this.store.project);
    for(const event of p.receipts){const changes=event.receipt!.changes.flatMap(c=>actual.filter(x=>x.clipId===c.clipId));if(changes.length)this.emit({...event,stage:'committed',scope:'live',receipt:{toolName:event.receipt!.toolName,changes}});}
    return true;

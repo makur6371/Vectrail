@@ -1,7 +1,8 @@
 import {createElement} from 'react';
 import {renderToStaticMarkup} from 'react-dom/server';
-import {AgentSetupWizard} from '../src/renderer/components/AgentSetupWizard';
+import {AgentSetupWizard,ExternalSetupModal} from '../src/renderer/components/AgentSetupWizard';
 import {describe,it,expect,vi} from 'vitest';
+import {externalSetupPresentation} from '../src/shared/externalAgentOnboarding';
 import type { AgentProviderStatus } from '../src/shared/agentTypes';
 import type { FullPiRuntimeStatus } from '../src/shared/fullPiRuntimeTypes';
 import {eligibleSetupRuntime,recommendSetup,AGENT_SETUP_REVIEW_KEY} from '../src/shared/agentOnboarding';
@@ -11,13 +12,9 @@ const full={downloadAllowed:true,activationAllowed:true} as FullPiRuntimeStatus;
 const denied={downloadAllowed:false,activationAllowed:false} as FullPiRuntimeStatus;
 const ready:AgentProviderStatus={provider:'codex',installed:true,invocable:true,configured:true,loggedIn:true,models:[],discoveryStatus:'ready',checkedAt:1,availability:'available',turnSupported:true,binaryPath:'/fixture/private',authSummary:'fixture info'};
 describe('first-use Agent setup',()=>{
- it('real renderer wizard initial view exposes two choices and honest Home limitation',()=>{
-  const html=renderToStaticMarkup(createElement(AgentSetupWizard,{onDone:()=>{}}));
-  for(const id of ['agent-setup-external','agent-setup-internal','agent-setup-later'])expect(html).toContain(id);
-  expect(html).toContain('Home Little V still uses the built-in Agent and model API');
-  expect(html).not.toContain('agent-setup-auto');
-  expect(html).not.toContain('Lightweight');
- });
+ it('external-only renderer exposes three recommendations without bypass',()=>{const html=renderToStaticMarkup(createElement(AgentSetupWizard,{onDone:()=>{}}));expect(html).toContain('external-agent-setup');for(const label of ['OpenCode','Qwen Code','CodeBuddy Code'])expect(html).toContain(label);expect(html).not.toContain('agent-setup-internal');expect(html).not.toContain('agent-setup-later');});
+
+ it('actual boot presentation includes setup immediately for any restored workspace; browsing cannot activate',()=>{expect(externalSetupPresentation(true,'home',false,false)).toBe('home');for(const mode of ['edit','agent'] as const){expect(externalSetupPresentation(true,mode,false,false)).toBe('dialog');const html=renderToStaticMarkup(createElement(ExternalSetupModal,{onDone:()=>{},onClose:()=>{}}));expect(html).toContain('external-setup-modal');expect(html).toContain('external-setup-browse-only');expect(html).toContain('external-agent-setup');expect(externalSetupPresentation(true,mode,false,true)).toBe('hidden');expect(externalSetupPresentation(true,mode,true,true)).toBe('dialog');}expect(externalSetupPresentation(false,'edit',false,false)).toBe('hidden');});
 
  it('only recommends frequent available Local when actual own metadata proves it',()=>{
   expect(recommendSetup({candidates:[{id:'codex',installed:true,usable:true,recentVectrailSessions:3}]},full).kind).toBe('external');

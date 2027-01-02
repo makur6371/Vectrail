@@ -168,14 +168,16 @@ export class SupervisorKernel {
   recordVerifiedSaved(id:string):AgentTask{
     const t=this.task(id);if(t.state!=='succeeded'||t.reviewOutcome!=='committed-unsaved')throw Error('No committed review awaiting verified save');t.reviewOutcome='saved';t.updatedAt=this.now();return clone(t);
   }
-  finish(l:Lease,result:{ok:boolean;summary:string;resultRefs?:string[];reviewOutcome?:'discarded'|'committed-unsaved';executionOutcome?:'not-executed'|'no-change'}):AgentTask {
+  finish(l:Lease,result:{ok:boolean;summary:string;resultRefs?:string[];reviewOutcome?:'discarded'|'committed-unsaved'|'saved';verifiedSavedRevision?:string;executionOutcome?:'not-executed'|'no-change'}):AgentTask {
     const t=this.validateLease(l);
     assertHandoff({summary:result.summary,resultRefs:result.resultRefs??[]});
     if(result.executionOutcome&&result.ok)throw Error('Unexecuted editing task cannot succeed');
     if(result.reviewOutcome&&t.reviewOutcome!=='pending-review'||t.reviewOutcome==='pending-review'&&result.ok&&!result.reviewOutcome)throw Error('Actual pending-review outcome required');
+    const saved=Boolean(result.ok&&result.reviewOutcome==='saved'&&t.reviewOutcome==='pending-review'&&typeof result.verifiedSavedRevision==='string'&&/^[0-9a-f]{64}$/.test(result.verifiedSavedRevision)&&this.fresh({workspaceId:t.workspace.workspaceId,revision:result.verifiedSavedRevision}));
+    if(result.reviewOutcome==='saved'&&!saved)throw Error('A verified current saved revision is required.');
     if(t.state==='cancel-requested')this.change(t,'cancelled');
     else if(t.state!=='running')throw Error('Task is not running');
-    else if(!this.fresh(t.workspace))this.change(t,'conflict');
+    else if(!saved&&!this.fresh(t.workspace))this.change(t,'conflict');
     else {
       this.change(t,result.ok?'succeeded':'failed');
       if(result.executionOutcome)t.executionOutcome=result.executionOutcome;

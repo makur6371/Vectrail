@@ -182,14 +182,14 @@ input[type="checkbox"] {
    playback controls. Uses the viewer's own width, not the window width. */
 .vectrail-viewer { container-type: inline-size; }
 @container (max-width: 580px) {
-  .viewer-transport { height: auto; min-height: 44px; padding: 4px 8px; flex-wrap: wrap; justify-content: center; gap: 2px 10px; }
-  .viewer-transport > div { flex-shrink: 0; }
+  .viewer-transport-details { height: auto; min-height: 40px; padding: 4px 8px; flex-wrap: wrap; justify-content: center; gap: 2px 10px; }
+  .viewer-transport-details > div { flex-shrink: 0; }
   .viewer-transport [data-testid="btn-viewer-guides"] span { display: none; }
 }
 @container (max-width: 310px) {
-  .viewer-transport > div { gap: 3px; }
-  .viewer-transport > div:last-child > div:first-child { width: 20px; }
-  .viewer-transport button { padding-inline: 3px; }
+  .viewer-transport-details > div { gap: 3px; }
+  .viewer-transport-details > div:last-child > div:first-child { width: 20px; }
+  .viewer-transport-details button { padding-inline: 3px; }
 }
 
 .vectrail-timeline, .vectrail-library { container-type: inline-size; }
@@ -277,7 +277,7 @@ input[type="checkbox"] {
 .agent-preview-card[data-immersive="true"] .viewer-transport {
   position: absolute; bottom: 8px; left: 8px; right: 8px; z-index: 15;
   border: 1px solid var(--stroke); border-radius: 12px;
-  opacity: 0; transition: opacity 120ms ease;
+  opacity: 0.72; transition: opacity 120ms ease;
 }
 .agent-preview-card[data-immersive="true"] .viewer-transport:hover,
 .agent-preview-card[data-immersive="true"] .viewer-transport:focus-within { opacity: 1; }
@@ -325,7 +325,7 @@ input[type="checkbox"] {
 .agent-preview-card .vectrail-viewer { position: relative; }
 .agent-preview-card .viewer-stage {
   --agent-dock-progress: 1;
-  padding-bottom: calc(16px + 44px * var(--agent-dock-progress));
+  padding-bottom: calc(16px + 76px * var(--agent-dock-progress));
   transition: --agent-dock-progress var(--agent-dock-duration) var(--agent-dock-easing);
 }
 .agent-preview-card[data-immersive="true"] .viewer-stage { --agent-dock-progress: 0; }

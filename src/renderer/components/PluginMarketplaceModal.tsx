@@ -92,7 +92,7 @@ export const PluginMarketplaceModal: React.FC<PluginMarketplaceModalProps> = ({
   const [query, setQuery] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [wishlist, setWishlist] = useState<string[]>(loadWishlist);
-  const [selectedPluginId, setSelectedPluginId] = useState<string | null>(initialPluginId ?? null);
+  const [selectedPluginId, setSelectedPluginId] = useState<string | null>(initialPluginId === 'full-pi-runtime' ? null : initialPluginId ?? null);
   const runtimeManagement = useFullPiRuntimeManagement();
   const managesFullPi = selectedPluginId === 'full-pi-runtime';
 
@@ -103,7 +103,7 @@ export const PluginMarketplaceModal: React.FC<PluginMarketplaceModalProps> = ({
   }, [plugins]);
 
   const filtered = useMemo(
-    () => filterMarketplacePlugins(PLUGIN_MARKETPLACE_CATALOG, category, query),
+    () => filterMarketplacePlugins(PLUGIN_MARKETPLACE_CATALOG.filter(p=>p.runtimePluginId!=='full-pi-runtime'&&p.id!=='full-pi-runtime'), category, query),
     [category, query]
   );
 

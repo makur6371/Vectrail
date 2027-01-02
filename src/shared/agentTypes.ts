@@ -9,6 +9,7 @@ export type AgentRuntimeId =
   | 'claude'
   | 'pi'
   | 'workbuddy'
+  | 'qwen'
   | 'minimax'
   | 'cortex'
   | 'antigravity'
@@ -43,6 +44,32 @@ export interface AgentModelOption {
   supportedEfforts?: string[];
   defaultEffort?: string;
   source: 'discovered' | 'cli-config' | 'manual';
+}
+
+/** Runtime facts are independent: account/model/MCP metadata does not prove a model response or an edit. */
+export interface ExternalAgentReadiness {
+  stage: 'missing' | 'discovered' | 'version-unsupported' | 'auth-unknown' | 'auth-required' | 'model-known' | 'mcp-verified' | 'editing-verified';
+  versionVerified?: boolean;
+  authVerified?: boolean;
+  modelCatalogVerified?: boolean;
+  mcpVerified?: boolean;
+  modelExecutionVerified?: boolean;
+  editingVerified?: boolean;
+}
+/** Main-only: keep in private state, never accept renderer-supplied bindings or serialize in a session DTO. */
+export interface ExternalAgentBinding {
+  runtimeId: AgentRuntimeId;
+  version: string;
+  executableIdentity: string;
+  binaryPath: string;
+  resolvedLaunchTarget: {binaryPath: string; argsPrefix: string[]};
+  providerModel: string;
+  configGeneration: number;
+  candidateId: string;
+  bindingId: string;
+  recipientFingerprint: string;
+  resumeVerified: boolean;
+  verificationOnly?: boolean;
 }
 
 export interface AgentProviderStatus {
@@ -83,6 +110,12 @@ export interface AgentProviderStatus {
   protocol?: AgentRuntimeProtocol;
   /** True only when Vectrail ships a real multi-turn editing adapter for this runtime. */
   turnSupported?: boolean;
+  readiness?: ExternalAgentReadiness;
+  verificationSupported?:boolean;
+  /** Exact models with current-process successful scoped proof, never whole-catalog readiness. */
+  verifiedModelIds?:string[];
+  candidateId?: string;
+  executableIdentity?: string;
   installHint?: string;
   docsUrl?: string;
 }
@@ -219,6 +252,8 @@ export function directorRecoveryBoundaryEpoch(value:unknown):number|undefined{
 export interface AgentExecutionReceipt {runId:string;kind:'text-only'|'tools-no-change'|'draft'|'partial-draft';toolIds:string[];mutationToolIds:string[];changed:boolean}
 
 export interface AgentSession {
+  /** Public read-only archive indicator; derived by host. */
+  readOnly?: boolean;
   id: string;
   title: string;
   provider: AgentProviderId;

@@ -1,4 +1,3 @@
-import {FullPiRuntimeSettings} from './FullPiRuntimeSettings';
 import { durableLocalStorage as localStorage } from '../uiPreferences';
 import React, { useEffect, useMemo, useState } from 'react';
 import { CheckCircle2, ChevronDown, ChevronRight, Loader2, PlugZap, RefreshCw, XCircle } from 'lucide-react';
@@ -6,7 +5,6 @@ import type { AgentProviderId, AgentProviderStatus } from '../../shared/agentTyp
 import { AGENT_RUNTIMES } from '../../shared/agentRuntimes';
 import {MediaCapabilitySettings} from './MediaCapabilitySettings';
 import {PublicWebSettings} from './PublicWebSettings';
-import { NativeProvidersPanel } from './NativeProvidersPanel';
 import { AgentBrandIcon } from './AgentBrandIcon';
 import type { AgentModelTestResult } from '../../main/magic/agentConnector';
 import { useI18n } from '../i18n';
@@ -43,7 +41,7 @@ export const ModelsProvidersPanel: React.FC<Props> = ({ onOpenPluginCenter, onUs
   const [enabled, setEnabled] = useState<boolean | null>(null);
   const [statuses, setStatuses] = useState<Record<string, AgentProviderStatus>>({});
   const [loading, setLoading] = useState(false);
-  const [subTab, setSubTab] = useState<'cli' | 'api'>('api');
+  const [subTab, setSubTab] = useState<'cli' | 'api'>('cli');
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [models, setModels] = useState<Record<string, string>>(() => readStore('vectrail.agentModel.byProvider'));
   const [efforts, setEfforts] = useState<Record<string, string>>(() => readStore('vectrail.agentEffort.byProvider'));
@@ -88,7 +86,8 @@ export const ModelsProvidersPanel: React.FC<Props> = ({ onOpenPluginCenter, onUs
   const runTest = async (provider: AgentProviderId) => {
     setTests((t) => ({ ...t, [provider]: { busy: true, res: t[provider]?.res } }));
     try {
-      const res = await window.vectrail.agentTestModel(provider, models[provider] || undefined, efforts[provider] || undefined);
+      onOpenAgentSetup?.();
+      const res:AgentModelTestResult={ok:false,mode:'availability',provider,detail:L('在外置 Agent 向导中明确授权实际模型验证。','Authorize actual model verification in Agent setup.')};
       setTests((t) => ({ ...t, [provider]: { busy: false, res } }));
     } catch (err) {
       setTests((t) => ({
@@ -104,8 +103,11 @@ export const ModelsProvidersPanel: React.FC<Props> = ({ onOpenPluginCenter, onUs
 
   return (
     <div className="space-y-3" data-testid="models-providers-panel">
+      {onOpenAgentSetup&&<div className="rounded-xl p-3 space-y-2" style={{border:"1px solid var(--stroke)"}}><p className="text-xs">{L("Agent 身份、原版登录、模型及工具连接统一在这里验证。历史内置配置保留但不再运行。","Verify Agent identity, original login, model and tool connection together. Retired built-in settings are retained, not executed.")}</p><button type="button" data-testid="agent-setup-reopen" onClick={onOpenAgentSetup} className="vt-btn rounded-lg px-3 py-2 text-xs">{L("连接或切换外部 Agent","Connect or change external Agent")}</button></div>}
+      <PublicWebSettings/>
+      <MediaCapabilitySettings/>
       <div className="flex items-center gap-1">
-        {(['api', 'cli'] as const).map((t) => (
+        {(['cli'] as const).map((t) => (
           <button
             key={t}
             onClick={() => setSubTab(t)}
@@ -239,7 +241,7 @@ export const ModelsProvidersPanel: React.FC<Props> = ({ onOpenPluginCenter, onUs
                           {L('测试', 'Test')}
                         </button>
                         {onUseModel && st?.turnSupported!==false && st?.invocable!==false && (
-                          <button onClick={() => onUseModel(r.id, sel, eff)} data-testid={`cli-use-${r.id}`}
+                          <button onClick={() => onOpenAgentSetup?.()} data-testid={`cli-use-${r.id}`}
                             className="ml-auto px-2 py-1 rounded text-[10.5px] font-semibold"
                             style={{ background: 'var(--accent)', color: '#FFF' }}>
                             {L('用于对话', 'Use for chat')}
@@ -278,11 +280,7 @@ export const ModelsProvidersPanel: React.FC<Props> = ({ onOpenPluginCenter, onUs
         )
       ) : (
         <div className="space-y-3">
-          {onOpenAgentSetup&&<button type="button" data-testid="agent-setup-reopen" onClick={onOpenAgentSetup} className="vt-btn rounded-lg px-3 py-2 text-[12px]" style={{border:'1px solid var(--stroke)'}}>{L('重新选择 Agent 工作方式','Choose Agent setup again')}</button>}
-          <NativeProvidersPanel onUseModel={onUseModel} onOpenPluginCenter={onOpenPluginCenter} />
-          <FullPiRuntimeSettings/>
-          <PublicWebSettings/>
-          <MediaCapabilitySettings/>
+
         </div>
       )}
     </div>

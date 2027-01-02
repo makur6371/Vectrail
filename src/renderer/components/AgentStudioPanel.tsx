@@ -1,7 +1,7 @@
 import {CreativeChoiceCard} from './CreativeChoiceCard';
 import {suggestCreativeChoices,applyCreativeChoices,creativeChoiceScope,type CreativeChoiceSelection} from '../../shared/creativeChoice';
 import {editorToolLabel} from '../../shared/editorToolPresence';
-import {ComposerAttachmentButton,ComposerAttachmentTray,useComposerAttachments} from './ComposerAttachments';
+import {useComposerAttachments} from './ComposerAttachments';
 import type {ComposerTurnAttachments} from '../../shared/composerAttachments';
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {MascotStatus} from './MascotStatus';
@@ -73,6 +73,7 @@ interface AgentStudioPanelProps {
   onCancelRun: () => void;
   onResolveApproval: (sessionId: string, requestId: string, decision: AgentApprovalDecision) => void;
   onCommitDraft: (sessionId: string) => void;
+  onCommitSaveDraft?: (sessionId:string)=>void;
   onRestorePartial?: (sessionId:string)=>void;
   onDiscardDraft: (sessionId: string) => void;
   onUndoLast: () => void;
@@ -123,7 +124,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
   onSendTurn, attachmentScopeIdentity,
   onCancelRun,
   onResolveApproval,
-  onCommitDraft, onRestorePartial,
+  onCommitDraft, onCommitSaveDraft, onRestorePartial,
   onDiscardDraft,
   onUndoLast,
   onOpenSettings,
@@ -182,8 +183,8 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
   }, [sessionsOpen, agentOptionsOpen]);
 
   const isRunning = activeSession?.status === 'running' || activeSession?.status === 'waiting_approval';
-  const historicLocal = activeSession?.provider === 'local';
-  const composerFiles=useComposerAttachments('project',attachmentScopeIdentity??activeSession?.projectKey??project.workspace?.id??'unsaved',provider==='cloud'?selectedModel:'',isRunning||historicLocal||collapsed);
+  const historicLocal = !!activeSession&&(activeSession.readOnly===true||activeSession.provider==='local'||activeSession.provider==='cloud'||activeSession.provider!==provider||!!activeSession.model&&activeSession.model!==selectedModel);
+  const composerFiles=useComposerAttachments('project',attachmentScopeIdentity??activeSession?.projectKey??project.workspace?.id??'unsaved','',true);
   const [submittingFiles,setSubmittingFiles]=useState(false);
   const providerReady = agentSelectionReady(provider, providerStatuses, selectedModel, connectorEnabled);
   const creativeQuestions=useMemo(()=>suggestCreativeChoices(prompt,{emptyTimeline:project.clips.length===0,initialConversation:!activeSession?.items.some(i=>i.kind==='user'),internalDirector:provider==='cloud'&&(!!project.workspace?.id||!!activeSession?.projectKey||Boolean(attachmentScopeIdentity&&attachmentScopeIdentity!=='unsaved')),width:project.width,height:project.height,settingsLocked:project.settingsLocked,assetCount:assets.length,hasAttachments:attachments.length>0||composerFiles.items.length>0}),[prompt,project.clips.length,project.width,project.height,project.settingsLocked,activeSession?.items,activeSession?.projectKey,project.workspace?.id,attachmentScopeIdentity,provider,assets.length,attachments.length,composerFiles.items.length]);
@@ -465,7 +466,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
                         </div>
                       </div>
                     </button>
-                    {s.status !== 'running' && (
+                    {s.status !== 'running' && !s.readOnly && s.provider!=='cloud'&&s.provider!=='local' && (
                       <button
                         type="button"
                         onClick={() => onDeleteSession(s.id)}
@@ -706,6 +707,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
                   </div>}
                   {dr.status === 'previewing' && activeSession && (
                     <div className="flex items-center gap-1.5">
+                      {onCommitSaveDraft&&!dr.partial&&<button type="button" onClick={()=>onCommitSaveDraft(activeSession.id)} data-testid="btn-agent-commit-save-draft" className="px-2.5 py-1 rounded-md text-[10.5px] font-semibold" style={{background:'var(--accent)',color:'#fff'}}>{L('应用并保存','Apply & save')}</button>}
                       <button
                         type="button"
                         onClick={() => onCommitDraft(activeSession.id)}
@@ -713,7 +715,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
                         className="px-2.5 py-1 rounded-md text-[10.5px] font-semibold"
                         style={{ background: 'var(--accent)', color: '#FFFFFF' }}
                       >
-                        {L('提交草稿', 'Commit Draft')}
+                        {L('仅应用', 'Apply only')}
                       </button>
                       <button
                         type="button"
@@ -776,9 +778,9 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
       <div
         className="p-2.5 space-y-2 shrink-0 relative"
         style={{ borderTop: '1px solid var(--stroke)', background: 'var(--panel)' }}
-        onDragOver={composerFiles.onDragOver} onDragLeave={composerFiles.onDragLeave} onDrop={composerFiles.onDrop} onPaste={composerFiles.onPaste}
+
       >
-        <ComposerAttachmentTray control={composerFiles} testId="director-attachment"/>
+
         {attachments.length > 0 && (
           <div className="flex flex-wrap gap-1">
             {attachments.map((att, idx) => (
@@ -830,9 +832,10 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
           className="director-chat-composer p-2 space-y-2"
         >
           {historicLocal && <div className="text-[11px] leading-relaxed py-2" style={{color:'var(--text-dim)'}}>
-            {L('旧 Local 会话仅供查看。未提交草稿已失效，原工程不变。选择可用模型后新建会话。','Retired Local history is read-only. Uncommitted drafts were discarded; your project is unchanged. Choose a model and start a new chat.')}
+            {L('原会话仅供查看。历史与原工程均保留；请使用当前已验证的外部 Agent 新建会话。','Original conversation is read-only. History and project are retained. Start a new chat with the current verified external Agent.')}
             <button disabled={!providerReady} className="ml-2 underline disabled:opacity-50" onClick={onNewSession}>{L('新建会话','New chat')}</button>
           </div>}
+          {!historicLocal&&<p className="text-[10px]" style={{color:'var(--text-dim)'}}>{L('直接聊天附件暂未验证；请导入本项目素材，再通过引用菜单选择。','Direct chat attachments are unverified. Import project media, then choose a reference.')}</p>}
           <textarea
             rows={3}
             value={prompt}
@@ -874,7 +877,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
 
           <div className="flex items-end justify-between gap-1.5">
             <div className="flex items-center gap-1 min-w-0 flex-1">
-              <ComposerAttachmentButton control={composerFiles} testId="director-attachment"/>
+              <button type="button" data-testid="director-import-media" title={L('导入项目素材（不会直接上传给外置 Agent）','Import project media (not direct upload to external Agent)')} onClick={onImportMedia} disabled={isRunning||historicLocal} className="vt-hover rounded-md p-2 disabled:opacity-40"><Plus size={16}/></button>
               <div className="relative">
                 <button
                   type="button"
@@ -885,7 +888,7 @@ export const AgentStudioPanel: React.FC<AgentStudioPanelProps> = ({
                   title={L('引用素材、播放头或选区', 'Attach media, playhead, or selection')}
                 >
                   <Paperclip size={11} />
-                  
+
                 </button>
                 {attachMenuOpen && (
                   <div

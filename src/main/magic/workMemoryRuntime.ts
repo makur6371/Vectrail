@@ -135,9 +135,9 @@ export class WorkMemoryRuntime {
   const task=this.ledger.read(projectScope(workspaceId)).tasks.find(t=>t.id===link.id&&t.handoff?.sessionId===sessionId&&t.handoff.workspaceId===workspaceId);
   return task;
  }
- beginProject(input:AgentSendTurnInput,session:AgentSession|undefined):ActiveTask|undefined{
-  if(input.provider!=='cloud'||!session||!this.store.filePath)return;
-  const ref=this.current();if(!ref||this.store.isDirty||session.projectKey!==ref.canonicalProjectPath||!session.nativeBinding)return;
+ beginProject(input:AgentSendTurnInput,session:AgentSession|undefined,externalAuthorized=false):ActiveTask|undefined{
+  if((input.provider!=='cloud'&&!externalAuthorized)||!session||!this.store.filePath)return;
+  const ref=this.current();if(!ref||this.store.isDirty||session.projectKey!==ref.canonicalProjectPath||(!externalAuthorized&&!session.nativeBinding))return;
   const scope=projectScope(ref.workspaceId);this.recover(scope);this.reconcileSaved();
   if(session.draft.status==='previewing'){if(this.active)throw Error('Review, commit or discard the current tracked draft before starting another model turn.');return;}
   if(this.active)throw Error('Another director memory task is active.');
@@ -150,12 +150,12 @@ export class WorkMemoryRuntime {
   const task=this.ledger.read(scope).tasks.find(t=>t.id===id)!;
   const active={scope,id,sessionId:session.id,startItems:session.items.length,previousRunId:session.draft.runId,attempt:task.attempt,started:true,pause:false};this.active=active;return active;
  }
- prepareResume(scope:WorkMemoryScope,id:string,expectedVersion:number,session:AgentSession){
+ prepareResume(scope:WorkMemoryScope,id:string,expectedVersion:number,session:AgentSession,externalAuthorized=false){
   this.assertScope(scope);if(scope.kind!=='project'||this.store.isDirty||this.active)throw Error('Save project and finish current work before continuing.');
   const ref=this.current()!,snapshot=this.get(scope),task=snapshot.tasks.find(t=>t.id===id);
   if(snapshot.version!==expectedVersion||!task||task.handoff?.sessionId!==session.id||task.attempt>=3||!['paused','interrupted','failed'].includes(task.status))throw Error('Task is stale, completed, not resumable or reached its attempt budget.');
   if(task.baseRevision!==ref.revision)throw Error('Project revision changed. Create a new explicit task; no automatic replay.');
-  if(session.provider!=='cloud'||session.projectKey!==ref.canonicalProjectPath||!['idle','error'].includes(session.status)||session.draft.status==='previewing')throw Error('Original bound director is not idle.');
+  if((session.provider!=='cloud'&&!externalAuthorized)||session.projectKey!==ref.canonicalProjectPath||!['idle','error'].includes(session.status)||session.draft.status==='previewing')throw Error('Original bound director is not idle.');
   this.ledger.resumeTask(scope,{expectedVersion,id,attempt:task.attempt,currentRevision:ref.revision,source:source('user-confirmed')});
   this.resumeReservation={scope,id,sessionId:session.id};this.notify(scope);return task.brief;
  }

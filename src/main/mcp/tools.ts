@@ -14,6 +14,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   ActionRole,
+  AgentCursorState,
   AudioEnhanceMode,
   CaptionFix,
   CaptionPreset,
@@ -1630,12 +1631,39 @@ function describeMcpAction(
   return { actor: clientName || 'Vectrail AI', role, label, detail, toolName: name, clipID, assetID, time };
 }
 
+/** Internal-only observation of a real scoped batch child. This is never
+ * constructed from model/RPC parameters, and it is not an extra tool call. */
+export interface ScopedBatchStepEvent {
+  batchId:string;
+  index:number;
+  toolName:string;
+  phase:'running'|'done'|'error';
+  /** Explicit target IDs only; do not forward user text/command/tool results. */
+  targetArgs:Record<string,unknown>;
+  cursor?:AgentCursorState;
+}
+export interface ScopedBatchObserver {
+  batchId:string;
+  isCurrent:()=>boolean;
+  onStep:(event:ScopedBatchStepEvent)=>void;
+}
+interface ScopedMcpObserverContext {batch:ScopedBatchObserver;index?:number}
+function batchChildFailed(result:MCPContentBlock[]):boolean {
+  // Some tools return explicit structured failure rather than throw. Keep
+  // the existing aggregate execution contract, but never animate fake success.
+  const text=result.find((block):block is {type:'text';text:string}=>block.type==='text')?.text;
+  if(!text||text.length>512*1024)return false;
+  try{const data=JSON.parse(text);return data!==null&&typeof data==='object'&&!Array.isArray(data)&&(data.ok===false||data.success===false);}catch{return false;}
+}
+
 export async function callMCPTool(
   name: string,
   args: Record<string, unknown>,
   store: ProjectStore,
-  clientName = 'Agent'
+  clientName = 'Agent',
+  context?:ScopedMcpObserverContext
 ): Promise<MCPContentBlock[]> {
+  if(context&&!context.batch.isCurrent())throw Error('The editing session has ended.');
   assertDraftToolSafe(store, name, args);
   // The single execution entry for every agent path (MCP over HTTP, the
   // legacy cloud loop, run_mcp_batch recursion and the CLI/Pi adapters).
@@ -1646,16 +1674,36 @@ export async function callMCPTool(
       `The "${name}" tool is unavailable because the "${owner}" plugin is disabled. Enable it in the plugin center first.`
     );
   }
-  return runWithActionMeta(describeMcpAction(name, args, clientName), () =>
-    executeMCPTool(name, args, store, clientName)
+  const execute=()=>runWithActionMeta(describeMcpAction(name, args, clientName), () =>
+    executeMCPTool(name, args, store, clientName,context)
   );
+  if(!context||context.index===undefined)return execute();
+  const {batch,index}=context,previousCursor=store.agentCursor;
+  const targetArgs:Record<string,unknown>={};
+  for(const key of ['clip_id','asset_id'])if(typeof args[key]==='string')targetArgs[key]=args[key];
+  const emit=(phase:ScopedBatchStepEvent['phase'],cursor?:AgentCursorState)=>{
+    if(!batch.isCurrent())return;
+    try{batch.onStep({batchId:batch.batchId,index,toolName:name,phase,targetArgs:{...targetArgs},...(cursor?{cursor:structuredClone(cursor)}:{})});}catch{/* observers cannot change execution */}
+  };
+  // Only after the real draft and plugin admission checks above.
+  emit('running');
+  try{
+    if(!batch.isCurrent())throw Error('The editing session has ended.');
+    const result=await execute();
+    if(!batch.isCurrent())throw Error('The editing session has ended.');
+    const raw=store.agentCursor;
+    if(batchChildFailed(result))emit('error');
+    else emit('done',raw!==previousCursor&&raw?.toolName===name?raw:undefined);
+    return result;
+  }catch(error){emit('error');throw error;}
 }
 
 async function executeMCPTool(
   name: string,
   args: Record<string, unknown>,
   store: ProjectStore,
-  clientName: string
+  clientName: string,
+  context?:ScopedMcpObserverContext
 ): Promise<MCPContentBlock[]> {
   const p = store.project;
   const touchCursor = (
@@ -3616,6 +3664,8 @@ async function executeMCPTool(
 
       const startedAll = Date.now();
       for (let i = 0; i < rawSteps.length; i++) {
+        // Stop further work after scope cancellation even when stop_on_error=false.
+        if(context&&!context.batch.isCurrent())throw Error('The editing session has ended.');
         const stepTool = String(rawSteps[i]?.tool ?? '').trim();
         const stepArgs = resolveArgsTree(
           rawSteps[i]?.args && typeof rawSteps[i].args === 'object' ? rawSteps[i].args : {}
@@ -3624,7 +3674,7 @@ async function executeMCPTool(
         try {
           if (!stepTool) throw new Error(`Step ${i} is missing tool name.`);
           if (stepTool === 'run_mcp_batch') throw new Error('Nested run_mcp_batch is not allowed.');
-          const resBlocks = await callMCPTool(stepTool, stepArgs, store, clientName);
+          const resBlocks = await callMCPTool(stepTool, stepArgs, store, clientName,context?{batch:context.batch,index:i}:undefined);
           const textMerged = resBlocks
             .filter((b) => b.type === 'text')
             .map((b) => b.text ?? '')

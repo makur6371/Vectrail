@@ -17,15 +17,16 @@ function modelName(id: string, fallback: string) {
   try { return decodeProviderModelOptionId(id)?.model ?? fallback; } catch { return fallback; }
 }
 export function agentSelectionReady(provider: AgentProviderId, statuses: Props['providerStatuses'], model: string, connectorEnabled: boolean) {
-  if (provider === 'local' || (provider !== 'cloud' && !connectorEnabled)) return false;
+  if (provider === 'local' || provider === 'cloud' || !connectorEnabled) return false;
   const status = statuses[provider];
-  return !!status && status.discoveryStatus === 'ready' && (provider==='cloud'||status.loggedIn) && status.turnSupported === true
-    && (provider === 'cloud' ? status.models.some(m => m.id === (model || status.currentModel)) : status.availability === 'available');
+  const proof=(status as (AgentProviderStatus&{readiness?:{modelExecutionVerified?:boolean;mcpVerified?:boolean;authVerified?:boolean}})|undefined)?.readiness;
+  return proof?.modelExecutionVerified===true&&proof?.mcpVerified===true&&proof?.authVerified===true&&!!status && status.discoveryStatus === 'ready' && status.loggedIn && status.turnSupported === true
+    && status.availability === 'available' && status.verifiedModelIds?.includes(model||status.currentModel||'')===true && status.models.some(m => m.id === (model || status.currentModel));
 }
 export function AgentConnectionPicker({provider, providerStatuses, selectedModel, selectedEffort, connectorEnabled, onChangeProvider, onChangeModel, onChangeEffort, onOpenSettings, onOpenPluginCenter, onRefreshProvider, disabled, collapsed, home}: Props) {
   const { L } = useI18n();
   const [open, setOpen] = useState(false);
-  const [mode, setMode] = useState<'cloud'|'external'>('cloud');
+  const [mode, setMode] = useState<'cloud'|'external'>('external');
   const [agyDetails, setAgyDetails] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => { if (collapsed || disabled) setOpen(false); }, [collapsed, disabled]);
@@ -45,7 +46,7 @@ export function AgentConnectionPicker({provider, providerStatuses, selectedModel
   const model = status?.models.find(m => m.id === (selectedModel || status.currentModel));
   const builtIn = provider === 'cloud' || provider === 'local';
   const ready = agentSelectionReady(provider, providerStatuses, selectedModel, connectorEnabled);
-  const label = builtIn ? (model ? modelName(model.id, model.displayName) : L('内置 Agent','Built-in Agent')) : allProviderMeta().find(p => p.id === provider)?.label ?? provider;
+  const label = builtIn ? (model ? modelName(model.id, model.displayName) : L('历史 Agent（只读）','Retired Agent (read-only)')) : allProviderMeta().find(p => p.id === provider)?.label ?? provider;
   const cloudModels = providerStatuses.cloud?.models ?? [];
   const groups = [...new Set(cloudModels.map(m => m.group || 'API'))];
   const selectNative = (id: string) => { if (provider !== 'cloud') onChangeProvider('cloud'); onChangeModel(id); setOpen(false); };
@@ -56,7 +57,7 @@ export function AgentConnectionPicker({provider, providerStatuses, selectedModel
   const row = 'vt-hover w-full min-w-0 rounded-md flex items-center gap-2 px-2 py-2 text-left text-[12px]';
   return <div ref={ref} className="relative flex items-center min-w-0 flex-1" data-testid="agent-connection-picker">
     <button type="button" disabled={disabled} aria-expanded={open} data-testid="btn-agent-model-config"
-      onClick={() => {if (!open) setMode(builtIn ? 'cloud' : 'external'); setOpen(v => !v);}}
+      onClick={() => {if (!open) setMode('external'); setOpen(v => !v);}}
       className="vt-hover flex items-center gap-1 px-1 py-1 rounded-md min-w-0 flex-1 text-[11px]" style={{ color:'var(--text)' }} title={model?.displayName ?? label}>
       {builtIn && model ? <ModelBrandIcon modelId={model.id} displayName={model.displayName} group={model.group} size={18}/> : <AgentBrandIcon id={builtIn?'cloud':provider} size={18}/>}
       <span className="truncate">{ready ? label : builtIn ? L('选择模型','Choose model') : label}</span><ChevronDown size={11} className="shrink-0 opacity-65"/>
@@ -68,8 +69,8 @@ export function AgentConnectionPicker({provider, providerStatuses, selectedModel
     {open && <div className={`absolute z-50 rounded-xl shadow-2xl p-2 flex flex-col gap-1 w-[230px] max-h-[min(380px,55vh)] overflow-y-auto ${home?'top-full mt-2 left-0':'bottom-full mb-2 left-0'}`}
       data-testid="agent-model-select" style={{background:'var(--sheet)',border:'1px solid var(--stroke)',color:'var(--text)'}}>
       <div role="tablist" aria-label={L('Agent 运行方式','Agent mode')} className="grid grid-cols-2 gap-1 rounded-lg p-1" style={{background:'var(--raised)'}}>
-        {(['cloud','external'] as const).map(v=><button key={v} role="tab" aria-selected={mode===v} onClick={()=>setMode(v)} className="rounded-md px-2 py-1.5 text-[11px] font-semibold"
-          style={{background:mode===v?'var(--panel)':'transparent',color:mode===v?'var(--text)':'var(--text-dim)'}}>{v==='cloud'?L('内置 Agent','Built-in Agent'):L('本机 Agent','Local Agent')}</button>)}
+        {(['external'] as const).map(v=><button key={v} role="tab" aria-selected={mode===v} onClick={()=>setMode(v)} className="rounded-md px-2 py-1.5 text-[11px] font-semibold"
+          style={{background:mode===v?'var(--panel)':'transparent',color:mode===v?'var(--text)':'var(--text-dim)'}}>{L('本机 Agent','Local Agent')}</button>)}
       </div>
       {mode==='cloud'? <>
         <div className="flex items-center justify-between px-2 pt-2 text-[10px]" style={{color:'var(--text-dim)'}}>{L('供应商 / 模型','Provider / model')}<button onClick={()=>{setOpen(false);onOpenSettings();}} className="vt-hover rounded px-1.5 py-1" style={{color:'var(--accent)'}}>{L('管理','Manage')}</button></div>
@@ -91,7 +92,7 @@ export function AgentConnectionPicker({provider, providerStatuses, selectedModel
           <div className="flex items-center">
             <button type="button" className={row+' disabled:opacity-60'} disabled={!usable&&!agyPreview} data-runtime-option={p.id} aria-expanded={agyPreview?showAgy:undefined} onClick={()=>{
               if (agyPreview) {setAgyDetails(v=>!v); if (!showAgy&&!s?.authKnown&&!s?.models.length) onRefreshProvider?.(p.id); return;}
-              onChangeProvider(p.id);setOpen(false);
+              onOpenSettings();setOpen(false);
             }}>
               <AgentBrandIcon id={p.id} size={18}/><span className="truncate flex-1">{p.label}</span><span className="text-[10px] shrink-0" style={{color:usable?'var(--text)':'var(--text-dim)'}}>{hint}{agyPreview&&s?.models.length?' · '+s.models.length:''}</span>{provider===p.id&&<Check size={12}/>}
             </button>{onRefreshProvider&&<button className="vt-hover p-1 shrink-0 rounded" title={L('重新检测','Check again')} onClick={()=>{if (p.id==='antigravity') setAgyDetails(true);onRefreshProvider(p.id);}}><RefreshCw size={11}/></button>}
@@ -104,7 +105,7 @@ export function AgentConnectionPicker({provider, providerStatuses, selectedModel
           </section>}
           </div>;
         })}
-        {selectedExternal && status?.models.length ? <section className="border-t pt-1" style={{borderColor:'var(--stroke)'}}>{status.models.map(m=><button key={m.id} className={row} onClick={()=>{onChangeModel(m.id);setOpen(false);}}><ModelBrandIcon modelId={m.id} displayName={m.displayName} group={m.group} size={20}/><span className="truncate flex-1">{m.displayName}</span>{model?.id===m.id&&<Check size={12}/>}</button>)}</section>:null}
+        {selectedExternal && status?.models.length ? <section className="border-t pt-1" style={{borderColor:'var(--stroke)'}}>{status.models.map(m=><button key={m.id} className={row} onClick={()=>{onOpenSettings();setOpen(false);}}><ModelBrandIcon modelId={m.id} displayName={m.displayName} group={m.group} size={20}/><span className="truncate flex-1">{m.displayName}</span>{model?.id===m.id&&<Check size={12}/>}</button>)}</section>:null}
       </>}
     </div>}
   </div>;

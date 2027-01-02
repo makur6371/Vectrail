@@ -1,3 +1,4 @@
+import { isPlaybackControlKey } from '../engine/previewPlayback';
 import {cursorMatchesProject} from '../../shared/editorToolPresence';
 import React, { useEffect, useRef, useState } from 'react';
 import { applyMagicStep, MagicChoreography, MagicChoreoStep } from '../../shared/magicPlan';
@@ -5,6 +6,7 @@ import { clipName } from '../../shared/project';
 import { AgentCursorState, ColorGrade, MagicProgressEvent, Project, TransitionKind } from '../../shared/types';
 import { useI18n } from '../i18n';
 import { isMagicOverlayActive, PRESENCE_LINGER_MS } from '../engine/magicOverlayActivity';
+import {DRAFT_CURSOR_HOLD_MS,type PresentedDraftCursor} from '../engine/draftCursorQueue';
 
 const RULER_H = 26;
 const VIDEO_LANE_H = 54;
@@ -42,10 +44,13 @@ interface MagicOverlayProps {
   show: MagicShowSession | null;
   agentCursor?: AgentCursorState;
   toolCursors?: AgentCursorState[];
+  draftPresence?: PresentedDraftCursor[];
+  skippedDraftPresence?: number;
   animationsEnabled: boolean;
   rightInset?: number;
   onStopMagic: () => void;
   onTogglePlay?: () => void;
+  allowPlaybackStrip?: boolean;
   onShowProjectUpdate: (next: Project) => void;
   onShowComplete: (session: MagicShowSession) => void;
 }
@@ -595,10 +600,13 @@ export const MagicOverlay: React.FC<MagicOverlayProps> = ({
   show,
   agentCursor,
   toolCursors=[],
+  draftPresence=[],
+  skippedDraftPresence=0,
   animationsEnabled,
   rightInset = 0,
   onStopMagic,
   onTogglePlay,
+  allowPlaybackStrip = false,
   onShowProjectUpdate,
   onShowComplete,
 }) => {
@@ -613,9 +621,11 @@ export const MagicOverlay: React.FC<MagicOverlayProps> = ({
     show,
     agentCursor,
     toolCursors,
+    draftPresence,
     animationsEnabled,
     onStopMagic,
     onTogglePlay,
+    allowPlaybackStrip,
     onShowProjectUpdate,
     onShowComplete,
   });
@@ -626,9 +636,11 @@ export const MagicOverlay: React.FC<MagicOverlayProps> = ({
     show,
     agentCursor,
     toolCursors,
+    draftPresence,
     animationsEnabled,
     onStopMagic,
     onTogglePlay,
+    allowPlaybackStrip,
     onShowProjectUpdate,
     onShowComplete,
   };
@@ -699,7 +711,12 @@ export const MagicOverlay: React.FC<MagicOverlayProps> = ({
         latestPropsRef.current.onStopMagic();
         return;
       }
-      if (e.code === 'Space' && latestPropsRef.current.thinking && !latestPropsRef.current.show) {
+      const target = e.target instanceof HTMLElement ? e.target : null;
+      const safeControl = target?.closest('[data-preview-transport-lock-safe]') ? (target instanceof HTMLButtonElement ? 'button' : target instanceof HTMLInputElement && target.type === 'range' ? 'range' : null) : null;
+      // Only native keys on the dedicated read-only strip. The strip stops bubbling
+      // to App's global shortcut handler, and Escape is still intercepted above.
+      if (latestPropsRef.current.allowPlaybackStrip && isPlaybackControlKey(safeControl,e.key,e.ctrlKey || e.metaKey || e.altKey)) return;
+      if (e.code === 'Space' && latestPropsRef.current.thinking && !latestPropsRef.current.show && !target?.closest('input,textarea,select,button,[contenteditable=true]')) {
         e.preventDefault();
         e.stopPropagation();
         latestPropsRef.current.onTogglePlay?.();
@@ -716,13 +733,14 @@ export const MagicOverlay: React.FC<MagicOverlayProps> = ({
   // The transparent overlay only needs frames while a replay, thinking animation,
   // or fresh MCP cursor is actually visible. Stop compositing it completely at idle.
   const thinkingActive = Boolean(thinking);
-  const cursorUpdatedAt = Math.max(agentCursor?.updatedAt??0,...toolCursors.map(c=>c.updatedAt));
-  const presenceKey=[agentCursor,...toolCursors].map(c=>(c?.toolCallId??c?.operationId)+':'+c?.updatedAt).join('|');
+  const cursorUpdatedAt = Math.max(agentCursor?.updatedAt??0,...toolCursors.map(c=>c.updatedAt),...draftPresence.map(c=>c.presentedAt));
+  const presenceKey=[agentCursor,...toolCursors].map(c=>(c?.toolCallId??c?.operationId)+':'+c?.updatedAt).join('|')+'|'+draftPresence.map(c=>c.key+':'+c.cursor.updatedAt+':'+c.presentedAt).join('|');
   useEffect(() => {
     let raf = 0;
     let idleTimer=0;
     const reduced=window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     const startedThinkingAt = performance.now();
+    if(!animationsEnabled||(!agentCursor&&!toolCursors.length&&!draftPresence.length))presenceRef.current.clear();
     const releaseIdleCanvas = () => {
       const canvas = canvasRef.current;
       if (!canvas) return;
@@ -742,12 +760,13 @@ export const MagicOverlay: React.FC<MagicOverlayProps> = ({
         show: curShow,
         agentCursor: singleAgent,
         toolCursors: currentToolCursors,
+        draftPresence: currentDraftPresence,
         animationsEnabled: animOn,
         onShowProjectUpdate: emitProj,
         onShowComplete: finishShow,
       } = latestPropsRef.current;
 
-      if (document.visibilityState==='hidden'||!isMagicOverlayActive(animOn, Boolean(curThinking), Boolean(curShow && showRunRef.current.session), Math.max(singleAgent?.updatedAt??0,...currentToolCursors.map(c=>c.updatedAt)), Date.now())) {
+      if (document.visibilityState==='hidden'||!isMagicOverlayActive(animOn, Boolean(curThinking), Boolean(curShow && showRunRef.current.session), Math.max(singleAgent?.updatedAt??0,...currentToolCursors.map(c=>c.updatedAt),...currentDraftPresence.map(c=>c.presentedAt)), Date.now())) {
         releaseIdleCanvas();
         return;
       }
@@ -1060,9 +1079,15 @@ export const MagicOverlay: React.FC<MagicOverlayProps> = ({
 
       // 3. External MCP AgentPresence Cursor (gliding & bobbing between calls)
       let renderedPresence=false;
-      const currentCursors=[singleAgent,...currentToolCursors].filter((c):c is AgentCursorState=>!!c);
-      if (animOn && !curThinking && !curShow) for(const curAgent of currentCursors) {
-        const age = Date.now() - curAgent.updatedAt;
+      const currentCursors:Array<{cursor:AgentCursorState;presentedAt?:number;recentlyExecuted?:boolean}>=[
+        ...[singleAgent,...currentToolCursors].filter((c):c is AgentCursorState=>!!c).map(cursor=>({cursor})),
+        ...currentDraftPresence.map(p=>({cursor:p.cursor,presentedAt:p.presentedAt,recentlyExecuted:p.recentlyExecuted})),
+      ];
+      if (animOn && !curThinking && !curShow) for(const {cursor:curAgent,presentedAt,recentlyExecuted} of currentCursors) {
+        // Host time stays untouched for auditing; queued presentation gets its
+        // own short travel clock so a fast real batch can reach each target.
+        const queued=presentedAt!==undefined;
+        const age = Date.now() - (presentedAt??curAgent.updatedAt);
         const linger=curAgent.scope?(curAgent.phase==='running'?1800:2200):PRESENCE_LINGER_MS;
         if (age >= 0 && age < linger && cursorMatchesProject(curAgent,curProj)) {
           const fadeAlpha = age > linger - 600 ? (linger - age) / 600 : 1;
@@ -1118,8 +1143,8 @@ export const MagicOverlay: React.FC<MagicOverlayProps> = ({
           }
           if (targetPt) {
             renderedPresence=true;
-            const key = `${curAgent.toolCallId??curAgent.operationId??''}-${curAgent.updatedAt}-${curAgent.clipID ?? ''}-${curAgent.assetID ?? ''}-${curAgent.targetKind ?? ''}`;
-            const actor=curAgent.actorRole??curAgent.sessionId??curAgent.name;
+            const key = `${curAgent.toolCallId??curAgent.operationId??''}-${presentedAt??curAgent.updatedAt}-${curAgent.clipID ?? ''}-${curAgent.assetID ?? ''}-${curAgent.targetKind ?? ''}`;
+            const actor=queued?JSON.stringify([curAgent.workspaceId,curAgent.sessionId,curAgent.operationId,curAgent.actorRole??'director']):curAgent.actorRole??curAgent.sessionId??curAgent.name;
             let pr=presenceRef.current.get(actor);
             if(!pr){pr={from:{...targetPt},to:{...targetPt},current:{...targetPt},movedAt:now,lastKey:''};presenceRef.current.set(actor,pr);}
             if(presenceRef.current.size>8)for(const id of presenceRef.current.keys())if(id!==actor){presenceRef.current.delete(id);break;}
@@ -1131,7 +1156,7 @@ export const MagicOverlay: React.FC<MagicOverlayProps> = ({
             } else {
               pr.to = { ...targetPt };
             }
-            const moveT = reduced?1:easeInOut(clamp01((now - pr.movedAt) / 360));
+            const moveT = reduced?1:easeInOut(clamp01((now - pr.movedAt) / (queued?Math.min(100,DRAFT_CURSOR_HOLD_MS-20):360)));
             pr.current = quadBezier(pr.from, controlPoint(pr.from, pr.to, 2, false), pr.to, moveT);
 
             if (highlightRect) {
@@ -1141,8 +1166,9 @@ export const MagicOverlay: React.FC<MagicOverlayProps> = ({
                 drawCornerBrackets(ctx, highlightRect, color, fadeAlpha * 0.85, 8, -2);
               }
             }
-            if (!reduced&&age < 420) {
-              drawClickRipple(ctx, pr.to.x, pr.to.y, color, age / 420);
+            const rippleDuration=queued?DRAFT_CURSOR_HOLD_MS:420;
+            if (!reduced&&age < rippleDuration) {
+              drawClickRipple(ctx, pr.to.x, pr.to.y, color, age / rippleDuration);
             }
             const bob = !reduced&&moveT >= 1 ? Math.sin((now / 1000) * 2.2) * 2.2 : 0;
             drawPointerCursor(
@@ -1151,7 +1177,7 @@ export const MagicOverlay: React.FC<MagicOverlayProps> = ({
               pr.current.y + bob,
               color,
               curAgent.name,
-              (curAgent.scope==='draft'?L('草稿 · ','Draft · '):curAgent.scope==='live'?L('已应用 · ','Applied · '):'')+(curAgent.activity??''),
+              (recentlyExecuted?L('最近已执行 · 草稿 · ','Recently executed · Draft · '):curAgent.scope==='draft'?L('草稿 · ','Draft · '):curAgent.scope==='live'?L('已应用 · ','Applied · '):'')+(curAgent.activity??''),
               undefined,
               fadeAlpha
             );
@@ -1194,6 +1220,11 @@ export const MagicOverlay: React.FC<MagicOverlayProps> = ({
         ref={canvasRef}
         className="fixed inset-0 z-[45] pointer-events-none w-screen h-screen"
       />
+      {animationsEnabled&&draftPresence.length>0&&skippedDraftPresence>0&&(
+        <div role="status" className="fixed bottom-3 right-4 z-[46] pointer-events-none rounded-full px-2 py-1 text-[10px]" style={{background:'var(--sheet)',color:'var(--text-dim)'}}>
+          {L('光标略过 '+skippedDraftPresence+' 项过快或目标已变化的动作（剪辑仍按实际执行）','Cursor skipped '+skippedDraftPresence+' rapid or stale targets (editing unchanged)')}
+        </div>
+      )}
       {showEscHint && (
         <div
           className="fixed bottom-5 left-1/2 -translate-x-1/2 z-[46] pointer-events-none px-3 py-1 rounded-full text-[11px] font-medium transition-opacity"

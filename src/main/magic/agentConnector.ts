@@ -1,6 +1,7 @@
-import type { AgentProviderId, AgentProviderStatus, AgentRuntimeId } from '../../shared/agentTypes';
+import type { AgentProviderId, AgentProviderStatus, AgentRuntimeId, ExternalAgentBinding } from '../../shared/agentTypes';
 import type { AgentProviderMeta } from '../../shared/agentRuntimes';
-import type { CliRuntimeAdapter } from './cliAdapters';
+import type { AdapterTurnRequest, AdapterTurnResult, CliRuntimeAdapter } from './cliAdapters';
+import type {ExternalOwnedInstall} from './externalAgentBinding';
 
 /** One discovered model entry, sourced either from the Magpie gateway catalog or
  *  from a runtime's own `models` command. Never carries credentials. */
@@ -49,6 +50,13 @@ export interface AgentConnector {
   discoverAll(force?: boolean): Promise<Record<string, AgentProviderStatus>>;
   getAdapter(provider: AgentProviderId): CliRuntimeAdapter | undefined;
   setAdapterOverride(provider: 'codex' | 'claude' | 'pi', adapter: CliRuntimeAdapter): void;
+  /** Main-only registry contract. Never accept binding authority from renderer. */
+  registerExternalOwnedInstalls?(installs:readonly ExternalOwnedInstall[]):void;
+  bindRuntime?(provider:AgentProviderId,model:string,configGeneration:number,options?:{verificationOnly:boolean}):Promise<ExternalAgentBinding>;
+  verifyExternalModel?(binding:ExternalAgentBinding,signal:AbortSignal,explicitApproval:boolean):Promise<{ok:boolean;detail:string}>;
+  externalLoginTarget?(provider:AgentRuntimeId,candidateId:string):Promise<{executable:string;args:string[];env:NodeJS.ProcessEnv;cwd:string}|undefined>;
+  validateBinding?(binding:ExternalAgentBinding):Promise<boolean>;
+  runBoundTurn?(binding:ExternalAgentBinding,req:AdapterTurnRequest):Promise<AdapterTurnResult>;
   catalog(): Promise<AgentModelCatalog>;
   testModel(provider: AgentProviderId, model?: string, effort?: string): Promise<AgentModelTestResult>;
 }

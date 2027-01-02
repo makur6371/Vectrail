@@ -1,3 +1,5 @@
+import {specialistConsultTool} from './specialists/consultTool';
+import {ExternalBindingStore,ExternalContinuationAuthority,ExternalContinuationReceiptStore,requireExternalBinding,sameExternalBinding,makeBoundWorkbenchRequest,type ExternalWorkbenchRuntime,type ExternalWorkbenchBinding} from './externalWorkbenchRuntime';
 import {isOpenCreativeTask,DIRECTOR_CREATIVE_GUIDANCE} from './directorCreative';
 import {VIDEO_STYLE_AGENT_GUIDANCE} from '../../shared/videoStyleLibrary';
 import {observedEditorCursor,startedEditorCursor} from '../../shared/editorToolPresence';
@@ -32,14 +34,14 @@ import { MCPServer, type McpDraftCapability } from '../mcp/server';
 import { MCP_TOOL_DEFINITIONS } from '../mcp/tools';
 import { bindNativeProvider, acquireNativeProvider, listProviders } from '../providerProfiles';
 import { providerModelOptionId, decodeProviderModelOptionId, providerDisplayName, LEGACY_PROFILE_ID } from '../../shared/providerProfiles';
-import { ProjectStore } from '../state';
+import { ProjectStore,assertExistingProjectSaveProof,type ExistingProjectSaveProof } from '../state';
 import {
   buildCompactProjectContext,
   resolveMagicMentions,
   summarizeToolArgs,
   summarizeToolResult,
 } from './agentConnect';
-import { CliRuntimeAdapter } from './cliAdapters';
+import { CliRuntimeAdapter,type AdapterTurnRequest } from './cliAdapters';
 import { AgentConnector, DisabledAgentConnector, disabledProviderStatus } from './agentConnector';
 import { RETIRED_LOCAL_AGENT_MESSAGE, getRuntimeDescriptor, isRuntimeId } from '../../shared/agentRuntimes';
 import { runNativeAgent,runNativeAgentScope } from './nativeAgent';
@@ -79,6 +81,7 @@ interface PendingApprovalWaiter {
 }
 
 interface PendingDraftState {
+  saveBaseline?:ExistingProjectSaveProof;
   mediaCommit?:()=>void;
   sessionId: string;
   runId: string;
@@ -213,6 +216,32 @@ export class AgentSessionManager {
   private pendingApproval: PendingApprovalWaiter | null = null;
   private pendingDraft: PendingDraftState | null = null;
   private archive?:OrdinarySessionArchive;
+  private externalRuntime?:ExternalWorkbenchRuntime;
+  private externalAttempt=0;
+  private externalBindings?:ExternalBindingStore;
+  private continuationAuthority=new ExternalContinuationAuthority();
+  private continuationReceipts?:ExternalContinuationReceiptStore;
+  setExternalRuntime(runtime:ExternalWorkbenchRuntime){
+    if(this.hasWorkspaceLock())throw Error('Finish the current Agent task first.');
+    this.externalRuntime=runtime;this.externalBindings=new ExternalBindingStore(path.join(resolveAppDataRoot(),'ExternalDirectorBindings'));this.continuationReceipts=new ExternalContinuationReceiptStore(path.join(resolveAppDataRoot(),'ExternalDirectorContinuation'));
+  }
+  getExternalRuntime(){return this.externalRuntime;}
+  async verifyBoundExternalResume(id:string):Promise<ExternalWorkbenchBinding>{
+    if(!this.externalRuntime)throw Error('External runtime unavailable.');
+    this.ensureLoaded();const session=this.loadSession(id);if(!session)throw Error('Original director session unavailable.');
+    const b=this.externalSessionBinding(id,session.provider,session.model);
+    if(!b||session.externalSessionId&&!this.continuationReceipts?.ready(id,b,session.externalSessionId)||!await this.externalRuntime.validateBinding(b))throw Error('Original external recipient cannot be verified for continuation.');
+    const active=this.externalSessionBinding(id,session.provider,session.model);
+    if(!sameExternalBinding(b,active))throw Error('Original external binding changed.');
+    return b;
+  }
+  getExternalBinding(id:string):ExternalWorkbenchBinding|undefined{return this.externalBindings?.get(id);}
+  private externalSessionBinding(id:string,provider:AgentProviderId,model?:string){
+    if(!this.externalRuntime)return undefined;
+    const b=this.getExternalBinding(id),active=requireExternalBinding(this.externalRuntime,{provider,model});
+    if(!sameExternalBinding(b,active))throw Error('Original conversation retained read-only; create a new verified external conversation.');
+    return active;
+  }
   private storageFailure?:string;
   private workMemory?:WorkMemoryRuntime;
   private mediaFactory?:(session:AgentSession,draft:ProjectStore,signal:AbortSignal,isCurrent:()=>boolean)=>import('../media/draftMediaHost').DraftMediaPort|undefined;
@@ -390,13 +419,14 @@ export class AgentSessionManager {
     if (provider === 'local') throw new Error(RETIRED_LOCAL_AGENT_MESSAGE);
     this.ensureLoaded();
     const now = Date.now();
+    const external=this.externalRuntime?requireExternalBinding(this.externalRuntime,{provider,model}):undefined;
     const nativeBinding = provider === 'cloud' ? bindNativeProvider(model) : undefined;
     const session: AgentSession = {
       id: `sess-${now}-${Math.random().toString(36).slice(2, 7)}`,
       title: 'New Agent Session',
       provider,
       projectKey: this.currentProjectKey(),
-      model: nativeBinding?.model || model || undefined,
+      model: external?.providerModel || nativeBinding?.model || model || undefined,
       nativeBinding,
       effort: effort || undefined,
       status: 'idle',
@@ -405,6 +435,7 @@ export class AgentSessionManager {
       items: [],
       draft: emptyDraft(),
     };
+    if(external)this.externalBindings!.save(session.id,external);
     this.persist(session);
     this.emit({ type: 'session_updated', session: structuredClone(session) });
     return structuredClone(session);
@@ -414,6 +445,7 @@ export class AgentSessionManager {
    * update only. Provider leases, tasks, receipts and visible history survive.
    * No model call, credential access, old tool/attachment export, or auto-retry. */
   rebindNativeSession(input:DirectorNativeRebindInput):AgentSession {
+    if(this.externalRuntime)throw Error('Native conversation retained read-only.');
     this.ensureLoaded();
     const session=this.loadSession(input.sessionId);
     if(this.hasWorkspaceLock()||this.store.isDirty||!this.store.filePath||!session||
@@ -445,6 +477,7 @@ export class AgentSessionManager {
    * no editing, tools, implicit retry, automatic resume or model fallback. */
   async compactNativeSession(input:DirectorCompactionInput,approve:(details:{providerId:string;providerLabel:string;endpoint:string;model:string})=>Promise<boolean>):Promise<AgentSession|undefined>{
     if(this.compactionApprovalPending)throw Error('已有历史压缩确认正在等待。');
+    if(this.externalRuntime)throw Error('Native conversation retained read-only.');
     this.ensureLoaded();requireFullPiRuntime();
     if(!input||typeof input.sessionId!=='string'||Object.keys(input).some(k=>!['sessionId','expectedBindingVersion','expectedUpdatedAt','expectedProviderRevision','expectedProjectKey'].includes(k)))throw Error('Invalid compaction request.');
     const validate=()=>{
@@ -630,6 +663,7 @@ export class AgentSessionManager {
       this.pendingApproval = null;
       waiter.resolve('declined');
     }
+    this.continuationAuthority.clear('director',this.activeRun.sessionId);
     this.activeRun.abort.abort();
     return true;
   }
@@ -645,7 +679,7 @@ export class AgentSessionManager {
     return {ok:true,message:'已恢复本地部分草稿待审。未调用模型，未应用或保存；原任务仍为中断。'};
   }
 
-  commitDraft(sessionId: string): { ok: boolean; message: string } {
+  commitDraft(sessionId: string,scheduleAutomaticSave=true): { ok: boolean; message: string } {
     this.ensureLoaded();
     const session = this.loadSession(sessionId);
     if (!this.pendingDraft || this.pendingDraft.sessionId !== sessionId) {
@@ -660,7 +694,7 @@ export class AgentSessionManager {
       this.clearPendingDraft();return {ok:false,message:'部分草稿的素材或原项目已变动；未应用，原检查点仍保留。'};
     }
     this.pendingDraft = null;
-    this.store.commitMagicProject(pending.draftProject, pending.prompt, pending.provider);
+    this.store.commitMagicProject(pending.draftProject, pending.prompt, pending.provider,scheduleAutomaticSave);
     try{pending.mediaCommit?.();}catch{console.warn('Actual draft applied; media receipt not confirmed. Generated file retained.');}
     this.emit({ type: 'draft_preview', draftProject: undefined });
     if (session) {
@@ -678,6 +712,27 @@ export class AgentSessionManager {
     }
     if(session){try{this.workMemory?.committed(sessionId,session);}catch{console.warn('Actual draft committed; work memory could not record receipt. Save and inspect the project.');}}
     return { ok: true, message: 'Draft committed to timeline.' };
+  }
+
+  /** Explicit trusted main-frame Apply and Save only. No renderer path or
+   * model/MCP write authority, no save before successful review. */
+  commitAndSaveDraft(sessionId:string):{ok:boolean;saved:boolean;message:string;savedRevision?:string}{
+    this.ensureLoaded();const pending=this.pendingDraft,session=this.loadSession(sessionId);
+    if(this.activeRun||this.pendingApproval||this.compactionApprovalPending||!pending?.saveBaseline||pending.sessionId!==sessionId||!session||session.status!=='idle'||session.draft.status!=='previewing'||session.draft.runId!==pending.runId||session.draft.partial||session.draft.partialRecovery||!this.store.filePath||this.store.isDirty||pending.projectKey!==this.currentProjectKey()||JSON.stringify(pending.liveProject)!==JSON.stringify(this.store.project))return {ok:false,saved:false,message:'无法安全应用并保存：项目未保存、已变化或不是完整待审草稿。可继续审阅并仅应用。'};
+    const proof=pending.saveBaseline;
+    try{assertExistingProjectSaveProof(this.store.filePath,proof);}catch{return {ok:false,saved:false,message:'磁盘上的原工程已发生变化，未应用或保存；草稿仍保留。'};}
+    const result=this.commitDraft(sessionId,false);
+    if(!result.ok)return {...result,saved:false};
+    try{
+      // commitDraft only mutates current live memory with Undo. Revalidate the
+      // original file immediately before atomic replacement, using existing
+      // normal save entrypoint and its project persisted receipt listeners.
+      if(this.currentProjectKey()!==pending.projectKey||this.store.filePath!==proof.path)throw Error('Project changed after apply.');
+      const file=this.store.saveToFile(undefined,{expectedExisting:proof});
+      const savedProof=this.store.getCleanExistingSaveProof();
+      if(!savedProof||this.store.isDirty||file!==proof.path||this.currentProjectKey()!==pending.projectKey)throw Error('Save not confirmed.');
+      return {ok:true,saved:true,savedRevision:savedProof.sha256,message:'剪辑已应用并保存到当前工程，尚未导出。'};
+    }catch{return {ok:true,saved:false,message:'剪辑已应用，保存未确认。项目仍在当前时间线，可手动保存或撤销；未导出。'};}
   }
 
   discardDraft(sessionId: string): { ok: boolean; message: string } {
@@ -708,10 +763,11 @@ export class AgentSessionManager {
   }
 
   async sendTurn(input: AgentSendTurnInput,specialistGrant=false,attachmentContext?:string,requireDraft=false,trustedUserWebPrompt?:string,recoveryAuthorization?:FreshDirectorRecoveryAuthorization): Promise<AgentSession> {
+    if(this.externalRuntime){requireExternalBinding(this.externalRuntime,{provider:input.provider,model:input.model});if(input.sessionId)this.externalSessionBinding(input.sessionId,input.provider,input.model);}
     if(input.provider==='cloud')requireFullPiRuntime();
     this.ensureLoaded();
     const before=input.sessionId?this.loadSession(input.sessionId):undefined;
-    const tracked=this.workMemory?.beginProject(input,before);
+    const tracked=this.workMemory?.beginProject(input,before,Boolean(this.externalRuntime&&before&&this.externalSessionBinding(before.id,input.provider,input.model)));
     let result:AgentSession|undefined;
     try{result=await this.sendTurnCore(input,specialistGrant,attachmentContext,requireDraft,trustedUserWebPrompt,recoveryAuthorization);}catch(e){try{this.workMemory?.settled(tracked,undefined,true);}catch{console.warn('Work record failure; original Agent error preserved.');}throw e;}
     try{this.workMemory?.settled(tracked,result);}catch{console.warn('Agent result preserved; work-memory update unavailable.');}
@@ -737,7 +793,7 @@ export class AgentSessionManager {
     if (this.pendingDraft && this.pendingDraft.sessionId !== input.sessionId) {
       throw new Error('Another session has an uncommitted draft. Commit or discard it first.');
     }
-    if (isRuntimeId(input.provider)) {
+    if (!this.externalRuntime&&isRuntimeId(input.provider)) {
       const desc = getRuntimeDescriptor(input.provider)!;
       if (!this.connector.getAdapter(input.provider)) {
         if (!this.connector.isEnabled()) {
@@ -756,6 +812,10 @@ export class AgentSessionManager {
       session = this.loadSession(created.id)!;
     }
 
+    const externalBinding=this.externalSessionBinding(session.id,input.provider,input.model);
+    if(externalBinding&&session.externalSessionId&&!this.continuationReceipts?.ready(session.id,externalBinding,session.externalSessionId))throw Error('Previous native conversation did not finish safely; start a new verified conversation.');
+    if(externalBinding&&!await this.externalRuntime!.validateBinding(externalBinding))throw Error('The external Agent readiness changed; verify again.');
+    if(externalBinding){this.externalSessionBinding(session.id,input.provider,input.model);if(this.activeRun||this.compactionApprovalPending||session.projectKey!==this.currentProjectKey())throw Error('Project scope changed while checking external readiness.');}
     if(session.draft.partialRecovery&&session.draft.status==='discarded')throw Error('请先恢复或放弃上次部分草稿检查点，再开始新任务。');
     if (session.projectKey !== this.currentProjectKey()) throw new Error('This Agent session belongs to a different project.');
     if (session.provider === 'cloud' && input.provider !== 'cloud') throw new Error('Start a new session to switch away from the bound native provider.');
@@ -790,7 +850,7 @@ export class AgentSessionManager {
     }
     const liveProject = cloneProject(this.store.project);
     const projectKey = this.currentProjectKey();
-    const isCurrentProject = () => this.currentProjectKey() === projectKey && JSON.stringify(this.store.project) === JSON.stringify(liveProject);
+    const isCurrentProject = () => this.currentProjectKey() === projectKey && JSON.stringify(this.store.project) === JSON.stringify(liveProject)&&(!externalBinding||sameExternalBinding(externalBinding,this.externalRuntime?.activeBinding()));
     // If the recovery epoch was persisted but its SDK never started, its
     // bounded seed must still honor the durable boundary after restart.
     // Preserve old UI items locally; never revive an interrupted turn.
@@ -834,6 +894,7 @@ export class AgentSessionManager {
 
     const lastCursorByCall=new Map<string,typeof baseStore.agentCursor>();
     const beforeProject = cloneProject(baseStore.project);
+    const saveBaseline=this.store.getCleanExistingSaveProof();
     const runId = `run-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const abort = new AbortController();
     let mcpDraftCapability: McpDraftCapability | undefined;
@@ -1066,7 +1127,7 @@ export class AgentSessionManager {
           if(partialAssistant?.kind==='assistant'){partialAssistant.streaming=false;partialAssistant.text=reason+'，已有可核验修改。部分完成：已经核验的部分草稿可审阅，正式时间线和文件未修改，任务尚未完整交付。'+(partialReason==='model-output-limit'?'\n'+outcome.summary:'');}
           updateProgress('editing','部分完成 · 待审阅（未应用、未保存）',true);
           if(requireDraft)session.lastExecutionReceipt=executionReceipt('partial-draft',true);
-          return this.finalizeTurnEdits(session,runId,effectivePrompt,input.provider,beforeProject,baseStore.project,true,partialReason);
+          return this.finalizeTurnEdits(session,runId,effectivePrompt,input.provider,beforeProject,baseStore.project,true,partialReason,undefined,saveBaseline);
         }
         if (!outcome.ok || !isCurrentProject()) throw new Error(outcome.ok ? 'Project changed during Agent turn. Nothing committed.' : outcome.summary);
         if(protectedBaseline&&!inspectPreservedBaseline(protectedBaseline.project,baseStore.project,protectedBaseline.scope).ok)throw Error('未满足保留原片要求：原有片段、素材、文字、范围或轨道已变化。草稿未应用或保存；请安全追加到空闲上层轨道。');
@@ -1082,7 +1143,7 @@ export class AgentSessionManager {
         const truth=changed?(session.reviewBeforeCommit?'真实草稿已生成，尚未应用正式时间线或保存。':'本轮时间线已修改；保存和导出需另行核验。'):'本轮未改变正式时间线；没有已保存剪辑结果。';
         if(complete?.kind==='assistant')complete.text=(outcome.qualityReview?.status==='incomplete'?'创意草稿尚未完成实际审片；不能视为成片。\n':'')+truth+'\n\n模型说明（仅供参考，不是执行或保存回执）：\n'+complete.text;
         updateProgress('editing', changed?(session.reviewBeforeCommit?'Draft ready for review; live timeline unchanged':'Timeline applied; save not verified'):'No timeline change', true);
-        const finished=this.finalizeTurnEdits(session, runId, effectivePrompt, input.provider, beforeProject, baseStore.project,false,undefined,outcome.qualityReview);
+        const finished=this.finalizeTurnEdits(session, runId, effectivePrompt, input.provider, beforeProject, baseStore.project,false,undefined,outcome.qualityReview,saveBaseline);
         if(media&&this.pendingDraft?.runId===runId)this.pendingDraft.mediaCommit=()=>media!.committed();
         return finished;
       }
@@ -1111,8 +1172,13 @@ export class AgentSessionManager {
 
       let mcpCounter = 0;
       let previousMcpCursor=baseStore.agentCursor;
+      // Correlate only the actual host-admitted child tool, never CLI-reported
+      // tool events. Exact live baseline and owning session/run stay bound.
+      const currentExternalDraft=()=>!abort.signal.aborted&&this.activeRun?.sessionId===session!.id&&this.activeRun.runId===runId&&session!.activeRunId===runId&&isCurrentProject();
+      const batchSteps=new Map<string,{toolName:string,finished:boolean}>();
       if (!this.mcpServer) throw new Error('External Agent editing requires a private MCP connection.');
       {
+        let specialistConsulted=false;
         mcpDraftCapability = this.mcpServer.setMagicDraft(baseStore, (toolName, toolArgs, activeDraft, resultText, isError) => {
           if (abort.signal.aborted) return;
           mcpCounter++;
@@ -1135,31 +1201,86 @@ export class AgentSessionManager {
               focusAssetId: typeof toolArgs.asset_id === 'string' ? toolArgs.asset_id : undefined,
             });
             const raw=activeDraft.agentCursor;
-            this.emit({type:'cursor_presence',cursor:!isError&&raw!==previousMcpCursor?observedEditorCursor(activeDraft.project,toolName,raw,'done',{sessionId:session!.id,operationId:runId,toolCallId:toolId}):undefined,cursorSessionId:session!.id,cursorOperationId:runId});
+            // The batch parent is still an actual aggregated tool receipt;
+            // it must not overwrite or duplicate the real child cursors.
+            if(toolName!=='run_mcp_batch')this.emit({type:'cursor_presence',cursor:!isError&&raw!==previousMcpCursor?observedEditorCursor(activeDraft.project,toolName,raw,'done',{sessionId:session!.id,operationId:runId,toolCallId:toolId}):undefined,cursorSessionId:session!.id,cursorOperationId:runId});
             previousMcpCursor=raw;
           }
-        });
+        },{
+          isCurrent:currentExternalDraft,
+          onStep:(event,activeDraft)=>{
+            if(activeDraft!==baseStore||!currentExternalDraft()||!Number.isInteger(event.index)||event.index<0||event.index>=32)return;
+            const key=event.batchId+':'+event.index;
+            const seen=batchSteps.get(key);
+            const identity={sessionId:session!.id,operationId:runId,toolCallId:'mcp-child-'+createHash('sha256').update(key).digest('hex').slice(0,24)};
+            if(event.phase==='running'){
+              if(seen||batchSteps.size>=4096)return;
+              batchSteps.set(key,{toolName:event.toolName,finished:false});
+              const cursor=startedEditorCursor(activeDraft.project,event.toolName,event.targetArgs,identity);
+              if(cursor)this.emit({type:'cursor_presence',cursor,cursorSessionId:identity.sessionId,cursorOperationId:runId});
+              return;
+            }
+            // Ignore a duplicate, late, out-of-order or mismatched completion.
+            if(!seen||seen.finished||seen.toolName!==event.toolName)return;
+            seen.finished=true;
+            previousMcpCursor=activeDraft.agentCursor;
+            if(event.phase==='error'){
+              this.emit({type:'cursor_presence',cursorSessionId:identity.sessionId,cursorOperationId:runId});
+              return;
+            }
+            this.emit({type:'draft_preview',draftProject:cloneProject(activeDraft.project),focusAssetId:typeof event.targetArgs.asset_id==='string'?event.targetArgs.asset_id:undefined});
+            const cursor=observedEditorCursor(activeDraft.project,event.toolName,event.cursor,'done',identity);
+            if(cursor)this.emit({type:'cursor_presence',cursor,cursorSessionId:identity.sessionId,cursorOperationId:runId});
+          },
+        },externalBinding&&this.consultSpecialists&&this.store.project.workspace?.id&&!this.store.isDirty?{
+          definition:specialistConsultTool,
+          call:async args=>{
+            if(specialistConsulted||!currentExternalDraft())throw Error('One specialist consultation per director turn');
+            specialistConsulted=true;
+            const selected=input.selectedClipIds.filter(id=>liveProject.clips.some(c=>c.id===id));
+            if(selected.length&&(!Array.isArray(args.clip_ids)||args.clip_ids.some(id=>typeof id!=='string'||!selected.includes(id))))throw Error('Specialist scope exceeds selected clips');
+            // Separate explicit specialist approval for opaque external CLI usage.
+            return this.consultSpecialists!(session!,args,abort.signal,currentExternalDraft,false);
+          }
+        }:undefined);
       }
 
-      const adapter = this.connector.getAdapter(input.provider);
-      if (!adapter) {
+      const adapter = externalBinding?undefined:this.connector.getAdapter(input.provider);
+      if (!externalBinding&&!adapter) {
         throw new Error('No runtime adapter is available for this provider. Enable the Agent Connector plugin.');
       }
-      const turnResult = await adapter.runTurn({
+      const draftCap=mcpDraftCapability;
+      const toolNames=externalBinding&&draftCap?this.mcpServer!.currentDraftToolNames(draftCap.capabilityFile):[];
+      const runExternal:(request:AdapterTurnRequest)=>ReturnType<CliRuntimeAdapter['runTurn']>=externalBinding?async request=>{
+        this.externalSessionBinding(session!.id,input.provider,input.model);
+        if(!draftCap||!isCurrentProject())throw Error('External director scope changed');
+        const approvedResume=request.externalSessionId?await this.continuationAuthority.authorize(this.externalRuntime!,{binding:externalBinding,logicalSessionId:session!.id,nativeSessionId:request.externalSessionId,role:'director',signal:abort.signal}):false;
+        if(abort.signal.aborted||!isCurrentProject())throw Error('External director scope changed');
+        this.continuationReceipts!.write(session!.id,externalBinding,request.externalSessionId,'interrupted');
+        const deadline=Date.now()+this.directorBudget.maximumMs,timer=setTimeout(()=>abort.abort(),this.directorBudget.maximumMs);timer.unref?.();
+        try{return await this.externalRuntime!.runBoundTurn(externalBinding,makeBoundWorkbenchRequest(externalBinding,request,{
+          role:'director',workspaceId:this.store.project.workspace?.id??'editor-'+createHash('sha256').update(session!.projectKey).digest('hex').slice(0,28),revision:projectHash(liveProject),
+          logicalSessionId:session!.id,attempt:++this.externalAttempt,allowedTools:toolNames,deadline
+        },approvedResume));}finally{clearTimeout(timer);}
+      }:request=>adapter!.runTurn(request);
+      const request:Parameters<typeof runExternal>[0]&{verifyScopedMcp?:(signal:AbortSignal)=>Promise<boolean>}={
         prompt: fullPrompt,
         externalSessionId: session.externalSessionId,
         model: input.model || session.model,
         effort: input.effort || session.effort,
         mcpPort: this.mcpServer?.listeningPort,
         mcpDraftCapabilityFile: mcpDraftCapability?.capabilityFile,
-        autoApprove: input.autoApprove === true,
+        autoApprove: externalBinding?false:input.autoApprove === true,
+        verifyScopedMcp:externalBinding&&this.mcpServer&&mcpDraftCapability?(signal)=>{const cap=mcpDraftCapability;return cap?this.mcpServer!.verifyScopedMcp(cap.capabilityFile,signal,toolNames):Promise.resolve(false);}:undefined,
         signal: abort.signal,
         callbacks: {
           onExternalSessionId: (extId) => {
+            if(externalBinding&&session!.externalSessionId&&session!.externalSessionId!==extId){abort.abort();return;}
             session!.externalSessionId = extId;
             this.persist(session!);
           },
           onResolvedModel: (resolvedModel) => {
+            if(externalBinding&&resolvedModel!==externalBinding.providerModel){abort.abort();return;}
             if (!session!.model) {
               session!.model = resolvedModel;
               emitUpdate();
@@ -1178,6 +1299,7 @@ export class AgentSessionManager {
             });
           },
           requestApproval: (approval: AgentApprovalItem) => {
+            if(externalBinding)return Promise.resolve('declined');
             return new Promise<AgentApprovalDecision>((resolveApproval) => {
               session!.status = 'waiting_approval';
               session!.items.push({
@@ -1196,8 +1318,10 @@ export class AgentSessionManager {
             });
           },
         },
-      });
+      };
+      const turnResult=await runExternal(request);
 
+      if(externalBinding&&((turnResult.resolvedModel&&turnResult.resolvedModel!==externalBinding.providerModel)||(turnResult.externalSessionId&&session.externalSessionId&&turnResult.externalSessionId!==session.externalSessionId)))throw Error('External Agent identity changed; no draft was applied.');
       if (turnResult.externalSessionId) session.externalSessionId = turnResult.externalSessionId;
       if (turnResult.resolvedModel && !session.model) session.model = turnResult.resolvedModel;
 
@@ -1207,6 +1331,7 @@ export class AgentSessionManager {
       }
 
       if (turnResult.cancelled || abort.signal.aborted) {
+        if(externalBinding)this.continuationAuthority.clear('director',session.id);
         updateProgress('thinking', 'Cancelled', true);
         session.status = 'idle';
         session.activeRunId = undefined;
@@ -1223,6 +1348,7 @@ export class AgentSessionManager {
       }
 
       if (!turnResult.ok) {
+        if(externalBinding)this.continuationAuthority.clear('director',session.id);
         const errText = turnResult.error || turnResult.summary || 'Agent turn failed.';
         updateProgress('thinking', 'Failed', true);
         session.status = 'error';
@@ -1253,8 +1379,11 @@ export class AgentSessionManager {
       if(requireDraft&&!verifiedExecutionEdit())finishExecutionWithoutDraft();
       if(requireDraft)session.lastExecutionReceipt=executionReceipt('draft',true);
       updateProgress('editing', requireDraft?'Real draft ready; not applied or saved':'Completed', true);
-      return this.finalizeTurnEdits(session, runId, effectivePrompt, input.provider, beforeProject, baseStore.project);
+      const finished=this.finalizeTurnEdits(session, runId, effectivePrompt, input.provider, beforeProject, baseStore.project,false,undefined,undefined,saveBaseline);
+      if(externalBinding&&session.externalSessionId)this.continuationReceipts!.write(session.id,externalBinding,session.externalSessionId,'ready');
+      return finished;
     } catch (err) {
+      if(externalBinding)this.continuationAuthority.clear('director',session.id);
       const errMsg = err instanceof Error ? err.message : String(err);
       const interruptedAssistant = session.items.find(item => item.id === assistantItemId);
       if (interruptedAssistant?.kind === 'assistant') interruptedAssistant.streaming = false;
@@ -1296,7 +1425,7 @@ export class AgentSessionManager {
     afterProject: Project,
     partial=false,
     partialReason?:AgentDraftSummary['partialReason'],
-    qualityReview?:AgentDraftSummary['qualityReview']
+    qualityReview?:AgentDraftSummary['qualityReview'],saveBaseline?:ExistingProjectSaveProof
   ): AgentSession {
     const preservation=requestedPreservation(prompt);
     if(preservation!=='none'&&!inspectPreservedBaseline(this.store.project,afterProject,preservation).ok)throw Error('未满足保留原片要求：原有片段、素材、文字、范围或轨道已变化。草稿未应用或保存。');
@@ -1324,6 +1453,7 @@ export class AgentSessionManager {
         liveProject: cloneProject(this.store.project),
         projectKey: this.currentProjectKey(),
         draftProject: cloneProject(afterProject),
+        ...(saveBaseline&&!partial?{saveBaseline}:{}),
       };
       session.draft = {
         status: 'previewing',

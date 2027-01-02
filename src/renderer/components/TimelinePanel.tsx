@@ -1,4 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { timelineViewport, timelineRaster, timelineWorldPoint, intersectsTimelineRaster, visibleTimelineSamples } from './timelineRaster';
 import {
   Bookmark,
   Compass,
@@ -169,13 +170,22 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const staticCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const scrollerRef = useRef<HTMLDivElement | null>(null);
+  const worldRef = useRef<HTMLDivElement | null>(null);
+  const trackHeadersRef = useRef<HTMLDivElement | null>(null);
+  const staticReadyRef=useRef(false);
+  const rasterFailureRef=useRef(false);
+  const attemptedRetryRef=useRef(-1);
   const liveNeedleRef = useRef<HTMLDivElement | null>(null);
   const liveNeedleLabelRef = useRef<HTMLSpanElement | null>(null);
   const imgCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const [thumbLoadTick, setThumbLoadTick] = useState(0);
   const [staticVersion, setStaticVersion] = useState(0);
   const [snapGuide, setSnapGuide] = useState<number | null>(null);
-  const [viewportW, setViewportW] = useState<number>(1100);
+  const [viewport,setViewport]=useState(()=>timelineViewport(1100,320,0,0,window.devicePixelRatio||1));
+  const [rasterError,setRasterError]=useState(false);
+  const [rasterRetry,setRasterRetry]=useState(0);
+  const [rasterQuality,setRasterQuality]=useState(1);
+  const markRasterError=()=>{staticReadyRef.current=false;rasterFailureRef.current=true;setRasterError(true);};
   const [hoverCursor, setHoverCursor] = useState<string>('default');
   const [skimX, setSkimX] = useState<number | null>(null);
   const [marquee, setMarquee] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
@@ -183,15 +193,30 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   const [editingMarkerId, setEditingMarkerId] = useState<string | null>(null);
   const [gainReadout, setGainReadout] = useState<{ x: number; y: number; db: number } | null>(null);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = scrollerRef.current;
-    if (!el || typeof ResizeObserver === 'undefined') return;
-    const update = () => setViewportW(Math.max(600, el.clientWidth));
+    if (!el) return;
+    let frame=0;
+    const update=()=>{
+      // Only update React/raster when scroll crosses an overscan cell.
+      const next=timelineViewport(el.clientWidth,el.clientHeight,el.scrollLeft,el.scrollTop,window.devicePixelRatio||1);
+      setViewport(prev=>prev.width===next.width&&prev.height===next.height&&prev.anchorX===next.anchorX&&prev.anchorY===next.anchorY&&prev.dpr===next.dpr?prev:next);
+      if(trackHeadersRef.current)trackHeadersRef.current.style.transform=`translateY(${-el.scrollTop}px)`;
+    };
+    const schedule=()=>{if(!frame)frame=requestAnimationFrame(()=>{frame=0;update();});};
     update();
-    const ro = new ResizeObserver(update);
-    ro.observe(el);
-    return () => ro.disconnect();
+    const ro=typeof ResizeObserver==='undefined'?null:new ResizeObserver(schedule);
+    ro?.observe(el);el.addEventListener('scroll',schedule,{passive:true});
+    window.addEventListener('resize',schedule);
+    return ()=>{ro?.disconnect();el.removeEventListener('scroll',schedule);window.removeEventListener('resize',schedule);cancelAnimationFrame(frame);};
   }, []);
+  useEffect(()=>{
+    const canvas=canvasRef.current;if(!canvas)return;
+    const lost=(e:Event)=>{e.preventDefault();markRasterError();};
+    const restored=()=>setRasterRetry(v=>v+1);
+    canvas.addEventListener('contextlost',lost);canvas.addEventListener('contextrestored',restored);
+    return ()=>{canvas.removeEventListener('contextlost',lost);canvas.removeEventListener('contextrestored',restored);};
+  },[rasterRetry]);
 
   useEffect(() => {
     if (!reveal || !scrollerRef.current) return;
@@ -270,8 +295,23 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   };
   const totalH = Math.max(240, curY + 12);
   const maxDur = Math.max(20, projectDuration(project) + 8);
-  const totalW = Math.max(viewportW, Math.ceil(maxDur * zoomPx));
-  const rulerEndSec = Math.ceil(totalW / zoomPx);
+  const totalW = Math.max(600,viewport.width, Math.ceil(maxDur * zoomPx));
+  const raster=useMemo(()=>timelineRaster(totalW,totalH,viewport,rasterQuality),[totalW,totalH,viewport,rasterQuality]);
+  const rulerEndSec = Math.ceil(Math.min(totalW,raster.x+raster.width) / zoomPx);
+  const rulerStartSec=Math.max(0,raster.x/zoomPx);
+  // Preserve existing keyboard-accessible clips plus actual visible and
+  // specifically revealed/agent-targeted clips (not merely the first 250).
+  const accessibleClips=useMemo(()=>{
+    const rows=new Map(allRows.map(row=>[row.track.id,row]));
+    const items=new Map(project.clips.slice(0,250).map(clip=>[clip.id,clip]));
+    for(const clip of project.clips){
+      if(clip.id===reveal?.clipId||clip.id===agentCursor?.clipID){items.set(clip.id,clip);continue;}
+      const row=rows.get(clip.trackID);
+      if(row&&intersectsTimelineRaster(raster,clip.start*zoomPx,row.y,Math.max(4,clip.duration*zoomPx),row.h))items.set(clip.id,clip);
+    }
+    return [...items.values()];
+  },[project,zoomPx,raster,reveal?.clipId,agentCursor?.clipID]);
+
 
   const getCachedImg = (src: string): HTMLImageElement | undefined => {
     let img = imgCacheRef.current.get(src);
@@ -286,17 +326,27 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
 
   // Layer 1: Heavy static timeline layer (ruler, lanes, clips, thumbnails, waveforms, markers).
   // Only redrawn when project/zoom/selection/thumbs change — zero cost per frame during playback.
-  useEffect(() => {
-    if (!staticCanvasRef.current) staticCanvasRef.current = document.createElement('canvas');
+  useLayoutEffect(() => {
+    // When allocation fails, stop repeated redraw/allocation on unrelated
+    // cursor/project/scroll events. Retry only on explicit lower quality or
+    // actual context restoration.
+    if(rasterFailureRef.current&&attemptedRetryRef.current===rasterRetry)return;
+    attemptedRetryRef.current=rasterRetry;
+    staticReadyRef.current=false;
+    try{
+    if (!staticCanvasRef.current || rasterFailureRef.current) staticCanvasRef.current = document.createElement('canvas');
     const canvas = staticCanvasRef.current;
-    const dpr = window.devicePixelRatio || 1;
-    const targetW = Math.round(totalW * dpr);
-    const targetH = Math.round(totalH * dpr);
-    if (canvas.width !== targetW) canvas.width = targetW;
-    if (canvas.height !== targetH) canvas.height = targetH;
+    const targetW = raster.pixelWidth,targetH=raster.pixelHeight;
+    const resized=canvas.width!==targetW||canvas.height!==targetH;
+    if(resized){
+      // Release the old backing store first; never momentarily combine one
+      // new large edge with the other old large edge during a resize.
+      canvas.width=1;canvas.height=1;canvas.width=targetW;canvas.height=targetH;
+    }
     const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    if (!ctx||ctx.isContextLost?.()) throw Error('Timeline canvas context unavailable');
+    // Work in full logical timeline coordinates with a bounded backing store.
+    ctx.setTransform(raster.scaleX,0,0,raster.scaleY,-raster.x*raster.scaleX,-raster.y*raster.scaleY);
 
     const pal = THEMES[theme] ?? THEMES.dark;
     const colBg = pal.bg;
@@ -314,8 +364,13 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     const colClipLabel = '#F2F2F0';
     ctx.lineWidth = 1;
 
+    // Paint every physical pixel opaquely, including fractional-DPR tile
+    // edges; the one-pixel allocation proof must not depend on rounding.
+    ctx.save();ctx.setTransform(1,0,0,1,0,0);
     ctx.fillStyle = colBg;
-    ctx.fillRect(0, 0, totalW, totalH);
+    ctx.fillRect(0,0,targetW,targetH);
+    if(resized && ctx.getImageData(0,0,1,1).data[3]!==255)throw Error('Timeline raster allocation did not paint');
+    ctx.restore();
 
     ctx.fillStyle = colLane;
     ctx.fillRect(0, 0, totalW, RULER_H);
@@ -328,7 +383,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     const stepSec = zoomPx >= 90 ? 1 : zoomPx >= 35 ? 2 : 5;
     ctx.font = '10px "JetBrains Mono", Consolas, monospace';
     ctx.textBaseline = 'top';
-    for (let s = 0; s <= rulerEndSec; s += stepSec) {
+    for (let s = Math.floor(rulerStartSec / stepSec)*stepSec; s <= rulerEndSec; s += stepSec) {
       const x = Math.round(s * zoomPx) + 0.5;
       ctx.strokeStyle = colRulerTick;
       ctx.beginPath();
@@ -349,6 +404,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     }
 
     allRows.forEach((row, idx) => {
+      if(!intersectsTimelineRaster(raster,0,row.y,totalW,row.h))return;
       ctx.fillStyle = idx % 2 === 0 ? colLane : colLaneAlt;
       ctx.fillRect(0, row.y, totalW, row.h);
       ctx.strokeStyle = isLight ? 'rgba(0,0,0,0.055)' : 'rgba(255,255,255,0.035)';
@@ -359,12 +415,14 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     });
 
     for (const row of allRows) {
+      if(!intersectsTimelineRaster(raster,0,row.y,totalW,row.h))continue;
       const clips = project.clips.filter((c) => c.trackID === row.track.id);
       for (const clip of clips) {
         const x = clip.start * zoomPx;
         const w = Math.max(4, clip.duration * zoomPx);
         const y = row.y + 2;
         const h = row.h - 4;
+        if(!intersectsTimelineRaster(raster,x,y,w,h))continue;
         const isSel = selectedIds.includes(clip.id);
         const isAgentActive = agentCursor?.clipID === clip.id;
 
@@ -381,7 +439,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           if (strip.length > 0) {
             const tileW = 46;
             const count = Math.max(1, Math.ceil(w / tileW));
-            for (let ti = 0; ti < count; ti++) {
+            const [first,last]=visibleTimelineSamples(raster,x,w,tileW);
+            for (let ti = first; ti < last; ti++) {
               const imgSrc = strip[Math.min(strip.length - 1, Math.floor((ti / count) * strip.length))];
               const img = getCachedImg(imgSrc);
               if (img) {
@@ -407,7 +466,9 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           const ampMax = h * 0.36;
           ctx.fillStyle = 'rgba(242, 242, 240, 0.68)';
           const pxStep = 2;
-          for (let px = 0; px < w; px += pxStep) {
+          const [first,last]=visibleTimelineSamples(raster,x,w,pxStep);
+          for (let i = first; i < last; i++) {
+            const px=i*pxStep;
             const tSec = (clip.sourceStart ?? 0) + (px / zoomPx) * (clip.speed ?? 1);
             const idxWf = Math.min(wf.peaks.length - 1, Math.max(0, Math.floor(tSec * wf.peaksPerSecond)));
             const peak = wf.peaks[idxWf] ?? 0;
@@ -511,28 +572,38 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
 
     for (const m of project.markers ?? []) {
       const mx = m.time * zoomPx;
+      if(!intersectsTimelineRaster(raster,mx-4,0,8,RULER_H))continue;
       ctx.fillStyle = MARKER_HEX[m.color ?? 'orange'];
       ctx.beginPath();
       ctx.arc(mx, RULER_H - 6, 3.5, 0, Math.PI * 2);
       ctx.fill();
     }
+    staticReadyRef.current=true;
     setStaticVersion((v) => v + 1);
-  }, [project, selectedIds, theme, zoomPx, showStrip, thumbs, waveforms, agentCursor, totalW, totalH, thumbLoadTick]);
+    }catch{markRasterError();}
+  }, [project, selectedIds, theme, zoomPx, showStrip, thumbs, waveforms, agentCursor, totalW, totalH, thumbLoadTick,raster,rasterRetry]);
 
   // Layer 2: Lightweight overlay pass (blits cached static timeline + draws playhead/guides/marquee).
-  useEffect(() => {
+  useLayoutEffect(() => {
     const canvas = canvasRef.current;
     const staticCanvas = staticCanvasRef.current;
-    if (!canvas || !staticCanvas) return;
-    const dpr = window.devicePixelRatio || 1;
-    const targetW = Math.round(totalW * dpr);
-    const targetH = Math.round(totalH * dpr);
-    if (canvas.width !== targetW) canvas.width = targetW;
-    if (canvas.height !== targetH) canvas.height = targetH;
+    if (!canvas || !staticCanvas || !staticReadyRef.current) return;
+    try{
+    const targetW = raster.pixelWidth,targetH=raster.pixelHeight;
+    const resized=canvas.width!==targetW||canvas.height!==targetH;
+    if(resized){
+      // Release the old backing store first; never momentarily combine one
+      // new large edge with the other old large edge during a resize.
+      canvas.width=1;canvas.height=1;canvas.width=targetW;canvas.height=targetH;
+    }
     const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.drawImage(staticCanvas, 0, 0, totalW, totalH);
+    if (!ctx||ctx.isContextLost?.()) throw Error('Timeline output context unavailable');
+    // Both canvases hold the same tile in device pixels. Do not scale the
+    // whole world or shift the interaction hit plane.
+    ctx.setTransform(1,0,0,1,0,0);
+    ctx.drawImage(staticCanvas,0,0);
+    if(resized&&ctx.getImageData(0,0,1,1).data[3]!==255)throw Error('Timeline output allocation did not paint');
+    ctx.setTransform(raster.scaleX,0,0,raster.scaleY,-raster.x*raster.scaleX,-raster.y*raster.scaleY);
 
     const pal = THEMES[theme] ?? THEMES.dark;
     const colAccent = pal.accent;
@@ -606,7 +677,9 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       ctx.stroke();
       ctx.setLineDash([]);
     }
-  }, [playhead, playing, project.fps, theme, zoomPx, skim, skimX, snapGuide, marquee, totalW, totalH, staticVersion]);
+    rasterFailureRef.current=false;setRasterError(false);
+    }catch{markRasterError();}
+  }, [playhead, playing, project.fps, theme, zoomPx, skim, skimX, snapGuide, marquee, totalW, totalH, staticVersion,raster,rasterRetry]);
 
   useEffect(() => {
     if (!playing) return;
@@ -793,11 +866,9 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   useEffect(() => {
     const onWinMove = (ev: MouseEvent) => {
       const drag = dragRef.current;
-      const canvas = canvasRef.current;
-      if (!drag || !canvas) return;
-      const rect = canvas.getBoundingClientRect();
-      const x = ev.clientX - rect.left;
-      const y = ev.clientY - rect.top;
+      const world = worldRef.current;
+      if (!drag || !world) return;
+      const {x,y}=timelineWorldPoint(ev.clientX,ev.clientY,world.getBoundingClientRect());
       const {
         onMutate: mutateFn,
         onSeek: seekFn,
@@ -930,11 +1001,10 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     };
   }, [tool]);
 
-  const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
+  const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if(rasterFailureRef.current)return;
     setContextMenu(null);
-    const rect = e.currentTarget.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
+    const {x,y}=timelineWorldPoint(e.clientX,e.clientY,e.currentTarget.getBoundingClientRect());
     const time = Math.max(0, x / zoomPx);
 
     if (e.button === 2) {
@@ -1124,11 +1194,9 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     );
   };
 
-  const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (dragRef.current) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
+  const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (dragRef.current||rasterFailureRef.current) return;
+    const {x,y}=timelineWorldPoint(e.clientX,e.clientY,e.currentTarget.getBoundingClientRect());
     if (skim) {
       setSkimX(x);
       const skimT = Math.max(0, x / zoomPx);
@@ -1462,6 +1530,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           className="w-24 shrink-0 overflow-hidden"
           style={{ background: 'var(--panel)', borderRight: '1px solid var(--stroke)' }}
         >
+          <div ref={trackHeadersRef} className="relative" style={{height:totalH}}>
           <div
             className="flex items-center justify-between px-2 text-[10px]"
             style={{ height: RULER_H, borderBottom: '1px solid var(--stroke)', color: 'var(--text-faint)' }}
@@ -1488,7 +1557,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
               aria-label={`${row.label} ${row.track.kind === 'video' ? L('视频轨', 'Video Track') : L('音频轨', 'Audio Track')}`}
               data-testid={`tl-track-${row.label}`}
               className="flex items-center justify-between px-2"
-              style={{ height: row.h + LANE_GAP }}
+              style={{ position:"absolute",left:0,right:0,top:row.y,height:row.h + LANE_GAP }}
             >
               <span className="mono-num text-[11px] font-medium" style={{ color: 'var(--text-dim)' }}>
                 {row.label}
@@ -1548,6 +1617,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
               )}
             </div>
           ))}
+          </div>
         </div>
 
         <div
@@ -1555,6 +1625,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           data-magic-anchor="timeline-canvas"
           data-magic-zoom={zoomPx}
           className="flex-1 overflow-auto"
+          style={{background:(THEMES[theme]??THEMES.dark).bg}}
           onWheel={handleWheel}
           onDragOver={(e) => {
             if (
@@ -1568,27 +1639,35 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             const assetID =
               e.dataTransfer.getData('application/x-vectrail-asset') ||
               e.dataTransfer.getData('application/x-editroom-asset');
-            if (!assetID || !onDropAsset || !canvasRef.current) return;
+            if (!assetID || !onDropAsset || !worldRef.current || rasterFailureRef.current) return;
             e.preventDefault();
-            const rect = canvasRef.current.getBoundingClientRect();
-            const x = Math.max(0, e.clientX - rect.left);
-            const y = e.clientY - rect.top;
+            const point=timelineWorldPoint(e.clientX,e.clientY,worldRef.current.getBoundingClientRect());
+            const x=Math.max(0,point.x),y=point.y;
             const row = allRows.find((r) => y >= r.y && y <= r.y + r.h);
             onDropAsset(assetID, snapFrame(x / zoomPx, project.fps), row?.track.id);
           }}
         >
-          <div className="relative" style={{ width: totalW, height: totalH }}>
-            <canvas
-              ref={canvasRef}
-              style={{ width: totalW, height: totalH, display: 'block', cursor: hoverCursor }}
+          <div ref={worldRef} data-testid="timeline-logical-world" className="relative" style={{ width: totalW, height: totalH, background:(THEMES[theme]??THEMES.dark).bg,cursor:hoverCursor }}
               onContextMenu={(e) => e.preventDefault()}
               onMouseDown={handleMouseDown}
               onMouseMove={handleMouseMove}
               onMouseLeave={() => {
                 if (skimX !== null) setSkimX(null);
                 onSkimTime?.(null);
-              }}
+              }}>
+            <canvas
+              ref={canvasRef} key={rasterRetry}
+              data-testid="timeline-raster"
+              data-raster-x={raster.x} data-raster-y={raster.y}
+              className="absolute"
+              style={{ left:raster.x,top:raster.y,width:raster.width,height:raster.height,display:rasterError?'none':'block' }}
             />
+            {rasterError&&<div role="status" data-testid="timeline-raster-error" className="sticky top-0 left-0 z-10 flex items-center gap-2 p-2 text-xs"
+              style={{width:viewport.width,background:'var(--panel)',color:'var(--text)',border:'1px solid var(--stroke)'}}
+              onMouseDown={e=>e.stopPropagation()} onMouseMove={e=>e.stopPropagation()}>
+              <span>{L('时间线渲染暂不可用，项目未更改。','Timeline rendering is unavailable; project unchanged.')}</span>
+              <button className="vt-hover px-2 py-1 rounded" onClick={()=>{setRasterQuality(v=>Math.max(.25,v*.5));setRasterRetry(v=>v+1);}}>{L('降低画质并重试','Retry at lower resolution')}</button>
+            </div>}
             <div
               data-testid="timeline-a11y-overlay"
               role="listbox"
@@ -1597,9 +1676,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
               className="pointer-events-none absolute inset-0"
               style={{ zIndex: 4 }}
             >
-              {(reveal && project.clips.findIndex(c => c.id === reveal.clipId) >= 250
-                ? [...project.clips.slice(0, 250), project.clips.find(c => c.id === reveal.clipId)!]
-                : project.clips.slice(0, 250)).map((c) => {
+              {accessibleClips.map((c) => {
                 const row = allRows.find((r) => r.track.id === c.trackID);
                 if (!row) return null;
                 const selected = selectedIds.includes(c.id);

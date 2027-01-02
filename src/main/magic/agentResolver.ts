@@ -91,13 +91,13 @@ function isAliasStub(file: string): boolean {
 function realKeyOf(file: string): string {
   try {
     return fs.realpathSync.native
-      ? fs.realpathSync.native(file).toLowerCase()
-      : fs.realpathSync(file).toLowerCase();
+      ? (IS_WINDOWS ? fs.realpathSync.native(file).toLowerCase() : fs.realpathSync.native(file))
+      : (IS_WINDOWS ? fs.realpathSync(file).toLowerCase() : fs.realpathSync(file));
   } catch {
     try {
-      return path.resolve(file).toLowerCase();
+      return IS_WINDOWS ? path.resolve(file).toLowerCase() : path.resolve(file);
     } catch {
-      return file.toLowerCase();
+      return IS_WINDOWS ? file.toLowerCase() : file;
     }
   }
 }

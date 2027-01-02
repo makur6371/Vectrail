@@ -1,83 +1,50 @@
-import {useCallback,useEffect,useRef,useState} from 'react';
-import {ArrowRight,ChevronLeft,MonitorCog,PackageOpen,Search,Loader2,Check,AlertCircle} from 'lucide-react';
-import {AGENT_RUNTIMES} from '../../shared/agentRuntimes';
-import {eligibleSetupRuntime,type AgentSetupDiscovery} from '../../shared/agentOnboarding';
-import {setupModelState,type SetupModelState} from '../../shared/fullPiOnboarding';
-import type {AgentProviderId,AgentRuntimeId,AgentProviderStatus} from '../../shared/agentTypes';
+import {useEffect,useState,useRef} from 'react';
+import {Search,Loader2,Check,AlertCircle,Download,PackageOpen,ShieldCheck,Terminal,Link2} from 'lucide-react';
+import {EXTERNAL_RECOMMENDATIONS,externalCandidateReady,externalCandidateCanVerify,actualProgressCount,type ExternalSetupBridge,type ExternalSetupCompletion,type ExternalSetupSnapshot,type ExternalInstallPhase,type ExternalRecommendationId} from '../../shared/externalAgentOnboarding';
+import type {AgentProviderId,AgentProviderStatus} from '../../shared/agentTypes';
 import type {PluginSummary} from '../../shared/djiTypes';
 import {useI18n} from '../i18n';
-import {useFullPiRuntimeManagement} from './FullPiRuntimeSettings';
-import {FullPiOnboarding} from './FullPiOnboarding';
 import {AgentBrandIcon} from './AgentBrandIcon';
 
-export function AgentSetupWizard({onDone,onProvider,onConnector,onModelSettings}:{onDone:(completed:boolean)=>void;onProvider?:(id:AgentProviderId)=>void;onConnector?:(plugins:PluginSummary[],statuses:Record<AgentProviderId,AgentProviderStatus>)=>void;onModelSettings?:()=>void}){
+export function AgentSetupWizard({onDone,onProvider,onConnector,onModel,onComplete,bridge:injected}:{onDone:(completed:boolean)=>void;onProvider?:(id:AgentProviderId)=>void;onConnector?:(plugins:PluginSummary[],statuses:Record<AgentProviderId,AgentProviderStatus>)=>void;onModelSettings?:()=>void;onModel?:(id:string)=>void;onComplete?:(result:ExternalSetupCompletion)=>Promise<void>|void;bridge?:ExternalSetupBridge}){
  const {L}=useI18n();
- const management=useFullPiRuntimeManagement();
- const [step,setStep]=useState<'choose'|'scan'|'internal'>('choose');
- const [scan,setScan]=useState<AgentSetupDiscovery>();
- const [pending,setPending]=useState(false);
- const [error,setError]=useState('');
- const [modelState,setModelState]=useState<SetupModelState>('unknown');
- const generation=useRef(0),live=useRef(false),working=useRef(false),modelReadSeq=useRef(0);
- useEffect(()=>{live.current=true;return()=>{live.current=false;++generation.current;};},[]);
- const refreshModels=useCallback(async()=>{
-  if(!live.current)return;
-  const token=generation.current,request=++modelReadSeq.current;
-  try{const directory=await window.vectrail.listProviders();if(live.current&&token===generation.current&&modelReadSeq.current===request)setModelState(setupModelState(directory));}
-  catch{if(live.current&&token===generation.current&&modelReadSeq.current===request)setModelState('unknown');}
- },[]);
- useEffect(()=>{if(step==='internal'){void refreshModels();window.addEventListener('focus',refreshModels);return()=>window.removeEventListener('focus',refreshModels);}},[step,refreshModels]);
- const startScan=async()=>{
-  if(working.current)return;working.current=true;const token=++generation.current;
-  setStep('scan');setPending(true);setError('');setScan(undefined);
-  try{const result=await window.vectrail.agentScanSetup();if(live.current&&token===generation.current)setScan(result);}
-  catch{if(live.current&&token===generation.current)setError(L('未能完成本机检测。可以重试或选择完整内置引擎。','Local scan could not complete. Retry or select the full built-in engine.'));}
-  finally{working.current=false;if(live.current&&token===generation.current)setPending(false);}
- };
- const selectExternal=async(id:AgentRuntimeId)=>{
-  if(working.current||!scan?.candidates.some(c=>c.id===id&&c.usable))return;working.current=true;const token=++generation.current;
-  setPending(true);setError('');
-  try{
-   // Explicit selection authorizes the connector. Existing host rechecks
-   // actual readiness before the caller changes selected project director.
-   const plugins=await window.vectrail.setPluginEnabled('agent-connector',true);
-   const connector=await window.vectrail.agentGetConnectorState();
-   if(!connector.enabled)throw Error('Connector not enabled');
-   const statuses=await window.vectrail.agentDiscoverAll(false);
-   if(!statuses[id]||!eligibleSetupRuntime(statuses[id]))throw Error('Runtime no longer usable');
-   if(live.current&&token===generation.current){onConnector?.(plugins,statuses);onProvider?.(id);onDone(true);}
-  }catch{if(live.current&&token===generation.current)setError(L('未能确认本机 Agent 已就绪；没有切换选定的模型。若连接器已启用，可在插件中心停用。','Local Agent not confirmed ready; selected model unchanged. If enabled, disable the connector in Plugin Center.'));}
-  finally{working.current=false;if(live.current&&token===generation.current)setPending(false);}
- };
- const busy=pending||management.busy||!!management.status?.busy;
- const goto=(next:'choose'|'scan'|'internal')=>{if(busy)return;++generation.current;setError('');setStep(next);};
- const simple=(id:string,label:string,fn:()=>void,disabled=false)=><button type="button" data-testid={id} onClick={fn} disabled={disabled} className="rounded-xl px-3 py-2 text-[12px] flex gap-1.5 items-center vt-hover disabled:opacity-40" style={{border:'1px solid var(--stroke)',background:'var(--raised)',color:'var(--text)'}}>{label}</button>;
- const option=(id:string,title:string,caption:string,Icon:typeof MonitorCog,action:()=>void)=><button type="button" data-testid={id} onClick={action} disabled={busy} className="w-full rounded-2xl px-3 py-3 flex gap-3 text-left items-center vt-hover disabled:opacity-40" style={{border:'1px solid var(--stroke)',background:'var(--raised)'}}>
-  <span className="w-10 h-10 rounded-xl grid place-items-center shrink-0" style={{background:'color-mix(in srgb,var(--accent) 12%,var(--panel))',color:'var(--accent)'}}><Icon size={21} strokeWidth={1.75}/></span><span className="flex-1"><span className="text-[13px] font-semibold block">{title}</span><span className="mt-1 text-[11px] block leading-relaxed" style={{color:'var(--text-dim)'}}>{caption}</span></span><ArrowRight size={15} style={{color:'var(--text-dim)'}}/>
- </button>;
- return <section data-testid="agent-setup-wizard" className="rounded-2xl p-4 space-y-3 text-[12px] text-left" style={{background:'var(--panel)',border:'1px solid var(--stroke)'}}>
-  <header className="space-y-1"><div className="text-[10px] font-medium tracking-[.06em]" style={{color:'var(--accent)'}}>{L('开始使用 Vectrail','GET STARTED WITH VECTRAIL')}</div><h2 className="text-[17px] font-semibold">{step==='choose'?L('选择你的创作搭档','Choose your creative partner'):step==='scan'?L('连接本机 Agent','Connect an installed Agent'):L('配置完整内置 Agent','Set up the full built-in Agent')}</h2><p className="leading-relaxed" style={{color:'var(--text-dim)'}}>{L('按你的工作方式选择。可稍后更改，不会自动消耗模型额度。','Choose your workflow. You can change it later; no model quota is used automatically.')}</p></header>
-  {step==='choose'&&<div className="grid gap-2.5">
-   {option('agent-setup-external',L('本机外部 Agent','Installed external Agent'),L('检测本机已登录、实际支持剪辑的 Codex、Claude Code、Pi 等，选择后连接项目导演。','Scan Codex, Claude Code, Pi and other signed-in runtimes that actually support editing; choose one for your project director.'),MonitorCog,()=>void startScan())}
-   {option('agent-setup-internal',L('完整内置 Agent','Full built-in Agent'),L('确认后自动下载、离线安装并校验官方 Pi SDK；再配置自己的模型 API。','With your approval, download, install offline and verify the official Pi SDK; then configure your model API.'),PackageOpen,()=>goto('internal'))}
-   <p className="text-[11px] leading-relaxed px-1" style={{color:'var(--text-dim)'}}>{L('本机 Agent 用于项目导演；首页小 V 仍使用内置 Agent 和模型 API。完整内置引擎不附带模型额度。','Installed agents serve project directors. Home Little V still uses the built-in Agent and model API. Full does not include model quota.')}</p>
-  </div>}
-  {step==='scan'&&<div className="space-y-2.5">
-   {pending&&<div role="status" className="rounded-xl px-3 py-3 flex items-center gap-2" style={{background:'var(--raised)',color:'var(--text-dim)'}}><Loader2 size={17} className="motion-safe:animate-spin"/>{L('正在检测或确认本机 Agent…','Checking local Agent availability…')}</div>}
-   {!!scan&&<>
-    <div className="flex items-center gap-1.5 text-[11px]" style={{color:'var(--text-dim)'}}><Check size={14}/>{L('已检测到','Detected')} {scan.candidates.filter(c=>c.installed).length} · {L('可直接连接','Ready')} {scan.candidates.filter(c=>c.usable).length}</div>
-    {scan.candidates.filter(c=>c.usable).length===0&&<div className="rounded-xl p-3 text-[11px]" style={{background:'var(--raised)'}}>{L('未找到能够调用的本机 Agent。请先确认 Agent 已安装并登录，或返回选择完整内置引擎。','No callable local Agent found. Check installation and sign-in, or choose the full built-in engine.')}</div>}
-    {scan.candidates.filter(c=>c.usable).map(c=><div key={c.id} className="rounded-xl px-3 py-2 flex items-center gap-2.5" style={{border:'1px solid var(--stroke)',background:'var(--raised)'}}><AgentBrandIcon id={c.id} size={24}/><div className="flex-1 min-w-0"><div className="font-medium text-[12px]">{AGENT_RUNTIMES.find(r=>r.id===c.id)?.label??c.id}</div><div className="text-[10px]" style={{color:'var(--text-dim)'}}>{L('可连接','Ready')}{c.recentVectrailSessions!==undefined&&' · '+L('近30日有效会话','30d Vectrail sessions')+' '+c.recentVectrailSessions}</div></div>{simple('agent-setup-pick-'+c.id,L('选择','Select'),()=>void selectExternal(c.id),busy)}</div>)}
-    {scan.candidates.some(c=>!c.usable)&&<details className="rounded-lg px-2 py-1.5 text-[11px]" style={{color:'var(--text-dim)'}}><summary className="cursor-pointer">{L('其他未就绪的 Agent','Other runtimes not ready')} ({scan.candidates.filter(c=>!c.usable).length})</summary>{scan.candidates.filter(c=>!c.usable).map(c=><div key={c.id} className="flex items-center gap-2 py-1.5"><AgentBrandIcon id={c.id} size={16}/><span className="flex-1">{AGENT_RUNTIMES.find(r=>r.id===c.id)?.label??c.id}</span><span>{c.installed?L('已发现，未就绪','Detected, not ready'):L('未找到可用安装','No usable installation')}</span></div>)}</details>}
-   </>}
-   {error&&<div role="alert" className="rounded-lg p-2 flex gap-2 text-[11px]" style={{border:'1px solid var(--stroke)',color:'var(--text-dim)'}}><AlertCircle size={15}/>{error}</div>}
-   <div className="flex flex-wrap gap-2">{simple('agent-setup-retry',L('重新检测','Rescan'),()=>void startScan(),busy)}{simple('agent-setup-to-full',L('配置完整内置 Agent','Set up full built-in Agent'),()=>goto('internal'),busy)}</div>
-   <p className="text-[11px] leading-relaxed flex gap-1.5" style={{color:'var(--text-dim)'}}><Search size={12} className="shrink-0 mt-0.5"/>{L('只检测本机可调用状态；不读取外部聊天，不自动登录账户。选择后才启用连接器。','Checks callable local state only; no external chat access or automatic sign-in. The connector is enabled only after selection.')}</p>
-  </div>}
-  {step==='internal'&&<FullPiOnboarding management={management} modelState={modelState} refreshModels={()=>void refreshModels()} onConfigureModels={onModelSettings} onContinue={()=>{onProvider?.('cloud');onDone(true);}}/>}
-  <footer className="flex flex-wrap items-center justify-between gap-2 pt-1" style={{borderTop:'1px solid var(--stroke)'}}>
-   {step!=='choose'?<button type="button" data-testid="agent-setup-back" disabled={busy} onClick={()=>goto('choose')} className="flex gap-1 items-center px-2 py-1.5 text-[11px] vt-hover disabled:opacity-40"><ChevronLeft size={13}/>{L('返回','Back')}</button>:<span/>}
-   <button type="button" data-testid="agent-setup-later" disabled={busy} onClick={()=>onDone(false)} className="px-2 py-1.5 text-[11px] vt-hover disabled:opacity-40" style={{color:'var(--text-dim)'}}>{L('稍后设置（保留当前选择）','Set up later (keep current selection)')}</button>
-  </footer>
- </section>;
+ const bridge=injected??(typeof window!=='undefined'?window.vectrail as unknown as ExternalSetupBridge:undefined);
+ const [s,setS]=useState<ExternalSetupSnapshot>(),[error,setError]=useState(''),[working,setWorking]=useState(false);
+ const lock=useRef(false),live=useRef(false);
+ const update=(next:ExternalSetupSnapshot)=>{if(live.current)setS(old=>!old||next.revision>=old.revision?next:old);};
+ useEffect(()=>{live.current=true;let cancelled=false;if(bridge){void (async()=>{try{const first=await bridge.externalSetupStatus();if(cancelled)return;update(first);if(!first.busy)update(await bridge.externalSetupScan());}catch{if(!cancelled)setError(L('无法检测本机 Agent，请重试。','Unable to scan local Agents. Please retry.'));}})();}
+  return()=>{cancelled=true;live.current=false;};},[bridge]);
+ useEffect(()=>{if(!bridge||!s?.busy)return;let stopped=false;const timer=setInterval(()=>{void bridge.externalSetupStatus().then(n=>{if(!stopped)update(n);}).catch(()=>{});},350);return()=>{stopped=true;clearInterval(timer);};},[bridge,s?.busy]);
+ const action=async(fn:()=>Promise<ExternalSetupSnapshot>)=>{if(lock.current)return;lock.current=true;setWorking(true);setError('');try{update(await fn());}catch(e){if(live.current)setError(e instanceof Error?e.message:L('操作失败','Operation failed'));if(bridge)try{update(await bridge.externalSetupStatus());}catch{}}finally{lock.current=false;if(live.current)setWorking(false);}};
+ const busy=working||!!s?.busy,selected=s?.candidates.find(c=>c.candidateId===s.selectedCandidateId);
+ const button=(label:string,fn:()=>void,disabled=false,primary=false)=><button type="button" disabled={disabled} onClick={fn} className="rounded-xl py-2 px-3 text-[13px] font-medium vt-hover disabled:opacity-40" style={{border:'1px solid var(--stroke)',background:primary?'var(--accent)':'var(--raised)',color:primary?'#fff':'var(--text)'}}>{label}</button>;
+ const stages:{id:ExternalInstallPhase;label:string;icon:typeof Download}[]=[{id:'awaiting-approval',label:L('确认来源','Approve source'),icon:ShieldCheck},{id:'downloading',label:L('下载','Download'),icon:Download},{id:'verifying',label:L('校验文件','Verify archive'),icon:ShieldCheck},{id:'extracting',label:L('解压','Extract'),icon:PackageOpen},{id:'installing',label:L('安装','Install'),icon:PackageOpen},{id:'installed',label:L('安装完成','Installed'),icon:Check}];
+ const stage=s?.install?stages.findIndex(p=>p.id===s.install?.phase):-1;
+ const count=s?.install?.phase==='downloading'||s?.install?.phase==='verifying'?actualProgressCount(s.install.bytesDone,s.install.bytesTotal):actualProgressCount(s?.install?.filesDone,s?.install?.filesTotal);
+ const format=(n:number)=>s?.install?.phase==='downloading'||s?.install?.phase==='verifying'?(n/1048576).toFixed(1)+' MB':String(n);
+ const ready=externalCandidateReady(selected)&&s?.phase==='ready'&&!busy;
+ const finish=async()=>{if(!ready||!bridge||!s||!selected||lock.current)return;lock.current=true;setWorking(true);setError('');try{const r=await bridge.externalSetupContinue(selected.candidateId,s.revision);if(live.current){onConnector?.(r.plugins,r.statuses);onProvider?.(r.provider as AgentProviderId);onModel?.(r.model);await onComplete?.(r);if(live.current)onDone(true);}}catch(e){if(live.current)setError(e instanceof Error?e.message:'Activation failed');try{update(await bridge.externalSetupStatus());}catch{}}finally{lock.current=false;if(live.current)setWorking(false);}};
+ return <div data-testid="external-agent-setup" className="w-full max-w-3xl px-6 py-6 mx-auto overflow-y-auto" style={{color:'var(--text)'}}>
+  <header className="mb-6"><div className="text-[12px] font-semibold tracking-widest" style={{color:'var(--accent)'}}>VECTRAIL • AGENT SETUP</div><h1 className="text-2xl font-semibold mt-2">{L('连接你的剪辑 Agent','Connect your editing Agent')}</h1><p className="text-[13px] mt-2 leading-relaxed" style={{color:'var(--muted)'}}>{L('使用本机 CLI 及其账号。软件会分别确认身份、登录、可用模型与剪辑工具连接。','Use a local CLI with its own account. Identity, authentication, model and editing-tool connection are checked separately.')}</p></header>
+  <div className="flex items-center justify-between mb-3"><h2 className="font-semibold text-[14px] flex items-center gap-2"><Search size={16}/>{L('本机 Agent','Local Agents')}</h2>{bridge&&button(L('重新检测','Rescan'),()=>void action(bridge.externalSetupScan),busy)}</div>
+  {s?.busy&&s.phase==='auth-required'&&<p role="status" className="flex gap-2 text-sm my-3"><Loader2 size={16} className="motion-safe:animate-spin"/>{L('等待原版登录操作…','Waiting for original login…')}</p>}
+  {s?.busy&&s.phase==='mcp-checking'&&<p role="status" className="flex gap-2 text-sm my-3"><Loader2 size={16} className="motion-safe:animate-spin"/>{L('正在重新验证身份、模型与工具连接…','Rechecking identity, model and tool connection…')}</p>}
+  {(!s||s.phase==='scanning')&&<p role="status" className="flex gap-2 text-sm my-3"><Loader2 size={16} className="motion-safe:animate-spin"/>{L('正在检测本机 Agent…','Scanning local Agents…')}</p>}
+  {s?.interrupted&&<p className="text-xs my-2">{L('上次安装已中断，已保留原文件；请重新检测。','Previous setup was interrupted; existing files are preserved. Rescan to continue.')}</p>}
+  <section className="grid gap-2">
+   {s?.candidates.map(c=><button key={c.candidateId} type="button" onClick={()=>void action(()=>bridge!.externalSetupSelect(c.candidateId,s.revision))} disabled={busy} className="rounded-2xl p-3 flex items-center gap-3 text-left vt-hover" style={{background:'var(--raised)',border:'1px solid '+(selected?.candidateId===c.candidateId?'var(--accent)':'var(--stroke)')}}><AgentBrandIcon id={c.runtimeId as AgentProviderId}/><div className="flex-1"><div className="text-sm font-medium">{c.label} <span className="text-xs opacity-60">{c.version}</span></div><div className="text-xs mt-1 opacity-70">{c.identity==='verified'?L('身份已核验','Identity verified'):L('身份未核验','Identity unverified')} · {c.auth==='verified'?L('已登录','Authenticated'):L('需要检查登录','Check login')} · {c.mcpReadiness==='verified'?L('工具已连通','Tools connected'):L('工具未验证','Tools unverified')}</div></div>{selected?.candidateId===c.candidateId&&<Check size={18}/>}</button>)}
+  </section>
+  {selected&&s&&bridge&&<section className="rounded-2xl p-4 mt-4 space-y-4" style={{border:'1px solid var(--stroke)',background:'var(--panel)'}}>
+    <div className="font-semibold text-sm">{selected.label} · {L('连接检查','Connection checks')}</div>
+    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-sm"><div><Terminal size={18}/><div>{L('账号登录','Account login')}</div><small>{selected.auth==='verified'?L('已验证','Verified'):L('未验证','Unverified')}</small>{selected.identity==='verified'&&selected.auth!=='verified'&&<div className="mt-2">{button(L('打开原版终端登录','Open original CLI to sign in'),()=>void action(()=>bridge.externalSetupLogin(selected.candidateId,s.revision)),busy)}</div>}</div><div><ShieldCheck size={18}/><div>{L('可用模型','Available model')}</div><select aria-label={L('可用模型','Available model')} disabled={busy||selected.auth==='required'||!selected.models.length} value={selected.selectedModel??''} onChange={e=>{const model=e.target.value;if(model)void action(()=>bridge.externalSetupChooseModel(selected.candidateId,model,s.revision));}} className="w-full mt-2 p-2 rounded-lg text-xs" style={{background:'var(--raised)',border:'1px solid var(--stroke)'}}><option value="">{L('选择可用模型','Choose available model')}</option>{selected.models.map(m=><option key={m.id} value={m.id}>{m.id}</option>)}</select></div><div><Link2 size={18}/><div>{L('剪辑工具连接','Editing-tool connection')}</div><small>{selected.mcpReadiness==='verified'?L('握手已验证','Handshake verified'):L('尚未验证','Not verified')}</small><div className="mt-2">{button(L('实际验证（可能使用额度）','Verify model (may use quota)'),()=>void action(()=>bridge.externalSetupVerify(selected.candidateId,s.revision)),busy||!externalCandidateCanVerify(selected))}</div></div></div>
+    {selected.error&&<p className="text-xs text-red-400">{selected.error}</p>}<p className="text-xs opacity-70">{L('登录在原版终端/浏览器完成；回到这里重新检测。扫描不会发送模型请求。实际验证会单独征求同意，只用空项目的只读工具检查，可能消耗 Agent 自身额度。验证通过不等于已完成剪辑。','Scanning sends no model requests. Actual verification asks separately for approval, tests read-only tools on an empty project, and may use Agent quota. Verification is not proof of editing quality.')}</p>
+  </section>}
+  {!ready&&<section className="mt-6"><h2 className="font-semibold text-sm mb-3">{L('还没有可用 Agent？','Need an Agent?')}</h2><div className="grid gap-2">{(s?.recommendations??EXTERNAL_RECOMMENDATIONS.map(r=>({id:r.id,label:r.label,automatic:false,sources:[],docsUrl:r.docsUrl,version:undefined}))).map(r=><article key={r.id} className="rounded-2xl p-3 flex flex-wrap gap-3 items-center" style={{background:'var(--raised)',border:'1px solid var(--stroke)'}}><div className="flex-1 min-w-[100px]"><div className="font-medium text-sm">{r.label} {r.version??''}</div><small className="opacity-70">{r.automatic?L('固定版本 · 官方文件校验','Pinned release · verified archive'):L('此平台使用官方手动安装','Official manual install on this platform')}</small></div>{r.sources.map(source=>button(L('安装：','Install: ')+source.label,()=>void action(()=>bridge!.externalSetupInstall(r.id as ExternalRecommendationId,s!.revision,source.id)),busy||!bridge||!s))}{button(L('官方说明','Official instructions'),()=>{if(bridge)void bridge.externalSetupOpenOfficial(r.id as ExternalRecommendationId).catch(e=>setError(e.message));},busy||!bridge)}</article>)}</div></section>}
+  {stage>=0&&<div role="status" className="rounded-2xl p-4 mt-4" style={{background:'var(--panel)',border:'1px solid var(--stroke)'}}><div className="flex gap-3 flex-wrap">{stages.map((p,i)=><div key={p.id} className="flex gap-1.5 items-center text-xs" style={{opacity:i<=stage?1:.4,color:i<=stage?'var(--accent)':'var(--text)'}}>{i<stage?<Check size={15}/>:i===stage&&s?.busy?<Loader2 size={15} className="motion-safe:animate-spin"/>:<p.icon size={15}/>} {p.label}</div>)}</div>{count?<><div role="progressbar" aria-valuenow={count.done} aria-valuemax={count.total} aria-valuemin={0} className="w-full h-2 mt-3 rounded-full overflow-hidden" style={{background:'var(--raised)'}}><div className="h-full rounded-full motion-safe:transition-all duration-300" style={{width:(count.done/count.total*100)+'%',background:'var(--accent)'}}/></div><div className="text-xs opacity-70 mt-1">{format(count.done)} / {format(count.total)}</div></>:s?.install?.phase==='extracting'&&typeof s.install.filesDone==='number'?<p className="text-xs opacity-70 mt-3">{L('已解压','Extracted')} {s.install.filesDone} {L('个文件；总数未知','files; total unknown')}</p>:s?.install?.phase==='downloading'&&typeof s.install.bytesDone==='number'?<p className="text-xs opacity-70 mt-3">{L('已下载','Downloaded')} {format(s.install.bytesDone)} · {L('总大小未知','total unknown')}</p>:null}{s?.busy&&s.operationId&&bridge&&button(s.cancelRequested?L('取消中…','Cancelling…'):L('取消','Cancel'),()=>{void bridge.externalSetupCancel(s.operationId!).then(update).catch(e=>setError(e.message));},!!s.cancelRequested)}</div>}
+  {(s?.phase==='failed'||s?.phase==='cancelled'||error)&&<div role="alert" className="mt-4 rounded-xl p-3 text-xs flex gap-2 whitespace-pre-wrap break-all select-text" style={{border:'1px solid var(--stroke)'}}><AlertCircle size={17}/>{error||s?.error||(s?.phase==='cancelled'?L('已取消。可重新检测或重试。','Cancelled. Rescan or retry.'):L('连接检查失败，请重试。','Connection check failed. Retry.'))}</div>}
+  <footer className="mt-5 flex justify-end">{button(L('进入工作台','Enter workspace'),()=>void finish(),!ready,true)}</footer>
+ </div>;
 }
+
+/** Same boot/revisit dialog used in every workspace. Closing preserves browsing, never activates Agent. */
+export function ExternalSetupModal({onClose,...props}:Parameters<typeof AgentSetupWizard>[0]&{onClose:()=>void}){const {L}=useI18n();return <div data-testid="external-setup-modal" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/55" role="dialog" aria-modal="true" aria-label={L('外置 Agent 设置','External Agent setup')}><div className="w-[800px] max-h-[90vh] overflow-auto rounded-2xl" style={{background:"var(--panel)"}}><div className="flex justify-end p-2"><button data-testid="external-setup-browse-only" className="vt-hover rounded-lg px-3 py-2 text-xs" onClick={onClose}>{L('返回项目（不激活 Agent）','Return to projects (no Agent activation)')}</button></div><AgentSetupWizard {...props}/></div></div>;}

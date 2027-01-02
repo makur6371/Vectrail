@@ -18,7 +18,7 @@ export interface WorkbenchRequest {composerAttachments?:ComposerTurnAttachments;
 export interface WorkbenchApprovalCard{creativeIntake?:CreativeIntakeReceipt;scope:Exclude<WorkbenchMode,'auto'|'discuss'>|'rename';proposal?:string;renameTo?:string;providerId:string;model:string;projectName?:string;workspaceId?:string;revision?:string;maxTurns:1|2;prompt:string}
 export interface PermissionHost {
  getHome:(id:string)=>HomeSession|undefined;
- assertBinding:(binding:NativeProviderBinding)=>void;
+ assertBinding:(binding:NativeProviderBinding,home?:HomeSession)=>void;
  resolveWorkspace:(id:string)=>ProjectWorkspaceRef;
  isIdle:()=>boolean;
  approve:(card:Readonly<WorkbenchApprovalCard>)=>Promise<boolean>;
@@ -47,10 +47,10 @@ export class WorkbenchPermissionGate {
   if(!raw||typeof raw!=='object'||Object.keys(raw).some(k=>!fields.has(k))||!modes.has(raw.mode)||!bounded(raw.sessionId,200)||!bounded(raw.prompt,8000)||!bounded(raw.modelSelection,500)||(raw.selectedWorkspaceId!==undefined&&!bounded(raw.selectedWorkspaceId,200))||(raw.expectedRevision!==undefined&&!bounded(raw.expectedRevision,200)))throw Error('Invalid explicit workbench scope');
   // Snapshot fields now, not a mutable caller object after an approval dialog.
   const input=structuredClone(raw);if(input.composerAttachments&&(!bounded(input.composerAttachments.scopeKey,200)||!Array.isArray(input.composerAttachments.ids)||!input.composerAttachments.ids.length||input.composerAttachments.ids.length>4||input.composerAttachments.ids.some(id=>!bounded(id,200))||Object.keys(input.composerAttachments).some(k=>k!=='scopeKey'&&k!=='ids')))throw Error('附件范围无效，请重新选择。');if(input.mode==='handoff'&&(input.prompt.length>4000||/[\u0000-\u0008\u000b-\u001f\u007f]/.test(input.prompt)))throw Error('剪辑任务请使用不超过4000字符的明确指令。');const home=this.host.getHome(input.sessionId);
-  if(!home||providerModelOptionId(home.binding.providerId,home.binding.model)!==input.modelSelection)throw Error('Reload the conversation’s current selected provider/model');
+  if(!home||home.readOnly||providerModelOptionId(home.binding.providerId,home.binding.model)!==input.modelSelection&&!(home.runtime==='external'&&home.binding.model===input.modelSelection))throw Error('Reload the conversation’s current selected provider/model');
   if(!input.composerAttachments&&(input.mode==='auto'||input.mode==='discuss')&&!input.selectedWorkspaceId&&!input.expectedRevision){const status=this.host.statusReply?.(home.id,input.prompt);if(status)return status;}
   if(this.active||!this.host.isIdle())throw Error('Workbench busy');
-  this.host.assertBinding(home.binding);
+  this.host.assertBinding(home.binding,home);
   const writeTarget=['brief','handoff','reference-import'].includes(input.mode);
   if((input.mode==='create'||input.mode==='auto')&&(input.selectedWorkspaceId||input.expectedRevision))throw Error('Create is not a write to an existing project');
   if(writeTarget&&(!input.selectedWorkspaceId||!input.expectedRevision))throw Error('Choose exact saved project and revision for this action');
@@ -66,7 +66,7 @@ export class WorkbenchPermissionGate {
   const assertSameBinding=()=>{
     const fresh=this.host.getHome(home.id);
     if(!fresh||fresh.binding.providerId!==home.binding.providerId||fresh.binding.model!==home.binding.model||fresh.binding.revision!==home.binding.revision||(fresh.bindingVersion??0)!==(home.bindingVersion??0))throw Error('Conversation model binding changed');
-    this.host.assertBinding(fresh.binding);
+    this.host.assertBinding(fresh.binding,fresh);
   };
   const approve=async(card:WorkbenchApprovalCard)=>{
     this.host.reportAuthorization?.(home.id,true);
@@ -94,7 +94,7 @@ export class WorkbenchPermissionGate {
       }catch{if(grant.consumed)return {ok:false,homeSessionId:home.id,workspaceId:receipt.workspaceId,creativeIntake:receipt,importedAssetIds:receipt.assetIds,summary:'已保存的项目和素材已保留。导演任务的启动或结果未确认，请进入项目查看；不会自动重试。',state:'failed'};return abandon();}
     }
    }
-   if(input.composerAttachments){if(!this.host.prepareTextAttachments||!['auto','discuss'].includes(input.mode)||!Array.isArray(input.composerAttachments.ids)||!input.composerAttachments.ids.length)throw Error('Attachments are only available in the native Auto/discuss route.');attachmentContext=await this.host.prepareTextAttachments(home,input.composerAttachments,()=>{try{assertSameBinding();return this.active===grant&&!grant.cancelled&&!grant.consumed&&this.now()<grant.expires&&this.host.isIdle();}catch{return false;}});assertSameBinding();}
+   if(input.composerAttachments){if(home.runtime==='external')throw Error('External chat attachments require a separately authorized media path; local project intake remains available.');if(!this.host.prepareTextAttachments||!['auto','discuss'].includes(input.mode)||!Array.isArray(input.composerAttachments.ids)||!input.composerAttachments.ids.length)throw Error('Attachments are only available in the native Auto/discuss route.');attachmentContext=await this.host.prepareTextAttachments(home,input.composerAttachments,()=>{try{assertSameBinding();return this.active===grant&&!grant.cancelled&&!grant.consumed&&this.now()<grant.expires&&this.host.isIdle();}catch{return false;}});assertSameBinding();}
    if(!attachmentContext&&(input.mode==='auto'||input.mode==='create')&&this.host.createDirect){
     const name=directNewProjectName(input.prompt);
     if(name){

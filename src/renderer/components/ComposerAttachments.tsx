@@ -13,7 +13,7 @@ function limit(file:File){
  const name=file.name.toLowerCase(),ext=name.split('.').at(-1)||'';
  return ['png','jpg','jpeg','webp'].includes(ext)?COMPOSER_IMAGE_MAX:['txt','md','json'].includes(ext)?COMPOSER_TEXT_MAX:COMPOSER_MEDIA_MAX;
 }
-export function useComposerAttachments(kind:ComposerScopeKind,ownerKey:string,model:string,disabled=false,creativeAuto=false){
+export function useComposerAttachments(kind:ComposerScopeKind,ownerKey:string,model:string,disabled=false,creativeAuto=false,localMediaOnly=false){
  const [context,setContext]=useState<ComposerAttachmentContext>();const [items,setItems]=useState<LocalFile[]>([]);
  const [busy,setBusy]=useState(false),[error,setError]=useState(''),[dragging,setDragging]=useState(false);
  const itemsRef=useRef<LocalFile[]>([]),ownerRef=useRef(ownerKey),generation=useRef(0),staging=useRef(false),contextRef=useRef<ComposerAttachmentContext>();
@@ -28,6 +28,7 @@ export function useComposerAttachments(kind:ComposerScopeKind,ownerKey:string,mo
  },[kind,ownerKey,model,disabled]);
  const add=async(files:File[])=>{
    if(disabled||staging.current||!files.length)return;
+   if(localMediaOnly&&files.some(f=>!/\.(?:png|jpe?g|webp|mp4|mov|webm|wav|mp3)$/i.test(f.name||'clipboard.png'))){setError(L('仅添加本机图片、视频或音频；外置 Agent 文档直传尚未验证。','Only local image, video or audio project input; external document upload is unverified.'));return;}
    const key=contextRef.current?.scopeKey;if(!key){setError(L('请先保存当前工程，再添加附件。','Save the current project before attaching files.'));return;}
    if(itemsRef.current.length+files.length>COMPOSER_MAX_ATTACHMENTS||itemsRef.current.reduce((n,x)=>n+x.size,0)+files.reduce((n,x)=>n+x.size,0)>COMPOSER_MAX_BYTES){setError(L('最多4个附件，总大小不超过20 MB。','Choose up to 4 attachments, max 20 MB total.'));return;}
    if(files.some(f=>!f.size||f.size>limit(f))){setError(L('附件大小超限：图片8 MB、文本512 KB、音视频16 MB。','File too large: images 8 MB, text 512 KB, media 16 MB.'));return;}
@@ -63,19 +64,19 @@ export function useComposerAttachments(kind:ComposerScopeKind,ownerKey:string,mo
  const onDrop=(e:DragEvent)=>{if(e.dataTransfer.files.length){e.preventDefault();e.stopPropagation();setDragging(false);void add(Array.from(e.dataTransfer.files));}};
  const [imported,setImported]=useState('');
  const importAsset=async(id:string)=>{const key=contextRef.current?.scopeKey;if(kind!=='project'||!key||disabled||staging.current)return;staging.current=true;setBusy(true);setError('');try{const r=await window.vectrail.composerImportAttachment(key,id);if(r.status!=='imported-unsaved'||!r.assetId)throw Error('Import not confirmed');const f=itemsRef.current.find(x=>x.id===id);if(f?.preview?.startsWith('blob:'))URL.revokeObjectURL(f.preview);set(itemsRef.current.filter(x=>x.id!==id));setImported(L('已导入项目素材库，尚未放入时间线或保存工程。','Imported to project assets; not on timeline or saved yet.'));}catch(e){setError(err(e));}finally{staging.current=false;setBusy(false);}};
- const localCreative=kind==='home'&&creativeAuto&&context?.creativeIntakeReady===true&&items.some(item=>item.kind!=='text');
+ const localCreative=kind==='home'&&creativeAuto&&context?.creativeIntakeReady===true&&items.some(item=>item.kind!=='text')&&(!localMediaOnly||items.every(item=>item.kind!=='text'));
  const ready=localCreative&&!busy||items.filter(x=>x.kind==='text').reduce((n,x)=>n+x.size,0)<=12000&&items.every(item=>item.kind==='image'?context?.imageSendReady===true:item.kind==='text'?context?.textSendReady===true:item.kind==='media'&&context?.localReferenceReady===true)&&!busy;
  const turn=():ComposerTurnAttachments|undefined=>{
    const scopeKey=contextRef.current?.scopeKey;if(!itemsRef.current.length||!scopeKey||!ready)return;
    return {scopeKey,ids:itemsRef.current.map(item=>item.id)};
  };
- return {kind,context,items,busy,localCreative,error,dragging,ready,imported,importAsset,onPaste,onDragOver,onDragLeave,onDrop,remove,pick,clear,turn,disabled,L};
+ return {kind,context,items,busy,localMediaOnly,localCreative,error,dragging,ready,imported,importAsset,onPaste,onDragOver,onDragLeave,onDrop,remove,pick,clear,turn,disabled,L};
 }
 export type ComposerAttachmentControl=ReturnType<typeof useComposerAttachments>;
 export function ComposerAttachmentButton({control,testId}:{control:ComposerAttachmentControl;testId:string}){
  const c=control;
  return <button type="button"
-  data-testid={testId} aria-label={c.L('添加附件','Add attachment')} title={c.L('添加本地文件或粘贴截图','Add local file or paste screenshot')}
+  data-testid={testId} aria-label={c.L('添加附件','Add attachment')} title={c.localMediaOnly?c.L('添加本机项目素材；不发送文件字节','Add local project media; no file bytes sent'):c.L('添加本地文件或粘贴截图','Add local file or paste screenshot')}
   disabled={c.disabled||c.busy||!c.context?.scopeKey} onClick={()=>void c.pick()}
   className="vt-hover rounded-md inline-flex items-center justify-center w-8 h-8 shrink-0 disabled:opacity-40" style={{color:'var(--text-dim)'}}>
   {c.busy?<Loader2 size={16} className="animate-spin"/>:<Plus size={18}/>}</button>;
@@ -91,7 +92,7 @@ export function ComposerAttachmentTray({control,testId}:{control:ComposerAttachm
     <button type="button" disabled={c.disabled||c.busy} data-testid={testId+'-remove'} aria-label={c.L('移除附件','Remove attachment')+' '+x.name} onClick={()=>void c.remove(x.id)} className="vt-hover rounded p-1 disabled:opacity-40"><X size={13}/></button>
   </div>)}</div>
   {c.items.length>0&&<p className="text-[11px] leading-relaxed" style={{color:c.ready?'var(--text-dim)':'var(--accent)'}} role="status" data-testid={testId+'-status'}>
-    {c.kind==='home'&&c.disabled?c.L('当前请求正在处理；所选附件不会自动用于其他任务。','Current request in progress; selected attachments will not be reused automatically.'):c.localCreative?c.L('作为本机项目素材使用：最多4个、合计20MB。请说明要剪什么；原文件不修改，不自动上传。','Local project inputs: up to 4 files, 20 MB total. Describe the edit; original files stay untouched and are not automatically uploaded.'):c.ready?c.L('所选附件将仅随本轮提交。','Selected attachments will be submitted only with this turn.'):c.L('文件已收取到本地。文本单轮最多12KB；图片/音视频暂未验证模型直接理解，可在项目中导入素材，或移除此附件继续发送。','Attachments are staged locally. This runtime/model has no verified capability for them; choose a compatible model or remove the attachments to send.')}
+    {c.kind==='home'&&c.disabled?c.L('当前请求正在处理；所选附件不会自动用于其他任务。','Current request in progress; selected attachments will not be reused automatically.'):c.localCreative?c.L('作为本机项目素材使用：最多4个、合计20MB。请说明要剪什么；原文件不修改，不自动上传。','Local project inputs: up to 4 files, 20 MB total. Describe the edit; original files stay untouched and are not automatically uploaded.'):c.localMediaOnly?c.L('当前媒体仅用于自动模式本机项目准备；不会发送文件字节。请切到自动模式或移除附件。','Media is only local project intake in Auto mode; file bytes are not uploaded. Switch to Auto or remove attachments.'):c.ready?c.L('所选附件将仅随本轮提交。','Selected attachments will be submitted only with this turn.'):c.L('文件已收取到本地。文本单轮最多12KB；图片/音视频暂未验证模型直接理解，可在项目中导入素材，或移除此附件继续发送。','Attachments are staged locally. This runtime/model has no verified capability for them; choose a compatible model or remove the attachments to send.')}
   </p>}
   {c.imported&&<p role="status" data-testid={testId+'-import-receipt'} className="text-[11px]">{c.imported}</p>}
   {c.error&&<p role="alert" className="text-[11px] break-words" style={{color:'var(--accent)'}}>{c.error}</p>}

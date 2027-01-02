@@ -71,7 +71,7 @@ type ComposerDraft={prompt:string;model:string;mode:WorkbenchMode};
 const emptyComposer:ComposerDraft={prompt:'',model:'',mode:'auto'};
 const NEW_DRAFT='@new';
 
-type HistoryEntry={id:string;title:string;binding:HomeSession['binding']};
+type HistoryEntry={id:string;title:string;binding:HomeSession['binding'];runtime?:HomeSession['runtime'];readOnly?:boolean};
 const errorText=(error:unknown)=>(error instanceof Error?error.message:String(error)).replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i,'');
 const homeErrorLabels:Record<string,[string,string]>={
  'Refresh the configured model list before switching.':['请先刷新已配置模型列表。','Refresh the configured model list.'],
@@ -119,7 +119,7 @@ export function useHomeWorkbench(){
   const composerKey=session?.id||sessionRef.current||NEW_DRAFT;
   const composer=drafts[composerKey]??emptyComposer;
   const updateComposer=(patch:Partial<ComposerDraft>)=>setDrafts(prev=>({...prev,[composerKey]:{...(prev[composerKey]??emptyComposer),...patch}}));
-  const refreshHistory=async()=>{const list=await window.vectrail.workbenchListSessions();if(mounted.current){setHistory(list);const main=list[0]?.id||'';canonicalRef.current=main;setCanonicalId(main);}return list;};
+  const refreshHistory=async()=>{const list=await window.vectrail.workbenchListSessions();if(mounted.current){setHistory(list);const main=(list.some(h=>h.runtime)?list.find(h=>h.runtime==='external'&&!h.readOnly):list[0])?.id||'';canonicalRef.current=main;setCanonicalId(main);}return list;};
   const refreshSession=async(id:string)=>{
     const request=++sessionRequest.current;
     const next=await window.vectrail.workbenchGetSession(id);
@@ -176,12 +176,19 @@ export function useHomeWorkbench(){
       void Promise.all([refreshHistory(),window.vectrail.workbenchGetActive()]).then(async([list,liveEvent])=>{
         if(!live||eventGeneration.current!==initialVersion)return;
         if(liveEvent){applyEvent(liveEvent);return;}
-        const main=list[0]?.id;
+        const main=(list.some(h=>h.runtime)?list.find(h=>h.runtime==='external'&&!h.readOnly):list[0])?.id;
         if(main){sessionRef.current=main;await refreshSession(main);}
       }).catch(e=>{if(live)setError(errorText(e));}).finally(()=>{if(live)setLoading(false);});
     }catch(e){setError(errorText(e));setLoading(false);}
     return()=>{live=false;mounted.current=false;unsubscribe();};
   },[]);
+  async function activateExternalHome(modelSelection:string){
+    if(pendingRef.current||activeRef.current||switchingRef.current)throw Error('Finish the current Workbench task before changing Agent.');
+    ++eventGeneration.current;setLoading(true);
+    try{const home=await window.vectrail.workbenchCreateSession(modelSelection);if(home.runtime!=='external'||home.readOnly)throw Error('Verified external Home session unavailable');
+      sessionRef.current=home.id;canonicalRef.current=home.id;setCanonicalId(home.id);setSession(home);setError('');setResult(undefined);setTask(undefined);setEvents([]);await refreshHistory();
+    }finally{setLoading(false);}
+  }
   async function switchModel(option:AgentModelOption){
     if(loading||pendingRef.current||activeRef.current||switchingRef.current||(canonicalRef.current&&sessionRef.current!==canonicalRef.current))return false;
     if(!session){updateComposer({model:option.id});return true;}
@@ -197,15 +204,16 @@ export function useHomeWorkbench(){
   async function send(prompt:string,model:string,mode:WorkbenchMode,workspace?:RecentProjectCard,composerAttachments?:ComposerTurnAttachments){
     const text=prompt.trim();
     if(!text||text.length>8000||pendingRef.current||activeRef.current||switchingRef.current||!model||loading)return false;
-    if(canonicalRef.current&&sessionRef.current!==canonicalRef.current){setError('Archived conversations are read-only. Return to the main supervisor.');return false;}
+    if(session?.readOnly||canonicalRef.current&&sessionRef.current!==canonicalRef.current){setError('Archived conversations are read-only. Return to the main supervisor.');return false;}
     pendingRef.current=true;setPending(true);setError('');setResult(undefined);setTask(undefined);setEvents([]);
     try{
       let home=session;
       if(!home){
         // Re-read before creating; a persisted conversation always wins.
         const list=await refreshHistory();
-        if(list.length){
-          sessionRef.current=list[0].id;await refreshSession(list[0].id);
+        const existing=list.some(h=>h.runtime)?list.find(h=>h.runtime==='external'&&!h.readOnly):list[0];
+        if(existing){
+          sessionRef.current=existing.id;await refreshSession(existing.id);
           throw Error('Main conversation restored. Please send again.');
         }
         home=await window.vectrail.workbenchCreateSession(model);
@@ -251,17 +259,17 @@ export function useHomeWorkbench(){
     try{if(!await window.vectrail.workbenchStop(id))setError('No matching running Workbench task.');}
     catch(e){setError(errorText(e));}
   }
-  async function review(decision:'commit'|'discard'){
+  async function review(decision:'commit'|'commit-save'|'discard'){
     const current=activeRef.current;
     if(current?.phase!=='review'||!current.taskId||pendingRef.current)return false;
     pendingRef.current=true;setPending(true);setError('');
     try{
       const completed=await window.vectrail.workbenchReview(current.taskId,decision);
       setTask(completed);
-      const committed=decision==='commit'&&completed.state==='succeeded',discarded=decision==='discard'&&completed.state==='succeeded';
+      const committed=decision!=='discard'&&completed.state==='succeeded',discarded=decision==='discard'&&completed.state==='succeeded';
       setResult({ok:committed,homeSessionId:current.homeSessionId,workspaceId:completed.workspace.workspaceId,taskId:completed.id,
         projectSessionId:completed.sessionId,partial:completed.partial,summary:completed.handoff?.summary||completed.state,state:committed?'complete':discarded||completed.state==='cancelled'?'cancelled':'failed',
-        ...(committed?{receipt:{kind:'timeline-committed',id:completed.id+':commit'}}:{})});
+        ...(committed?{receipt:{kind:completed.reviewOutcome==='saved'?'timeline-saved':'timeline-committed',id:completed.id+':commit'}}:{})});
       await refreshSession(current.homeSessionId);await refreshHistory();return true;
     }catch(e){setError(errorText(e));return false;}
     finally{
@@ -269,7 +277,7 @@ export function useHomeWorkbench(){
       pendingRef.current=false;setPending(false);
     }
   }
-  return {session,history,canonicalId,isArchive:!!session?.id&&!!canonicalId&&session.id!==canonicalId,active,task,result,events,pending,loading,error,workspaceId,setWorkspaceId,selectSession,send,sendEnvironment,stop,review,switchModel,switchingModel,composer,composerKey,updateComposer,pendingMessage,
+  return {session,history,canonicalId,isArchive:!!session?.readOnly||!!session?.id&&!!canonicalId&&session.id!==canonicalId,active,task,result,events,pending,loading,error,workspaceId,setWorkspaceId,selectSession,activateExternalHome,send,sendEnvironment,stop,review,switchModel,switchingModel,composer,composerKey,updateComposer,pendingMessage,
     scrollPositions:scrollPositions.current,busy:pending||!!active||switchingModel,hasConversation:!!session?.messages.length||!!active||pending||(loading&&!!sessionRef.current)};
 }
 export type HomeWorkbenchController=ReturnType<typeof useHomeWorkbench>;
@@ -363,7 +371,7 @@ export function HomeWorkbench({controller:wb,status,cards,onSettings,onOpenProje
   const validScope=readOrAuto||mode==='create'||(writable&&(mode!=='reference-import'||Boolean(target?.managed&&/https:\/\//.test(prompt))));
   // The canonical supervisor owns staged attachments locally; opening an archive
   // does not attach prior items or grant sends.
-  const composerFiles=useComposerAttachments('home',wb.isArchive?wb.composerKey:'home:supervisor',selected,wb.isArchive||wb.busy||wb.loading,mode==='auto');
+  const composerFiles=useComposerAttachments('home',wb.isArchive?wb.composerKey:'home:supervisor',selected,wb.isArchive||wb.busy||wb.loading,mode==='auto',true);
   const [environmentReceipts,setEnvironmentReceipts]=useState<HomeEnvironmentResult[]>([]);
   const [environmentPending,setEnvironmentPending]=useState('');
   const environmentLock=useRef(false);
@@ -440,7 +448,7 @@ export function HomeWorkbench({controller:wb,status,cards,onSettings,onOpenProje
         </div>
         {mode!=='discuss'&&<div className="text-[11px] leading-relaxed" style={{color:'var(--text-dim)'}} data-testid="workbench-scope-summary">{L(...scope.description)} {L('仅授权本次。','This action only.')}</div>}
       </div>}
-      {!ready&&<div className="flex items-center gap-2 text-[12px]" role="status" style={{color:'var(--text-dim)'}}>{status?.turnSupported===false?L('小 V 需要已启用并验证的完整内置 Agent。本机外部 Agent 目前仅用于项目导演；你仍可操作项目、设置和本机环境。','Little V needs an enabled, verified full built-in Agent. Installed external Agents currently serve project directors; projects, settings and local environment actions remain available.'):wb.session&&option&&option.providerRevision!==wb.session.binding.revision?L('模型配置已变更，请重新选择后再发送。','Model configuration changed; select the model again before sending.'):L('请选择已配置的内置模型；未配置时不会发起请求。','Choose a configured built-in model; no request runs otherwise.')}<button type="button" onClick={onSettings} className="vt-hover underline">{L('模型设置','Model settings')}</button></div>}
+      {!ready&&<div className="flex items-center gap-2 text-[12px]" role="status" style={{color:'var(--text-dim)'}}>{status?.turnSupported===false?L('小 V 需要已连接并实际验证的外部 Agent。历史记录和项目仍可查看。','Little V needs a verified external Agent. History and projects remain available.'):wb.session&&option&&option.providerRevision!==wb.session.binding.revision?L('模型配置已变更，请重新选择后再发送。','Model configuration changed; select the model again before sending.'):L('请先连接并验证外部 Agent 模型；未验证不会发起请求。','Connect and verify an external Agent model; no request runs otherwise.')}<button type="button" onClick={onSettings} className="vt-hover underline">{L('模型设置','Model settings')}</button></div>}
       {actionsOpen&&!validScope&&<p role="status" className="text-[12px]" style={{color:'var(--accent)'}}>{mode==='reference-import'?L('请选择已登记的托管工程，并在消息中提供 HTTPS 链接。','Choose a registered managed project and enter an HTTPS link.'):L('请选择已登记且可访问的工程。','Choose a registered and accessible project.')}</p>}
       {isDirty&&!readOrAuto&&<p role="status" className="text-[12px]" style={{color:'var(--accent)'}}>{L('当前工程有未保存修改，执行创作动作前请先保存或处理；普通讨论仍可用。','Resolve unsaved project changes before editing; discussion remains available.')}</p>}
       {(wb.error||navigationError)&&<p role="alert" className="text-[12px] whitespace-pre-wrap max-h-24 overflow-y-auto" style={{color:'var(--accent)'}}>{homeErrorLabel(wb.error||navigationError,L)}</p>}

@@ -74,7 +74,25 @@ export interface RecoverySnapshotInfo {
   assetCount: number;
 }
 
+export type ExistingProjectSaveProof={path:string;device:number;inode:number;size:number;mtime:number;sha256:string};
+/** Capture exactly the trusted project's existing regular file, no path grants
+ * from CLI or renderer. Bound reads and reject linked/replaced target. */
+export function existingProjectSaveProof(file:string):ExistingProjectSaveProof{
+  const resolved=path.resolve(file),canon=fs.realpathSync(resolved);
+  const normalize=(p:string)=>process.platform==='win32'?p.toLowerCase():p;
+  if(normalize(canon)!==normalize(resolved))throw Error('Existing project location changed.');
+  const before=fs.lstatSync(resolved);
+  if(!before.isFile()||before.isSymbolicLink()||before.size>128*1024*1024)throw Error('Existing project file is not safely writable.');
+  const bytes=fs.readFileSync(resolved),after=fs.lstatSync(resolved);
+  if(before.dev!==after.dev||before.ino!==after.ino||before.size!==after.size||before.mtimeMs!==after.mtimeMs||bytes.length!==after.size)throw Error('Existing project changed while reading.');
+  return {path:resolved,device:after.dev,inode:after.ino,size:after.size,mtime:after.mtimeMs,sha256:crypto.createHash('sha256').update(bytes).digest('hex')};
+}
+export function assertExistingProjectSaveProof(file:string,proof:ExistingProjectSaveProof):void{
+ const current=existingProjectSaveProof(file);if(JSON.stringify(current)!==JSON.stringify(proof))throw Error('Existing project has changed outside Vectrail. Save manually after reviewing it.');
+}
 export interface WriteFileAtomicOptions {
+  /** Main-owned one-shot proof; ordinary user Save/Save As unaffected. */
+  expectedExisting?:ExistingProjectSaveProof;
   faultInject?: 'before-write' | 'before-rename';
 }
 
@@ -97,6 +115,7 @@ export function writeFileAtomicSync(
 ): void {
   const resolved = path.resolve(targetPath);
   const dir = path.dirname(resolved);
+  if(options?.expectedExisting)assertExistingProjectSaveProof(resolved,options.expectedExisting);
   fs.mkdirSync(dir, { recursive: true });
   const tmpPath = path.join(
     dir,
@@ -115,7 +134,9 @@ export function writeFileAtomicSync(
     if (options?.faultInject === 'before-rename') {
       throw new Error('Injected fault before atomic rename');
     }
+    if(options?.expectedExisting)assertExistingProjectSaveProof(resolved,options.expectedExisting);
     fs.renameSync(tmpPath, resolved);
+    if(options?.expectedExisting&&fs.readFileSync(resolved,'utf8')!==content)throw Error('Project save receipt could not be verified.');
   } catch (err) {
     if (fd !== undefined) {
       try {
@@ -309,6 +330,11 @@ export class ProjectStore {
   private autoSaveTimer?: NodeJS.Timeout;
   private recoveryTimer?: NodeJS.Timeout;
   private restoredRecoveryKey?: string;
+  private loadedSaveProof?:ExistingProjectSaveProof;
+  getCleanExistingSaveProof():ExistingProjectSaveProof|undefined{
+    if(this.isDraft||this.isDirty||!this.filePath||!this.loadedSaveProof)return;
+    try{assertExistingProjectSaveProof(this.filePath,this.loadedSaveProof);return structuredClone(this.loadedSaveProof);}catch{return;}
+  }
   private pendingWarmups = new Set<Promise<void>>();
   // Analysis/proxy/waveform can decode an entire recording. Keep one active
   // asset warmup per store, plus the independently serial scrub worker.
@@ -609,7 +635,7 @@ export class ProjectStore {
       if(this.autoSaveTimer){clearTimeout(this.autoSaveTimer);this.autoSaveTimer=undefined;}
       this.resetProjectWarmups();
       this.project = raw.project;
-      this.filePath = raw.filePath;
+      this.filePath = raw.filePath;this.loadedSaveProof=undefined;
       this.restoredRecoveryKey=recoveryRecordKey(raw);
       this.isDirty = true;
       this.lastSaveError = undefined;
@@ -770,7 +796,7 @@ export class ProjectStore {
     return draft;
   }
 
-  commitMagicProject(nextProject: Project, prompt?: string, tab?: string): void {
+  commitMagicProject(nextProject: Project, prompt?: string, tab?: string,scheduleAutomaticSave=true): void {
     const before = cloneProject(this.project);
     this.project = cloneProject(nextProject);
     if (prompt && prompt.trim()) {
@@ -785,7 +811,7 @@ export class ProjectStore {
       label: prompt?.trim() ? prompt.trim().slice(0, 28) : 'Magic AI edit',
     });
     this.isDirty = true;
-    this.scheduleAutoSave();
+    if(scheduleAutomaticSave)this.scheduleAutoSave();else if(this.autoSaveTimer){clearTimeout(this.autoSaveTimer);this.autoSaveTimer=undefined;}
     this.scheduleRecoverySnapshot();
     this.emit();
   }
@@ -796,7 +822,7 @@ export class ProjectStore {
     if(this.autoSaveTimer){clearTimeout(this.autoSaveTimer);this.autoSaveTimer=undefined;}
     this.resetProjectWarmups();
     this.project = createEmptyProject();
-    this.filePath = undefined;
+    this.filePath = undefined;this.loadedSaveProof=undefined;
     this.untitledToken = `untitled-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     this.isDirty = false;
     this.lastSaveError = undefined;
@@ -828,7 +854,10 @@ export class ProjectStore {
       a.relativePath = path.relative(projDir, a.path).replace(/\\/g, '/');
     }
     try {
-      writeFileAtomicSync(resolvedOut, JSON.stringify(serializable, null, 2), options);
+      const contents=JSON.stringify(serializable,null,2);
+      writeFileAtomicSync(resolvedOut, contents, options);
+      try{const proof=existingProjectSaveProof(resolvedOut);this.loadedSaveProof=proof.sha256===crypto.createHash('sha256').update(contents).digest('hex')?proof:undefined;}catch{this.loadedSaveProof=undefined;}
+      if(options?.expectedExisting&&!this.loadedSaveProof)throw Error('Project saved bytes could not be verified.');
       this.filePath = resolvedOut;
       if(isCopy&&serializable.workspace){this.project.workspace={...serializable.workspace};for(const p of [...this.undoStack,...this.redoStack])p.workspace={...serializable.workspace};}
       this.isDirty = false;
@@ -871,7 +900,9 @@ export class ProjectStore {
   openFromFile(filePath: string): void {
     if (this.isDraft) throw new Error('Cannot open a different project inside an editing draft.');
     const resolved = path.resolve(filePath);
-    const raw = JSON.parse(fs.readFileSync(resolved, 'utf8')) as Project;
+    const contents=fs.readFileSync(resolved,'utf8'),raw=JSON.parse(contents) as Project;
+    let proof:ExistingProjectSaveProof|undefined;
+    try{const candidate=existingProjectSaveProof(resolved);if(candidate.sha256===crypto.createHash('sha256').update(contents).digest('hex'))proof=candidate;}catch{/* user can still edit, safe Apply+Save unavailable */}
     const projDir = path.dirname(resolved);
     for (const a of raw.assets) {
       if (!fs.existsSync(a.path) && a.relativePath) {
@@ -887,7 +918,7 @@ export class ProjectStore {
     if(this.autoSaveTimer){clearTimeout(this.autoSaveTimer);this.autoSaveTimer=undefined;}
     this.resetProjectWarmups();
     this.project = raw;
-    this.filePath = resolved;
+    this.filePath = resolved;this.loadedSaveProof=proof;
     this.isDirty = false;
     this.lastSaveError = undefined;
     this.playhead = 0;

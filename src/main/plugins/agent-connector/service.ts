@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { AgentProviderId, AgentProviderStatus, AgentRuntimeId } from '../../../shared/agentTypes';
+import type { AgentProviderId, AgentProviderStatus, AgentRuntimeId, ExternalAgentBinding } from '../../../shared/agentTypes';
 import {
   AGENT_RUNTIMES,
   getRuntimeDescriptor,
@@ -13,16 +13,22 @@ import {
 import type { AgentConnector, AgentModelCatalog, AgentModelCatalogEntry, AgentModelTestResult } from '../../magic/agentConnector';
 import { disabledProviderStatus } from '../../magic/agentConnector';
 import {
-  defaultFindBin,
   failedProviderStatus,
   probeRuntime,
   resolveWindowsShim,
   type RegistryProbeDeps,
 } from '../../magic/agentRegistry';
-import { ClaudeCliAdapter, CodexAppServerAdapter, type CliRuntimeAdapter } from '../../magic/cliAdapters';
+import { ClaudeCliAdapter, CodexAppServerAdapter, type CliRuntimeAdapter, type AdapterTurnRequest, type AdapterTurnResult } from '../../magic/cliAdapters';
 import { OpencodeCliAdapter } from '../../magic/opencodeAdapter';
 import { probeAntigravityRuntime } from '../../magic/antigravityDiscovery';
 import { PiCliAdapter } from '../../magic/piAdapter';
+import {CodeBuddyAdapter, codeBuddyLaunch,codeBuddyManagedEnvironment,codeBuddyManagedRoot} from '../../magic/codebuddyAdapter';
+import {checkedOwnedInstall,createExternalBinding,deriveExternalReadiness,externalCandidateId,externalExecutableIdentity,sameExternalBinding,privateProfileRecipient,verificationKey,type ExternalOwnedInstall,type ExternalLaunchTarget} from '../../magic/externalAgentBinding';
+import {resolveRuntimeBinary} from '../../magic/agentResolver';
+import {QwenCliAdapter,qwenProfileEnvironment,QWEN_SUPPORTED_VERSION,qwenProfilePolicyReady} from '../../magic/qwenAdapter';
+import {openCodeV2ProfileEnvironment,OPEN_CODE_LOGIN_ARGS} from '../../magic/opencodeV2';
+import {getDurableDataDir} from '../../engine/ffmpeg';
+import {verifyExternalModelHealth,EXTERNAL_HEALTH_PROMPT} from '../../magic/externalAgentHealth';
 import type { VectrailPlugin } from '../types';
 
 export interface MagpieRunnerResult {
@@ -66,6 +72,7 @@ function mapAgentLabelToRuntime(label: string): AgentRuntimeId | undefined {
   if (l.includes('claude')) return 'claude';
   if (l.includes('codex')) return 'codex';
   if (l.includes('opencode')) return 'opencode';
+  if (l.includes('qwen')) return 'qwen';
   if (l.includes('antigravity')) return 'antigravity';
   if (l.includes('minimax')) return 'minimax';
   if (l.includes('cortex')) return 'cortex';
@@ -132,11 +139,18 @@ export class AgentConnectorPlugin implements VectrailPlugin, AgentConnector {
   private agyAccountCache?:{status:AgentProviderStatus;expires:number};
   setOnDisabled(onDisabled:()=>void):void{this.onDisabled=onDisabled;}
   private readonly opencodeMode: 'production' | 'isolated';
-  private readonly adapters: Record<'codex' | 'claude' | 'opencode' | 'pi', CliRuntimeAdapter> = {
+  private verifiedModels=new Map<string,ExternalAgentBinding>();
+  private verificationTickets=new Map<string,{expiresAt:number;binding:ExternalAgentBinding}>();
+  private activeBindings=new Map<string,ExternalAgentBinding>();
+  private qwen?:QwenCliAdapter;
+  private qwenRoot?:string;
+  private ownedInstalls = new Map<AgentRuntimeId,ExternalOwnedInstall>();
+  private readonly adapters: Partial<Record<AgentRuntimeId,CliRuntimeAdapter>> = {
     codex: new CodexAppServerAdapter(),
     claude: new ClaudeCliAdapter(),
     opencode: new OpencodeCliAdapter({ mode: 'production' }),
     pi: new PiCliAdapter({ mode: 'production' }),
+    workbuddy: new CodeBuddyAdapter(),
   };
 
   constructor(
@@ -145,7 +159,9 @@ export class AgentConnectorPlugin implements VectrailPlugin, AgentConnector {
     options: { opencodeMode?: 'production' | 'isolated' } = {}
   ) {
     this.opencodeMode = options.opencodeMode ?? 'production';
-    this.adapters.opencode = new OpencodeCliAdapter({ mode: this.opencodeMode });
+    this.adapters.opencode = new OpencodeCliAdapter({ mode: this.opencodeMode, resolveBinary:()=>this.ownedInstalls.get('opencode')?.binaryPath??resolveRuntimeBinary('opencode') });
+    this.qwenRoot=undefined; // lazy app-owned creation on actual managed install scan
+
   }
 
   async init(): Promise<void> {
@@ -154,7 +170,7 @@ export class AgentConnectorPlugin implements VectrailPlugin, AgentConnector {
   }
   async dispose(): Promise<void> {
     const wasActive=this.active;this.active = false;this.lifecycle++;
-    this.controller?.abort();this.probing.clear();this.agyAccountCache=undefined;
+    this.controller?.abort();this.probing.clear();this.agyAccountCache=undefined;this.verifiedModels.clear();this.verificationTickets.clear();this.activeBindings.clear();
     if(wasActive)this.onDisabled?.();
   }
   async onEnabledChange(enabled: boolean): Promise<void> {
@@ -177,17 +193,152 @@ export class AgentConnectorPlugin implements VectrailPlugin, AgentConnector {
     this.adapters[provider] = adapter;
   }
 
-  getAdapter(provider: AgentProviderId): CliRuntimeAdapter | undefined {
-    if (!this.active) return undefined;
-    if (
-      provider === 'codex' ||
-      provider === 'claude' ||
-      provider === 'opencode' ||
-      provider === 'pi'
-    ) {
-      return this.adapters[provider];
+  registerExternalOwnedInstalls(installs:readonly ExternalOwnedInstall[]):void {
+    const next=new Map<AgentRuntimeId,ExternalOwnedInstall>();
+    for(const install of installs){
+      const safe=checkedOwnedInstall(install);
+      const receiptPath=path.join(safe.root,'receipt.json');
+      if(fs.realpathSync(receiptPath)!==receiptPath||!fs.lstatSync(receiptPath).isFile()||fs.statSync(receiptPath).size>32*1024*1024||require('node:crypto').createHash('sha256').update(fs.readFileSync(receiptPath)).digest('hex')!==safe.receiptHash)throw Error('Managed install receipt is missing or changed.');
+      if(next.has(safe.runtimeId))throw Error('Multiple managed executables for one runtime.');
+      next.set(safe.runtimeId,safe);
     }
-    return undefined;
+    if(next.size===this.ownedInstalls.size&&[...next].every(([id,r])=>{const prev=this.ownedInstalls.get(id);return prev?.receiptHash===r.receiptHash&&prev.root===r.root&&prev.binaryPath===r.binaryPath&&JSON.stringify(prev.argsPrefix)===JSON.stringify(r.argsPrefix);}))return;
+    this.ownedInstalls=next;
+    if(next.has('qwen')){
+      this.qwenRoot=getDurableDataDir('ExternalQwen');
+      if(fs.realpathSync(this.qwenRoot)!==path.resolve(this.qwenRoot))throw Error('Unsafe Qwen profile root.');
+      this.qwen=new QwenCliAdapter({profileRoot:this.qwenRoot,resolveLaunchTarget:()=>this.qwenLaunchTarget(),
+        validateBinding:async req=>Boolean(req.externalBinding&&this.activeBindings.get(req.externalBinding.bindingId)&&await this.validateBinding(req.externalBinding)),
+        verifyScopedMcp:(req,signal)=>req.verifyScopedMcp?.(signal)??Promise.resolve(false)});
+      this.adapters.qwen=this.qwen;
+    }else{delete this.adapters.qwen;this.qwen=undefined;}
+    this.verifiedModels.clear();this.verificationTickets.clear();this.activeBindings.clear();
+    this.lifecycle++;
+    this.probing.clear();
+  }
+  private async qwenLaunchTarget(){
+    try{
+      const owned=this.ownedInstalls.get('qwen');if(!owned||owned.version!==QWEN_SUPPORTED_VERSION)return;
+      const checked=checkedOwnedInstall(owned),target={binaryPath:checked.binaryPath,argsPrefix:checked.argsPrefix},identity=await externalExecutableIdentity(target);
+      if(identity)return {...target,executableIdentity:identity,version:owned.version};
+    }catch{return;}
+  }
+  private async recipient(provider:AgentRuntimeId):Promise<{fingerprint:string;resumeVerified:boolean}|undefined>{
+    const direct=this.adapters[provider]?.recipientEvidence?.();if(direct)return direct;
+    let root:string|undefined,files:string[]=[];
+    if(provider==='workbuddy'){root=codeBuddyManagedRoot();files=['config/settings.json','config/config.json'];}
+    else if(provider==='opencode'){root=(this.adapters.opencode as OpencodeCliAdapter).profileRoot;files=['config/opencode/opencode.json','config/opencode/opencode.jsonc','config/opencode.json'];}
+    else if(provider==='qwen'){root=this.qwenRoot;files=['home/settings.json'];}
+    if(!root)return;
+    const fingerprint=await privateProfileRecipient(root,files);return fingerprint?{fingerprint,resumeVerified:false}:undefined;
+  }
+  private async launchTarget(provider:AgentRuntimeId,status:AgentProviderStatus):Promise<ExternalLaunchTarget|undefined>{
+    try{
+      if(!status.binaryPath||!path.isAbsolute(status.binaryPath))return;
+      const owned=this.ownedInstalls.get(provider);
+      if(owned){
+        const checked=checkedOwnedInstall(owned);
+        if(checked.binaryPath!==status.binaryPath||checked.version!==status.version)return;
+        return {binaryPath:checked.binaryPath,argsPrefix:checked.argsPrefix};
+      }
+      if(provider==='workbuddy'){
+        const launch=codeBuddyLaunch(status.binaryPath);
+        return {binaryPath:launch.bin,argsPrefix:launch.args};
+      }
+      const target=resolveWindowsShim(status.binaryPath);
+      if(target.shell)return;
+      return {binaryPath:fs.realpathSync(target.bin),argsPrefix:target.prefixArgs.map(p=>fs.realpathSync(p))};
+    }catch{return;}
+  }
+  private async withEvidence(provider:AgentProviderId,status:AgentProviderStatus):Promise<AgentProviderStatus>{
+    if(!isRuntimeId(provider))return {...status,turnSupported:false,availability:'missing'};
+    const target=await this.launchTarget(provider,status);
+    const identity=target?await externalExecutableIdentity(target):undefined;
+    // If a vendor independently supplies identity, require agreement with
+    // the canonical host hash. An install scan can't substitute proof.
+    const validIdentity=identity&&(!status.executableIdentity||status.executableIdentity===identity)?identity:undefined;
+    const candidateId=status.version&&validIdentity?externalCandidateId(provider,status.version,validIdentity):undefined;
+    const staged={...status,executableIdentity:validIdentity,candidateId,
+      ...(provider==='workbuddy'&&status.turnSupported===true&&status.availability==='available'?{readiness:{stage:'mcp-verified' as const,mcpVerified:true}}:{})};
+    const readiness=deriveExternalReadiness(staged);
+    const recipient=await this.recipient(provider);
+    const verificationSupported=Boolean(this.adapters[provider]&&recipient&&validIdentity&&status.invocable&&status.models.length&&
+      (provider==='qwen'&&this.qwenRoot&&qwenProfilePolicyReady(this.qwenRoot)||provider==='opencode'&&readiness.mcpVerified||provider==='workbuddy'&&readiness.mcpVerified||provider==='codex'&&recipient.resumeVerified||provider==='claude'&&status.loggedIn));
+    const verifiedModelIds=verificationSupported&&recipient?status.models.filter(m=>[...this.verifiedModels.values()].some(b=>b.runtimeId===provider&&b.candidateId===candidateId&&b.providerModel===m.id&&b.recipientFingerprint===recipient.fingerprint&&this.verifiedModels.has(verificationKey(b)))).map(m=>m.id):[];
+    const safe=verifiedModelIds.length>0;
+    return {...staged,...(safe?{loggedIn:true,configured:true,authKnown:true}:{}),verifiedModelIds,readiness:safe?{...readiness,stage:'mcp-verified',authVerified:true,modelCatalogVerified:true,mcpVerified:true,modelExecutionVerified:true}:readiness,turnSupported:safe,verificationSupported,availability:!status.installed?'missing':safe?'available':'installed',discoveryError:status.discoveryError??(!verificationSupported&&status.installed?'已发现 Agent，但安全外置会话、认证或工具连接尚不能验证。不会自动切换其他 Agent。':undefined)};
+  }
+  async bindRuntime(provider:AgentProviderId,model:string,configGeneration:number,options:{verificationOnly?:boolean}={}):Promise<ExternalAgentBinding>{
+    if(!this.active||!isRuntimeId(provider)||!this.adapters[provider])throw Error('External Agent is not enabled or supported.');
+    const status=await this.discover(provider,true,true),target=await this.launchTarget(provider,status),recipient=await this.recipient(provider);
+    if(!target||!recipient||!this.active)throw Error('External Agent executable or recipient identity is unavailable.');
+    const proof=createExternalBinding(status,target,model,configGeneration,{verificationOnly:true,recipientFingerprint:recipient.fingerprint,resumeVerified:recipient.resumeVerified});
+    if(await externalExecutableIdentity(target)!==proof.executableIdentity)throw Error('External Agent changed while binding.');
+    if(options.verificationOnly){this.verificationTickets.set(proof.bindingId,{expiresAt:Date.now()+90_000,binding:proof});return proof;}
+    if(!this.verifiedModels.has(verificationKey(proof)))throw Error('Actual scoped model verification is required first.');
+    const binding=createExternalBinding({...status,turnSupported:true,readiness:{...status.readiness,stage:'mcp-verified',mcpVerified:true}},target,model,configGeneration,{recipientFingerprint:recipient.fingerprint,resumeVerified:recipient.resumeVerified});
+    this.activeBindings.set(binding.bindingId,binding);return binding;
+  }
+  async validateBinding(binding:ExternalAgentBinding):Promise<boolean>{
+    try{
+      // Recompute executable and non-secret recipient evidence without creating a fresh ticket.
+      if(!this.active||!this.adapters[binding.runtimeId]||!this.activeBindings.has(binding.bindingId))return false;
+      const target=await this.launchTarget(binding.runtimeId,{binaryPath:binding.binaryPath,version:binding.version} as AgentProviderStatus);
+      if(!target||await externalExecutableIdentity(target)!==binding.executableIdentity)return false;
+      const recipient=await this.recipient(binding.runtimeId);
+      if(!recipient||recipient.fingerprint!==binding.recipientFingerprint)return false;
+      return sameExternalBinding(binding,this.activeBindings.get(binding.bindingId)!)&&(binding.verificationOnly===true||this.verifiedModels.has(verificationKey(binding)));
+    }catch{return false;}
+  }
+  async verifyExternalModel(binding:ExternalAgentBinding,signal:AbortSignal,explicitApproval:boolean):Promise<{ok:boolean;detail:string}>{
+    const ticket=this.verificationTickets.get(binding.bindingId);
+    if(!explicitApproval||signal.aborted||binding.verificationOnly!==true||!ticket||ticket.expiresAt<=Date.now()||!sameExternalBinding(binding,ticket.binding))return {ok:false,detail:'需用户明确确认实际模型验证；本次可能使用该 Agent 的额度。'};
+    this.verificationTickets.delete(binding.bindingId);
+    // Only the host isolates the project and fixes prompt/capability; no renderer receipt.
+    this.activeBindings.set(binding.bindingId,binding);
+    try{
+      if(!await this.validateBinding(binding))return {ok:false,detail:'Agent 安装或供应商配置已变化，请重新扫描。'};
+      const receipt=await verifyExternalModelHealth(binding,signal,req=>this.runBoundTurn(binding,req));
+      if(!receipt||!await this.validateBinding(binding)||signal.aborted)return {ok:false,detail:'实际模型或私有 MCP 只读验证未完成，不会标为可用，也不会重试。'};
+      this.verifiedModels.set(verificationKey(binding),binding);
+      return {ok:true,detail:'已验证指定模型响应及私有 MCP get_project 只读回执；尚未验证实际剪辑质量。'};
+    }finally{this.activeBindings.delete(binding.bindingId);}
+  }
+  async externalLoginTarget(provider:AgentRuntimeId,candidateId:string){
+    const status=await this.discover(provider,true,false);
+    if(!this.active||!status.invocable||status.candidateId!==candidateId)return;
+    const target=await this.launchTarget(provider,status);if(!target)return;
+    if(provider==='opencode'){
+      const root=(this.adapters.opencode as OpencodeCliAdapter).profileRoot,env=openCodeV2ProfileEnvironment(root);
+      return {executable:target.binaryPath,args:[...target.argsPrefix,...OPEN_CODE_LOGIN_ARGS],env,cwd:root};
+    }
+    if(provider==='workbuddy'){const root=codeBuddyManagedRoot();return {executable:target.binaryPath,args:target.argsPrefix,env:codeBuddyManagedEnvironment(root),cwd:root};}
+    if(provider==='qwen'&&this.qwenRoot){
+      const root=this.qwenRoot,home=path.join(root,'home');fs.mkdirSync(home,{recursive:true,mode:0o700});
+      if(fs.realpathSync(home)!==home)return;
+      const settings=path.join(home,'settings.json');
+      if(!fs.existsSync(settings))fs.writeFileSync(settings,JSON.stringify({ui:{enableFollowupSuggestions:false,enableSpeculation:false,enableCacheSharing:false},telemetry:{enabled:false,logPrompts:false},modelFallbacks:[]}),{flag:'wx',mode:0o600});
+      if(!qwenProfilePolicyReady(root))return;
+      return {executable:target.binaryPath,args:target.argsPrefix,env:qwenProfileEnvironment(root),cwd:root};
+    }
+    return;
+  }
+  async runBoundTurn(binding:ExternalAgentBinding,req:AdapterTurnRequest):Promise<AdapterTurnResult>{
+    const fail=(summary:string):AdapterTurnResult=>({ok:false,summary,error:summary});
+    if(req.signal.aborted)return {ok:false,cancelled:true,summary:'Stopped.'};
+    const scope=req.scope;
+    if(!this.active||!scope||!req.externalScopeId||scope.logicalSessionId!==req.externalScopeId||!scope.allowedTools.length||scope.deadline<=Date.now()||req.model!==binding.providerModel||req.externalBinding?.bindingId!==binding.bindingId)return fail('Missing or inconsistent main-owned external scope/binding.');
+    if(binding.verificationOnly&&(req.prompt!==EXTERNAL_HEALTH_PROMPT||req.externalSessionId||scope.allowedTools.length!==1||scope.allowedTools[0]!=='get_project'||scope.deadline>Date.now()+60_000||!req.mcpTargetOverride||!req.verifyScopedMcp))return fail('Verification requires a new, isolated read-only host scope.');
+    if(req.externalSessionId&&!binding.resumeVerified&&!req.resumeApproved)return fail('Confirm continuing this native session under the same current Agent configuration.');
+    if(!await this.validateBinding(binding))return fail('External Agent binding changed or became unavailable; reselect it explicitly.');
+    if(binding.runtimeId==='codex'||binding.runtimeId==='claude'){await this.discover(binding.runtimeId,true,false);if(!await this.validateBinding(binding))return fail('External Agent account or route changed; reselect it explicitly.');}
+    const adapter=this.adapters[binding.runtimeId];if(!adapter||adapter.id!==binding.runtimeId||req.signal.aborted)return fail('External Agent adapter unavailable.');
+    try{return await adapter.runTurn({...req,externalBinding:binding,model:binding.providerModel,roleAllowedTools:[...scope.allowedTools],autoApprove:false});}
+    catch{return fail('External Agent execution failed. No automatic retry or alternate backend.');}
+  }
+  getAdapter(provider: AgentProviderId): CliRuntimeAdapter | undefined {
+    if (!this.active||!isRuntimeId(provider)||!this.adapters[provider]) return undefined;
+    return {id:provider,discoverStatus:()=>this.discover(provider,true,false),runTurn:req=>req.externalBinding&&req.externalBinding.runtimeId===provider?this.runBoundTurn(req.externalBinding,req):Promise.resolve({ok:false,summary:'Main-owned external binding required.',error:'Main-owned external binding required.'})};
   }
 
   async discover(provider: AgentProviderId, force = false, includeAccount = true): Promise<AgentProviderStatus> {
@@ -204,13 +355,17 @@ export class AgentConnectorPlugin implements VectrailPlugin, AgentConnector {
     const task=(async()=>{
       let status:AgentProviderStatus;
       try{
-        if(provider==='codex'||provider==='claude')status=this.annotate(await this.adapters[provider].discoverStatus());
+        if(provider==='qwen'&&this.qwen&&!this.probeDeps){
+          status=this.annotate(await this.qwen.discoverStatus());
+          if(status.invocable&&this.qwenRoot&&qwenProfilePolicyReady(this.qwenRoot)){const account=await this.qwen.probeConfiguredSession();status={...status,loggedIn:false,authKnown:account.auth==='required',configured:account.auth==='configured',models:account.modelIds.map(id=>({id,displayName:id,source:'cli-config' as const})),currentModel:account.currentModelId};}
+        }else if(isRuntimeId(provider)&&this.adapters[provider]&&!this.probeDeps)status=this.annotate(await this.adapters[provider]!.discoverStatus());
         else if(agy)status=await probeAntigravityRuntime(this.probeDeps,activeAccountProbe,this.controller?.signal);
         else if(isRuntimeId(provider))status=await probeRuntime(getRuntimeDescriptor(provider)!,this.probeDeps);
         else status=failedProviderStatus(provider,new Error('Unknown Agent runtime.'));
       }catch(err){status=failedProviderStatus(provider,err);}
       if(!this.active||generation!==this.lifecycle)return disabledProviderStatus(provider,'Agent Connector probe stopped.');
-      const result={...status,turnSupported:Boolean(this.getAdapter(provider)),availability:status.invocable===false&&status.installed?'installed' as const:status.availability};
+      const result=await this.withEvidence(provider,status);
+      if(!this.active||generation!==this.lifecycle)return disabledProviderStatus(provider,'Agent Connector probe stopped.');
       if(activeAccountProbe)this.agyAccountCache={status:result,expires:Date.now()+60_000};
       // A slow startup version check must not overwrite a newly completed
       // explicit account query with incomplete status.
@@ -248,133 +403,16 @@ export class AgentConnectorPlugin implements VectrailPlugin, AgentConnector {
     return { generatedAt: Date.now(), source: 'magpie', entries };
   }
 
-  /**
-   * Model-execution validation, explicitly user-triggered.
-   * - Always re-probes install/login/models and validates the chosen model + effort.
-   * - Attempts a real one-shot inference ONLY for a confirmed free-tier model on a
-   *   headless-capable runtime (OpenCode). It never runs Codex/Claude/Plus inference.
-   * Returns the real result/failure text (e.g. network errors) instead of faking success.
-   */
-  async testModel(provider: AgentProviderId, model?: string, effort?: string): Promise<AgentModelTestResult> {
-    if (!this.active) {
-      return { ok: false, mode: 'availability', provider, detail: 'Agent Connector plugin is disabled. Enable it in Plugin Center.' };
-    }
-    if (!isRuntimeId(provider)) {
-      return { ok: false, mode: 'availability', provider, detail: 'Only local CLI runtimes can be validated here.' };
-    }
-    const generation=this.lifecycle;
-    const status = await this.discover(provider);
-    if(!this.active||generation!==this.lifecycle)return {ok:false,mode:'availability',provider,detail:'Agent Connector test cancelled.'};
-    if (!status.installed) {
-      return { ok: false, mode: 'availability', provider, model, effort, detail: status.discoveryError || 'Runtime not installed.', availability: status.availability };
-    }
-    const selected = (model && model.trim()) || status.currentModel || '';
-    const known = status.models.map((m) => m.id);
-    const legalCustom =
-      !selected ||
-      known.includes(selected) ||
-      /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+$/.test(selected) ||
-      /^(sonnet|opus|haiku|default)$/i.test(selected) ||
-      known.length === 0;
-    const base: AgentModelTestResult = {
-      provider,
-      model: selected || undefined,
-      effort,
-      models: status.models.map((m) => ({ id: m.id, displayName: m.displayName })),
-      availability: status.availability,
-      mode: 'availability',
-      ok: false,
-      detail: '',
-    };
-    const meta = status.models.find((m) => m.id === selected);
-    const effortNote =
-      effort && meta?.supportedEfforts?.length && !meta.supportedEfforts.includes(effort)
-        ? ` (effort "${effort}" not in ${meta.supportedEfforts.join('/')})`
-        : '';
-    if(status.invocable===false)return {...base,ok:false,detail:'Runtime was found but could not be invoked as the expected Agent.'};
-    if(!status.turnSupported)return {...base,ok:false,detail:'Runtime detected for discovery only; this build has no editing adapter.'};
-    if (!legalCustom) {
-      return { ...base, ok: false, detail: `Model "${selected}" is not in the built-in list and is not a valid provider/model id.` };
-    }
-    let free = /-free\b|\/free\b|free$/i.test(selected);
-    if (!free && selected) {
-      try {
-        const cat = await this.catalog();
-        free = cat.entries.some((e) => e.modelId === selected && e.free);
-      } catch {
-        // ignore catalog errors for availability check
-      }
-    }
-    if (provider === 'opencode' && free && selected) {
-      if(!this.active||generation!==this.lifecycle)return {...base,ok:false,detail:'Agent Connector test cancelled.'};
-      const live = await this.runOpencodeLiveTest(selected,this.controller?.signal);
-      if(!this.active||generation!==this.lifecycle)return {...base,ok:false,detail:'Agent Connector test cancelled.'};
-      return { ...base, ok: live.ok, mode: 'live', detail: live.detail };
-    }
-    if(!this.active||generation!==this.lifecycle)return {...base,ok:false,detail:'Agent Connector test cancelled.'};
-    return {
-      ...base,
-      ok: true,
-      mode: 'availability',
-      detail: `Install/model selection checked (not a live model test) · ${status.version ? 'v' + status.version : 'installed'} · model ${selected || '(CLI default)'}${effortNote}. Live inference skipped (not a free-tier headless runtime; avoids paid/Subscription quota).`,
-    };
-  }
-
-  private async runOpencodeLiveTest(modelId: string,signal?:AbortSignal): Promise<{ ok: boolean; detail: string }> {
-    const bin = defaultFindBin('opencode');
-    if (!bin) return { ok: false, detail: 'opencode CLI not found.' };
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vt-oc-test-'));
-    for (const d of ['data', 'state', 'cache', 'config']) fs.mkdirSync(path.join(tmp, d), { recursive: true });
-    const target = resolveWindowsShim(bin);
-    const env = {
-      ...process.env,
-      XDG_DATA_HOME: path.join(tmp, 'data'),
-      XDG_STATE_HOME: path.join(tmp, 'state'),
-      XDG_CACHE_HOME: path.join(tmp, 'cache'),
-      XDG_CONFIG_HOME: path.join(tmp, 'config'),
-    };
-    try {
-      const res = await new Promise<{ stdout: string; stderr: string; code: number | null }>((resolve) => {
-        try {
-          const child = execFile(
-            target.bin,
-            [...target.prefixArgs, 'run', 'Reply with the single token OK', '-m', modelId, '--format', 'json'],
-            { cwd: tmp, windowsHide: true, timeout: 45000, maxBuffer: 4 * 1024 * 1024, env, shell: target.shell, signal },
-            (err, stdout, stderr) => {
-              const code =
-                err && typeof (err as NodeJS.ErrnoException).code === 'number'
-                  ? ((err as unknown as { code: number }).code as number)
-                  : err
-                  ? 1
-                  : 0;
-              resolve({ stdout: stdout ?? '', stderr: stderr ?? '', code });
-            }
-          );
-          child.on('error', (e) => resolve({ stdout: '', stderr: e.message, code: null }));
-        } catch (e) {
-          resolve({ stdout: '', stderr: e instanceof Error ? e.message : String(e), code: null });
-        }
-      });
-      const combined = `${res.stdout}\n${res.stderr}`;
-      const errMatch =
-        combined.match(/"error"\s*:\s*\{[\s\S]*?"message"\s*:\s*"([^"]+)"/) ||
-        combined.match(/getaddrinfo[^\n"\\]*/) ||
-        combined.match(/ENOTFOUND[^\s"\\]*/);
-      const textMatch = combined.match(/"type"\s*:\s*"text"[\s\S]*?"text"\s*:\s*"([^"]+)"/);
-      if (res.code === 0 && textMatch && !errMatch) {
-        return { ok: true, detail: `Live OK · response: "${textMatch[1].slice(0, 80)}"` };
-      }
-      const errText = errMatch
-        ? errMatch[1] || errMatch[0]
-        : (res.stderr || res.stdout || '').replace(/\s+/g, ' ').trim().slice(0, 200);
-      return { ok: false, detail: `Live inference failed: ${errText || 'exit ' + res.code}` };
-    } finally {
-      try {
-        fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 6 });
-      } catch {
-        // ignore temp cleanup
-      }
-    }
+  /** Inventory only. Real inference belongs to explicit, budgeted role-broker consent. */
+  async testModel(provider:AgentProviderId,model?:string,effort?:string):Promise<AgentModelTestResult>{
+    const status=await this.discover(provider,true,false);
+    const selected=model?.trim()||status.currentModel;
+    const base={provider,model:selected,effort,models:status.models.map(m=>({id:m.id,displayName:m.displayName})),availability:status.availability,mode:'availability' as const,ok:false};
+    if(!status.installed)return {...base,detail:status.discoveryError??'Runtime not installed.'};
+    if(!selected||!status.models.some(m=>m.id===selected))return {...base,detail:'Select an exact discovered model.'};
+    if(status.readiness?.modelExecutionVerified&&status.availability==='available'&&[...this.verifiedModels.values()].some(b=>b.runtimeId===provider&&b.candidateId===status.candidateId&&b.providerModel===selected))return {...base,ok:true,detail:'Actual model and private read-only MCP were verified for the selected binding.'};
+    if(status.readiness?.stage!=='mcp-verified')return {...base,detail:'Authentication, model catalog or scoped MCP connection is not verified.'};
+    return {...base,detail:'CLI, account metadata, exact model and MCP connection verified. Actual model execution is untested; a separately approved test may consume your provider quota.'};
   }
 
   private annotate(status: AgentProviderStatus): AgentProviderStatus {

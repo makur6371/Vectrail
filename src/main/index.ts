@@ -1,3 +1,8 @@
+import {sameExternalBinding,type ExternalWorkbenchRuntime} from './magic/externalWorkbenchRuntime';
+import {DesktopExternalOnboardingHost} from './magic/desktopExternalOnboardingHost';
+import {ExternalOnboardingManager} from './magic/externalAgentOnboardingManager';
+import {registerExternalAgentSetupIpc} from './ipc/externalAgentSetupIpc';
+import {AGENT_RUNTIMES} from '../shared/agentRuntimes';
 import { scanLocalAgentSetup } from './magic/agentSetupScan';
 import {Readable} from 'node:stream';
 import {authorizeProjectFile,RemotePreviewGrant} from './projectMediaAccess';
@@ -5,14 +10,13 @@ import {editorDocumentUrl,assertTrustedEditorSender,matchesEditorDocument} from 
 import { FullPiRuntimeManager,fullPiRuntimeReleasePolicy,setOfficialLocalPiRuntimeManager } from './magic/fullPiRuntimeManager';
 import { registerFullPiRuntimeIpc } from './ipc/fullPiRuntimeIpc';
 import { locateNodeBootstrap } from './magic/nodeBootstrap';
-import {FULL_PI_REQUIRED,fullPiRuntimeReady,requireFullPiRuntime} from './magic/fullPiSession';
 import { getFullPiRuntimeSelection,setFullPiSdkEnabled } from './settings';
 import {MediaCapabilitySettings,type MediaCapabilityDraft} from './media/capabilitySettings';
 import {createDraftMediaHost} from './media/draftMediaHost';
 import {DurableMediaLedger} from './media/ledger';
 import {PublicSearchSettings} from './magic/publicSearchSettings';
 import {createPublicWebCapability,createCurrentMessagePublicWebApprover,type WebReadScope} from './magic/publicWeb';
-import {ComposerInbox,composerScopeKey,composerTextContext} from './magic/composerInbox';
+import {ComposerInbox,composerScopeKey} from './magic/composerInbox';
 import type {ComposerScopeKind,ComposerStageInput} from '../shared/composerAttachments';
 import {registerDataManagementHost} from './backup/dataManagementHost';
 import {ProfilePointerStore,ProfileActivationService} from './storage/profileActivation';
@@ -25,8 +29,8 @@ import { classifyCloseReadiness, waitForCloseReadiness, finishCleanDesktopQuit, 
 import { readUiPreferences,patchUiPreferences } from './storage/uiPreferencesStore';
 import { SpecialistWorkbench,type SpecialistRequest } from './magic/specialists/workbench';
 import { listProviderModels, cancelProviderModels } from './providerCatalog';
-import { listProviders, saveProvider, deleteProvider, selectProvider, bindNativeProvider, acquireNativeProvider, markProviderVerification, setProviderSecretStorage, hasNativeProviderCredential, unlockNativeProvider } from './providerProfiles';
-import { providerModelOptionId, type ProviderDraft } from '../shared/providerProfiles';
+import { listProviders, saveProvider, deleteProvider, selectProvider, acquireNativeProvider, setProviderSecretStorage, unlockNativeProvider } from './providerProfiles';
+import { type ProviderDraft } from '../shared/providerProfiles';
 import {DetachedSavedProjectViews} from './magic/supervisor/detachedProjectView';
 import {DETACHED_MEDIA_PREFIX,type DetachedProjectViewRequest} from '../shared/detachedProjectView';
 import { ProjectWorkspaceService } from './projectWorkspace';
@@ -48,6 +52,7 @@ import type {
   AgentApprovalDecision,
   AgentProviderId,
   AgentSendTurnInput,
+  AgentSession,
 } from '../shared/agentTypes';
 import type { DependencySourceId } from '../shared/dependencyTypes';
 import type { DjiPluginSettings } from '../shared/djiTypes';
@@ -111,9 +116,6 @@ import {
   cancelMagicRun,
   hasActiveMagicRun,
   getMcpStdioTarget,
-  MagicBackend,
-  runMagicPrompt,
-  testCloudAiConnection,
 } from './magic/agentConnect';
 import { AgentSessionManager } from './magic/agentSessionManager';
 import { PluginManager } from './plugins/manager';
@@ -186,6 +188,7 @@ if (process.argv.includes('--mcp')) {
   const dependencyManager = new DependencyManager();
   const agentConnectorPlugin = new AgentConnectorPlugin();
   const agentManager = new AgentSessionManager(store, mcpServer, agentConnectorPlugin);
+  const publicAgentSession=(session:AgentSession)=>{let readOnly=true;try{readOnly=!sameExternalBinding(agentManager.getExternalRuntime()?.activeBinding(),agentManager.getExternalBinding(session.id));}catch{} return {...session,readOnly};};
   agentConnectorPlugin.setOnDisabled(()=>agentManager.cancelExternalRun());
   const projectWorkspaces = new ProjectWorkspaceService(path.join(app.getPath('documents'), 'Vectrail Projects'));
   const detachedViews=new DetachedSavedProjectViews(projectWorkspaces,(homeId,workspaceId)=>{
@@ -281,7 +284,7 @@ if (process.argv.includes('--mcp')) {
         return result.response===1;
       },
       progress:event=>progress(event.status.state)
-    },mediaImportLinkFactory(mediaImportPlugin),iosImport),workMemory);
+    },mediaImportLinkFactory(mediaImportPlugin),iosImport),workMemory,externalRuntime);
 
   workbench.onEvent(event=>{if(mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('vectrail:workbench-event',event);});
   taskActivity=connectTaskActivity(getCacheDir('SupervisorWorkbench'),workbench,projectWorkspaces,event=>{if(mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('vectrail:task-activity-event',event);});
@@ -305,7 +308,7 @@ if (process.argv.includes('--mcp')) {
   agentManager.onEvent((ev) => {
     if(ev.type==='draft_preview')authorizedDraftMedia=ev.draftProject;
     if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('vectrail:agent-event', ev);
+      mainWindow.webContents.send('vectrail:agent-event', ev.session?{...ev,session:publicAgentSession(ev.session)}:ev);
     }
   });
   const pluginManager = new PluginManager();
@@ -821,7 +824,31 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     selectOfflineDirectory:async()=>{const result=await dialog.showOpenDialog(trustedDataWindow(),{title:'选择官方固定离线 tarball 文件目录',properties:['openDirectory']});return result.canceled?undefined:result.filePaths[0];},
     approveAction:async action=>{const label=action==='activate'?'启用已核验完整版':action==='rollback'?'回退至上一个已验证完整版':action==='minimal'?'停用内置 Agent':'移除未启用的完整版候选';const result=await dialog.showMessageBox(trustedDataWindow(),{type:'question',title:'内置 Agent 引擎',message:label+'？',detail:'保留项目、用户配置及会话；不会启动其它本机 Agent。',buttons:['确认','取消'],defaultId:1,cancelId:1});return result.response===0;},
   });setOfficialLocalPiRuntimeManager(runtimeManager);
-  registerFullPiRuntimeIpc({manager:runtimeManager,handle:(channel,handler)=>ipcMain.handle(channel,(event,...args)=>handler(event,...args)),assertTrustedSender:trustDataSender});
+  registerFullPiRuntimeIpc({manager:runtimeManager,handle:(channel,handler)=>ipcMain.handle(channel,(event,...args)=>{if(channel!=='vectrail:full-pi-runtime-status'){trustDataSender(event);throw Error('The retired built-in Agent is read-only. Connect an external Agent instead.');}return handler(event,...args);}),assertTrustedSender:trustDataSender});
+  const externalSetupRoot=fs.realpathSync(getDurableDataDir('ExternalAgentRuntime'));
+  const externalOnboardingHost=new DesktopExternalOnboardingHost({
+    probe:()=>new AgentConnectorPlugin(),
+    activeRegistry:agentConnectorPlugin,
+    runtimeLabel:id=>AGENT_RUNTIMES.find(r=>r.id===id)?.label??({qwen:'Qwen Code',codebuddy:'CodeBuddy Code'} as Record<string,string>)[id]??id,
+    enableConnector:async()=>{assertNoWorkbench();return pluginManager.isEnabled('agent-connector')?pluginManager.list():pluginManager.setEnabled('agent-connector',true);},
+    listPlugins:()=>pluginManager.list(),
+    confirmInstall:async plan=>{assertNoWorkbench();if(agentManager.hasWorkspaceLock())throw Error('Finish or stop the current director before installing an Agent.');
+      const result=await dialog.showMessageBox(trustedDataWindow(),{type:'question',title:'安装外部 Agent / Install external Agent',message:'下载并校验 '+plan.runtimeId+' '+plan.version+'？',detail:'只使用固定官方文件；校验 SHA 后解压到 Vectrail 独立目录，不修改已有 Agent、PATH 或账号。不会自动登录、发送模型请求或消耗额度。大小 '+(plan.bytes?Math.ceil(plan.bytes/1048576)+' MB':'未知')+'。',buttons:['取消','安装'],defaultId:0,cancelId:0});return result.response===1;},
+    confirmLogin:async label=>{assertNoWorkbench();const reply=await dialog.showMessageBox(trustedDataWindow(),{type:'question',title:'打开原版 Agent 登录 / Original Agent login',message:'在 '+label+' 官方终端中自行登录？',detail:'使用该 Agent 的专用本机配置。Vectrail 不读取密码、验证码或登录输入，不复制账号令牌。登录成功后返回本向导重新检测。',buttons:['取消','打开终端'],defaultId:0,cancelId:0});return reply.response===1;},
+    confirmModelCheck:async(label,model)=>{assertNoWorkbench();if(agentManager.hasWorkspaceLock())throw Error('Finish or stop the current director first.');const reply=await dialog.showMessageBox(trustedDataWindow(),{type:'question',title:'实际模型验证 / Verify model',message:'验证 '+label+' · '+model+'？',detail:'本次仅使用独立空项目和只读 get_project 工具，不传任何用户项目、附件或历史；60秒内单次受控模型连接检查，可能消耗该 Agent 自身额度。不会自动重试或换模型。',buttons:['取消','实际验证'],defaultId:0,cancelId:0});return reply.response===1;},
+    openOfficial:async url=>{await shell.openExternal(url);}
+  },path.join(externalSetupRoot,'activation.json'));
+  const externalOnboarding=new ExternalOnboardingManager(externalSetupRoot,externalOnboardingHost,undefined,undefined,undefined,fn=>dataWriteLease.run(fn));
+  registerExternalAgentSetupIpc((channel,handler)=>registerDataIpc(channel,(event,...args)=>handler(event,...args)),externalOnboarding,trustDataSender);
+  const boundRegistry=agentConnectorPlugin;
+  const externalRuntime:ExternalWorkbenchRuntime={
+    activeBinding:()=>externalOnboardingHost.activeBinding(),
+    validateBinding:binding=>boundRegistry.validateBinding?.(binding)??Promise.resolve(false),
+    runBoundTurn:(binding,request)=>{if(!boundRegistry.runBoundTurn)throw Error('External Agent turn bridge unavailable');return boundRegistry.runBoundTurn(binding,request);},
+    approveContinuation:async({binding,signal})=>{if(signal.aborted||!sameExternalBinding(binding,externalOnboardingHost.activeBinding()))return false;const reply=await dialog.showMessageBox(trustedDataWindow(),{type:'question',title:'继续原版 Agent 会话',message:'继续同一 Agent 的原版会话？',detail:binding.runtimeId+' · '+binding.providerModel+'。当前登录身份不能独立完全核验，继续将使用同一个已验证配置和原版会话，可能消耗该 Agent 额度。Vectrail 不重发旧聊天或附件，授权仅当前会话，15分钟内有效，停止或失败后失效。',buttons:['取消','继续原会话'],defaultId:0,cancelId:0});return reply.response===1&&!signal.aborted&&sameExternalBinding(binding,externalOnboardingHost.activeBinding());},
+    mcp:mcpServer
+  };
+  agentManager.setExternalRuntime(externalRuntime);
   registerDataManagementHost({dataRoot:resolveAppDataRoot(),window:()=>mainWindow,defaultProjectRoot:projectWorkspaces.defaultParent,electronPreferencesRoot:()=>app.getPath('userData'),
     resolveProject:id=>projectWorkspaces.resolveProject(id),registeredPlugins:()=>pluginManager.list(),isIdle:idleForData,
     recoveryAvailable:()=>dataWriteLease.run(()=>!!store.getRecoveryInfo()),
@@ -1277,29 +1304,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     mcpServer.setEnabled(enabled);
     return getMcpStatus();
   });
-  registerDataIpc(
-    'vectrail:run-magic',
-    (
-      _e,
-      prompt: string,
-      backend: MagicBackend,
-      selectedClipIds: string[],
-      runId?: string,
-      extra?: { model?: string; effort?: string }
-    ) =>
-      runMagicPrompt(prompt, backend, store, selectedClipIds, {
-        runId,
-        mcpServer,
-        model: extra?.model,
-        effort: extra?.effort,
-        onProgress: (ev) => {
-          if(ev.draftProject)authorizedDraftMedia=ev.draftProject;
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('vectrail:magic-progress', ev);
-          }
-        },
-      })
-  );
+  registerDataIpc('vectrail:run-magic',event=>{trustDataSender(event);throw Error('Legacy Magic execution is retired; use a verified external director conversation.');});
   registerDataIpc('vectrail:cancel-magic', (_e, runId?: string) => cancelMagicRun(runId));
   registerDataIpc('vectrail:commit-magic', (_e, nextProject: Project, prompt?: string, tab?: string) => {
     store.commitMagicProject(nextProject, prompt, tab);
@@ -1325,35 +1330,23 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     providers: agentConnectorPlugin.runtimeMeta(),
   }));
   registerDataIpc('vectrail:agent-get-model-catalog', () => agentConnectorPlugin.catalog());
-  registerDataIpc('vectrail:agent-test-model', (_e, provider: AgentProviderId, model?: string, effort?: string) =>
-    agentConnectorPlugin.testModel(provider, model, effort)
-  );
+  registerDataIpc('vectrail:agent-test-model',event=>{trustDataSender(event);throw Error('Use the explicit actual model verification in external Agent setup.');});
   registerDataIpc('vectrail:agent-list-sessions', (_e, projectOnly = false) =>
-    agentManager.listSessions(projectOnly)
+    agentManager.listSessions(projectOnly).map(publicAgentSession)
   );
   registerDataIpc('vectrail:agent-get-session', (_e, sessionId: string) =>
-    agentManager.getSession(sessionId)
+    (()=>{const session=agentManager.getSession(sessionId);return session?publicAgentSession(session):session;})()
   );
-  registerDataIpc('vectrail:agent-create-session', (_e, provider: AgentProviderId, model?: string, effort?: string) =>
-    agentManager.createSession(provider, model, effort)
-  );
+  registerDataIpc('vectrail:agent-create-session', async (_e, provider: AgentProviderId, model?: string, effort?: string) =>{
+    await externalOnboardingHost.requireBinding(provider,model);
+    return publicAgentSession(agentManager.createSession(provider,model,effort));
+  });
   registerDataIpc('vectrail:agent-rebind-native-session',(event,input:import('../shared/agentTypes').DirectorNativeRebindInput)=>{
     trustDataSender(event);assertNoWorkbench();
-    return agentManager.rebindNativeSession(input);
+    void input;throw Error('Retired native conversations are read-only; start a verified external Agent session.');
   });
-  registerDataIpc('vectrail:agent-compact-history',async(event,input:import('../shared/agentTypes').DirectorCompactionInput)=>{
-    trustDataSender(event);assertNoWorkbench();requireFullPiRuntime();
-    return agentManager.compactNativeSession(input,async details=>{
-      const win=mainWindow;if(!win||win.isDestroyed()||!win.isVisible())throw Error('Editor is unavailable.');
-      const reply=await dialog.showMessageBox(win,{type:'question',title:'压缩导演上下文 / Compact director context',message:'授权发送本会话历史文本以生成压缩摘要？',detail:['原供应商：'+details.providerLabel,'API 地址：'+details.endpoint,'原模型：'+details.model,'这会重新发送本会话的历史文本，包括既往已授权的文本附件、工具调用参数与结果，由同一供应商和模型生成摘要。原始图片内容块不会作为图像发送；已存在于文本的图片描述等仍可能参与摘要。','最多 2 次模型请求，可能消耗额度。不运行剪辑工具，不删除本地聊天或修改项目。过长历史仍可能失败；不会自动重试。'].join('\n'),buttons:['取消','确认压缩'],cancelId:0,defaultId:0});
-      if(reply.response!==1)return false;
-      trustDataSender(event);assertNoWorkbench();if(win!==mainWindow||win.isDestroyed()||!win.isVisible())throw Error('Editor changed before approval.');
-      return true;
-    });
-  });
-  registerDataIpc('vectrail:agent-delete-session', (_e, sessionId: string) =>
-    agentManager.deleteSession(sessionId)
-  );
+  registerDataIpc('vectrail:agent-compact-history',(event)=>{trustDataSender(event);throw Error('Retired native conversations are read-only; connect an external Agent.');});
+  registerDataIpc('vectrail:agent-delete-session', (_e,sessionId:string)=>{const session=agentManager.getSession(sessionId);if(session&&publicAgentSession(session).readOnly)throw Error('Retired conversation archive is read-only.');return agentManager.deleteSession(sessionId);});
 
   // Selected files are staged only after trusted editor IPC; all writes use
   // existing data admission. No renderer may invoke the host-only turn claim.
@@ -1362,11 +1355,10 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   registerDataIpc('vectrail:media-capability-remove',(event,id:string)=>{trustDataSender(event);assertNoWorkbench();return mediaSettings.remove(id);});
   registerDataIpc('vectrail:public-search-config',event=>{trustDataSender(event);return publicSearch.status();});
   registerDataIpc('vectrail:save-public-search-config',(event,input)=>{trustDataSender(event);assertNoWorkbench();return publicSearch.save(input);});
-  registerDataIpc('vectrail:composer-attachment-context',(event,kind:ComposerScopeKind,model?:string)=>{
+  registerDataIpc('vectrail:composer-attachment-context',(event,kind:ComposerScopeKind)=>{
     trustDataSender(event);
     const scopeKey=attachmentScope(kind);
-    let textSendReady=false;try{if(scopeKey&&model){const b=bindNativeProvider(model);textSendReady=hasNativeProviderCredential(b);}}catch{/* unknown binding */}
-    return {scopeKey,imageSendReady:false,localReferenceReady:false,textSendReady,creativeIntakeReady:kind==='home'&&!!scopeKey,explanation:scopeKey?(kind==='home'?'Auto can use selected media as local project inputs, without sending media bytes. Ordinary text attachments need delivery approval.':'Text attachments: up to 12 KB with delivery approval. Import images/video/audio locally; native model understanding is not verified.'):'Save the project first to create its local attachment inbox.'};
+    return {scopeKey,imageSendReady:false,localReferenceReady:false,textSendReady:false,creativeIntakeReady:kind==='home'&&!!scopeKey,explanation:scopeKey?(kind==='home'?'所选图片、视频和音频仅作为本机项目素材准备，不自动发送文件字节。外置 Agent 直传聊天附件暂未验证。':'外置 Agent 直传聊天附件暂未验证。请导入当前项目素材库，选择素材引用；模型不会自动获得原文件字节。'):'Save the project first to create its local attachment inbox.'};
   });
   // Native file selection: paths come from dialog, not renderer. Scope is
   // rechecked after the user returns, then selected bytes are copied locally.
@@ -1374,12 +1366,12 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     trustDataSender(event);requireAttachmentScope(kind,key);
     if(!Number.isInteger(remaining)||remaining<1||remaining>4||!Number.isInteger(remainingBytes)||remainingBytes<1||remainingBytes>20*1024*1024)throw Error('Invalid remaining attachment limits.');
     const win=mainWindow;if(!win)throw Error('Editor is unavailable');
-    const result=await dialog.showOpenDialog(win,{title:'添加附件 / Add attachments',properties:['openFile','multiSelections'],filters:[{name:'Images, documents or media',extensions:['png','jpg','jpeg','webp','txt','md','json','mp4','mov','webm','wav','mp3']}]});
+    const result=await dialog.showOpenDialog(win,{title:'添加附件 / Add attachments',properties:['openFile','multiSelections'],filters:[{name:'Local image, video or audio project inputs',extensions:['png','jpg','jpeg','webp','mp4','mov','webm','wav','mp3']}]});
     if(result.canceled)return [];
     requireAttachmentScope(kind,key);
     if(result.filePaths.length>remaining)throw Error('Choose fewer attachments (up to four total).');
     const inputs:ComposerStageInput[]=[];let remainingTotal=remainingBytes;
-    for(const p of result.filePaths){const i=composerInbox.readSelectedFile(p,remainingTotal);remainingTotal-=i.bytes.length;inputs.push(i);}
+    for(const p of result.filePaths){if(!/\.(?:png|jpe?g|webp|mp4|mov|webm|wav|mp3)$/i.test(p))throw Error('仅支持本机项目图片、视频、音频；聊天文档直传暂未验证。');const i=composerInbox.readSelectedFile(p,remainingTotal);remainingTotal-=i.bytes.length;inputs.push(i);}
     const made:import('../shared/composerAttachments').ComposerAttachment[]=[];
     try{for(const i of inputs){
       const item=composerInbox.stage(key,i);made.push(item);
@@ -1392,7 +1384,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     return made;
   });
   registerDataIpc('vectrail:composer-stage-attachment',(event,kind:ComposerScopeKind,key:string,input:ComposerStageInput)=>{
-    trustDataSender(event);const current=requireAttachmentScope(kind,key),item=composerInbox.stage(current,input);
+    trustDataSender(event);if(typeof input?.name!=='string'||!/\.(?:png|jpe?g|webp|mp4|mov|webm|wav|mp3)$/i.test(input.name))throw Error('仅支持本机项目图片、视频、音频；聊天文档直传暂未验证。');const current=requireAttachmentScope(kind,key),item=composerInbox.stage(current,input);
     if(item.kind==='image'&&item.mime!=='image/webp'){
       try{if(nativeImage.createFromBuffer(Buffer.from(input.bytes)).isEmpty())throw Error('Unable to decode selected image.');}
       catch(e){try{composerInbox.remove(current,item.id);}catch{}throw e;}
@@ -1418,24 +1410,18 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   registerDataIpc('vectrail:composer-remove-attachment',(event,kind:ComposerScopeKind,key:string,id:string)=>{
     trustDataSender(event);return composerInbox.remove(requireAttachmentScope(kind,key),id);
   });
-  const prepareTextAttachments=async(kind:ComposerScopeKind,binding:import('../shared/providerProfiles').NativeProviderBinding,selection:import('../shared/composerAttachments').ComposerTurnAttachments,isCurrent:()=>boolean)=>{
-    requireAttachmentScope(kind,selection.scopeKey);if(!isCurrent()||!mainWindow||mainWindow.isDestroyed()||!mainWindow.isVisible())throw Error('Attachment scope expired');
-    const entries=composerInbox.inspectForTurn(selection.scopeKey,selection.ids);composerTextContext(entries);
-    const r=await dialog.showMessageBox(mainWindow,{type:'question',title:'确认发送附件 / Send attachments',message:'将所选文本发送给当前模型？',detail:['Provider: '+binding.providerId,'Model: '+binding.model,...entries.map(e=>e.attachment.name+' ('+e.attachment.size+'B)'), '文本会发送给当前供应商，可能计费；附件内容只是参考资料，不授权任何额外操作。'].join('\n'),buttons:['取消','确认发送'],cancelId:0,defaultId:0});
-    if(r.response!==1)throw Error('Attachment delivery declined; staged files retained.');
-    if(!isCurrent())throw Error('Attachment scope changed; staged files retained.');
-    bindNativeProvider(undefined,binding);requireAttachmentScope(kind,selection.scopeKey);
-    const checked=composerInbox.inspectForTurn(selection.scopeKey,selection.ids);composerTextContext(checked);
-    const bytes=composerInbox.claimForTurn(selection.scopeKey,selection.ids);return composerTextContext(bytes);
-  };
   registerDataIpc('vectrail:agent-send-turn', async (event,input: AgentSendTurnInput) => {
-    trustDataSender(event);assertNoWorkbench();if(input.provider==='cloud')requireFullPiRuntime();
-    if(!input.composerAttachments?.ids.length)return agentManager.sendTurn(input,false,undefined,false,input.prompt,'direct-user-turn');
-    if(input.provider!=='cloud'||!input.sessionId)throw Error('Choose an existing native director conversation to send text attachments.');
-    const s=agentManager.getSession(input.sessionId),binding=s?.nativeBinding,projectPath=store.filePath;if(!binding||s?.provider!=='cloud'||s.projectKey!==projectPath)throw Error('Choose the current native director conversation.');
-    const current=()=>fullPiRuntimeReady()&&store.filePath===projectPath&&!store.isDirty&&!agentManager.hasWorkspaceLock()&&agentManager.getSession(s.id)?.nativeBinding?.revision===binding.revision&&!workbench?.isBusy()&&!workbenchPermissions?.isPending();
-    attachmentPending=true;let context:string;try{context=await prepareTextAttachments('project',binding,input.composerAttachments,current);}finally{attachmentPending=false;}
-    assertNoWorkbench();if(!current())throw Error('Attachment scope expired');return agentManager.sendTurn(input,false,context,false,input.prompt,'direct-user-turn');
+    trustDataSender(event);assertNoWorkbench();await externalOnboardingHost.requireBinding(input.provider,input.model);
+    if(input.composerAttachments?.ids.length)throw Error('外置 Agent 聊天附件直传尚未验证。请先导入当前项目素材库，再选择已有素材。');
+    if(input.attachments?.length||input.selectedClipIds?.length){
+      const win=trustedDataWindow(),file=store.filePath,project=JSON.stringify(store.project);
+      if(input.attachments?.some(a=>a.kind==='asset'&&!store.project.assets.some(x=>x.id===a.id)||a.kind==='clip'&&!store.project.clips.some(x=>x.id===a.id))||input.selectedClipIds?.some(id=>!store.project.clips.some(x=>x.id===id)))throw Error('所选素材或片段已变化，请重新选择。');
+      const reply=await dialog.showMessageBox(win,{type:'question',title:'确认引用当前工程素材',message:'向 '+input.provider+' · '+(input.model??'')+' 提供所选工程范围的素材引用？',detail:'本次仅引用当前项目的所选素材/片段与作用域内 MCP 工具读取的名称、路径及编辑元数据。不会自动上传原始图片、音视频或历史文档；实际媒体理解或生成需要另行验证/授权。模型可能使用该 Agent 自身额度。',buttons:['取消','确认本次引用'],defaultId:0,cancelId:0});
+      if(reply.response!==1)throw Error('已取消本次素材引用；文件、工程与消息输入均保留。');
+      trustDataSender(event);assertNoWorkbench();await externalOnboardingHost.requireBinding(input.provider,input.model);
+      if(store.filePath!==file||JSON.stringify(store.project)!==project)throw Error('素材范围已变化，请重新选择。');
+    }
+    return agentManager.sendTurn(input,false,undefined,false,input.prompt,'direct-user-turn');
   });
   // Safe entry point for a future homepage UI. Only the visible editor may
   // call; a single confirmation authorizes at most the selected two turns
@@ -1457,23 +1443,24 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     return agentManager.cancelActiveRun(sid);
   });
   registerWorkbench('memory-continue',async(scope:WorkMemoryScope,id:string,expectedVersion:number)=>{
-    requireFullPiRuntime();assertNoWorkbench();if(agentManager.hasWorkspaceLock()||store.isDirty)throw Error('Save the current project and finish other work first.');
+    assertNoWorkbench();if(agentManager.hasWorkspaceLock()||store.isDirty)throw Error('Save the current project and finish other work first.');
     const task=workMemory.getTask(scope,id,expectedVersion);
     if(scope.kind!=='project'||!task.handoff?.sessionId||!['paused','interrupted','failed'].includes(task.status)||task.attempt>=3)throw Error('Task cannot resume.');
     const session=agentManager.getSession(task.handoff.sessionId);
-    if(!session?.nativeBinding||session.provider!=='cloud')throw Error('The original native director is unavailable.');
+    if(!session)throw Error('The original director is unavailable.');
+    const external=await agentManager.verifyBoundExternalResume(session.id);
     const target=projectWorkspaces.resolveProject(scope.workspaceId);
     if(target.revision!==task.baseRevision||target.canonicalProjectPath!==store.filePath||session.projectKey!==target.canonicalProjectPath)throw Error('Project revision changed. Refresh and create a new task.');
-    bindNativeProvider(undefined,session.nativeBinding);
     const result=await dialog.showMessageBox(mainWindow!,{type:'question',title:'确认继续项目任务 / Continue project task',message:'Resume the same project task?',detail:[
-      'Project: '+target.displayName,'Model: '+session.nativeBinding.model,'Attempt: '+(task.attempt+1)+' / 3',
-      'Maximum this attempt: 12 model requests / 48 tool calls; provider billing may apply. No fallback or background retry.',
+      'Project: '+target.displayName,'Model: '+external.providerModel,'Attempt: '+(task.attempt+1)+' / 3',
+      'One separately approved external CLI round; actual model requests/charges are provider-owned. No fallback or background retry.',
       'Task: '+task.brief.slice(0,500)
     ].join('\n'),buttons:['取消 / Cancel','确认继续 / Continue'],defaultId:0,cancelId:0});
     if(result.response!==1)return undefined;
-    assertNoWorkbench();bindNativeProvider(undefined,session.nativeBinding);
-    const prompt=workMemory.prepareResume(scope,id,expectedVersion,session);
-    try{return await agentManager.sendTurn({sessionId:session.id,provider:'cloud',prompt,selectedClipIds:[],reviewBeforeCommit:true,autoApprove:false},false,undefined,false,undefined,'approved-memory-resume');}
+    assertNoWorkbench();
+    const checked=await agentManager.verifyBoundExternalResume(session.id);if(checked.bindingId!==external.bindingId||checked.recipientFingerprint!==external.recipientFingerprint)throw Error('Original external recipient changed.');
+    const prompt=workMemory.prepareResume(scope,id,expectedVersion,session,Boolean(external));
+    try{return await agentManager.sendTurn({sessionId:session.id,provider:external.runtimeId,model:external.providerModel,prompt,selectedClipIds:[],reviewBeforeCommit:true,autoApprove:false},false,undefined,false,undefined,'approved-memory-resume');}
     finally{workMemory.cancelReservation();}
   });
   registerWorkbench('create-session',(model:string)=>getWorkbench().createHomeSession(model));
@@ -1496,7 +1483,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   registerWorkbench('get-linked-project-session',(homeId:string,workspaceId:string)=>getWorkbench().getLinkedProjectSession(homeId,workspaceId));
   const getWorkbenchPermissions=()=>workbenchPermissions??=new WorkbenchPermissionGate({
     getHome:id=>getWorkbench().getHomeSession(id),
-    assertBinding:binding=>{requireFullPiRuntime();bindNativeProvider(undefined,binding);},
+    assertBinding:(_binding,home)=>{if(!home)throw Error('Current external Home conversation is required.');getWorkbench().assertExecutableHome(home.id);},
     resolveWorkspace:id=>projectWorkspaces.resolveProject(id),
     reportAuthorization:(id,pending)=>getWorkbench().reportAuthorization(id,pending),
     isIdle:()=>workbenchHostIdle()&&!getWorkbench().isBusy()&&!specialistWorkbench?.isBusy(),
@@ -1504,7 +1491,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
       if(!mainWindow||mainWindow.isDestroyed()||!mainWindow.isVisible())return false;
       const labels={create:'仅新建一个项目（不写稿、不剪辑）',rename:'仅修改该项目显示名称（不移动文件、不剪辑）',brief:'仅在指定项目新建一份简稿（不启动剪辑）',handoff:'仅交给指定项目导演执行一个剪辑回合（草稿需审阅）','reference-import':'仅导入本轮明确提供的链接（解析与下载另行确认）'};
       const detail=['操作：'+labels[card.scope],...(card.scope==='rename'?['原名：'+card.projectName,'新名：'+card.renameTo,'目标版本：'+card.revision]:['供应商：'+card.providerId,'模型：'+card.model]),'范围：'+(card.projectName??'默认项目目录中的一个新项目'),
-        card.scope==='rename'?'只改显示名称，不调用模型、不移动目录或素材。':card.scope==='handoff'?'确认后直接派发一次导演任务，不额外调用总Agent；导演回合可能包含多次模型请求，实际计费以供应商为准。':'最多 '+card.maxTurns+' 个模型回合；每回合可能包含多次工具请求，实际计费以供应商为准。','不切换供应商，不自动重试。',...(card.scope==='handoff'?['目标版本：'+card.revision,'导演可在相同项目、同一模型内咨询最多2个专项角色（每角色最多12次模型请求，仅真实指定素材/片段，另行计费随供应商规则；不自动重试）。专项只提方案，不直接写时间线。']:[]),...(card.creativeIntake?['项目已准备：'+card.creativeIntake.assetIds.length+' 个已保存素材；原文件未改。','模型可使用项目素材的元数据，不自动发送图片/音视频原始字节或本地文档内容。']:[]),...(card.proposal?['自动模式仅完成了只读理解，尚未执行。','拟执行：'+card.proposal,'目标版本：'+(card.revision??'新工程')]:[]),'请求：'+card.prompt].join('\n');
+        card.scope==='rename'?'只改显示名称，不调用模型、不移动目录或素材。':card.scope==='handoff'?'确认后直接派发一次导演任务，不额外调用总Agent；导演回合可能包含多次模型请求，实际计费以供应商为准。':'最多 '+card.maxTurns+' 个模型回合；每回合可能包含多次工具请求，实际计费以供应商为准。','不切换供应商，不自动重试。',...(card.scope==='handoff'?['目标版本：'+card.revision,'外部 Agent 的模型请求次数无法由 Vectrail 精确控制；作用域、工具权限和任务时间受到限制，不自动重试。']:[]),...(card.creativeIntake?['项目已准备：'+card.creativeIntake.assetIds.length+' 个已保存素材；原文件未改。','模型可使用项目素材的元数据，不自动发送图片/音视频原始字节或本地文档内容。']:[]),...(card.proposal?['自动模式仅完成了只读理解，尚未执行。','拟执行：'+card.proposal,'目标版本：'+(card.revision??'新工程')]:[]),'请求：'+card.prompt].join('\n');
       const result=await dialog.showMessageBox(mainWindow,{type:'question',title:'确认工作台操作',message:labels[card.scope],detail,buttons:['取消','确认本次范围'],defaultId:0,cancelId:0});
       return result.response===1;
     },
@@ -1520,11 +1507,12 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
       if(getWorkbench().listHomeSessions()[0]?.id!==home.id)throw Error('仅当前小 V 会话可准备附件。');
       if(selection)requireAttachmentScope('home',selection.scopeKey);
       const entries=selection?composerInbox.inspectForTurn(selection.scopeKey,selection.ids):[];
+      if(entries.some(e=>e.attachment.kind==='text'))throw Error('外置 Agent 仅支持本机媒体素材准备；文本附件不会发送。');
       return getWorkbench().prepareCreativeIntake(home,prompt,operationId,entries,current,()=>{if(selection){requireAttachmentScope('home',selection.scopeKey);const fresh=composerInbox.inspectForTurn(selection.scopeKey,selection.ids);if(fresh.length!==entries.length||fresh.some((e,i)=>!e.bytes.equals(entries[i]!.bytes)||JSON.stringify(e.attachment)!==JSON.stringify(entries[i]!.attachment)))throw Error('附件内容已变化；已保存项目保留。');composerInbox.claimForTurn(selection.scopeKey,selection.ids);}});
     },
     intakeWaiting:(id,receipt)=>getWorkbench().intakeWaiting(id,receipt),
     abandonCreativeIntake:(id,receipt)=>getWorkbench().abandonCreativeIntake(id,receipt),
-    prepareTextAttachments:(home,input,current)=>{if(getWorkbench().listHomeSessions()[0]?.id!==home.id)throw Error('Only the current main conversation may send attachments');return prepareTextAttachments('home',home.binding,input,current);},
+    prepareTextAttachments:async(home,_input,_current)=>{getWorkbench().assertExecutableHome(home.id);throw Error('External model text attachment authorization is not yet connected. Local media intake is available; no file text was sent.');},
     statusReply:(id,prompt)=>getWorkbench().answerTaskStatus(id,prompt)??answerSavedWorkspaceQuery(projectWorkspaces,id,prompt),
     notify:(id,requestId,kind,anchor)=>getWorkbench().publishNotice(id,requestId,kind,anchor),
     run:input=>getWorkbench().run(input)
@@ -1533,7 +1521,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   // trusted UI route owns exclusive profile admission, not a normal nested
   // registerDataIpc writer, and never invokes the model or accepts tool grants.
   const homeEnvironment=new HomeEnvironmentAction({
-    currentHomeId:()=>getWorkbench().listHomeSessions()[0]?.id,
+    currentHomeId:()=>getWorkbench().listHomeSessions().find(h=>h.runtime==='external'&&!h.readOnly)?.id,
     current:()=>!!mainWindow&&!mainWindow.isDestroyed()&&mainWindow.isVisible()&&!closeWaiting,
     acquire:()=>dataWriteLease.acquireExclusive(proveDataWritesIdle),
     doctor:()=>dependencyManager.runDoctor(),
@@ -1556,7 +1544,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     if(input?.mode==='reference-import'&&(typeof input.prompt!=='string'||!extractUserSourceUrls(input.prompt).length))throw Error('请输入本轮明确授权的 HTTPS 链接');
     return getWorkbenchPermissions().submit(input);
   });
-  registerWorkbench('review',(taskId:string,decision:'commit'|'discard')=>{if(decision!=='commit'&&decision!=='discard')throw Error('Invalid review decision');return getWorkbench().review(taskId,decision);});
+  registerWorkbench('review',(taskId:string,decision:'commit'|'commit-save'|'discard')=>{if(decision!=='commit'&&decision!=='commit-save'&&decision!=='discard')throw Error('Invalid review decision');return getWorkbench().review(taskId,decision);});
   registerWorkbench('stop',(sessionId:string)=>workbenchPermissions?.revoke(sessionId)||getWorkbench().stop(sessionId));
   // Separate manual group and director's bounded consultations; no automatic paid launch.
   // Shares the same main process resource lease.
@@ -1572,28 +1560,31 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
         const target=projectWorkspaces.resolveProject(input.workspaceId);
         if(consultation&&input.directorSessionId){
           const labels={subtitle:'字幕',audio:'音频',motion:'动效',material:'素材'};
-          const detail=['专项：'+input.roles.map(r=>labels[r]).join('、'),'模型：'+binding.model+' · '+binding.providerId,'范围：'+target.displayName+' · '+input.clipIds.length+' 个片段 / '+input.assetIds.length+' 个素材','最多 '+input.roles.length+' 个专项，每个最多 12 次模型请求（可能产生供应商费用）。','仅提交提案；无自动重试、无切换供应商。'].join('\n');
+          const detail=['专项：'+input.roles.map(r=>labels[r]).join('、'),'模型：'+binding.model+' · '+binding.providerId,'范围：'+target.displayName+' · '+input.clipIds.length+' 个片段 / '+input.assetIds.length+' 个素材','最多 '+input.roles.length+' 个专项。'+(agentManager.getExternalRuntime()?'每项只授予两种限次工具与90秒时限；外部CLI实际模型请求/额度由供应商计算。':'每个最多 12 次模型请求（可能产生供应商费用）。'),'仅提交提案；无自动重试、无切换供应商。'].join('\n');
           const clipDetails=input.clipIds.map(id=>{const c=store.project.clips.find(x=>x.id===id)!;return c.kind+' · '+c.id+' · '+c.start.toFixed(2)+'–'+(c.start+c.duration).toFixed(2)+' s';});
           const assetDetails=input.assetIds.map(id=>{const a=store.project.assets.find(x=>x.id===id)!;return (a.name||a.id).replace(/[\p{Cc}\p{Cf}]/gu,' ').slice(0,100)+' · '+a.kind;});
           return agentManager.requestSpecialistApproval(input.directorSessionId,detail,consultation.signal,visible,[...clipDetails,...assetDetails].join('\n'));
         }
         const choice=await dialog.showMessageBox(mainWindow!,{type:'warning',title:'确认专项协作',message:'是否启动本次专项协作？',defaultId:0,cancelId:0,buttons:['取消','开始协作'],
           detail:['项目：'+target.displayName,'模型：'+binding.model+' · '+binding.providerId,'专项：'+input.roles.join('、')+' · '+input.clipIds.length+' 个片段 / '+input.assetIds.length+' 个素材',
-            '最多 '+input.maxParallel+' 个并行、'+input.maxTasks+' 个专项，每个最多 12 次模型请求（供应商可能收费）。',
+            '最多 '+input.maxParallel+' 个并行、'+input.maxTasks+' 个专项。'+(agentManager.getExternalRuntime()?'每项只授予两种限次工具与90秒时限；外部CLI实际模型请求/额度由供应商计算。':'每个最多 12 次模型请求（供应商可能收费）。'),
             '不自动重试、不切换供应商；草稿仍需审阅。'].join('\n')});
         return choice.response===1;
       }
-    },getCacheDir('SpecialistWorkbench'));
+    },getCacheDir('SpecialistWorkbench'),agentManager.getExternalRuntime());
     specialistWorkbench.onEvent(event=>{try{if(event.type==='group')workMemory.specialist(event.record);else if(event.type==='timeline')workMemory.specialistTimeline(event.groupId,event.event);}catch{console.warn('Specialist result preserved; work memory could not record it.');}if(mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('vectrail:specialist-event',event);});
     return specialistWorkbench;
   };
   agentManager.setSpecialistConsultation(async(session,args,signal,isCurrent,inherited)=>{
-    const target=projectWorkspaces.resolveProject(store.filePath!);if(!session.nativeBinding||!target.managed||!isCurrent()||signal.aborted||Object.keys(args).some(k=>!['roles','clip_ids','asset_ids','brief'].includes(k))||!Array.isArray(args.roles)||!Array.isArray(args.clip_ids)||!Array.isArray(args.asset_ids)||typeof args.brief!=='string'||args.brief.length>1000)throw Error('Invalid specialist consultation');
-    const result=await getSpecialists().consult({workspaceId:target.workspaceId,revision:target.revision,model:session.nativeBinding.model,directorSessionId:session.id,roles:args.roles,clipIds:args.clip_ids,assetIds:args.asset_ids,visualBrief:args.brief,userBrief:args.brief.replace(/[\p{Cc}\p{Cf}]/gu,' '),maxParallel:Math.min(2,args.roles.length),maxTasks:args.roles.length},session.nativeBinding,signal,isCurrent,inherited);
+    const target=projectWorkspaces.resolveProject(store.filePath!);const ext=agentManager.getExternalBinding(session.id);
+    const binding=ext?{providerId:ext.runtimeId,model:ext.providerModel,revision:ext.configGeneration}:undefined;
+    if(!binding||!target.managed||!isCurrent()||signal.aborted||Object.keys(args).some(k=>!['roles','clip_ids','asset_ids','brief'].includes(k))||!Array.isArray(args.roles)||!Array.isArray(args.clip_ids)||!Array.isArray(args.asset_ids)||typeof args.brief!=='string'||args.brief.length>1000)throw Error('Invalid specialist consultation');
+    const result=await getSpecialists().consult({workspaceId:target.workspaceId,revision:target.revision,model:binding.model,directorSessionId:session.id,roles:args.roles,clipIds:args.clip_ids,assetIds:args.asset_ids,visualBrief:args.brief,userBrief:args.brief.replace(/[\p{Cc}\p{Cf}]/gu,' '),maxParallel:Math.min(2,args.roles.length),maxTasks:args.roles.length},binding,signal,isCurrent,inherited);
     return [{type:'text',text:JSON.stringify(result)}];
   });
   const registerSpecialist=(name:string,handler:(...args:any[])=>unknown)=>registerDataIpc('vectrail:specialist-'+name,(event,...args)=>{
     if(!mainWindow||event.sender!==mainWindow.webContents||event.senderFrame!==mainWindow.webContents.mainFrame)throw Error('Only editor may control specialist group');
+    if(name==='start'&&!externalOnboardingHost.activeBinding())throw Error('请先连接并实际验证外部 Agent。');
     return handler(...args);
   });
   registerSpecialist('start',(input:SpecialistRequest)=>getSpecialists().start(input));
@@ -1622,6 +1613,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
     }
   );
   registerDataIpc('vectrail:agent-restore-partial',async(event,sessionId:string)=>{if(!mainWindow||event.sender!==mainWindow.webContents||event.senderFrame!==mainWindow.webContents.mainFrame)throw Error('Only editor may restore a local checkpoint');assertNoWorkbench();return agentManager.restorePartialDraft(sessionId);});
+  registerDataIpc('vectrail:agent-commit-save-draft', (_e, sessionId:string) => {assertNoWorkbench();return {...agentManager.commitAndSaveDraft(sessionId),snapshot:store.snapshot()};});
   registerDataIpc('vectrail:agent-commit-draft', (_e, sessionId: string) => {assertNoWorkbench();return {...agentManager.commitDraft(sessionId),snapshot:store.snapshot()};});
   registerDataIpc('vectrail:agent-discard-draft', (_e, sessionId: string) => {assertNoWorkbench();return {...agentManager.discardDraft(sessionId),snapshot:store.snapshot()};});
   registerDataIpc('vectrail:auto-edit', async () => {
@@ -1726,17 +1718,7 @@ async function serveMediaRequest(req: Request, filePath: string): Promise<Respon
   registerDataIpc('vectrail:provider-save', (_e, draft: ProviderDraft) => saveProvider(draft));
   registerDataIpc('vectrail:provider-delete', (_e, id: string) => deleteProvider(id));
   registerDataIpc('vectrail:provider-select', (_e, id: string, model: string) => selectProvider(id, model));
-  registerDataIpc('vectrail:provider-test', async (_e, id: string, model: string) => {
-    if(!fullPiRuntimeReady())return {ok:false,message:FULL_PI_REQUIRED};
-    const binding = bindNativeProvider(providerModelOptionId(id, model));
-    const lease = acquireNativeProvider(binding);
-    try {
-      const result = await testCloudAiConnection(lease.config,binding);
-      if(!result.notStarted)markProviderVerification(binding, result.ok);
-      // Model/server-controlled errors can contain private request material.
-      return { ok: result.ok, message: result.ok ? 'Native function calling verified.' : result.notStarted ? result.message : 'Connection or function-calling test failed.' };
-    } finally { lease.release(); }
-  });
+  registerDataIpc('vectrail:provider-test',(event)=>{trustDataSender(event);return {ok:false,message:'旧内置 Agent 模型测试已停用。请在外置 Agent 设置中明确授权实际连接测试。'};});
   registerDataIpc('vectrail:save-cloud-ai', (_e, cfg: Partial<CloudAiConfig>) => redactCloud(saveCloudAiConfig({ asrProvider: cfg.asrProvider, asrModel: cfg.asrModel, asrBaseUrl: cfg.asrBaseUrl, asrApiKey: cfg.asrApiKey })));
   registerDataIpc('vectrail:test-cloud-ai', () => { throw new Error('Use the explicit Native Agent provider connection test.'); });
   registerDataIpc('vectrail:get-auto-save', () => getAutoSaveEnabled());

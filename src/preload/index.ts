@@ -1,3 +1,4 @@
+import type {ExternalSetupBridge} from '../shared/externalAgentOnboarding';
 import type {HomeEnvironmentMessage,HomeEnvironmentResult,HomeEnvironmentProgress} from '../shared/homeEnvironmentActions';
 import type {DetachedProjectView,DetachedProjectViewRequest} from '../shared/detachedProjectView';
 import type { AgentSetupDiscovery } from '../shared/agentOnboarding';
@@ -102,7 +103,7 @@ export interface MCPStatusInfo {
   clients: Array<{ id: string; name: string; lastSeen: number }>;
 }
 
-export interface VectrailBridgeAPI extends FullPiRuntimeBridge {
+export interface VectrailBridgeAPI extends FullPiRuntimeBridge, ExternalSetupBridge {
   getProfileStatus:()=>Promise<ProfileStatus>;
   activateRestoredProfile:()=>Promise<boolean>;
   rollbackDataProfile:()=>Promise<boolean>;
@@ -258,7 +259,7 @@ export interface VectrailBridgeAPI extends FullPiRuntimeBridge {
   onWorkMemoryEvent:(cb:(scope:WorkMemoryScope)=>void)=>()=>void;
   workbenchCreateSession: (modelSelection:string)=>Promise<HomeSession>;
   workbenchRebindSession:(id:string,modelSelection:string,expectedVersion:number,expectedTargetRevision:number)=>Promise<HomeSession>;
-  workbenchListSessions:()=>Promise<Array<{id:string;title:string;binding:HomeSession['binding']}>>;
+  workbenchListSessions:()=>Promise<Array<{id:string;title:string;binding:HomeSession['binding'];runtime?:HomeSession['runtime'];readOnly?:boolean}>>;
   onWorkbenchEvent:(cb:(event:WorkbenchEvent)=>void)=>()=>void;
   workbenchGetSession: (id:string)=>Promise<HomeSession|undefined>;
   workbenchGetActive:()=>Promise<WorkbenchEvent|undefined>;
@@ -273,7 +274,7 @@ export interface VectrailBridgeAPI extends FullPiRuntimeBridge {
   onWorkbenchEnvironmentProgress:(cb:(event:HomeEnvironmentProgress)=>void)=>()=>void;
   workbenchSend: (input:WorkbenchRequest|WorkbenchInput)=>Promise<WorkbenchResult>;
   workbenchGetLinkedProjectSession:(homeId:string,workspaceId:string)=>Promise<AgentSession|undefined>;
-  workbenchReview: (taskId:string,decision:'commit'|'discard')=>Promise<AgentTask>;
+  workbenchReview: (taskId:string,decision:'commit'|'commit-save'|'discard')=>Promise<AgentTask>;
   workbenchStop: (sessionId:string)=>Promise<boolean>;
   specialistStart:(input:SpecialistRequest)=>Promise<GroupRecord|undefined>;
   specialistList:(workspaceId:string)=>Promise<GroupRecord[]>;
@@ -287,6 +288,7 @@ export interface VectrailBridgeAPI extends FullPiRuntimeBridge {
   agentResolveApproval: (sessionId: string, requestId: string, decision: AgentApprovalDecision) => Promise<boolean>;
   agentRestorePartial: (sessionId:string)=>Promise<{ok:boolean;message:string}>;
   agentCommitDraft: (sessionId: string) => Promise<{ ok: boolean; message: string; snapshot: EditorSnapshot }>;
+  agentCommitSaveDraft: (sessionId:string)=>Promise<{ok:boolean;saved:boolean;message:string;snapshot:EditorSnapshot}>;
   agentDiscardDraft: (sessionId: string) => Promise<{ ok: boolean; message: string; snapshot: EditorSnapshot }>;
   onAgentEvent: (cb: (ev: AgentSessionEvent) => void) => () => void;
   autoEdit: () => Promise<void>;
@@ -405,6 +407,16 @@ export interface VectrailBridgeAPI extends FullPiRuntimeBridge {
 }
 
 const api: VectrailBridgeAPI = {
+  externalSetupStatus:()=>ipcRenderer.invoke('vectrail:external-setup-status'),
+  externalSetupScan:()=>ipcRenderer.invoke('vectrail:external-setup-scan'),
+  externalSetupSelect:(id,revision)=>ipcRenderer.invoke('vectrail:external-setup-select',id,revision),
+  externalSetupInstall:(runtime,revision,source)=>ipcRenderer.invoke('vectrail:external-setup-install',runtime,revision,source),
+  externalSetupOpenOfficial:runtime=>ipcRenderer.invoke('vectrail:external-setup-open-official',runtime),
+  externalSetupLogin:(id,revision)=>ipcRenderer.invoke('vectrail:external-setup-login',id,revision),
+  externalSetupChooseModel:(id,model,revision)=>ipcRenderer.invoke('vectrail:external-setup-choose-model',id,model,revision),
+  externalSetupVerify:(id,revision)=>ipcRenderer.invoke('vectrail:external-setup-verify',id,revision),
+  externalSetupCancel:id=>ipcRenderer.invoke('vectrail:external-setup-cancel',id),
+  externalSetupContinue:(id,revision)=>ipcRenderer.invoke('vectrail:external-setup-continue',id,revision),
   getProfileStatus:()=>ipcRenderer.invoke('vectrail:profile-status'),
   activateRestoredProfile:()=>ipcRenderer.invoke('vectrail:profile-activate'),
   rollbackDataProfile:()=>ipcRenderer.invoke('vectrail:profile-rollback'),
@@ -610,6 +622,7 @@ const api: VectrailBridgeAPI = {
   agentResolveApproval: (sessionId, requestId, decision) =>
     ipcRenderer.invoke('vectrail:agent-resolve-approval', sessionId, requestId, decision),
   agentRestorePartial:sessionId=>ipcRenderer.invoke('vectrail:agent-restore-partial',sessionId),
+  agentCommitSaveDraft:(sessionId)=>ipcRenderer.invoke('vectrail:agent-commit-save-draft',sessionId),
   agentCommitDraft: (sessionId) =>
     ipcRenderer.invoke('vectrail:agent-commit-draft', sessionId),
   agentDiscardDraft: (sessionId) =>

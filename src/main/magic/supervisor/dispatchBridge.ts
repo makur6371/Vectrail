@@ -29,6 +29,7 @@ export interface ManagerPort<P extends string,S extends ManagerSession<P>> {
   sendTurn(input:{sessionId:string;provider:P;prompt:string;selectedClipIds:string[];reviewBeforeCommit:true;autoApprove:false},specialistGrant?:boolean,attachmentContext?:string,requireDraft?:boolean,trustedUserWebPrompt?:string,recoveryAuthorization?:FreshDirectorRecoveryAuthorization):Promise<S>;
   cancelActiveRun(id:string):boolean;
   commitDraft(id:string):{ok:boolean;message:string};
+  commitAndSaveDraft?(id:string):{ok:boolean;saved:boolean;message:string;savedRevision?:string};
   discardDraft(id:string):{ok:boolean;message:string};
   onEvent(fn:(e:{type:string;session?:S})=>void):()=>void;
 }
@@ -49,10 +50,10 @@ export class SupervisorDispatchBridge<P extends string,S extends ManagerSession<
   onEvent(fn:(e:DispatchEvent)=>void){this.listeners.add(fn);return()=>this.listeners.delete(fn);}
   private emit(e:DispatchEvent){for(const fn of this.listeners){try{fn(e);}catch{/* listeners cannot change execution */}}}
   private save(){this.persistence.save(this.kernel.checkpoint());}
-  private end(a:Active,ok:boolean,summary:string,reviewOutcome?:'discarded'|'committed-unsaved',executionOutcome?:'not-executed'|'no-change'):AgentTask {
+  private end(a:Active,ok:boolean,summary:string,reviewOutcome?:'discarded'|'committed-unsaved'|'saved',executionOutcome?:'not-executed'|'no-change',verifiedSavedRevision?:string):AgentTask {
     // Clear transport callback and host lock, even if persistence fails after
     // final state, without falsely claiming the checkpoint write succeeded.
-    const finished=this.kernel.finish(a.lease,{ok,summary,reviewOutcome,executionOutcome,resultRefs:a.resultRefs});
+    const finished=this.kernel.finish(a.lease,{ok,summary,reviewOutcome,executionOutcome,verifiedSavedRevision,resultRefs:a.resultRefs});
     try{this.save();return finished;}
     finally{
       a.unsubscribe?.();
@@ -150,7 +151,7 @@ export class SupervisorDispatchBridge<P extends string,S extends ManagerSession<
     }
   }
   /** Trusted UI's explicit review action. Do not offer this tool to a model. */
-  resolveReview(taskId:string,decision:'commit'|'discard'):AgentTask{
+  resolveReview(taskId:string,decision:'commit'|'commit-save'|'discard'):AgentTask{
     const a=this.active;
     if(!a||a.task.id!==taskId||!a.preview||a.running||a.stopped)throw Error('No matching preview');
     try{
@@ -165,6 +166,16 @@ export class SupervisorDispatchBridge<P extends string,S extends ManagerSession<
       return this.end(a,false,owned?'Workspace or model binding changed before review. Matching uncommitted draft discarded.':'Workspace or preview changed before review. No unrelated draft was modified.');
     }
     const partial=this.manager.getSession(a.task.sessionId)?.draft.partial===true;
+    if(decision==='commit-save'){
+      const result=this.manager.commitAndSaveDraft?.(a.task.sessionId);
+      if(!result?.ok)throw Error(result?.message??'Apply and save unavailable; review is preserved.');
+      if(result.saved&&result.savedRevision){
+        const current=this.workspaces.resolveProject(a.task.workspace.workspaceId);
+        if(current.revision===result.savedRevision)return this.end(a,true,result.message,'saved',undefined,result.savedRevision);
+        return this.end(a,false,'Saved revision changed before host receipt; inspect the actual project, no automatic retry.');
+      }
+      return this.end(a,true,result.message,'committed-unsaved');
+    }
     const result=decision==='commit'?this.manager.commitDraft(a.task.sessionId):this.manager.discardDraft(a.task.sessionId);
     if(!result.ok)return this.end(a,false,'Project Agent could not finalize the preview.');
     return this.end(a,true,decision==='commit'?(partial?'已应用经核验的部分草稿；任务仍未完整交付，保存和导出需独立确认。':'User committed Project Agent draft to the current timeline. Saving/export remain separate.'):'User discarded proposed draft. Timeline unchanged.',decision==='commit'?'committed-unsaved':'discarded');
