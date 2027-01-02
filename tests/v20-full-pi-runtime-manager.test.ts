@@ -2,7 +2,8 @@ import {createHash} from 'node:crypto';import {gunzipSync} from 'node:zlib';impo
 import {describe,it,expect} from 'vitest';import {spawn,spawnSync} from 'node:child_process';import http from 'node:http';import readline from 'node:readline';import fs from 'node:fs';import os from 'node:os';import path from 'node:path';
 import {FullPiRuntimeManager,fullPiRuntimeReleasePolicy} from '../src/main/magic/fullPiRuntimeManager';import {registerFullPiRuntimeIpc} from '../src/main/ipc/fullPiRuntimeIpc';import {BackupWriteLease} from '../src/main/storage/backupWriteLease';
 const actualBundle=process.env.VECTRAIL_TEST_OFFICIAL_FULL_PI_TARBALLS;const actualNode=process.env.VECTRAIL_TEST_BUNDLED_NODE;
-function hostFixture(){const root=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'vectrail-official-runtime-manager-'));const profile=path.join(root,'profile');fs.mkdirSync(profile);const sessions=path.join(profile,'FullPiSessions');fs.mkdirSync(sessions);fs.writeFileSync(path.join(sessions,'existing.jsonl'),'existing fixture history');const lease=new BackupWriteLease(profile,'desktop');let selected:'minimal'|'full-sdk'='minimal',idle=true,approved=true,permits=false,downloads=0;const approvals:unknown[]=[];
+const shortHostedRoot=process.platform==='win32'&&process.env.VECTRAIL_TEST_OFFICIAL_SHORT_ROOT==='1';
+function hostFixture(){const root=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),shortHostedRoot?'v':'vectrail-official-runtime-manager-'));const profile=path.join(root,'profile');fs.mkdirSync(profile);const sessions=path.join(profile,'FullPiSessions');fs.mkdirSync(sessions);fs.writeFileSync(path.join(sessions,'existing.jsonl'),'existing fixture history');const lease=new BackupWriteLease(profile,'desktop');let selected:'minimal'|'full-sdk'='minimal',idle=true,approved=true,permits=false,downloads=0;const approvals:unknown[]=[];
  const host={runtimeRoot:()=>path.join(profile,'Runtime','FullPiLocal'),planDirectory:()=>path.resolve('resources/full-pi-plan'),bundledNode:()=>actualNode,getSelected:()=>selected,setSelected:(v:'minimal'|'full-sdk')=>{selected=v;},isAgentIdle:()=>idle,isProfileCurrent:()=>true,beginInstall:()=>lease.enter(),acquireExclusive:async()=>lease.acquireExclusive(()=>({verified:idle,reasons:idle?[]:['busy']})),policy:()=>permits?{downloadAllowed:true,activationAllowed:true,reason:'synthetic test authorization only; product policy remains blocked'}:fullPiRuntimeReleasePolicy(),approveInstall:async(d:unknown)=>{approvals.push(d);return approved;},selectOfflineDirectory:async()=>actualBundle,approveAction:async()=>approved,transport:async()=>{downloads++;throw Error('No network in offline fixture');}};
  const manager=new FullPiRuntimeManager(host);const routes=new Map<string,(event:unknown,...args:unknown[])=>unknown>(),trusted={editor:true};registerFullPiRuntimeIpc({manager,handle:(ch,fn)=>routes.set(ch,fn),assertTrustedSender:event=>{if(event!==trusted)throw Error('Untrusted sender');}});
  const call=(ch:string,...args:unknown[])=>routes.get('vectrail:full-pi-runtime-'+ch)!(trusted,...args);return {root,profile,sessions,lease,manager,call,routes,trusted,approvals,get downloads(){return downloads;},setPermits(v:boolean){permits=v;},setApproved(v:boolean){approved=v;},setIdle(v:boolean){idle=v;},cleanup:()=>{lease.close();fs.rmSync(root,{recursive:true,force:true});}};}
@@ -14,12 +15,12 @@ function classifyHostProbeStderr(prefix:Buffer,totalBytes:number,knownFiles:Read
  if(!prefix.length)return null;
  const raw=prefix.toString('utf8'),errorLine=raw.split(/\r?\n/).find(line=>/^\s*(?:Error|TypeError|RangeError|ReferenceError|SyntaxError|AggregateError|URIError|EvalError)(?: \[ERR_[A-Z0-9_]+\])?:/.test(line))??'';
  const errorClass=/^\s*(Error|TypeError|RangeError|ReferenceError|SyntaxError|AggregateError|URIError|EvalError)\b/.exec(errorLine)?.[1]??null;
- const allowedCodes=new Set(['ERR_MODULE_NOT_FOUND','MODULE_NOT_FOUND','ERR_PACKAGE_PATH_NOT_EXPORTED','ERR_UNSUPPORTED_DIR_IMPORT','ERR_INVALID_ARG_TYPE','ERR_INVALID_ARG_VALUE','ERR_UNKNOWN_FILE_EXTENSION','ERR_DLOPEN_FAILED','ERR_UNSUPPORTED_ESM_URL_SCHEME','ERR_INVALID_URL','ERR_INVALID_PACKAGE_CONFIG','ERR_INVALID_PACKAGE_TARGET','ERR_REQUIRE_ESM','ERR_UNHANDLED_ERROR','ERR_ASSERTION','ENOENT','ENOTDIR','EISDIR','EPERM','EACCES','EINVAL','ENAMETOOLONG','ELOOP','EEXIST','EBUSY','ENOMEM','EMFILE','ENFILE','UNKNOWN']);
+ const allowedCodes=new Set(['ERR_MODULE_NOT_FOUND','MODULE_NOT_FOUND','ERR_PACKAGE_PATH_NOT_EXPORTED','ERR_PACKAGE_IMPORT_NOT_DEFINED','ERR_UNSUPPORTED_DIR_IMPORT','ERR_INVALID_ARG_TYPE','ERR_INVALID_ARG_VALUE','ERR_UNKNOWN_FILE_EXTENSION','ERR_DLOPEN_FAILED','ERR_UNSUPPORTED_ESM_URL_SCHEME','ERR_INVALID_URL','ERR_INVALID_PACKAGE_CONFIG','ERR_INVALID_PACKAGE_TARGET','ERR_REQUIRE_ESM','ERR_UNHANDLED_ERROR','ERR_ASSERTION','ENOENT','ENOTDIR','EISDIR','EPERM','EACCES','EINVAL','ENAMETOOLONG','ELOOP','EEXIST','EBUSY','ENOMEM','EMFILE','ENFILE','UNKNOWN']);
  const codeCandidates=[/\[([A-Z0-9_]+)\]/.exec(errorLine)?.[1],/\bcode:\s*['"]([A-Z0-9_]+)['"]/.exec(raw)?.[1],/^(?:\s*Error:\s*)?([A-Z0-9_]+):/.exec(errorLine)?.[1]];
  const errorCode=codeCandidates.find((c):c is string=>!!c&&allowedCodes.has(c))??null;
  const templates:Array<[RegExp,string]>=[
   [/Cannot find package/i,'Cannot find package'],[/Cannot find module/i,'Cannot find module'],
-  [/not defined by "exports"/i,'Package exports path not defined'],[/Directory import.*not supported/i,'Directory import unsupported'],
+  [/Package import specifier.*is not defined/i,'Package import specifier is not defined'],[/not defined by "exports"/i,'Package exports path not defined'],[/Directory import.*not supported/i,'Directory import unsupported'],
   [/No bash shell found/i,'No bash shell found'],[/No PowerShell executable found/i,'No PowerShell executable found'],
   [/uv_os_homedir/i,'uv_os_homedir failed'],[/uv_os_tmpdir/i,'uv_os_tmpdir failed'],
   [/must be of type (?:string|object|number|function).*Received (?:undefined|null)/i,'Invalid argument type; received undefined or null'],
@@ -47,6 +48,23 @@ function classifyHostProbeStderr(prefix:Buffer,totalBytes:number,knownFiles:Read
  }
  const digest=(v:Buffer|string)=>createHash('sha256').update(v).digest('hex');
  return {errorClass,errorCode,message,stackModules,prefixSha256:digest(prefix),errorLineSha256:errorLine?digest(errorLine):null,truncated:totalBytes>prefix.length};
+}
+/** Native diagnostic: same exact Node, same synthetic package and restrictive
+ * environment; only package location differs. The long probe is evidence,
+ * not a required failure or a replacement for the original full host gates.
+ * Never edit the real pinned SDK tree or print any path or raw stderr. */
+function probePackageImportPath(node:string,root:string,baseEnv:NodeJS.ProcessEnv){
+ const base=path.join(root,'ip');fs.mkdirSync(base);
+ const padding=252-base.length-1;if(padding<1||padding>240)throw Error('Synthetic Windows import probe path budget unavailable');
+ const env:NodeJS.ProcessEnv={PATH:''};for(const n of ['SystemRoot','SYSTEMROOT','WINDIR','TEMP','TMP','TMPDIR'])if(baseEnv[n])env[n]=baseEnv[n];for(const n of ['HOME','USERPROFILE','XDG_CONFIG_HOME','XDG_CACHE_HOME','PI_CODING_AGENT_DIR'])env[n]=base;
+ const runAt=(dir:string)=>{
+  const source=path.join(dir,'source');fs.mkdirSync(source,{recursive:true});const entry=path.join(source,'index.js'),meta=path.join(dir,'package.json');
+  fs.writeFileSync(meta,JSON.stringify({name:'synthetic-import-qa',type:'module',imports:{'#ansi-styles':'./source/marker.js'}}));
+  fs.writeFileSync(entry,"import marker from '#ansi-styles'; console.log(marker);\n");fs.writeFileSync(path.join(source,'marker.js'),"export default 'QA_IMPORT_PATH_OK';\n");
+  const run=spawnSync(node,[entry],{cwd:base,env,windowsHide:true,shell:false,timeout:15000,maxBuffer:65536});
+  const stderr=run.stderr??Buffer.alloc(0);return {packageChars:meta.length,entryChars:entry.length,exit:run.status,signal:run.signal,stderrBytes:stderr.length,stderr:classifyHostProbeStderr(stderr.subarray(0,8192),stderr.length,new Set()),passed:run.status===0&&!run.error&&run.stdout?.toString('utf8').trim()==='QA_IMPORT_PATH_OK'};
+ };
+ const short=runAt(path.join(base,'s'));let long:ReturnType<typeof runAt>|{fixtureErrorCode:string;passed:false};try{long=runAt(path.join(base,'x'.repeat(padding)));}catch(e){const code=(e as NodeJS.ErrnoException).code??'';long={fixtureErrorCode:/^[A-Z0-9_]{1,40}$/.test(code)?code:'UNKNOWN',passed:false};}return {short,long};
 }
 /** Native QA diagnostic only, no product admission/fallback. Two actual
  * subprocesses execute the same installed bytes with identical restricted
@@ -81,6 +99,7 @@ describe('Bounded installed inventory diagnostics are fail-closed',()=>{
   const known=new Set(['node_modules/@earendil-works/pi-coding-agent/dist/config.js','full-session-worker.mjs']);
   const error=Buffer.from("Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'SECRET_TEST_TOKEN' imported from D:/PrivateUser/secret.js\n at xyz (file:///D:/PrivateUser/node_modules/@earendil-works/pi-coding-agent/dist/config.js:12:1)\n at xyz (file:///D:/PrivateUser/full-session-worker.mjs:17:1)\n at xyz (node:internal/modules/esm/resolve:10:1)\n at xyz (file:///D:/PrivateUser/node_modules/unknown/SECRET_TEST_TOKEN.js:1:1)");
   const parsed=classifyHostProbeStderr(error,error.length+2,known);expect(parsed).toMatchObject({errorClass:'Error',errorCode:'ERR_MODULE_NOT_FOUND',message:'Cannot find package',stackModules:['config.js','full-session-worker.mjs','node:internal'],truncated:true});expect(JSON.stringify(parsed)).not.toContain('SECRET_TEST_TOKEN');expect(JSON.stringify(parsed)).not.toContain('PrivateUser');
+  const importError=Buffer.from('TypeError [ERR_PACKAGE_IMPORT_NOT_DEFINED]: Package import specifier "#ansi-styles" is not defined imported from PRIVATE_TEST_PATH\ncode: \'ERR_PACKAGE_IMPORT_NOT_DEFINED\'');const importMissing=classifyHostProbeStderr(importError,importError.length,known);expect(importMissing).toMatchObject({errorClass:'TypeError',errorCode:'ERR_PACKAGE_IMPORT_NOT_DEFINED',message:'Package import specifier is not defined'});expect(JSON.stringify(importMissing)).not.toContain('PRIVATE_TEST_PATH');
   const unknown=classifyHostProbeStderr(Buffer.from('TypeError: SECRET_TEST_TOKEN private provider response\n at D:/Private/secret.js:1:1'),100,known);expect(unknown).toMatchObject({errorClass:'TypeError',message:'Unrecognized error; content withheld',stackModules:[]});expect(JSON.stringify(unknown)).not.toContain('SECRET_TEST_TOKEN');expect(classifyHostProbeStderr(Buffer.alloc(0),0,known)).toBeNull();
   const root=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'vt-inventory-diagnostic-'));const sha=(b:Buffer|string)=>createHash('sha256').update(b).digest('hex');
   const names=['package.json','package-lock.json','full-session-worker.mjs','THIRD_PARTY_NOTICES.txt'],body=Buffer.from('SYNTHETIC_LOCAL_CONTENT'),changed=Buffer.from('SYNTHETIC_LOCAL_TAMPER_');expect(body.length).toBe(changed.length);
@@ -116,6 +135,11 @@ describe('Trusted runtime manager IPC and product gates',()=>{
     const junctionNode=path.resolve('resources/native-agent',process.platform==='win32'?'node.exe':'node'),copiedWorker=path.join(native,'full-session-worker.mjs');const shaFile=(f:string)=>createHash('sha256').update(fs.readFileSync(f)).digest('hex');
     expect(shaFile(junctionNode)).toBe(shaFile(actualNode!));expect(shaFile(copiedWorker)).toBe(shaFile(worker!));
     const inventory=JSON.parse(gunzipSync(fs.readFileSync(path.resolve('resources/full-pi-plan/runtime-expected.json.gz'))).toString('utf8')) as RuntimeExpected;const knownFiles=new Set(inventory.files.map(r=>r.path));
+    if(shortHostedRoot){
+     const runtime=path.dirname(worker!),maxInventoryPathChars=Math.max(...inventory.files.map(r=>path.join(runtime,r.path).length)),budget={runtimeChars:runtime.length,workerChars:worker!.length,maxInventoryPathChars,chalkPackageChars:path.join(runtime,'node_modules/chalk/package.json').length,chalkEntryChars:path.join(runtime,'node_modules/chalk/source/index.js').length};
+     console.log('FULL_HOST_PATH_BUDGET',JSON.stringify(budget));expect(knownFiles.has('node_modules/chalk/package.json')).toBe(true);expect(knownFiles.has('node_modules/chalk/source/index.js')).toBe(true);expect(maxInventoryPathChars).toBeLessThan(260);
+     const imports=probePackageImportPath(actualNode!,f.root,env);console.log('FULL_HOST_PACKAGE_IMPORT_PATH_CONTROL',JSON.stringify(imports));expect(imports.short.passed).toBe(true);
+    }
     const direct=await probeHostWorker(actualNode!,worker!,path.join(f.root,'direct-host-path-probe'),env,knownFiles);
     const copied=await probeHostWorker(junctionNode,copiedWorker,path.join(f.root,'junction-host-path-probe'),env,knownFiles);
     console.log('FULL_HOST_PATH_PREFLIGHT',JSON.stringify({direct,copied,disposition:direct.passed&&!copied.passed?'direct-only':direct.passed&&copied.passed?'both-pass':!direct.passed&&!copied.passed?'both-fail':'copied-only'}));

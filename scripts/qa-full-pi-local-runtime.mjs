@@ -12,7 +12,19 @@ const source=path.resolve(arg('--source')??'.'),node=arg('--bundled-node'),repor
 const hostTests=['v20-full-sdk-workbench-host.test.ts','v20-full-sdk-host-image-compaction.test.ts','v20-full-sdk-stop-proof.test.ts','v20-director-specialist-consultation.test.ts','v20-native-agent.test.ts','v20-full-only-admission.test.ts','v20-full-sdk-provider-recovery.test.ts','v20-manual-handoff-durable-history.test.ts','v20-director-partial-stream.test.ts','v20-terminal-director-retry.test.ts','v20-native-provider-directory.test.ts','v20-director-partial-timeout.test.ts','workbenchPermissionGate.test.ts','specialistCollaboration.test.ts','supervisorWorkbench.test.ts','v20-director-inline-team.test.ts','v20-director-native-rebind.test.ts','v20-home-inventory.test.ts','v20-home-model-inventory.test.ts','v20-public-web-native-workbench.test.ts','fullPiNativeQaFixture.ts'];
 if(!node||!path.isAbsolute(node)||!output||official===!!offline)throw Error('Choose exact --bundled-node PATH --report NEWFILE and one --official-download/--offline DIR');
 if(hostIntegrations&&(!ffmpegBin||!path.isAbsolute(ffmpegBin)||!['ffmpeg','ffprobe'].every(n=>fs.existsSync(path.join(ffmpegBin,n+(process.platform==='win32'?'.exe':''))))))throw Error('--host-integrations requires explicit verified --ffmpeg-bin absolute directory containing ffmpeg and ffprobe');
-const root=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'vectrail-pi-platform-qa-')),checkout=path.join(root,'checkout'),receipts=[];const start=Date.now();let outcome={ok:false,actualPlatform:process.platform,arch:process.arch,productionPolicy:'candidate-unapproved',deep:argv.includes('--deep'),hostIntegrations};let phase='prepare-isolated-source',currentTarball;
+// This exact hosted Windows gate already supplies RUNNER_TEMP from the native
+// driver. Avoid nesting the candidate in its long offline staging directory:
+// Node's ESM package-scope lookup can fail beyond Win32 MAX_PATH even though
+// the file inventory was verified using extended-path filesystem APIs.
+const shortHostedRoot=hostIntegrations&&process.platform==='win32'&&process.env.GITHUB_ACTIONS==='true'&&process.env.RUNNER_ENVIRONMENT==='github-hosted'&&process.env.GITHUB_REPOSITORY==='makur6371/Vectrail'&&process.env.GITHUB_REF==='refs/heads/qa/v20-new-home-review-20261231';
+const existingTemp=fs.realpathSync(os.tmpdir());let fixtureBase=existingTemp;
+if(shortHostedRoot){
+ const configured=process.env.RUNNER_TEMP;if(!configured||!path.isAbsolute(configured))throw Error('Trusted hosted runner TEMP required');
+ const base=fs.realpathSync(configured),st=fs.lstatSync(base),rel=path.relative(base,existingTemp);
+ if(!st.isDirectory()||st.isSymbolicLink()||rel==='..'||rel.startsWith('..'+path.sep)||path.isAbsolute(rel))throw Error('Hosted QA TEMP is outside trusted runner directory');
+ fixtureBase=base;
+}
+const root=fs.mkdtempSync(path.join(fixtureBase,shortHostedRoot?'v':'vectrail-pi-platform-qa-')),checkout=path.join(root,'checkout'),receipts=[];const start=Date.now();let outcome={ok:false,actualPlatform:process.platform,arch:process.arch,productionPolicy:'candidate-unapproved',deep:argv.includes('--deep'),hostIntegrations};let phase='prepare-isolated-source',currentTarball;
 function failure(e){return {phase,...(currentTarball?{tarball:currentTarball}:{}),verifiedTarballs:receipts.length,errorCode:typeof e?.code==='string'?e.code.slice(0,80):null,error:String(e).slice(0,1500)};}
 
 try{
@@ -34,7 +46,7 @@ try{
   if(++n%10===0)console.log('QA verified tarballs',n,'/',items.size);
  }
  currentTarball=undefined;phase='actual-target-manager-host-tests';
- const home=path.join(root,'qa-home');fs.mkdirSync(home);const env={PATH:path.dirname(node),HOME:home,USERPROFILE:home,APPDATA:home,LOCALAPPDATA:home,XDG_CONFIG_HOME:home,TMPDIR:home,TEMP:home,TMP:home,CI:'true',VECTRAIL_TEST_OFFICIAL_FULL_PI_TARBALLS:tarballs,VECTRAIL_TEST_BUNDLED_NODE:node,VECTRAIL_TEST_OFFICIAL_DEEP:argv.includes('--deep')?'1':'0',VECTRAIL_TEST_OFFICIAL_HOST_INTEGRATIONS:hostIntegrations?'1':'0',...(hostIntegrations?{VECTRAIL_TEST_OFFICIAL_FFMPEG_BIN:ffmpegBin}:{}),...(process.platform==='win32'&&process.env.SystemRoot?{SystemRoot:process.env.SystemRoot}:{})};
+ const home=path.join(root,'qa-home');fs.mkdirSync(home);const fixtureTemp=shortHostedRoot?root:home;const env={PATH:path.dirname(node),HOME:home,USERPROFILE:home,APPDATA:home,LOCALAPPDATA:home,XDG_CONFIG_HOME:home,TMPDIR:fixtureTemp,TEMP:fixtureTemp,TMP:fixtureTemp,CI:'true',...(shortHostedRoot?{VECTRAIL_TEST_OFFICIAL_SHORT_ROOT:'1'}:{}),VECTRAIL_TEST_OFFICIAL_FULL_PI_TARBALLS:tarballs,VECTRAIL_TEST_BUNDLED_NODE:node,VECTRAIL_TEST_OFFICIAL_DEEP:argv.includes('--deep')?'1':'0',VECTRAIL_TEST_OFFICIAL_HOST_INTEGRATIONS:hostIntegrations?'1':'0',...(hostIntegrations?{VECTRAIL_TEST_OFFICIAL_FFMPEG_BIN:ffmpegBin}:{}),...(process.platform==='win32'&&process.env.SystemRoot?{SystemRoot:process.env.SystemRoot}:{})};
  const v=spawnSync(node,[path.join(source,'node_modules/vitest/vitest.mjs'),'run','tests/v20-full-pi-runtime-manager.test.ts','--maxWorkers=1','--minWorkers=1'],{cwd:checkout,env,encoding:'utf8',timeout:process.platform==='win32'?2520000:1560000,maxBuffer:16*1024*1024});outcome={ok:v.status===0,actualPlatform:process.platform,arch:process.arch,node:plan.nodeVersion,planHash,lockHash:sha(fs.readFileSync(path.join(p,'package-lock.json'))),downloadBytes:total,tarballCount:items.size,elapsedMs:Date.now()-start,deep:argv.includes('--deep'),hostIntegrations,stdout:v.stdout,stderr:v.stderr,productionPolicy:'candidate-unapproved',receipts};if(!outcome.ok)throw Error('Actual target manager QA failed');
 }catch(e){
  // The inputs are only pinned public npm URLs plus synthetic QA; emit the
