@@ -1,0 +1,11 @@
+const fs=require('node:fs'),path=require('node:path'),yaml=require('js-yaml');
+if(process.platform!=='win32'||process.env.GITHUB_ACTIONS!=='true'||process.env.GITHUB_REF!=='refs/heads/qa/v20-external-only-r20-20270102')throw Error('Dedicated hosted Windows QA only');
+const root=process.cwd(),config=yaml.load(fs.readFileSync('electron-builder.yml','utf8'));
+if(config.appId!=='com.makur.vectrail'||config.nsis.deleteAppDataOnUninstall!==false||config.afterPack!=='scripts/check-native-agent-package.cjs')throw Error('Base package identity/preservation guard changed');
+const retired=new Set(['native-agent','full-pi-plan']);
+const filtered=config.extraResources.filter(x=>!retired.has(x.to));
+if(filtered.length!==config.extraResources.length-2)throw Error('Unexpected retired resources configuration');
+config.extraResources=filtered;config.afterPack='scripts/qa-external-package-guard.cjs';
+config.publish=null;
+fs.mkdirSync('qa-cache',{recursive:true});
+fs.writeFileSync('qa-cache/external-builder.yml',yaml.dump(config));

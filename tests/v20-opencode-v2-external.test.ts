@@ -42,7 +42,7 @@ describe('OpenCode V2 protocol safety',()=>{
  });
 });
 const actual=process.env.VECTRAIL_QA_OPENCODE_2_7_BINARY;
-describe.skipIf(!actual)('Actual official OpenCode 2.7.0 Linux fixture',()=>{
+describe.skipIf(!actual)('Actual official OpenCode 2.7.0 native fixture',()=>{
  it('discovers, edits isolated draft through native MCP, preserves live bytes, continues exact session; no external model',async()=>{
    const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'oc-v2-'));
    const prior=process.env.VECTRAIL_CACHE_DIR;process.env.VECTRAIL_CACHE_DIR=path.join(tmp,'cache');
