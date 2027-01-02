@@ -1,6 +1,6 @@
 param([Parameter(Mandatory=$true)][int]$MainPid,[Parameter(Mandatory=$true)][string]$ExpectedExe)
 $ErrorActionPreference='Stop'
-if($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:GITHUB_REF -ne 'refs/heads/qa/v20-new-home-review-20261231' -or $env:VECTRAIL_NSIS_QA -ne '1'){throw 'Dedicated hosted synthetic test only'}
+if($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:GITHUB_REF -notin @('refs/heads/qa/v20-new-home-review-20261231','refs/heads/qa/v20-external-only-r20-20270102') -or $env:VECTRAIL_NSIS_QA -ne '1'){throw 'Dedicated hosted synthetic test only'}
 $expected=[IO.Path]::GetFullPath($ExpectedExe)
 $rel=[IO.Path]::GetRelativePath($env:RUNNER_TEMP,$expected)
 if($rel -notmatch '^VectrailNsisQA-[a-f0-9]{32}[\\/]install[\\/]Vectrail\.exe$'){throw 'Unexpected synthetic installation path'}
