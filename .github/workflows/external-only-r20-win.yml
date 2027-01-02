@@ -26,7 +26,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          fetch-depth: 3
+          fetch-depth: 4
       - uses: actions/setup-node@v4
         with:
           node-version: 24.15.0
@@ -35,10 +35,11 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
-          if((git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA -or (git rev-parse 'HEAD^^{tree}').Trim() -ne '2b6428ac0ea27b4e951e39fd320e9cca43595d13'){throw 'Frozen product tree mismatch'}
-          if((git rev-parse 'HEAD^^').Trim() -ne '115c91f271ae0ddb6d919dbcbd38b1ce77936afd'){throw 'Frozen candidate base mismatch'}
+          if((git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA -or (git rev-parse 'HEAD^^^{tree}').Trim() -ne '2b6428ac0ea27b4e951e39fd320e9cca43595d13'){throw 'Frozen product tree mismatch'}
+          if((git rev-parse 'HEAD^^^').Trim() -ne '115c91f271ae0ddb6d919dbcbd38b1ce77936afd' -or (git rev-parse 'HEAD^').Trim() -ne '8583296ecba7c3a26ce7e5c2bf017ff03f069f53'){throw 'Frozen candidate base or original QA commit mismatch'}
+          $repair=@(git diff --name-only HEAD^ HEAD);if($repair.Count -ne 1 -or $repair[0] -ne '.github/workflows/external-only-r20-win.yml'){throw 'Unexpected count-gate repair diff'}
           $allowed=@('.github/workflows/external-only-r20-win.yml','scripts/qa-external-click-install.ps1','scripts/qa-external-native-cli-fixture.cjs','scripts/qa-external-nsis-fixture.mjs','scripts/qa-external-nsis-native.ps1','scripts/qa-external-package-config.cjs','scripts/qa-external-package-guard.cjs','scripts/qa-external-win-pristine-profile.ps1','tests/qwen-adapter.test.ts','tests/v20-opencode-v2-external.test.ts')
-          $changed=@(git diff --name-only HEAD^ HEAD);if($changed.Count -ne $allowed.Count -or ($changed | Where-Object {$_ -notin $allowed})){throw 'Unexpected QA diff'}
+          $changed=@(git diff --name-only HEAD^^ HEAD^);if($changed.Count -ne $allowed.Count -or ($changed | Where-Object {$_ -notin $allowed})){throw 'Unexpected QA diff'}
           node -e 'if(process.platform!=="win32"||process.arch!=="x64"||process.version!=="v24.15.0"||require("./package.json").version!=="2.0.0")process.exit(1)'
           if($LASTEXITCODE -ne 0){throw 'Unexpected toolchain'}
           New-Item -ItemType Directory -Path 'qa-cache' -Force | Out-Null
@@ -75,7 +76,11 @@ jobs:
           & (Join-Path $PWD 'node_modules/.bin/vitest.cmd') run --no-file-parallelism tests/v20-external-continuation.test.ts tests/v20-external-home-director.test.ts tests/v20-external-director-specialists.test.ts tests/v20-agent-save-approved.test.ts tests/v20-external-batch-presence.test.ts tests/preview-playback.test.ts tests/v20-draft-cursor-queue.test.ts tests/timeline-raster.test.ts tests/v20-external-desktop-onboarding.test.ts tests/v20-external-agent-binding.test.ts tests/v20-external-agent-onboarding.test.ts tests/v20-codebuddy-adapter.test.ts tests/v20-opencode-v2-external.test.ts tests/qwen-adapter.test.ts --reporter=default --reporter=json --outputFile qa-cache/external-regression.json
           if($LASTEXITCODE -ne 0){throw 'Native external-only regression failed'}
           $proof=Get-Content -Raw qa-cache/external-regression.json | ConvertFrom-Json
-          if($proof.numPassedTests -ne 65 -or $proof.numPendingTests -ne 0 -or $proof.numFailedTests -ne 0){throw 'Native CLI fixture coverage incomplete or skipped'}
+          if($proof.numTotalTests -ne 65 -or $proof.numPassedTests -ne 63 -or $proof.numPendingTests -ne 2 -or $proof.numFailedTests -ne 0 -or $proof.numTodoTests -ne 0 -or -not $proof.success){throw 'Unexpected native CLI regression coverage'}
+          $expectedSkips=@('verified tar installation > authenticates archive, reports true phases, preserves immutable version and detects tampering','verified tar installation > wrong digest and path traversal fail before activation and clean own staging only')
+          $observed=@();foreach($file in $proof.testResults){foreach($test in $file.assertionResults){if($test.status -ceq 'passed'){continue};if($test.status -cne 'skipped' -or [IO.Path]::GetFileName($file.name) -cne 'v20-external-agent-onboarding.test.ts' -or $test.ancestorTitles[-1] -cne 'verified tar installation'){throw 'Unexpected non-passing test'};$name=$test.ancestorTitles[-1]+' > '+$test.title;if($name -cnotin $expectedSkips -or $name -cin $observed){throw 'Unexpected or duplicated skipped test'};$observed+=$name}}
+          if($observed.Count -ne 2){throw 'Required explicit Linux-only skip accounting missing'}
+          Write-Host 'PASS 63 Windows tests; only the two explicit Linux synthetic tar installer tests skipped'
           node --experimental-transform-types --test tests/external-role-mcp.test.mjs
           if($LASTEXITCODE -ne 0){throw 'Role MCP failed'}
       - name: Independent CLI consumer (no internal Agent build)
@@ -104,7 +109,7 @@ jobs:
           Copy-Item 'qa-cache/EXTERNAL_RESOURCES.json' $d
           Copy-Item 'qa-cache/cli-release/makur-vectrail-cli-2.0.0.tgz' $d
           Copy-Item 'qa-cache/cli-release/package-evidence.json' $d
-          @((git rev-parse HEAD).Trim(),(git rev-parse 'HEAD^^{tree}').Trim()) | Set-Content (Join-Path $d 'EXACT_SOURCE.txt') -Encoding ascii
+          @((git rev-parse HEAD).Trim(),(git rev-parse 'HEAD^^^{tree}').Trim()) | Set-Content (Join-Path $d 'EXACT_SOURCE.txt') -Encoding ascii
           $s=@();foreach($f in @(Get-ChildItem -LiteralPath $d -File | Sort-Object Name)){$sha=(Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant();$s += "$sha  $($f.Name)";Write-Host "Unqualified: $($f.Name) $($f.Length) $sha"}
           $s | Set-Content (Join-Path $d 'SHA256SUMS.txt') -Encoding ascii
           "setup_sha=$((Get-FileHash (Join-Path $d 'Vectrail-Setup-2.0.0.exe')).Hash.ToLowerInvariant())" >> $env:GITHUB_OUTPUT
@@ -135,7 +140,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          fetch-depth: 3
+          fetch-depth: 4
       - uses: actions/setup-node@v4
         with:
           node-version: 24.15.0
